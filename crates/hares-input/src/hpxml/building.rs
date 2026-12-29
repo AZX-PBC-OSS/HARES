@@ -186,10 +186,13 @@ pub enum ConductiveDoorLink {
 
 /// Optional per-boundary overrides for the exterior face's radiative optics,
 /// convective roughness, and wind exposure. Roughness and wind apply to
-/// `Outdoor` exterior films; the optics also apply to inter-zone faces. Absent
-/// fields keep the boundary's shared `solar_absorptance`/`emittance` pair, the
-/// material-derived outside roughness, and the terrain/height-corrected wind
-/// factor.
+/// `Outdoor` exterior films. Emittance applies to `Outdoor` and inter-zone
+/// faces; solar absorptance applies to `Outdoor` faces, and an inter-zone
+/// solar override is rejected by the default StarMesh interior-longwave
+/// assembly because that face has no StarMesh solar enclosure (the
+/// experimental ScriptF path supports it). Absent fields keep the boundary's
+/// shared `solar_absorptance`/`emittance` pair, the material-derived outside
+/// roughness, and the terrain/height-corrected wind factor.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoundaryExteriorOverride {
     /// Exterior-face solar absorptance [-], overriding `Boundary::solar_absorptance`

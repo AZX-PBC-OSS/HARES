@@ -265,17 +265,19 @@ the B8 example bands beside them:
 | Case 900 February 1 | r 0.9906, RMSE 0.1014 kWh | r > 0.879, RMSE < 0.3716 | - |
 | Case 900 July 14 | r 0.9905, RMSE 0.0760 kWh | r > 0.879, RMSE < 0.0967 | - |
 
-The measurement-gated absorbed-zone solar split is skipped on this live
-record: Case 950 annual cooling is 696.616 kWh (at or below the 707 kWh
-ceiling) and Case 900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit),
-with Case 900 cooling 2,439.532 kWh inside the A3 [2,350, 2,600] hard
-guard; `crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged.
-The five heating rows are: Case 600 4,434.272 kWh (inside [3,993,
-4,504]), Case 640 2,747.274 kWh energy (over 2,682 by +65.274), Case 900
-1,768.077 kWh (inside [1,379, 1,814]), Case 920 3,411.801 kWh (inside
-[2,956, 3,607]), and Case 195 4,069.213 kWh (inside [3,951, 4,217]).
-Case 640 remains outside B8, so the heating disposition stays open with
-these measurements and no constant is tuned.
+A named limitation of the current shortwave model is the absent absorbed-zone
+solar split: transmitted solar is distributed across interior surfaces by
+area-weighted absorptance without a separate absorbed-zone partition, and
+`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. The current
+rows are Case 950 annual cooling 696.616 kWh (at or below the 707 kWh
+ceiling) and Case 900 July 14 RMSE 0.0760 kWh (below the 0.0967 limit), with
+Case 900 cooling 2,439.532 kWh inside the A3 [2,350, 2,600] range. The five
+heating rows are: Case 600 4,434.272 kWh (inside [3,993, 4,504]), Case 640
+2,747.274 kWh energy (over 2,682 by +65.274), Case 900 1,768.077 kWh (inside
+[1,379, 1,814]), Case 920 3,411.801 kWh (inside [2,956, 3,607]), and Case
+195 4,069.213 kWh (inside [3,951, 4,217]). Case 640 remains outside B8, so
+the heating disposition stays open with these measurements and no constant
+is tuned.
 
 The annual 3,600/900/300 s sweep converges on the tree with the
 exact-T^4 interior longwave and dynamic ISO 15099 window convection
@@ -296,8 +298,9 @@ interior convection projection then raises the minimum by 0.345923 K to
 0.773108 C, inside [0.6, 2.2] C with 0.173108 K margin, and lowers the peak
 to 44.823550 C. EnergyPlus 25.1 on the same conformant case reports a
 minimum of 1.242417 C (1.25 C in the Better Building report) and a peak of
-44.2922 C; the remaining gap is a known Stage 2 detailed double-pane cavity
-and glass-absorbed shortwave difference, not a conformance-input effect.
+44.2922 C; the remaining gap is a named limitation of the current glazing
+model (the detailed double-pane cavity and glass-absorbed shortwave warming
+are not modeled), not a conformance-input effect.
 
 The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open

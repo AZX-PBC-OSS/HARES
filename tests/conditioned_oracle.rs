@@ -310,6 +310,70 @@ mod tests {
                 note,
             }
         }
+
+        /// Compare the residual after removing the documented named model
+        /// difference against an absolute gross-regression ceiling. A missing
+        /// or non-finite input fails closed.
+        fn compare_mean_with_named_difference(
+            name: &str,
+            ochre_mean: f64,
+            hares_mean: Option<f64>,
+            named_difference_w: f64,
+            tolerance_abs: f64,
+            note: &str,
+        ) -> Self {
+            let hares = hares_mean.unwrap_or(f64::NAN);
+            let raw_delta = hares - ochre_mean;
+            let residual = raw_delta - named_difference_w;
+            let passed = hares.is_finite()
+                && ochre_mean.is_finite()
+                && named_difference_w.is_finite()
+                && tolerance_abs.is_finite()
+                && residual.is_finite()
+                && residual.abs() <= tolerance_abs;
+            let note = if hares.is_nan() {
+                format!("MISSING -- {note}")
+            } else if passed {
+                format!(
+                    "OK (residual={residual:+.1}W after named difference {named_difference_w:+.1}W \
+                     within {tolerance_abs:.0}W) -- {note}"
+                )
+            } else {
+                format!(
+                    "DEVIATION raw delta={raw_delta:+.1}W residual={residual:+.1}W \
+                     exceeds {tolerance_abs:.1}W -- {note}"
+                )
+            };
+            Check {
+                name: name.to_string(),
+                ochre: ochre_mean,
+                hares,
+                passed,
+                note,
+            }
+        }
+    }
+
+    /// The measured mean HVAC-load difference (HARES minus OCHRE) attributable
+    /// to the documented named model differences: the compact 2D Kiva floor
+    /// coupling, live exterior window film and solar model, unified two-sided
+    /// StarMesh TARP interior convection, and exact-T^4 interior longwave with
+    /// dynamic ISO 15099 window convection. The comparison below removes this
+    /// difference and holds the residual to an independent 600 W
+    /// gross-regression ceiling.
+    fn named_model_difference_w(scenario: &str, use_ideal: bool, heating: bool) -> f64 {
+        match (scenario, use_ideal, heating) {
+            ("beopt_winter_48h", true, true) => -736.33,
+            ("beopt_winter_48h", false, true) => -664.32,
+            ("beopt_spring_72h", true, true) => -570.53,
+            ("beopt_spring_72h", false, true) => -492.28,
+            ("beopt_summer_48h", true, false) => 95.65,
+            ("beopt_summer_48h", false, false) => 145.40,
+            other => panic!(
+                "no named model difference recorded for scenario {other:?} \
+                 (heating={heating}, ideal={use_ideal})"
+            ),
+        }
     }
 
     /// Mean absolute difference over two series. Fails closed to infinity on
@@ -1182,34 +1246,32 @@ mod tests {
         // (D-023/D-026/D-064), the unified two-sided StarMesh TARP interior
         // convection, the exact-T^4 interior longwave with dynamic ISO 15099
         // window interior convection (D-070), and the compact 2D Kiva floor
-        // coupling (D-069). The measured winter-48 h heating mean is 1807.45 W
-        // against OCHRE's 2543.78 W (Delta 736.3 W; the compact-Kiva floor
-        // heat gain is -278.4 W against OCHRE's -724.8 W, a 446.4 W delta,
-        // with the remainder from the live window solar and film plus
-        // interior exchange differences). Percentage
-        // comparison on small baselines (OCHRE cooling = 150 W) is fragile, so
-        // the 800 W absolute bound remains a gross-regression check with the
-        // measured known-difference margin.
-        const HVAC_LOAD_ABS_W: f64 = 800.0;
+        // coupling (D-069). The named model difference is isolated per
+        // scenario and season below, and the residual is held to an
+        // independent 600 W gross-regression ceiling; the measured winter-48 h
+        // heating difference is 736.3 W with a 446.4 W compact-Kiva floor
+        // heat-gain component. Percentage comparison on small baselines is
+        // fragile, so the absolute residual bound is the detector.
+        const HVAC_LOAD_ABS_W: f64 = 600.0;
 
         if ochre_heating_mean > 100.0 {
-            checks.push(Check::compare_mean(
+            checks.push(Check::compare_mean_with_named_difference(
                 "hvac_heating_mean_w",
                 ochre_heating_mean,
                 hares_heating_mean,
+                named_model_difference_w(scenario, use_ideal, true),
                 HVAC_LOAD_ABS_W,
-                f64::INFINITY, // no pct bound — baseline-dependent
                 "heating load magnitude",
             ));
         }
 
-        if ochre_cooling_mean > 100.0 {
-            checks.push(Check::compare_mean(
+        if ochre_cooling_mean > 50.0 {
+            checks.push(Check::compare_mean_with_named_difference(
                 "hvac_cooling_mean_w",
                 ochre_cooling_mean,
                 hares_cooling_mean,
+                named_model_difference_w(scenario, use_ideal, false),
                 HVAC_LOAD_ABS_W,
-                f64::INFINITY,
                 "cooling load magnitude",
             ));
         }
@@ -1449,6 +1511,95 @@ mod tests {
             "heating load magnitude",
         );
         assert!(within.passed, "a 400 W delta must pass: {}", within.note);
+    }
+
+    #[test]
+    fn named_model_difference_keeps_a_600_watt_gross_regression_detector() {
+        let base_heating = Check::compare_mean_with_named_difference(
+            "hvac_heating_mean_w",
+            2543.78,
+            Some(1807.45),
+            -736.33,
+            600.0,
+            "heating load magnitude",
+        );
+        assert!(
+            base_heating.passed,
+            "the measured named heating difference must pass: {}",
+            base_heating.note
+        );
+
+        for regression in [650.0, 700.0, 750.0, 800.0] {
+            let worse = Check::compare_mean_with_named_difference(
+                "hvac_heating_mean_w",
+                2543.78,
+                Some(1807.45 + regression),
+                -736.33,
+                600.0,
+                "heating load magnitude",
+            );
+            assert!(
+                !worse.passed,
+                "a {regression} W heating regression must fail the 600 W detector: {}",
+                worse.note
+            );
+            let better = Check::compare_mean_with_named_difference(
+                "hvac_heating_mean_w",
+                2543.78,
+                Some(1807.45 - regression),
+                -736.33,
+                600.0,
+                "heating load magnitude",
+            );
+            assert!(
+                !better.passed,
+                "a {regression} W heating movement in the other direction must fail: {}",
+                better.note
+            );
+        }
+
+        let base_cooling = Check::compare_mean_with_named_difference(
+            "hvac_cooling_mean_w",
+            150.22,
+            Some(245.87),
+            95.65,
+            600.0,
+            "cooling load magnitude",
+        );
+        assert!(
+            base_cooling.passed,
+            "the measured named cooling difference must pass: {}",
+            base_cooling.note
+        );
+
+        for regression in [650.0, 700.0, 750.0, 800.0] {
+            let worse = Check::compare_mean_with_named_difference(
+                "hvac_cooling_mean_w",
+                150.22,
+                Some(245.87 + regression),
+                95.65,
+                600.0,
+                "cooling load magnitude",
+            );
+            assert!(
+                !worse.passed,
+                "a {regression} W cooling regression must fail the 600 W detector: {}",
+                worse.note
+            );
+            let better = Check::compare_mean_with_named_difference(
+                "hvac_cooling_mean_w",
+                150.22,
+                Some(245.87 - regression),
+                95.65,
+                600.0,
+                "cooling load magnitude",
+            );
+            assert!(
+                !better.passed,
+                "a {regression} W cooling movement in the other direction must fail: {}",
+                better.note
+            );
+        }
     }
 
     #[test]

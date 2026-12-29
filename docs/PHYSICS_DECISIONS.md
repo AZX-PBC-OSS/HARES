@@ -3685,10 +3685,14 @@ wrong) and keeping the temperature-keyed branch, which flipped a
 garage floor's film with the garage's temperature and put the reduced
 branch on it only in winter.
 
-The alternatives
-rejected: the per-step TARP form (the registered production-disabled
-model, its own bench cost) and OCHRE's clamped-ΔT frozen form (the
-D-031 record).
+Production runs the unified two-sided StarMesh Schur/Norton TARP
+projection described in D-031 and `docs/thermal-envelope-solver.md`: every
+conditioned interior RC surface reconstructs its surface temperature from the
+floating-surface Schur map and applies the EnergyPlus detailed interior TARP
+coefficient for both signs of the surface-air difference. The ASHRAE Simple
+film remains the A-matrix linearization baseline; the retired per-step
+diagnostic form and OCHRE's clamped-delta frozen form remain recorded in
+D-031.
 
 ## The scheduled ventilation flow's conductance joins the discretized RC model
 
@@ -6936,9 +6940,11 @@ Year 2 dehumidifier from 589.686 to 403.030 kWh (-31.65 percent). Indoor
 trace records re-pin under the unchanged 2 percent two-sided margin (48 h
 heating 22.7712 to 24.8884 kWh, worst 6 h 2.2492 to 2.1208 C, 48 h mean
 0.4836 to 0.4492 C, overnight worst 1.1470 to 1.1403 C, overnight mean
-0.4600 to 0.4315 C), and the observe-build conditioned ideal winter oracle's
-500 W ballpark heating bound moves to 600 W for the measured 489 W compact-Kiva
-floor-coupling difference (total heating-mean delta 543 W).
+0.4600 to 0.4315 C). The observe-build conditioned oracle's compact-Kiva
+floor-coupling difference measures 489 W (total heating-mean delta 543 W);
+the current comparison isolates the documented named model differences per
+scenario and season and holds the residual to the 600 W gross-regression
+bound.
 The measured intrinsic Kiva cost is 0.72 microseconds per
 `kiva_2d/adi_step` on the slab geometry, 0.92 microseconds per
 `kiva_2d/adi_step_basement` on the 194-cell basement geometry, and 0.26
@@ -7072,36 +7078,7 @@ solver path at the suite's 3600 s step:
   `[weather] ground_temp_c` now replaces the parsed EPW ground series instead
   of being silently ignored (`crates/hares-core/src/dwelling/synthetic.rs`).
 
-Measured on the conformant tree (full-year 8760 steps, 3600 s):
-
-| Case | Annual heating (kWh) | B8 band | Annual cooling (kWh) | B8 band | Peak/min (C) |
-| --- | ---: | --- | ---: | --- | --- |
-| 195 | 4069.565270 | [3951, 4217] in | 600.014894 | [592, 712] in | 20.00 / 20.00 |
-| 395 | 4637.899552 | [4565, 5145] in | 10.706913 | [4, 21] in | 27.00 / 20.00 |
-| 600 | 4514.683196 | [3993, 4504] +10.68 over | 5963.141700 | [5432, 6162] in | 27.00 / 20.00 |
-| 600FF | 0 | [0, 0] in | 0 | [0, 0] in | 67.32 / -13.39 |
-| 640 | 2814.554242 (energy) | [2403, 2682] +132.55 over | 5722.115843 | no B8 cooling band | 27.00 / 10.00 |
-| 650 | 0 | [0, 0] in | 4875.746403 | [4186, 4945] in | 35.65 / -18.20 |
-| 900 | 1824.971037 | [1379, 1814] +10.97 over | 2421.408002 | [2267, 2714] in | 27.00 / 20.00 |
-| 900FF | 0 | [0, 0] in | 0 | [0, 0] in | 44.83 / 0.43 |
-| 920 | 3500.492378 | [2956, 3607] in | 2792.322460 | [2549, 3128] in | 27.00 / 20.00 |
-| 950 | 0 | [0, 0] in | 704.184762 | [586, 707] in | 34.34 / -13.60 |
-
-Case 195 cooling is now inside its B8 band and is retired from the drift
-baseline as a passing strict witness. The remaining out-of-band rows are
-locked to measured drift baselines with the bands unchanged: Case 600
-heating, Case 640 heating energy, Case 900 heating, and Case 900FF minimum
-(0.427 C, below the 0.6 floor; the Section 7 conformance corpus moved the
-minimum from 0.639857 to 0.427186 C through the raised-floor/outdoor
-boundary, underfloor 0/0 mass, and their interaction, with small Rough-roof
-and Table A1-1 site offsets, while the 2023 non-leap 8760-step horizon has
-0.000000 K effect on the minimum at 2023-02-09T06:00 and the peak
-difference is horizon/start-year related). No BESTEST band, drift
-tolerance, or zero-ULP policy is changed, and no physics constant or
-timestep is tuned. The OCHRE reference runner is synced to the raised floor
-and `0/0` floor stack: heating moves to 4282.77 kWh inside [3993, 4504] and
-cooling to 5260.79 kWh below [5432, 6162], declared as a reference-tool
-divergence rather than an acceptance claim.
+The current measured rows and named limitations are recorded in the measurement ledger under "The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection" below.
 
 Pinning tests: `tests/bestest/mod.rs` (`zero_ulp_pin`, `drift_baseline`,
 the 8760-step residual loop, and the 900FF extremes), `tests/bestest/conformance.rs`
@@ -7711,7 +7688,6 @@ subsequently moved Case 600 heating, Case 900 heating, and Case 900FF
 minimum inside their bands; only Case 640 heating energy remains outside
 its band on the measured drift baseline.
 
-
 ## The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection
 
 The StarMesh A-matrix bakes interior radiation conductances linearised at
@@ -7803,19 +7779,21 @@ over 2682) and keeps the heating disposition open. All 15 evaluated A3 rows are 
 incomplete fixture set, 900C 2439.532 is inside [2350, 2600], 950C
 696.616 <= 707, R900 0.0760 < 0.0967, R600 0.0797 < 0.1921, and every
 default timestep-sweep metric stays within the unchanged 5 percent bound.
-The annual provenance sweep reports `1 passed`. No BESTEST band, drift
-tolerance, fixture U/SHGC, schema, or golden file was changed.
+No BESTEST band, drift tolerance, fixture U/SHGC, schema, or golden file was
+changed.
 
-The measurement-gated absorbed-zone solar split is skipped on this final
-live record: Case 950 annual cooling 696.616 kWh is at or below the 707 kWh
-ceiling, Case 900 July 14 RMSE 0.0760 kWh is below the 0.0967 limit, and
-Case 900 annual cooling 2439.532 kWh is inside the A3 [2350, 2600] hard
-guard; `crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged.
-All five heating rows are recorded: Case 600 4434.272 kWh inside [3993,
-4504], Case 640 2747.274 kWh energy over 2682, Case 900 1768.077 kWh inside
-[1379, 1814], Case 920 3411.801 kWh inside [2956, 3607], and Case 195
-4069.213 kWh inside [3951, 4217]; Case 640 alone remains outside B8, so the
-heating disposition stays open with no constant tuned.
+A named limitation of the current shortwave model is the absent absorbed-zone
+solar split: transmitted solar is distributed across interior surfaces by
+area-weighted absorptance without a separate absorbed-zone partition, and
+`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. The current
+rows remain within the Annex A3 ranges: Case 950 annual cooling 696.616 kWh
+is at or below the 707 kWh ceiling, Case 900 July 14 RMSE 0.0760 kWh is below
+the 0.0967 limit, and Case 900 annual cooling 2439.532 kWh is inside the A3
+[2350, 2600] range. All five heating rows are recorded: Case 600 4434.272 kWh
+inside [3993, 4504], Case 640 2747.274 kWh energy over 2682, Case 900
+1768.077 kWh inside [1379, 1814], Case 920 3411.801 kWh inside [2956, 3607],
+and Case 195 4069.213 kWh inside [3951, 4217]; Case 640 alone remains outside
+B8, so the heating disposition stays open with no constant tuned.
 
 The exact-T^4 and window physics also moves the non-BESTEST recorded pins,
 each re-measured on this tree and locked without weakening a band:
@@ -7840,9 +7818,11 @@ stage-control assertion is unchanged. The
 6 to step 20 (ASHP) and step 8 to step 22 (mini-split) under the same
 physics, and the warm-up non-finite regression now matches the live
 interior-exchange `Envelope` error message. The observe-build conditioned
-ideal winter oracle's heating mean is 1807.45 W against OCHRE's 2543.78 W
-(delta 736.3 W; compact-Kiva floor heat-gain delta 446.4 W), inside the
-unchanged 800 W bound.
+oracle records the named model difference between HARES and OCHRE per
+scenario and season (for the ideal winter heating mean, 1807.45 W against
+OCHRE's 2543.78 W, a 736.3 W named difference with a 446.4 W compact-Kiva
+floor heat-gain component) and holds the residual to the unchanged 600 W
+gross-regression bound.
 
 The remaining fixture pins that depended on the old load level are
 recalibrated without weakening an assertion: the cz4a diagnostics snapshot

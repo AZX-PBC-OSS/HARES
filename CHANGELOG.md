@@ -168,6 +168,14 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   preflight rejection without latching `terminal_error`, no added steady-state
   allocations over the existing step paths, and a fail-closed refused
   external-weather `Fleet::simulate`.
+- Fixed: the StarMesh exact-T^4 interior longwave enclosure excludes
+  conditioned same-zone internal-mass surfaces to match the radiation star,
+  while internal mass keeps its TARP convection projection. Synthetic
+  EPW-backed site fields report weather-file provenance, generated clear-sky
+  weather and metadata follow a declared site override, non-finite ground
+  temperature overrides fail closed for both weather suppliers, and an
+  inter-zone exterior solar absorptance override fails closed under StarMesh.
+
 - Changed: window heat-gain diagnostics now include the dynamic ISO 15099
   interior convection and exact-T^4 interior longwave corrections at the
   committed glass and zone temperatures, and massless Kiva ground drivers

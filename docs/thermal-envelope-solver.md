@@ -538,17 +538,23 @@ sizing API carries no design-day wind speed. The Step-1
 `r_glass + Ri + Ro = 1 / U` decomposition still feeds `r_glass`,
 `Ri`, solar parameters, and the inter-zone exterior film.
 
-### Interior Longwave Radiation
+### Interior Longwave Radiation (ScriptF Mode)
 
-For each zone with ≥2 interior surfaces:
+This section describes the explicitly selected ScriptF interior-longwave path
+only. For each zone with at least two interior surfaces:
 
-1. Estimate surface temps: `T_surf_i = rad_frac_i·T_node_i + (1−rad_frac_i)·T_zone`
+1. Estimate surface temps: `T_surf_i = rad_frac_i * T_node_i + (1 - rad_frac_i) * T_zone`
 2. Emissivity-area weighted mean radiant temperature:
-   `T_mrt = Σ(ε_i·A_i·T_i) / Σ(ε_i·A_i)`
-3. Linearized radiative coefficient: `h_r = 4·ε·σ·T_zone³` (linearized at zone
-   air temperature)
-4. Per-surface net flux: `Q_i = h_r·A_i·(T_mrt − T_i)`
+   `T_mrt = sum(eps_i * A_i * T_i) / sum(eps_i * A_i)`
+3. Linearized radiative coefficient: `h_r = 4 * eps * sigma * T_zone^3`
+   (linearized at zone air temperature)
+4. Per-surface net flux: `Q_i = h_r * A_i * (T_mrt - T_i)`
 5. Inject each Q_i to u at the surface's input index
+
+The production StarMesh path does not run this per-step ScriptF injection.
+StarMesh bakes the linearized conductances into the A-matrix and applies the
+exact-T^4 radiosity correction described in "Exact Interior Longwave and
+Window Convection" above (see also `docs/PHYSICS_DECISIONS.md` D-070).
 
 ### Equipment Sensible Gains
 

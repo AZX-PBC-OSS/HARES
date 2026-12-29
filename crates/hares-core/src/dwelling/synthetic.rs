@@ -19,6 +19,12 @@ use serde_json::Value;
 use super::Result;
 use super::conversions::duration_to_u32_secs;
 
+/// Legacy Denver fallback for generated synthetic weather when no
+/// `[simulation.site_location]` coordinate is declared.
+const SYNTHETIC_SITE_LATITUDE_DEG: f64 = 39.76;
+const SYNTHETIC_SITE_LONGITUDE_DEG: f64 = -104.86;
+const SYNTHETIC_SITE_ELEVATION_M: f64 = 1609.0;
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SyntheticTomlConfig {
@@ -2001,13 +2007,23 @@ pub(crate) fn build_synthetic_building(
         .collect();
 
     let site_location = &config.simulation.site_location;
+    // Generated weather keeps the legacy Denver defaults; an EPW-backed
+    // fixture leaves undeclared site fields unset so the resolver reports
+    // the weather file's own header as their source.
+    let keep_legacy_site = config.weather.epw_path.is_none();
     let mut building = Building {
         site: Site {
-            elevation_m: site_location.elevation_m.or(Some(1609.0)),
+            elevation_m: site_location
+                .elevation_m
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_ELEVATION_M)),
             site_type: config.site_type,
             shielding_of_home: None,
-            latitude_deg: site_location.latitude_deg.or(Some(39.76)),
-            longitude_deg: site_location.longitude_deg.or(Some(-104.86)),
+            latitude_deg: site_location
+                .latitude_deg
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_LATITUDE_DEG)),
+            longitude_deg: site_location
+                .longitude_deg
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_LONGITUDE_DEG)),
             utc_offset_h: site_location.utc_offset_h,
             dst_observed: None,
             dst_window: None,
@@ -2232,29 +2248,38 @@ pub(crate) fn build_synthetic_weather(
     config: &SyntheticTomlConfig,
     toml_path: &Path,
 ) -> super::Result<WeatherTimeSeries> {
+    if let Some(ground_temp_c) = config.weather.ground_temp_c
+        && !ground_temp_c.is_finite()
+    {
+        return Err(HaresError::Dwelling(format!(
+            "weather.ground_temp_c must be finite, got {ground_temp_c}"
+        )));
+    }
     if let Some(epw_rel) = &config.weather.epw_path {
         let base_dir = toml_path.parent().unwrap_or(Path::new("."));
         let epw_path = base_dir.join(epw_rel);
         let mut weather = hares_input::parse_epw(&epw_path)
             .map_err(|err| hares_types::HaresError::Io(format!("EPW load failed: {err}")))?;
         if let Some(ground_temp_c) = config.weather.ground_temp_c {
-            if !ground_temp_c.is_finite() {
-                return Err(HaresError::Dwelling(format!(
-                    "weather.ground_temp_c must be finite, got {ground_temp_c}"
-                )));
-            }
             weather.ground_temp_c = vec![ground_temp_c; weather.ground_temp_c.len()];
         }
         return Ok(weather);
     }
 
     let n = 8760usize;
+    let site_location = &config.simulation.site_location;
     let meta = WeatherMeta {
         location: "Synthetic".to_string(),
-        latitude: 39.76,
-        longitude: -104.86,
-        timezone_offset_h: 0.0,
-        elevation_m: 0.0,
+        latitude: site_location
+            .latitude_deg
+            .unwrap_or(SYNTHETIC_SITE_LATITUDE_DEG),
+        longitude: site_location
+            .longitude_deg
+            .unwrap_or(SYNTHETIC_SITE_LONGITUDE_DEG),
+        timezone_offset_h: site_location.utc_offset_h.unwrap_or(0.0),
+        elevation_m: site_location
+            .elevation_m
+            .unwrap_or(SYNTHETIC_SITE_ELEVATION_M),
         wf_allows_leap_years: true,
         source_step_secs: 3600,
         record_label: hares_input::RecordLabel::IntervalEnd,
@@ -7013,7 +7038,6 @@ equipment_name = "None"
             "the parse error must name the rejected site type: {err}"
         );
     }
-
     #[test]
     fn synthetic_single_zone_building_stays_single_zone_with_legacy_key() {
         let toml = r#"
@@ -7048,5 +7072,207 @@ equipment_name = "None"
         assert!(building.boundaries.iter().all(|boundary| {
             boundary.interior == hares_types::ZoneRef::modelled("conditioned")
         }));
+    }
+
+    /// `weather.ground_temp_c` rejects non-finite values identically on both
+    /// the EPW and generated-weather paths, before either branch consumes it.
+    #[test]
+    fn synthetic_ground_temp_override_rejects_non_finite_values_for_both_suppliers() {
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        for bad in ["nan", "inf"] {
+            for (label, weather_table) in [
+                (
+                    "generated",
+                    format!("[weather]\nbuilding_placeholder = 0\nground_temp_c = {bad}\n"),
+                ),
+                (
+                    "epw",
+                    format!(
+                        "[weather]\nepw_path = \"{}\"\nground_temp_c = {bad}\n",
+                        epw.display()
+                    ),
+                ),
+            ] {
+                let weather_table = weather_table.replace("building_placeholder = 0\n", "");
+                let toml = format!(
+                    r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+{weather_table}"#
+                );
+                let config: SyntheticTomlConfig =
+                    toml::from_str(&toml).unwrap_or_else(|err| panic!("{label} {bad}: {err}"));
+                let err = match build_synthetic_weather(&config, Path::new(".")) {
+                    Ok(_) => panic!("{label} {bad}: non-finite ground_temp_c must be rejected"),
+                    Err(err) => err,
+                };
+                assert!(
+                    err.to_string()
+                        .contains("weather.ground_temp_c must be finite"),
+                    "{label} {bad}: the error must name the finite boundary, got: {err}"
+                );
+            }
+        }
+    }
+
+    /// An EPW-backed synthetic fixture leaves undeclared site fields unset so
+    /// the resolver reports the weather header as the per-field source rather
+    /// than mislabelling its fallback values as HPXML declarations.
+    #[test]
+    fn synthetic_epw_site_provenance_reports_the_weather_file() {
+        use crate::dwelling::Dwelling;
+        use hares_input::FieldSource;
+        use std::fs;
+
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let toml_path = dir.path().join("epw-site.toml");
+        let toml = format!(
+            r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+[weather]
+epw_path = "{}"
+"#,
+            epw.display()
+        );
+        fs::write(&toml_path, toml).expect("write temp TOML");
+
+        let dwelling = Dwelling::from_toml_config(&toml_path).expect("the EPW fixture builds");
+        let site = dwelling.resolved_model().site;
+        assert_eq!(site.latitude_deg, 39.83);
+        assert_eq!(site.longitude_deg, -104.65);
+        assert_eq!(site.elevation_m, 1650.0);
+        assert_eq!(site.utc_offset_h, -7.0);
+        assert_eq!(site.latitude_source, FieldSource::WeatherFile);
+        assert_eq!(site.longitude_source, FieldSource::WeatherFile);
+        assert_eq!(site.elevation_source, FieldSource::WeatherFile);
+        assert_eq!(site.utc_offset_source, FieldSource::WeatherFile);
+    }
+
+    /// Generated clear-sky weather and its metadata follow a declared
+    /// non-Denver site override, with the legacy Denver constants only as the
+    /// fallback, and produce no spurious disagreement diagnostics.
+    #[test]
+    fn synthetic_generated_weather_uses_the_declared_site_override() {
+        use hares_input::{FieldSource, SiteDiagnostic, resolve_site_location_with_diagnostics};
+        use std::fs;
+
+        let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-06:00"
+time_res = 3600
+duration = 3600
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+utc_offset_h = -6.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert_eq!(weather.meta.latitude, 33.52);
+        assert_eq!(weather.meta.longitude, -86.81);
+        assert_eq!(weather.meta.elevation_m, 180.0);
+        assert_eq!(weather.meta.timezone_offset_h, -6.0);
+
+        // July 21 solar noon at longitude -86.81 is near 18:00 UTC rather
+        // than Denver's 19:00 UTC.
+        let july_21_start = (202 - 1) * 24;
+        let mut peak_ghi = 0.0_f64;
+        let mut peak_hour = 0;
+        for hour in july_21_start..july_21_start + 24 {
+            if weather.ghi_w_m2[hour] > peak_ghi {
+                peak_ghi = weather.ghi_w_m2[hour];
+                peak_hour = hour;
+            }
+        }
+        let hour_of_day = peak_hour % 24;
+        assert!(peak_ghi > 500.0, "peak GHI {peak_ghi} W/m^2 too low");
+        assert!(
+            (16..=18).contains(&hour_of_day),
+            "peak hour_of_day {hour_of_day} should be near 18 UTC for longitude -86.81"
+        );
+        let altitude = solar_altitude_spencer(
+            weather.meta.latitude,
+            weather.meta.longitude,
+            peak_hour as u32,
+        );
+        let (_, _, expected_ghi) =
+            hares_physics::solar::clear_sky_irradiance((peak_hour / 24) as u32 + 1, altitude);
+        assert!(
+            (peak_ghi - expected_ghi).abs() < 1e-9,
+            "clear-sky GHI must use the declared site coordinates"
+        );
+
+        let building = build_synthetic_building(&config, None, None, None, None).expect("building");
+        let (resolved, diagnostics) = resolve_site_location_with_diagnostics(
+            &building.site,
+            &weather.meta,
+            &config.simulation.site_location,
+        );
+        assert_eq!(resolved.latitude_deg, 33.52);
+        assert_eq!(resolved.longitude_deg, -86.81);
+        assert_eq!(resolved.elevation_m, 180.0);
+        assert_eq!(resolved.utc_offset_h, -6.0);
+        assert_eq!(resolved.latitude_source, FieldSource::CallerOverride);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|event| matches!(event, SiteDiagnostic::Disagreement { .. })),
+            "declared generated-weather site must not disagree with itself: {diagnostics:?}"
+        );
+
+        // The runtime assembly resolves the same declared site.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("non-denver.toml");
+        fs::write(&path, toml).expect("write temp TOML");
+        let dwelling = crate::dwelling::Dwelling::from_toml_config(&path)
+            .expect("the non-Denver generated fixture builds");
+        let site = dwelling.resolved_model().site;
+        assert_eq!(site.latitude_deg, 33.52);
+        assert_eq!(site.longitude_deg, -86.81);
+        assert_eq!(site.elevation_m, 180.0);
+        assert_eq!(site.latitude_source, FieldSource::CallerOverride);
     }
 }

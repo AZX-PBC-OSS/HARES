@@ -199,6 +199,35 @@ def test_resolved_model_is_a_dict_of_si_floats_and_strings():
         assert isinstance(site[key], float)
 
 
+def test_resolved_model_weather_file_site_provenance(tmp_path: Path) -> None:
+    """Undeclared HPXML site coordinates report the weather header source."""
+    hpxml = tmp_path / "weather-site.xml"
+    original = Path(HPXML).read_text()
+    stripped = original.replace("      <Latitude>40.01</Latitude>\n", "").replace(
+        "      <Longitude>-105.27</Longitude>\n", ""
+    )
+    assert stripped != original
+    hpxml.write_text(stripped)
+    dwelling = Dwelling.from_hpxml(
+        str(hpxml),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2023-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+    )
+    site = dwelling.resolved_model()["site"]
+    assert site["latitude_deg"] == pytest.approx(39.83)
+    assert site["longitude_deg"] == pytest.approx(-104.65)
+    assert site["elevation_m"] == pytest.approx(1650.0)
+    assert site["utc_offset_h"] == pytest.approx(-7.0)
+    assert site["latitude_deg_source"] == "weather file"
+    assert site["longitude_deg_source"] == "weather file"
+    assert site["elevation_m_source"] == "weather file"
+    assert site["utc_offset_h_source"] == "weather file"
+
+
 def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():
     model = read_back()
     checked = 0

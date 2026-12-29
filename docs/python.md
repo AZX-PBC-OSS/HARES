@@ -2791,6 +2791,20 @@ Maturin builds against the Python in the active virtualenv. Verify with
   solver path and Rust output columns, with parsed Manual J design gains now
   feeding cooling autosizing; Python step dictionaries adopt the canonical
   single-zone keys described above.
+- 2026-12-29: The StarMesh exact-T^4 interior longwave enclosure now excludes
+  conditioned same-zone internal-mass surfaces, matching the radiation star
+  built by `boundary_rc.rs`; internal mass keeps its TARP convection
+  projection. All twelve committed golden manifests compare bitwise identical
+  under the default and `-F dst` `compare-all` lanes, so no golden payload
+  moved and no numeric pin changed. Generated synthetic clear-sky weather and
+  metadata now follow a declared site override (with the Denver fallback),
+  EPW-backed synthetic site provenance reports the weather file, non-finite
+  ground temperature overrides fail closed for both weather suppliers, and an
+  inter-zone exterior solar absorptance override is rejected under StarMesh.
+  `CHECKPOINT_VERSION` (`41`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`),
+  `HARESFS\0 ENVELOPE_VERSION` (`3`), the ASHRAE bands, tolerances,
+  `THRESHOLD_RATIO` (`1.20`), and `ACCEPTED_RATIOS` are unchanged.
+
 - 2026-12-28: Window heat-gain diagnostics now include the dynamic ISO 15099
   interior convection and exact-T^4 interior longwave corrections at the
   committed glass and zone temperatures, and massless Kiva ground drivers

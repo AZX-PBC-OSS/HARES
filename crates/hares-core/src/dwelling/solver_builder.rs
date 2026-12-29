@@ -251,6 +251,23 @@ fn build_solver_boundaries(
             _ => None,
         };
 
+        if inter_zone_idx.is_some()
+            && interior_lwr_method == hares_envelope::InteriorLwrMethod::StarMesh
+            && boundary
+                .exterior_override
+                .as_ref()
+                .and_then(|overrides| overrides.solar_absorptance)
+                .is_some()
+        {
+            return Err(HaresError::Dwelling(format!(
+                "boundary '{}': exterior_override.solar_absorptance is not supported on an \
+                 inter-zone face with the StarMesh interior longwave method because its exterior \
+                 face has no StarMesh solar enclosure; remove the override or use the ScriptF \
+                 interior longwave method",
+                boundary.id
+            )));
+        }
+
         let zone_id = env.zones.get(zone_idx).map(|z| z.id).ok_or_else(|| {
             HaresError::Dwelling(format!(
                 "surface {surface_idx} ('{}'): interior zone index {zone_idx} is missing \
@@ -2800,6 +2817,14 @@ pub(crate) fn build_default_solvers(
         BTreeMap::new();
     let mut radiation_surface_count = 0_usize;
     for sb in &solver_boundaries {
+        // Same-zone internal mass is conductive storage coupled to the same
+        // zone air, not a face of the zone's radiation enclosure: boundary_rc
+        // excludes it from the StarMesh radiation star, so the exact-T^4
+        // correction must use the same surface set. It keeps its TARP
+        // convection projection.
+        if sb.boundary_category == Some(hares_envelope::BoundaryCategory::InternalMass) {
+            continue;
+        }
         let Some(&input_col) = radiating_input_col_by_surface.get(&sb.surface_idx) else {
             continue;
         };
@@ -10705,5 +10730,174 @@ occupancy = 1.0
             .find(|boundary| boundary.id == "linked-door")
             .expect("the door resolves");
         assert!((resolved.area_m2 - 1.5).abs() < 1e-12);
+    }
+
+    /// A conditioned same-zone internal-mass wall is excluded from the
+    /// StarMesh exact-T^4 radiation enclosure (matching boundary_rc's star)
+    /// while retaining its TARP convection projection. Changing only its
+    /// interior emittance therefore cannot change the delivered longwave
+    /// exchange or the zone trajectory.
+    #[test]
+    fn conditioned_same_zone_internal_mass_is_excluded_from_the_radiation_enclosure() {
+        use crate::dwelling::Dwelling;
+        use std::fmt::Write as _;
+        use std::fs;
+
+        fn fixture_toml(internal_mass_emittance: f64) -> String {
+            let mut toml = String::from(
+                r#"building_id = 1
+[simulation]
+start_time = "2024-01-15T00:00:00Z"
+time_res = 60
+duration = 300
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[weather]
+outdoor_temp_c = 0.0
+dew_point_c = -5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#,
+            );
+            let faces = [
+                ("south-wall", "Wall", 10.0, 180.0, 90.0),
+                ("north-wall", "Wall", 10.0, 0.0, 90.0),
+                ("east-wall", "Wall", 10.0, 90.0, 90.0),
+                ("west-wall", "Wall", 10.0, 270.0, 90.0),
+                ("roof", "Roof", 40.0, 0.0, 0.0),
+                ("floor", "Floor", 40.0, 0.0, 180.0),
+            ];
+            for (id, kind, area, azimuth, tilt) in faces {
+                write!(
+                    toml,
+                    r#"
+[[boundaries]]
+id = "{id}"
+boundary_type = "{kind}"
+area_m2 = {area}
+azimuth_deg = {azimuth}
+tilt_deg = {tilt}
+solar_absorptance = 0.6
+emittance = 0.9
+interior_zone = "Conditioned"
+exterior_zone = "Outdoor"
+[[boundaries.material_layers]]
+thickness_m = 0.1
+conductivity_w_m_k = 0.1
+density_kg_m3 = 1000.0
+specific_heat_j_kg_k = 1000.0
+"#
+                )
+                .expect("write face");
+            }
+            write!(
+                toml,
+                r#"
+[[boundaries]]
+id = "internal-mass-wall"
+boundary_type = "Wall"
+area_m2 = 24.0
+azimuth_deg = 90.0
+tilt_deg = 90.0
+solar_absorptance = 0.6
+emittance = {internal_mass_emittance}
+interior_zone = "Conditioned"
+exterior_zone = "Conditioned"
+[[boundaries.material_layers]]
+thickness_m = 0.2
+conductivity_w_m_k = 0.5
+density_kg_m3 = 2000.0
+specific_heat_j_kg_k = 1000.0
+"#
+            )
+            .expect("write internal mass");
+            toml
+        }
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path_a = dir.path().join("internal-mass-radiating.toml");
+        let path_b = dir.path().join("internal-mass-nonradiating.toml");
+        fs::write(&path_a, fixture_toml(0.9)).expect("write radiating fixture");
+        fs::write(&path_b, fixture_toml(0.0)).expect("write nonradiating fixture");
+
+        let dwelling_a = Dwelling::from_toml_config(&path_a).expect("radiating fixture builds");
+        let dwelling_b = Dwelling::from_toml_config(&path_b).expect("nonradiating fixture builds");
+        let config = dwelling_a.thermal_solver().config();
+        let radiation_areas: Vec<f64> = config
+            .interior_exchange
+            .radiation_surfaces
+            .iter()
+            .map(|surface| surface.area_m2)
+            .collect();
+        assert_eq!(radiation_areas.len(), 6);
+        assert!(
+            radiation_areas
+                .iter()
+                .all(|area| (*area - 24.0).abs() > 1e-9),
+            "the same-zone internal mass must not enter the radiation enclosure: {radiation_areas:?}"
+        );
+        assert!(
+            (radiation_areas.iter().sum::<f64>() - 120.0).abs() < 1e-9,
+            "the radiation enclosure carries only the six exterior faces: {radiation_areas:?}"
+        );
+        assert_eq!(config.interior_exchange.radiation_enclosures.len(), 1);
+        assert_eq!(
+            config.interior_exchange.radiation_enclosures[0].surface_len,
+            6
+        );
+        let convection_areas: Vec<f64> = config
+            .interior_convection_surfaces
+            .iter()
+            .map(|surface| surface.area_m2)
+            .collect();
+        assert_eq!(convection_areas.len(), 7);
+        assert!(
+            convection_areas
+                .iter()
+                .any(|area| (*area - 24.0).abs() < 1e-9),
+            "the internal mass keeps its TARP convection projection: {convection_areas:?}"
+        );
+
+        let mut dwelling_a = dwelling_a;
+        let mut dwelling_b = dwelling_b;
+        for _ in 0..5 {
+            dwelling_a.run_timestep(false).expect("radiating step");
+            dwelling_b.run_timestep(false).expect("nonradiating step");
+        }
+        let state_a = dwelling_a.thermal_solver().snapshot_state();
+        let state_b = dwelling_b.thermal_solver().snapshot_state();
+        assert_eq!(
+            state_a.x, state_b.x,
+            "a surface excluded from the radiation enclosure must not affect the state"
+        );
+        let gains_a = dwelling_a.thermal_solver().component_gains();
+        let gains_b = dwelling_b.thermal_solver().component_gains();
+        assert_eq!(
+            gains_a.wall_heat_gain_w.to_bits(),
+            gains_b.wall_heat_gain_w.to_bits()
+        );
+        assert_eq!(
+            gains_a.roof_heat_gain_w.to_bits(),
+            gains_b.roof_heat_gain_w.to_bits()
+        );
+        assert_eq!(
+            gains_a.floor_heat_gain_w.to_bits(),
+            gains_b.floor_heat_gain_w.to_bits()
+        );
+        assert_eq!(
+            gains_a.internal_mass_heat_gain_w.to_bits(),
+            gains_b.internal_mass_heat_gain_w.to_bits()
+        );
     }
 }

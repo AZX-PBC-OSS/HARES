@@ -265,6 +265,49 @@ fn window1_declares_an_overhang(building: &Building) -> bool {
         .is_some()
 }
 
+/// The production StarMesh path rejects an inter-zone exterior solar
+/// absorptance override fail-closed because the inter-zone exterior face has
+/// no StarMesh solar enclosure to apply it to.
+#[test]
+fn inter_zone_exterior_solar_absorptance_override_is_rejected_under_starmesh() {
+    use hares_input::hpxml::BoundaryExteriorOverride;
+
+    let (blueprint, index) = blueprint_from_mutated_building(|building| {
+        let index = building
+            .boundaries
+            .iter()
+            .position(|boundary| {
+                boundary.interior_zone == Some(ZoneType::Conditioned)
+                    && matches!(
+                        boundary.exterior_zone,
+                        Some(ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation)
+                    )
+            })
+            .expect("the fixture carries an inter-zone boundary");
+        building.boundaries[index].exterior_override = Some(BoundaryExteriorOverride {
+            solar_absorptance: Some(0.0),
+            emittance: None,
+            roughness: None,
+            wind_factor: None,
+        });
+        index
+    });
+    let boundary_id = blueprint.inputs().hpxml.building().boundaries[index]
+        .id
+        .clone();
+    let err = match blueprint.build() {
+        Ok(_) => panic!("StarMesh must reject an inter-zone exterior solar override"),
+        Err(err) => err,
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains(&boundary_id)
+            && message.contains("inter-zone")
+            && message.contains("solar_absorptance"),
+        "the error must name the boundary and unsupported field, got: {message}"
+    );
+}
+
 /// A programmatic building can attach an overhang to a non-vertical window.
 /// The effective-overhang filter drops it across the environment, the solver,
 /// the exterior LWR and the resolved read-back, and the assembly warns exactly

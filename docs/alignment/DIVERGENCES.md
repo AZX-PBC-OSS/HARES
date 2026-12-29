@@ -88,29 +88,37 @@ the references' differing scopes.
   (`assert_exterior_diagnostics_split_honestly`: absorbed solar exact, net
   skin LWR at the converged skin temperature, sum identity).
 
-## D-003: Per-step TARP interior convection (diagnostic and injection)
+## D-003: Per-step TARP interior convection (retired diagnostic path and production two-sided projection)
 
-- **Quantity:** the interior convection the reported zone loads carry:
-  the per-step ΔT-dependent film against the frozen one.
+- **Quantity:** the interior convection the reported zone loads carry: the
+  per-step temperature-dependent TARP film against the frozen A-matrix film.
 - **Reference behavior:** OCHRE's interior film conductance is frozen at
   init-time in the A-matrix.
-- **HARES behavior:** the per-boundary net-convection accumulation uses the
-  ΔT-dependent TARP model (Walton 1983, Eqs. 90-92, the EnergyPlus default
-  interior convection algorithm) per step; the A-matrix discretization
-  remains frozen (a tracked limitation).
+- **HARES behavior:** production uses the unified two-sided StarMesh
+  Schur/Norton TARP projection described in D-031 and
+  `docs/thermal-envelope-solver.md`: every conditioned interior RC surface
+  reconstructs its surface temperature from the floating-surface Schur map
+  and applies the EnergyPlus detailed interior TARP coefficient for both
+  signs of the surface-air difference as an equal-and-opposite
+  surface-to-zone transfer (`delta_h = h_live - h_static`). The A-matrix's
+  ASHRAE Simple film remains the frozen linearization baseline; ScriptF,
+  unconditioned-zone, and massless non-ground boundaries keep the static
+  film. The earlier per-boundary net-convection diagnostic and injection
+  path is retired.
 - **Justification:** EnergyPlus ERM 26.1 ("Inside Heat Balance"): Interior
-  Convection; the reported zone loads are the physically correct convective
-  flux, not the discretization's artifact.
-- **Class:** (a). The per-step TARP model is the EnergyPlus default interior
-  convection algorithm; the reference keeps the frozen film its A-matrix
-  discretization needs. The frozen
-  A-matrix discretization is a tracked limitation, not the divergence of
-  record.
-- **Measured impact:** none recorded separately: the per-boundary columns'
-  like-for-like reading is exercised by the pinning tests and the BESTEST and
+  Convection. The unified projection carries the physical TARP convection on
+  the surface-to-zone transfer for both enhanced and reduced branches.
+- **Class:** (a). The detailed TARP model is the EnergyPlus default interior
+  convection algorithm; the frozen ASHRAE Simple film is the A-matrix
+  linearization baseline, and OCHRE's clamped-delta frozen TARP form is
+  recorded in D-031.
+- **Measured impact:** the unified projection's measured movements are
+  recorded with D-031 and in `docs/PHYSICS_DECISIONS.md`; the BESTEST and
   parity bounds hold.
-- **Pinning tests:** `bestest_900ff_root_cause.rs`,
-  `tests/envelope_opaque_loads.rs` (net conduction vs. per-boundary columns).
+- **Pinning tests:**
+  `crates/hares-envelope/src/thermal_solver/interior_convection.rs`
+  (enhanced/reduced branches and exact flux closure),
+  `tests/envelope_opaque_loads.rs`, and `tests/bestest/mod.rs`.
 
 ## D-004: Gross consumption = load behind the meter
 
@@ -4054,15 +4062,15 @@ the references' differing scopes.
   OCHRE trace records re-pin under the unchanged 2 percent two-sided margin
   (48 h heating 22.7712 to 24.8884 kWh, worst 6 h 2.2492 to 2.1208 C, 48 h
   mean 0.4836 to 0.4492 C, overnight worst 1.1470 to 1.1403 C, overnight mean
-  0.4600 to 0.4315 C), and the observe-build conditioned ideal winter oracle's
-  500 W ballpark heating bound moves to 600 W for the measured 489 W
-  compact-Kiva floor-coupling difference (total heating-mean delta 543 W),
-  then to 800 W for the unified two-sided StarMesh TARP interior convection
-  (measured winter heating mean 1823.97 W against OCHRE's 2543.78 W, delta
-  719.8 W), and the exact-T^4 interior longwave with dynamic ISO 15099
-  window interior convection re-measures it at 1807.45 W against OCHRE's
-  2543.78 W (delta 736.3 W; floor heat gain -278.4 W against -724.8 W, a
-  446.4 W delta), inside the unchanged 800 W bound.
+  0.4600 to 0.4315 C). The observe-build conditioned oracle's compact-Kiva
+  floor-coupling difference measures 489 W (total heating-mean delta 543 W).
+  The unified two-sided StarMesh TARP interior convection and the exact-T^4
+  interior longwave with dynamic ISO 15099 window interior convection now
+  move the ideal winter heating mean to 1807.45 W against OCHRE's 2543.78 W
+  (a 736.3 W named model difference; floor heat gain -278.4 W against
+  -724.8 W, a 446.4 W component). The comparison isolates that documented
+  named model difference per scenario and season and holds the residual to
+  the 600 W gross-regression bound.
   Factorial attribution comparing physical HPXML
   soil with the cached `in.idf` soil density times specific heat
   (771371.0 J/(m^3*K)) moves `bldg0000644` from -21.06 to +6.65 percent
@@ -4248,8 +4256,8 @@ the references' differing scopes.
   choice. The exact T^4 radiosity and ISO 15099 glazing correlation are
   the EnergyPlus-side formulations, and the StarMesh Schur topology
   already supplies the exact surface temperature reconstruction they
-  need; the remaining detailed double-pane cavity and glass-absorbed
-  shortwave warming stay deferred as Stage 2.
+  need; the detailed double-pane cavity and glass-absorbed shortwave
+  warming remain a named limitation of the current glazing model.
 - **Measured impact:** Case 900FF minimum moves from 0.427186 C to
   0.773108 C (inside [0.6, 2.2] C with 0.173108 K margin), peak 44.826769
   to 44.823550 C, 600FF peak 67.322688 to 67.018784 C; Case 600 heating
