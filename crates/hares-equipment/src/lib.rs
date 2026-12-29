@@ -166,7 +166,7 @@ pub use hvac::multi_head::{
     MULTI_HEAD_MSHP_CHECKPOINT_VERSION, ModePriority, MultiHeadHeadSummary, MultiHeadMiniSplit,
     MultiHeadMiniSplitConfig, MultiHeadOutdoorAxisSummary, MultiHeadOutdoorModelKind,
     MultiHeadStageTable, MultiHeadVrfCurveSummary, MultispeedOutdoorAxisConfig,
-    OutdoorPerformanceModel, VrfSysCurveAxisConfig, axis_summary,
+    OutdoorPerformanceModel, VrfSysCurveAxisConfig, axis_summary, defrost_default_vrf,
 };
 pub use hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,

@@ -13,11 +13,12 @@ use pyo3::prelude::*;
 use crate::py_hvac::{
     PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
     PyElectricFurnace, PyGSHPCooler, PyGSHPHeater, PyGasBoiler, PyGasFurnace, PyIdealHVAC,
-    PyMSHPCooler, PyMSHPHeater, PyRoomAC, ac_spec_from_py, ashp_cooler_spec_from_py,
-    ashp_heater_spec_from_py, baseboard_spec_from_py, electric_boiler_spec_from_py,
-    electric_furnace_spec_from_py, gas_boiler_spec_from_py, gas_furnace_spec_from_py,
-    gshp_cooler_spec_from_py, gshp_heater_spec_from_py, ideal_hvac_spec_from_py,
-    mshp_cooler_spec_from_py, mshp_heater_spec_from_py, room_ac_spec_from_py,
+    PyMSHPCooler, PyMSHPHeater, PyMultiHeadMiniSplit, PyRoomAC, ac_spec_from_py,
+    ashp_cooler_spec_from_py, ashp_heater_spec_from_py, baseboard_spec_from_py,
+    electric_boiler_spec_from_py, electric_furnace_spec_from_py, gas_boiler_spec_from_py,
+    gas_furnace_spec_from_py, gshp_cooler_spec_from_py, gshp_heater_spec_from_py,
+    ideal_hvac_spec_from_py, mshp_cooler_spec_from_py, mshp_heater_spec_from_py,
+    multi_head_spec_from_py, room_ac_spec_from_py,
 };
 use crate::py_loads::{
     PyClothesDryer, PyCookingRange, PyPortableHeater, clothes_dryer_spec_from_py,
@@ -55,6 +56,8 @@ pub(crate) fn try_equipment_spec_from_py(
         (mshp_heater_spec_from_py(&hp)?, true)
     } else if let Ok(hp) = obj.extract::<PyRef<'_, PyMSHPCooler>>() {
         (mshp_cooler_spec_from_py(&hp)?, true)
+    } else if let Ok(mshp) = obj.extract::<PyRef<'_, PyMultiHeadMiniSplit>>() {
+        (multi_head_spec_from_py(&mshp, building)?, true)
     } else if let Ok(hvac) = obj.extract::<PyRef<'_, PyIdealHVAC>>() {
         (ideal_hvac_spec_from_py(&hvac)?, true)
     } else if let Ok(bb) = obj.extract::<PyRef<'_, PyElectricBaseboard>>() {

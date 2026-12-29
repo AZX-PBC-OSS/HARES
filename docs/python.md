@@ -888,11 +888,16 @@ The accepted classes are the union `hares.BlueprintEquipmentInput` for
 blueprints and the wider `hares.EquipmentInput` for live mutations: all typed
 HVAC configs (`GasFurnace`, `ElectricFurnace`, `AirConditioner`, `RoomAC`,
 `ASHPHeater`, `ASHPCooler`, `MSHPHeater`, `MSHPCooler`, `GSHPHeater`,
-`GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`),
-all five water heaters (`GasWaterHeater`, `ElectricResistanceWH`,
-`HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`), both appliance configs
-(`CookingRange`, `ClothesDryer`), the plug-in `PortableHeater`, and for live
-mutations also `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment`.
+`GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`,
+`MultiHeadMiniSplit`), all five water heaters (`GasWaterHeater`,
+`ElectricResistanceWH`, `HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`),
+both appliance configs (`CookingRange`, `ClothesDryer`), the plug-in
+`PortableHeater`, and for live mutations also `Battery`, `PV`, `EV`,
+`ProtocolBridge`, and `CustomEquipment`. A `MultiHeadMiniSplit` may be added
+to a blueprint before `build()` and removed from a live dwelling; live add and
+replace of a composite fail closed with `HaresEquipmentError` before any
+mutation (see
+[Multi-head mini-split systems](#multi-head-mini-split-systems)).
 The specialized `add_battery`, `add_pv`, `add_ev`, `add_ev_with_driver`,
 `add_protocol_bridge`, and `add_custom_equipment` methods keep their existing
 signatures and paths.
@@ -946,6 +951,221 @@ HVAC, window-interlock, or seasonal COP participation. Its replacement is
 physics is described in [equipment/hvac.md](equipment/hvac.md),
 [equipment/water-heater.md](equipment/water-heater.md), and
 [equipment/loads.md](equipment/loads.md).
+
+## Multi-head mini-split systems
+
+A multi-head mini-split (`Multi Head Mini Split`) is one shared variable-speed
+outdoor condenser serving `N >= 2` indoor heads on unique conditioned indoor
+zones. The Python API is three strictly typed objects re-exported from
+`hares`:
+
+- `MSHPHead(head_id, zone, *, rated_shr, fan_power_w, ...)` describes one
+  indoor head. `zone` is a canonical conditioned indoor zone key; the optional
+  `zone_id` pins the resolved 1-based zone id and must match the building zone.
+  `heating_capacity_w` and `cooling_capacity_w` may be omitted to let the
+  dwelling autosize that axis. `airflow_m3_s`, delivery fractions (within
+  the full-service `[1.0, 1.01]` rounding envelope in v1), per-head setpoints (`heating_setpoint_c`,
+  `cooling_setpoint_c`, `deadband_c`, `min_cycle_time_s`, `min_on_time_s`,
+  `min_off_time_s`), `priority`, and `latent_degradation_gamma` are optional.
+- `MSHPOutdoorUnit(*, cooling, heating, ...)` describes the shared outdoor
+  unit. Each axis declares exactly one of `rating` (optionally beside
+  `rated_capacity_w`), `vrf_sys_curve`, or `multispeed_stages`:
+
+  ```python
+  outdoor = MSHPOutdoorUnit(
+      cooling={"rating": {"kind": "SEER2", "value": 18.0}, "rated_capacity_w": 8000.0},
+      heating={"rating": {"kind": "HSPF2", "value": 9.0}, "rated_capacity_w": 8000.0},
+      mode_priority="master_zone",
+      master_head_id="h_living",
+      capacity_allocation="water_filling",
+      min_mode_switch_time_s=300.0,
+      pan_heater_w=150.0,
+      pan_heater_temp_c=0.0,
+      design_combination_ratio=1.0,
+  )
+  ```
+
+  A `rating` axis resolves through the same composition-time defaults bridge
+  as the HPXML and manifest surfaces; Python performs no CSV parsing or
+  rating conversion. Omit `rated_capacity_w` (and any omitted head
+  capacities) to autosize. A `vrf_sys_curve` axis carries `rated_capacity_w`,
+  `rated_eir`, and the optional typed curve coefficients (`cap_ft`, `eir_ft`,
+  `cap_ft_high`, `eir_ft_high`, `outdoor_temp_boundary_c`, `eir_fplr_low`,
+  `eir_fplr_high`, `plf_fplr`, `min_plr`). A `multispeed_stages` axis carries
+  at least three non-decreasing `stage_capacities_w`, matching `stage_eirs`,
+  optional `stage_shrs`, a continuous `speed_control_mode`
+  (`"multi_speed_interpolated"` or `"variable_speed"`), `plf_cd`, `min_plr`,
+  and an optional typed `curves` set. The remaining outdoor settings carry
+  their typed defaults and are exposed by the object's read-only properties:
+  `piping_correction_factor_cooling`/`_heating`, `mode_priority`
+  (`"load_priority"`, `"zone_count_priority"`, or `"master_zone"` with
+  `master_head_id`), `min_mode_switch_time_s`, `capacity_allocation`
+  (`"water_filling"`, `"pro_rata"`, or `"priority_order"`), the `defrost_*`
+  fields (`defrost_control` as `"on_demand"`, `"timed"`, or `"disabled"`,
+  `defrost_strategy` as `"reverse_cycle"` or `"resistive"`, time fraction,
+  maximum outdoor temperature, capacity reduction factor, power, EIR
+  coefficients, resistive capacity and zone fraction, and the discrete-cycle
+  flag), `crankcase_heater_w`, `crankcase_max_temp_c`,
+  `crankcase_capacity_curve_coeffs`, `pan_heater_w`, `pan_heater_temp_c`,
+  `design_combination_ratio`, `cr_curve_cooling`/`_heating`, and optional
+  compressor temperature limits `min_oat_compressor_cooling_c` and
+  `max_oat_heating_c`.
+- `MultiHeadMiniSplit(name, outdoor, heads, *, electrical_bus_id=None)`
+  combines the outdoor unit with a list of heads. Construction raises
+  `ValueError` for fewer than two heads, duplicate head ids or zones, partial
+  delivery fractions, invalid curves or stage tables, and invalid outdoor
+  settings. Blueprint assembly also raises `ValueError` for unknown or
+  mismatched zones and for final combination ratios outside the supported
+  envelope after rating resolution and autosizing.
+
+```python
+from hares import DwellingBlueprint, MSHPHead, MSHPOutdoorUnit, MultiHeadMiniSplit
+
+outdoor = MSHPOutdoorUnit(
+    cooling={"rating": {"kind": "SEER2", "value": 18.0}, "rated_capacity_w": 8000.0},
+    heating={"rating": {"kind": "HSPF2", "value": 9.0}, "rated_capacity_w": 8000.0},
+    mode_priority="master_zone",
+    master_head_id="h_living",
+)
+heads = [
+    MSHPHead(
+        "h_living",
+        "living",
+        rated_shr=0.8,
+        fan_power_w=30.0,
+        heating_capacity_w=3600.0,
+        cooling_capacity_w=3500.0,
+        priority=1,
+    ),
+    MSHPHead(
+        "h_bedroom",
+        "bedroom",
+        rated_shr=0.8,
+        fan_power_w=25.0,
+        heating_capacity_w=2600.0,
+        cooling_capacity_w=2500.0,
+        priority=2,
+    ),
+]
+system = MultiHeadMiniSplit("Multi Head Mini Split", outdoor, heads)
+
+blueprint = DwellingBlueprint.from_hpxml(
+    hpxml,
+    schedule,
+    weather,
+    config,
+    defaults=defaults,
+    zone_manifest=zone_manifest,
+)
+blueprint.add_equipment(system)
+pre = blueprint.multi_head_stage_table("Multi Head Mini Split")
+dwelling = blueprint.build()
+post = dwelling.multi_head_stage_table("Multi Head Mini Split")
+```
+
+Heads are ordered canonically by ascending resolved `(ZoneId, head_id)`, so
+declaration order never reaches the composite model. HPXML
+`<HeatPump><extension><MultiHeadMiniSplit>` and `ZoneManifest` /
+synthetic-TOML `[[mini_split_systems]]` declare the same system without the
+Python objects; the HPXML and manifest schema is documented in
+[equipment/hvac.md](equipment/hvac.md). The composite may be added to a
+`DwellingBlueprint` before `build()` and removed from a live `Dwelling`
+(subject to the same frozen report-schema and metrics-plan rules as other
+live roster changes), but `Dwelling.add_equipment` and
+`Dwelling.replace_equipment` reject live add or replace of a multi-head
+composite with `HaresEquipmentError` before any mutation.
+
+### Multi-head stage-table inspection
+
+`DwellingBlueprint.multi_head_stage_table(name)`,
+`DwellingBlueprintRef.multi_head_stage_table(name)` (through
+`Dwelling.blueprint()`), and `Dwelling.multi_head_stage_table(name)` return
+the typed `MshpStageTable` dict, or `None` when `name` is missing or is not a
+`Multi Head Mini Split`. The dict has `cooling` and `heating` outdoor axis
+summaries and an ordered `heads` list. Each axis summary carries `model`
+(`"vrf_sys_curve"` or `"multispeed_stages"`), `rated_capacity_w`,
+`rated_eir`, `stage_capacities_w`, `capacity_ratios`, `stage_eirs`,
+`stage_shrs`, `speed_control_mode` (Python literal token or `None`),
+`curve_summary` (the VRF curve fields or `None`), and `autosize`. Each head
+entry carries `head_id`, `zone_key`, `heating_capacity_w`,
+`cooling_capacity_w`, `rated_shr`, `fan_power_w`, and `priority`. Before the
+build, an outdoor axis whose own capacity is pending autosizing reports empty
+`stage_capacities_w` and `autosize = True` while its stage ratios are already
+populated. When only head capacities are pending, explicit outdoor stage
+capacities remain populated and `autosize = True` records the head work.
+After `build()` the pending capacities are filled. The frozen blueprint keeps
+the pre-build summary, and the built dwelling reports the post-autosize
+summary.
+
+### Zone-scoped controls
+
+The composite accepts four zone-scoped control signals addressing one head
+zone by its 1-based zone id (`ZoneInfoDict["id"]` in `Dwelling.zones`):
+
+```python
+from hares import ControlSignal, Mode
+
+bedroom_id = next(zone["id"] for zone in dwelling.zones if zone["key"] == "bedroom")
+dwelling.apply_control(
+    "Multi Head Mini Split",
+    ControlSignal.zone_thermal_setpoint(
+        bedroom_id, heat_c=18.0, cool_c=24.0, deadband_c=1.5
+    ),
+)
+dwelling.apply_control(
+    "Multi Head Mini Split",
+    ControlSignal.zone_thermal_setpoint_delta(
+        bedroom_id, heating_delta_c=-1.0, cooling_delta_c=-1.0
+    ),
+)
+dwelling.apply_control(
+    "Multi Head Mini Split",
+    ControlSignal.zone_mode_override(bedroom_id, Mode.Off),
+)
+dwelling.apply_control(
+    "Multi Head Mini Split",
+    ControlSignal.zone_mode_override(bedroom_id, None),  # release the head override
+)
+dwelling.apply_control(
+    "Multi Head Mini Split",
+    ControlSignal.ideal_capacity_for_zone(bedroom_id, 1500.0, degraded=False),
+)
+```
+
+`Signal` mirrors each constructor as `Signal.ideal_capacity_for_zone`,
+`Signal.zone_thermal_setpoint`, `Signal.zone_thermal_setpoint_delta`, and
+`Signal.zone_mode_override`, with nested pattern-matchable variants
+`Signal.IdealCapacityForZone`, `Signal.ZoneThermalSetpoint`,
+`Signal.ZoneThermalSetpointDelta`, and `Signal.ZoneModeOverride`.
+`ControlSignal.from_dict` accepts the same dict shapes `to_dict` produces
+(`type` is the variant name; `zone` is the zone id; setpoint keys are
+`heating_setpoint_c`/`cooling_setpoint_c`/`deadband_c`, delta keys are
+`heating_delta_c`/`cooling_delta_c`, and a missing `mode` releases the head).
+The numeric zone-scoped constructors reject non-finite or out-of-range
+values with `ValueError`, including setpoint bands and relative deltas
+outside +/-20 C; `zone_mode_override` rejects an invalid mode at parse time.
+Unscoped `IdealCapacity`, `ThermalSetpoint`, and `ThermalSetpointDelta` and
+unknown zone ids fail closed on a multi-head composite; legacy equipment
+fails the zone-scoped capability gate (`validate_control` returns `False` and
+`apply_control` raises `ValueError`).
+
+### Multi-head metrics and output
+
+A multi-head composite is one metered equipment with two declared end uses:
+the catalogue emits separate `HVAC Heating` and `HVAC Cooling` aggregate
+columns, both `hvac_heating_cop` and `hvac_cooling_cop` are wired from the
+matching channels, and the two channel powers sum to the equipment meter. For
+each multi-head zone, `RunMetrics.zone_metrics` populates the five optional
+fields `hvac_electric_kwh`, `hvac_heating_delivered_kwh`,
+`hvac_cooling_delivered_kwh`, `unmet_heating_kwh`, and `unmet_cooling_kwh`
+(`hvac_electric_kwh` includes the head's standby share); single-head and
+legacy zones leave all five fields `None`. The per-zone columns
+`"Multi-Head HVAC Electric Power - {label} (W)"`,
+`"Multi-Head Unmet Heating - {label} (W)"`, and
+`"Multi-Head Unmet Cooling - {label} (W)"` are defined when any roster
+equipment is dual-mode and sit at minimum verbosity 9, so no report preset
+includes them; request them explicitly with `Selection.named(...)` or
+`Selection.pattern(...)`, or read the metrics fields.
 
 ## DER grid codes and live updates
 

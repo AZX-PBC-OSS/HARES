@@ -840,6 +840,24 @@ class TestMultiZoneMetrics:
         assert metrics.zone_metrics["living"] != metrics.zone_metrics["attic"]
         assert metrics.zone_metrics["living"] != metrics.zone_metrics["sunroom"]
 
+    def test_legacy_zone_metrics_multi_head_fields_are_none(self) -> None:
+        """Single-head and legacy zones expose the five optional multi-head
+        fields as typed ``None`` getters; only multi-head zones populate
+        them."""
+        run, _ = self._simulate_multi_zone()
+        metrics = _run_metrics(run)
+        for zone in metrics.zone_metrics.values():
+            assert_type(zone.hvac_electric_kwh, float | None)
+            assert_type(zone.hvac_heating_delivered_kwh, float | None)
+            assert_type(zone.hvac_cooling_delivered_kwh, float | None)
+            assert_type(zone.unmet_heating_kwh, float | None)
+            assert_type(zone.unmet_cooling_kwh, float | None)
+            assert zone.hvac_electric_kwh is None
+            assert zone.hvac_heating_delivered_kwh is None
+            assert zone.hvac_cooling_delivered_kwh is None
+            assert zone.unmet_heating_kwh is None
+            assert zone.unmet_cooling_kwh is None
+
     def test_zone_temperatures_are_none_when_every_sample_is_null(self) -> None:
         import polars as pl
 

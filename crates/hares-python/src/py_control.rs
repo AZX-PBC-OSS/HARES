@@ -14,7 +14,7 @@ use crate::py_enums::{
     PyDutyCycleComponent, PyEvConnectionState, PyIdealCapacityMode, PyInverterPriority,
 };
 use crate::utils::{
-    dict_optional, dict_required, finite_f64_optional, finite_f64_required,
+    dict_optional, dict_required, finite_f64_optional, finite_f64_required, strict_u16,
     unexpected_keyword_error, validate_finite, validate_non_negative, validate_range,
     validate_thermal_setpoint_band,
 };
@@ -154,6 +154,76 @@ impl PyControlSignal {
             signal: ControlSignal::IdealCapacity {
                 capacity_w,
                 degraded: false,
+            },
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, capacity_w, degraded=false))]
+    pub fn ideal_capacity_for_zone(
+        zone: &Bound<'_, PyAny>,
+        capacity_w: f64,
+        degraded: bool,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "IdealCapacityForZone: zone")?;
+        validate_non_negative(capacity_w, "capacity_w")?;
+        Ok(Self {
+            signal: ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone,
+                capacity_w,
+                degraded,
+            }),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heat_c=None, cool_c=None, deadband_c=None))]
+    pub fn zone_thermal_setpoint(
+        zone: &Bound<'_, PyAny>,
+        heat_c: Option<f64>,
+        cool_c: Option<f64>,
+        deadband_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneThermalSetpoint: zone")?;
+        let signal = ControlSignal::ZoneThermalSetpoint {
+            zone,
+            heating_setpoint_c: heat_c,
+            cooling_setpoint_c: cool_c,
+            deadband_c,
+        };
+        signal
+            .validate_numeric_bounds()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { signal })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_delta_c=None, cooling_delta_c=None))]
+    pub fn zone_thermal_setpoint_delta(
+        zone: &Bound<'_, PyAny>,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneThermalSetpointDelta: zone")?;
+        let signal = ControlSignal::ZoneThermalSetpointDelta {
+            zone,
+            heating_delta_c,
+            cooling_delta_c,
+        };
+        signal
+            .validate_numeric_bounds()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { signal })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, mode))]
+    pub fn zone_mode_override(zone: &Bound<'_, PyAny>, mode: Option<PyMode>) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneModeOverride: zone")?;
+        Ok(Self {
+            signal: ControlSignal::ZoneModeOverride {
+                zone,
+                mode: mode.map(PyMode::into_operating_mode),
             },
         })
     }
@@ -642,21 +712,28 @@ impl PyControlSignal {
                 let heating_setpoint_c = finite_f64_optional(d, "heating_setpoint_c")?;
                 let cooling_setpoint_c = finite_f64_optional(d, "cooling_setpoint_c")?;
                 let deadband_c = finite_f64_optional(d, "deadband_c")?;
-                validate_thermal_setpoint_band(heating_setpoint_c, cooling_setpoint_c, deadband_c)?;
-                ControlSignal::ZoneThermalSetpoint {
+                let signal = ControlSignal::ZoneThermalSetpoint {
                     zone,
                     heating_setpoint_c,
                     cooling_setpoint_c,
                     deadband_c,
-                }
+                };
+                signal
+                    .validate_numeric_bounds()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                signal
             }
             "ZoneThermalSetpointDelta" => {
                 let zone = dict_zone_id(d)?;
-                ControlSignal::ZoneThermalSetpointDelta {
+                let signal = ControlSignal::ZoneThermalSetpointDelta {
                     zone,
                     heating_delta_c: finite_f64_optional(d, "heating_delta_c")?,
                     cooling_delta_c: finite_f64_optional(d, "cooling_delta_c")?,
-                }
+                };
+                signal
+                    .validate_numeric_bounds()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                signal
             }
             "ZoneModeOverride" => {
                 let zone = dict_zone_id(d)?;
@@ -1045,6 +1122,10 @@ fn operating_mode_name(mode: OperatingMode) -> &'static str {
         OperatingMode::BackupElement => "BackupElement",
         OperatingMode::On => "On",
     }
+}
+
+fn zone_scoped_id(value: &Bound<'_, PyAny>, context: &str) -> PyResult<ZoneId> {
+    strict_u16(value, context).map(ZoneId)
 }
 
 fn dict_zone_id(d: &Bound<'_, PyDict>) -> PyResult<ZoneId> {

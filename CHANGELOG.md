@@ -13,6 +13,29 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: multi-head mini-split support with one shared variable-speed outdoor
+  condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML
+  `<HeatPump><extension><MultiHeadMiniSplit>`, `ZoneManifest` and synthetic
+  TOML `[[mini_split_systems]]`, and the programmatic builder declare the same
+  composite with dual outdoor performance models (`VrfSysCurve` typed curves or
+  rating-resolved `MultispeedStages`), mode arbitration with a `300 s` reversal
+  lock, `WaterFilling`/`PriorityOrder`/`ProRata` capacity allocation, shared
+  crankcase and `150 W` pan-heater parasitics, EnergyPlus terminal-sum
+  autosizing, and fail-closed v1 validation. Python adds the strictly typed
+  `MSHPOutdoorUnit`, `MSHPHead`, and `MultiHeadMiniSplit` constructors,
+  `multi_head_stage_table(name)` on `DwellingBlueprint`, `DwellingBlueprintRef`,
+  and `Dwelling`, zone-scoped `ControlSignal` and `Signal` constructors
+  (`ideal_capacity_for_zone`, `zone_thermal_setpoint`,
+  `zone_thermal_setpoint_delta`, `zone_mode_override`), and the five optional
+  multi-head `ZoneMetrics` fields (`hvac_electric_kwh`,
+  `hvac_heating_delivered_kwh`, `hvac_cooling_delivered_kwh`,
+  `unmet_heating_kwh`, `unmet_cooling_kwh`). The composite meters separate
+  HVAC heating and cooling end uses whose channel powers sum to the equipment
+  meter, and defines per-zone multi-head output columns at minimum verbosity 9.
+  Live add and replace of a composite fail closed with
+  `HaresEquipmentError` before any mutation; blueprint add and live removal
+  are supported.
+
 - Changed: multi-zone `metrics_from_table` requires every modelled zone's
   `Temperature - {label} (C)` column (report verbosity 2+) and, for each
   conditioned zone with a declared setpoint axis, at least one scheduled or

@@ -1606,3 +1606,136 @@ class TestDemandResponseAddressability:
         dwelling.apply_control(name, normal)
         dwelling.step()
         assert dwelling.take_warnings() == []
+
+
+class TestZoneScopedControlSignals:
+    """Zone-scoped ControlSignal constructors, dict round-trips, and Signal
+    mirrors: each variant addresses one head zone and rejects invalid numeric
+    bounds at construction and when parsed from a dict."""
+
+    def test_constructors_round_trip_dicts_and_signal_mirrors(self) -> None:
+        ideal = ControlSignal.ideal_capacity_for_zone(2, 1500.0, degraded=True)
+        assert ideal.to_dict() == {
+            "type": "IdealCapacityForZone",
+            "zone": 2,
+            "capacity_w": 1500.0,
+            "degraded": True,
+        }
+        assert ControlSignal.from_dict(ideal.to_dict()).to_dict() == ideal.to_dict()
+        ideal_mirror = Signal.ideal_capacity_for_zone(2, 1500.0, degraded=True)
+        assert isinstance(ideal_mirror, Signal.IdealCapacityForZone)
+        assert (ideal_mirror.zone, ideal_mirror.capacity_w, ideal_mirror.degraded) == (
+            2,
+            1500.0,
+            True,
+        )
+
+        setpoint = ControlSignal.zone_thermal_setpoint(
+            3, heat_c=20.0, cool_c=24.0, deadband_c=1.5
+        )
+        assert setpoint.to_dict() == {
+            "type": "ZoneThermalSetpoint",
+            "zone": 3,
+            "heating_setpoint_c": 20.0,
+            "cooling_setpoint_c": 24.0,
+            "deadband_c": 1.5,
+        }
+        assert ControlSignal.from_dict(setpoint.to_dict()).to_dict() == setpoint.to_dict()
+        setpoint_mirror = Signal.zone_thermal_setpoint(
+            3, heating_c=20.0, cooling_c=24.0, deadband_c=1.5
+        )
+        assert isinstance(setpoint_mirror, Signal.ZoneThermalSetpoint)
+        assert (
+            setpoint_mirror.zone,
+            setpoint_mirror.heating_c,
+            setpoint_mirror.cooling_c,
+            setpoint_mirror.deadband_c,
+        ) == (3, 20.0, 24.0, 1.5)
+
+        delta = ControlSignal.zone_thermal_setpoint_delta(
+            4, heating_delta_c=-1.0, cooling_delta_c=2.0
+        )
+        assert delta.to_dict() == {
+            "type": "ZoneThermalSetpointDelta",
+            "zone": 4,
+            "heating_delta_c": -1.0,
+            "cooling_delta_c": 2.0,
+        }
+        assert ControlSignal.from_dict(delta.to_dict()).to_dict() == delta.to_dict()
+        delta_mirror = Signal.zone_thermal_setpoint_delta(
+            4, heating_delta_c=-1.0, cooling_delta_c=2.0
+        )
+        assert isinstance(delta_mirror, Signal.ZoneThermalSetpointDelta)
+        assert (
+            delta_mirror.zone,
+            delta_mirror.heating_delta_c,
+            delta_mirror.cooling_delta_c,
+        ) == (4, -1.0, 2.0)
+
+        override = ControlSignal.zone_mode_override(5, Mode.Cooling)
+        assert override.to_dict() == {
+            "type": "ZoneModeOverride",
+            "zone": 5,
+            "mode": "Cooling",
+        }
+        assert ControlSignal.from_dict(override.to_dict()).to_dict() == override.to_dict()
+        override_mirror = Signal.zone_mode_override(5, Mode.Cooling)
+        assert isinstance(override_mirror, Signal.ZoneModeOverride)
+        assert override_mirror.zone == 5
+        assert override_mirror.mode == Mode.Cooling
+
+        release = ControlSignal.zone_mode_override(5, None)
+        assert release.to_dict() == {"type": "ZoneModeOverride", "zone": 5}
+        assert ControlSignal.from_dict(release.to_dict()).to_dict() == release.to_dict()
+        release_mirror = Signal.zone_mode_override(5, None)
+        assert isinstance(release_mirror, Signal.ZoneModeOverride)
+        assert release_mirror.mode is None
+
+    @pytest.mark.parametrize(
+        "factory",
+        [
+            lambda: ControlSignal.ideal_capacity_for_zone(1, -1.0),
+            lambda: ControlSignal.ideal_capacity_for_zone(1, float("nan")),
+            lambda: Signal.ideal_capacity_for_zone(1, -1.0),
+            lambda: ControlSignal.zone_thermal_setpoint(1, heat_c=20.0, deadband_c=-0.1),
+            lambda: ControlSignal.zone_thermal_setpoint(
+                1, heat_c=20.0, cool_c=20.0, deadband_c=2.0
+            ),
+            lambda: ControlSignal.zone_thermal_setpoint(1, heat_c=150.0),
+            lambda: Signal.zone_thermal_setpoint(1, heating_c=20.0, deadband_c=45.0),
+            lambda: ControlSignal.zone_thermal_setpoint_delta(1, heating_delta_c=25.0),
+            lambda: ControlSignal.zone_thermal_setpoint_delta(1, cooling_delta_c=-21.0),
+            lambda: ControlSignal.zone_thermal_setpoint_delta(1, heating_delta_c=float("nan")),
+            lambda: Signal.zone_thermal_setpoint_delta(1, heating_delta_c=25.0),
+        ],
+        ids=[
+            "ideal-negative",
+            "ideal-nan",
+            "signal-ideal-negative",
+            "setpoint-deadband-negative",
+            "setpoint-gap-below-deadband",
+            "setpoint-out-of-range",
+            "signal-setpoint-deadband",
+            "delta-high",
+            "delta-low",
+            "delta-nan",
+            "signal-delta-high",
+        ],
+    )
+    def test_zone_constructors_reject_invalid_bounds(self, factory) -> None:
+        with pytest.raises(ValueError):
+            factory()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"type": "IdealCapacityForZone", "zone": 1, "capacity_w": -1.0},
+            {"type": "ZoneThermalSetpoint", "zone": 1, "heating_setpoint_c": 150.0},
+            {"type": "ZoneThermalSetpointDelta", "zone": 1, "heating_delta_c": 25.0},
+            {"type": "ZoneModeOverride", "zone": True, "mode": "Heating"},
+        ],
+        ids=["ideal-negative", "setpoint-range", "delta-range", "bool-zone"],
+    )
+    def test_from_dict_zone_signals_reject_invalid_bounds(self, payload) -> None:
+        with pytest.raises(ValueError):
+            ControlSignal.from_dict(payload)

@@ -14,7 +14,7 @@ use pyo3::types::{PyDict, PyType};
 use crate::py_config::{PyNaturalVentilationConfig, apply_natural_ventilation_override};
 use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err};
 use crate::py_enums::PyEndUse;
-use crate::py_hvac::hvac_stage_table_to_py;
+use crate::py_hvac::{hvac_stage_table_to_py, multi_head_stage_table_to_py};
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
     ScheduleArg, WeatherArg, hpxml_arg, schedule_arg, weather_arg,
@@ -135,6 +135,21 @@ impl PyDwellingBlueprint {
             .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
         match bp.hvac_stage_table(name) {
             Some(table) => hvac_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// The composition-resolved multi-head stage summary of the `Multi Head
+    /// Mini Split` equipment named `name`, or `None` for any other class. An
+    /// outdoor capacity still pending autosize reports empty stage capacities
+    /// and `autosize = True`; head-only autosizing retains explicit outdoor stages.
+    pub fn multi_head_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let bp = self
+            .builder
+            .as_ref()
+            .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
+        match bp.multi_head_stage_table(name) {
+            Some(table) => multi_head_stage_table_to_py(py, &table),
             None => Ok(py.None()),
         }
     }
@@ -377,6 +392,15 @@ impl PyDwellingBlueprintRef {
     pub fn hvac_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
         match self.inner.hvac_stage_table(name) {
             Some(table) => hvac_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// The frozen blueprint's composition-resolved multi-head stage summary of
+    /// the named `Multi Head Mini Split`, or `None` for any other class.
+    pub fn multi_head_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        match self.inner.multi_head_stage_table(name) {
+            Some(table) => multi_head_stage_table_to_py(py, &table),
             None => Ok(py.None()),
         }
     }

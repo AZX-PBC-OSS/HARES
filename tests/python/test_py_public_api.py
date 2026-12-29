@@ -60,6 +60,7 @@ class TestAllConsistency:
             hares.ASHPCooler,
             hares.MSHPHeater,
             hares.MSHPCooler,
+            hares.MultiHeadMiniSplit,
             hares.GSHPHeater,
             hares.GSHPCooler,
             hares.IdealHVAC,

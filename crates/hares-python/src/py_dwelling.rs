@@ -2233,6 +2233,18 @@ impl PyDwelling {
         }
     }
 
+    /// The post-autosize multi-head stage summary of the named `Multi Head
+    /// Mini Split`, or `None` for any other class. Unlike the pre-build
+    /// `DwellingBlueprint.multi_head_stage_table`, autosized head and outdoor
+    /// capacities are populated because autosizing ran during the build.
+    pub fn multi_head_stage_table(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let dwelling = self.acquire()?;
+        match dwelling.multi_head_stage_table(name) {
+            Some(table) => crate::py_hvac::multi_head_stage_table_to_py(py, &table),
+            None => Ok(py.None()),
+        }
+    }
+
     /// Returns per-equipment HPXML setpoint reconciliation records as a
     /// Python `dict[str, list[dict]]`, keyed by equipment instance name.
     /// Each reconciliation record is a dict with keys ``day``,

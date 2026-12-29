@@ -12,15 +12,23 @@ use hares_equipment::hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
-use hares_input::{EquipmentSpec, HvacRating, HvacRatingKind};
+use hares_equipment::{
+    CapacityAllocationPolicy, CombinationRatioCurveConfig, CondenserType, DefrostConfig,
+    DefrostControl, DefrostStrategy, HeadConfig, ModePriority, MultiHeadMiniSplitConfig,
+    MultispeedOutdoorAxisConfig, OutdoorPerformanceModel, VrfSysCurveAxisConfig,
+    defrost_default_vrf,
+};
+use hares_input::hpxml::validate_multi_head_rating_supported;
+use hares_input::{Building, EquipmentSpec, HvacRating, HvacRatingKind};
 use hares_physics::hvac_ratings::ashp_single_speed_hspf_to_eir_47;
-use hares_types::FuelType;
+use hares_types::{Conditioning, FuelType, SpaceKind, ZoneKey};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
 use crate::py_enums::PyFuelType;
-use crate::utils::{insert_opt, make_spec, optional_strict_u16};
+use crate::utils::{insert_opt, make_spec, optional_strict_u16, python_to_json_value};
 
 const BTU_PER_HR_PER_W: f64 = 3.412_141_633;
 
@@ -336,6 +344,33 @@ pub(crate) fn hvac_stage_table_to_py(
             "speed_control_mode".into(),
             Value::String(speed_control_mode_name(mode).into()),
         );
+    }
+    crate::py_tariff::json_value_to_py(py, &value)
+}
+
+/// Wrap one resolved multi-head stage summary as the Python
+/// `MshpStageTable` dict. Speed-control modes are presented as their Python
+/// literal tokens rather than the Rust enum variant names.
+pub(crate) fn multi_head_stage_table_to_py(
+    py: Python<'_>,
+    table: &hares_equipment::MultiHeadStageTable,
+) -> PyResult<Py<PyAny>> {
+    let mut value = serde_json::to_value(table)
+        .map_err(|err| PyValueError::new_err(format!("multi-head stage table: {err}")))?;
+    if let Some(object) = value.as_object_mut() {
+        for (axis, mode) in [
+            ("cooling", table.cooling.speed_control_mode),
+            ("heating", table.heating.speed_control_mode),
+        ] {
+            if let Some(mode) = mode
+                && let Some(axis_object) = object.get_mut(axis).and_then(Value::as_object_mut)
+            {
+                axis_object.insert(
+                    "speed_control_mode".into(),
+                    Value::String(speed_control_mode_name(mode).into()),
+                );
+            }
+        }
     }
     crate::py_tariff::json_value_to_py(py, &value)
 }
@@ -2098,6 +2133,1166 @@ pub fn mshp_heater_spec_from_py(hp: &PyMSHPHeater) -> PyResult<EquipmentSpec> {
         &hp.dx,
         &hp.secondary_pf,
     )
+}
+
+// ---------------------------------------------------------------------------
+// MSHPOutdoorUnit / MSHPHead / MultiHeadMiniSplit
+// ---------------------------------------------------------------------------
+
+/// One declared multi-head outdoor performance axis, normalized for both the
+/// Python read-back and the composition-time resolver parameter bag.
+#[derive(Debug, Clone)]
+enum MshpOutdoorModelInput {
+    Rating {
+        rating: HvacRating,
+        rated_capacity_w: Option<f64>,
+    },
+    VrfSysCurve(VrfSysCurveAxisConfig),
+    MultispeedStages(MultispeedOutdoorAxisConfig),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MshpOutdoorAxisInput {
+    #[serde(default)]
+    rating: Option<HvacRating>,
+    #[serde(default)]
+    rated_capacity_w: Option<f64>,
+    #[serde(default)]
+    vrf_sys_curve: Option<VrfSysCurveAxisConfig>,
+    #[serde(default)]
+    multispeed_stages: Option<MshpMultispeedStagesInput>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MshpMultispeedStagesInput {
+    stage_capacities_w: Vec<f64>,
+    stage_eirs: Vec<f64>,
+    #[serde(default)]
+    stage_shrs: Vec<f64>,
+    #[serde(default)]
+    speed_control_mode: Option<String>,
+    #[serde(default)]
+    plf_cd: Option<f64>,
+    #[serde(default)]
+    min_plr: Option<f64>,
+    #[serde(default)]
+    curves: Option<HvacCurveSetConfig>,
+}
+
+fn parse_mshp_defrost_control(token: &str) -> PyResult<DefrostControl> {
+    match token {
+        "on_demand" => Ok(DefrostControl::OnDemand),
+        "timed" => Ok(DefrostControl::Timed),
+        "disabled" => Ok(DefrostControl::Disabled),
+        other => Err(PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: defrost_control must be 'on_demand', 'timed', or 'disabled', got '{other}'"
+        ))),
+    }
+}
+
+fn mshp_defrost_control_name(control: DefrostControl) -> &'static str {
+    match control {
+        DefrostControl::OnDemand => "on_demand",
+        DefrostControl::Timed => "timed",
+        DefrostControl::Disabled => "disabled",
+    }
+}
+
+fn parse_mshp_defrost_strategy(token: &str) -> PyResult<DefrostStrategy> {
+    match token {
+        "reverse_cycle" => Ok(DefrostStrategy::ReverseCycle),
+        "resistive" => Ok(DefrostStrategy::Resistive),
+        other => Err(PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: defrost_strategy must be 'reverse_cycle' or 'resistive', got '{other}'"
+        ))),
+    }
+}
+
+fn mshp_defrost_strategy_name(strategy: DefrostStrategy) -> &'static str {
+    match strategy {
+        DefrostStrategy::ReverseCycle => "reverse_cycle",
+        DefrostStrategy::Resistive => "resistive",
+    }
+}
+
+fn parse_mshp_mode_priority(token: &str, master_head_id: Option<String>) -> PyResult<ModePriority> {
+    let has_master = master_head_id.is_some();
+    let mode = match token {
+        "load_priority" => ModePriority::LoadPriority,
+        "zone_count_priority" => ModePriority::ZoneCountPriority,
+        "master_zone" => {
+            let master_head_id = master_head_id.ok_or_else(|| {
+                PyValueError::new_err(
+                    "MSHPOutdoorUnit: mode_priority='master_zone' requires master_head_id",
+                )
+            })?;
+            if master_head_id.trim().is_empty() {
+                return Err(PyValueError::new_err(
+                    "MSHPOutdoorUnit: master_head_id must not be empty",
+                ));
+            }
+            ModePriority::MasterZone { master_head_id }
+        }
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "MSHPOutdoorUnit: mode_priority must be 'load_priority', 'zone_count_priority', or 'master_zone', got '{other}'"
+            )));
+        }
+    };
+    if !matches!(mode, ModePriority::MasterZone { .. }) && has_master {
+        return Err(PyValueError::new_err(
+            "MSHPOutdoorUnit: master_head_id is only accepted with mode_priority='master_zone'",
+        ));
+    }
+    Ok(mode)
+}
+
+fn mshp_mode_priority_name(mode: &ModePriority) -> &'static str {
+    match mode {
+        ModePriority::LoadPriority => "load_priority",
+        ModePriority::ZoneCountPriority => "zone_count_priority",
+        ModePriority::MasterZone { .. } => "master_zone",
+    }
+}
+
+fn parse_mshp_capacity_allocation(token: &str) -> PyResult<CapacityAllocationPolicy> {
+    match token {
+        "water_filling" => Ok(CapacityAllocationPolicy::WaterFilling),
+        "pro_rata" => Ok(CapacityAllocationPolicy::ProRata),
+        "priority_order" => Ok(CapacityAllocationPolicy::PriorityOrder),
+        other => Err(PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: capacity_allocation must be 'water_filling', 'pro_rata', or 'priority_order', got '{other}'"
+        ))),
+    }
+}
+
+fn mshp_capacity_allocation_name(policy: CapacityAllocationPolicy) -> &'static str {
+    match policy {
+        CapacityAllocationPolicy::WaterFilling => "water_filling",
+        CapacityAllocationPolicy::ProRata => "pro_rata",
+        CapacityAllocationPolicy::PriorityOrder => "priority_order",
+    }
+}
+
+fn parse_mshp_axis(value: &Bound<'_, PyAny>, axis: &str) -> PyResult<MshpOutdoorModelInput> {
+    let json = python_to_json_value(value)?;
+    let input: MshpOutdoorAxisInput = serde_json::from_value(json)
+        .map_err(|err| PyValueError::new_err(format!("MSHPOutdoorUnit: {axis}: {err}")))?;
+    let choices = usize::from(input.rating.is_some())
+        + usize::from(input.vrf_sys_curve.is_some())
+        + usize::from(input.multispeed_stages.is_some());
+    if choices != 1 {
+        return Err(PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: {axis} axis must declare exactly one of rating, vrf_sys_curve, or multispeed_stages"
+        )));
+    }
+    if let Some(rating) = input.rating {
+        validate_multi_head_rating_supported(rating, axis == "heating")
+            .map_err(|err| PyValueError::new_err(format!("MSHPOutdoorUnit: {axis}: {err}")))?;
+        if let Some(capacity) = input.rated_capacity_w
+            && (!capacity.is_finite() || capacity <= 0.0)
+        {
+            return Err(PyValueError::new_err(format!(
+                "MSHPOutdoorUnit: {axis} rated_capacity_w must be finite and positive, got {capacity}"
+            )));
+        }
+        return Ok(MshpOutdoorModelInput::Rating {
+            rating,
+            rated_capacity_w: input.rated_capacity_w,
+        });
+    }
+    if let Some(config) = input.vrf_sys_curve {
+        if input.rated_capacity_w.is_some() {
+            return Err(PyValueError::new_err(format!(
+                "MSHPOutdoorUnit: {axis} vrf_sys_curve carries its own rated_capacity_w; remove the separate capacity declaration"
+            )));
+        }
+        let label = format!("Multi Head Mini Split {axis}");
+        config
+            .validate(&label)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        return Ok(MshpOutdoorModelInput::VrfSysCurve(config));
+    }
+    let raw = input.multispeed_stages.ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: {axis} axis must declare exactly one of rating, vrf_sys_curve, or multispeed_stages"
+        ))
+    })?;
+    if input.rated_capacity_w.is_some() {
+        return Err(PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: {axis} multispeed_stages carries its own stage_capacities_w; remove the separate capacity declaration"
+        )));
+    }
+    let mut map = Map::new();
+    map.insert(
+        "stage_capacities_w".into(),
+        to_json_value(&raw.stage_capacities_w, "stage_capacities_w")?,
+    );
+    map.insert(
+        "stage_eirs".into(),
+        to_json_value(&raw.stage_eirs, "stage_eirs")?,
+    );
+    map.insert(
+        "stage_shrs".into(),
+        to_json_value(&raw.stage_shrs, "stage_shrs")?,
+    );
+    if let Some(mode) = raw.speed_control_mode {
+        let mode = parse_speed_control_mode(Some(mode))?
+            .ok_or_else(|| PyValueError::new_err("MSHPOutdoorUnit: missing speed_control_mode"))?;
+        map.insert(
+            "speed_control_mode".into(),
+            to_json_value(&mode, "speed_control_mode")?,
+        );
+    }
+    if let Some(plf_cd) = raw.plf_cd {
+        map.insert("plf_cd".into(), json!(plf_cd));
+    }
+    if let Some(min_plr) = raw.min_plr {
+        map.insert("min_plr".into(), json!(min_plr));
+    }
+    if let Some(curves) = raw.curves {
+        map.insert("curves".into(), to_json_value(&curves, "curves")?);
+    }
+    let config: MultispeedOutdoorAxisConfig =
+        serde_json::from_value(Value::Object(map)).map_err(|err| {
+            PyValueError::new_err(format!("MSHPOutdoorUnit: {axis} multispeed_stages: {err}"))
+        })?;
+    let label = format!("Multi Head Mini Split {axis}");
+    config
+        .validate(&label)
+        .map_err(|err| PyValueError::new_err(err.to_string()))?;
+    Ok(MshpOutdoorModelInput::MultispeedStages(config))
+}
+
+fn parse_optional_mshp_curve(
+    value: Option<&Bound<'_, PyAny>>,
+    field: &str,
+) -> PyResult<Option<CombinationRatioCurveConfig>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let json = python_to_json_value(value)?;
+    let curve: CombinationRatioCurveConfig = serde_json::from_value(json)
+        .map_err(|err| PyValueError::new_err(format!("MSHPOutdoorUnit: {field}: {err}")))?;
+    Ok(Some(curve))
+}
+
+fn parse_mshp_coefficients<const N: usize>(
+    value: Option<Vec<f64>>,
+    field: &str,
+) -> PyResult<Option<[f64; N]>> {
+    let Some(values) = value else {
+        return Ok(None);
+    };
+    values.try_into().map(Some).map_err(|values: Vec<f64>| {
+        PyValueError::new_err(format!(
+            "MSHPOutdoorUnit: {field} must have exactly {N} finite coefficients, got {}",
+            values.len()
+        ))
+    })
+}
+
+fn dummy_mshp_vrf_axis() -> VrfSysCurveAxisConfig {
+    VrfSysCurveAxisConfig {
+        rated_capacity_w: 1.0,
+        rated_eir: 1.0,
+        cap_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        eir_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+        outdoor_temp_boundary_c: None,
+        cap_ft_high: None,
+        eir_ft_high: None,
+        eir_fplr_low: [1.0, 0.0, 0.0, 0.0],
+        eir_fplr_high: None,
+        plf_fplr: [0.85, 0.15, 0.0],
+        min_plr: 0.25,
+    }
+}
+
+fn dummy_mshp_head(head_id: &str, zone: &str) -> HeadConfig {
+    HeadConfig {
+        head_id: head_id.to_string(),
+        zone_key: ZoneKey::from(zone),
+        heating_capacity_w: 1.0,
+        cooling_capacity_w: 1.0,
+        rated_shr: 0.8,
+        fan_power_w: 0.0,
+        airflow_m3_s: None,
+        fraction_heat_load_served: 1.0,
+        fraction_cool_load_served: 1.0,
+        setpoint: HvacSetpointConfig::default(),
+        deadband_c: None,
+        priority: None,
+        latent_degradation_gamma: 0.0,
+    }
+}
+
+impl MshpOutdoorModelInput {
+    fn to_py_value(&self) -> PyResult<Value> {
+        let mut map = Map::new();
+        match self {
+            MshpOutdoorModelInput::Rating {
+                rating,
+                rated_capacity_w,
+            } => {
+                map.insert("rating".into(), to_json_value(rating, "rating")?);
+                if let Some(capacity) = rated_capacity_w {
+                    map.insert("rated_capacity_w".into(), json!(capacity));
+                }
+            }
+            MshpOutdoorModelInput::VrfSysCurve(config) => {
+                map.insert(
+                    "vrf_sys_curve".into(),
+                    to_json_value(config, "vrf_sys_curve")?,
+                );
+            }
+            MshpOutdoorModelInput::MultispeedStages(config) => {
+                let mut value = to_json_value(config, "multispeed_stages")?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert(
+                        "speed_control_mode".into(),
+                        Value::String(speed_control_mode_name(config.speed_control_mode).into()),
+                    );
+                }
+                map.insert("multispeed_stages".into(), value);
+            }
+        }
+        Ok(Value::Object(map))
+    }
+
+    fn to_raw_value(&self, axis: &str) -> PyResult<Value> {
+        match self {
+            MshpOutdoorModelInput::Rating {
+                rating,
+                rated_capacity_w,
+            } => {
+                let mut map = Map::new();
+                map.insert("model".into(), json!("rating"));
+                map.insert("rating".into(), to_json_value(rating, "rating")?);
+                if let Some(capacity) = rated_capacity_w {
+                    map.insert("rated_capacity_w".into(), json!(capacity));
+                }
+                Ok(Value::Object(map))
+            }
+            MshpOutdoorModelInput::VrfSysCurve(config) => {
+                let mut value = to_json_value(config, axis)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("model".into(), json!("vrf_sys_curve"));
+                }
+                remove_null_fields(&mut value);
+                Ok(value)
+            }
+            MshpOutdoorModelInput::MultispeedStages(config) => {
+                let mut value = to_json_value(config, axis)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("model".into(), json!("multispeed_stages"));
+                }
+                remove_null_fields(&mut value);
+                Ok(value)
+            }
+        }
+    }
+
+    fn to_validation_model(&self) -> OutdoorPerformanceModel {
+        match self {
+            MshpOutdoorModelInput::VrfSysCurve(config) => {
+                OutdoorPerformanceModel::VrfSysCurve(config.clone())
+            }
+            MshpOutdoorModelInput::MultispeedStages(config) => {
+                OutdoorPerformanceModel::MultispeedStages(config.clone())
+            }
+            MshpOutdoorModelInput::Rating { .. } => {
+                OutdoorPerformanceModel::VrfSysCurve(dummy_mshp_vrf_axis())
+            }
+        }
+    }
+
+    fn is_pending_rating(&self) -> bool {
+        matches!(self, MshpOutdoorModelInput::Rating { .. })
+    }
+}
+
+/// Remove absent (`null`) optional fields from a serialized raw resolver
+/// payload: Python's spec builder rejects any null parameter value because a
+/// null there means a non-finite float was silently nulled. An absent field
+/// and a `null` optional field deserialize identically in the resolver.
+fn remove_null_fields(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, item| !item.is_null());
+            for item in map.values_mut() {
+                remove_null_fields(item);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                remove_null_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Declared outdoor performance model and shared outdoor-unit settings of a
+/// multi-head mini-split. Validated by the same typed configuration rules the
+/// manifest and HPXML surfaces use; rating-based axes resolve through the
+/// composition-time defaults bridge, never in Python.
+#[pyclass(name = "MSHPOutdoorUnit", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyMSHPOutdoorUnit {
+    cooling: MshpOutdoorModelInput,
+    heating: MshpOutdoorModelInput,
+    piping_correction_factor_cooling: f64,
+    piping_correction_factor_heating: f64,
+    mode_priority: ModePriority,
+    min_mode_switch_time_s: f64,
+    capacity_allocation: CapacityAllocationPolicy,
+    defrost: DefrostConfig,
+    crankcase_heater_w: f64,
+    crankcase_max_temp_c: f64,
+    crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
+    pan_heater_w: f64,
+    pan_heater_temp_c: f64,
+    design_combination_ratio: f64,
+    cr_curve_cooling: Option<CombinationRatioCurveConfig>,
+    cr_curve_heating: Option<CombinationRatioCurveConfig>,
+    min_oat_compressor_cooling_c: Option<f64>,
+    max_oat_heating_c: Option<f64>,
+}
+
+impl PyMSHPOutdoorUnit {
+    fn validation_config(&self, heads: Vec<HeadConfig>) -> MultiHeadMiniSplitConfig {
+        MultiHeadMiniSplitConfig {
+            equipment_id: None,
+            heads,
+            cooling: self.cooling.to_validation_model(),
+            heating: self.heating.to_validation_model(),
+            piping_correction_factor_cooling: self.piping_correction_factor_cooling,
+            piping_correction_factor_heating: self.piping_correction_factor_heating,
+            mode_priority: self.mode_priority.clone(),
+            min_mode_switch_time_s: self.min_mode_switch_time_s,
+            capacity_allocation_policy: self.capacity_allocation,
+            defrost: self.defrost,
+            crankcase_heater_w: self.crankcase_heater_w,
+            crankcase_max_temp_c: self.crankcase_max_temp_c,
+            crankcase_capacity_curve_coeffs: self.crankcase_capacity_curve_coeffs,
+            pan_heater_w: self.pan_heater_w,
+            pan_heater_temp_c: self.pan_heater_temp_c,
+            design_combination_ratio: self.design_combination_ratio,
+            cr_curve_cooling: self.cr_curve_cooling.clone(),
+            cr_curve_heating: self.cr_curve_heating.clone(),
+            min_oat_compressor_cooling_c: self.min_oat_compressor_cooling_c,
+            max_oat_heating_c: self.max_oat_heating_c,
+            num_compressors: 1,
+            heat_recovery: false,
+            condenser_type: CondenserType::AirCooled,
+            integrated_electric_backup: false,
+            continuous_fan: false,
+            autosize_heating: false,
+            autosize_cooling: false,
+        }
+    }
+
+    fn validate(&self) -> PyResult<()> {
+        let master = match &self.mode_priority {
+            ModePriority::MasterZone { master_head_id } => master_head_id.clone(),
+            _ => "__head_a".to_string(),
+        };
+        let second = if master == "__head_b" {
+            "__head_a".to_string()
+        } else {
+            "__head_b".to_string()
+        };
+        let config = self.validation_config(vec![
+            dummy_mshp_head(&master, "__zone_a"),
+            dummy_mshp_head(&second, "__zone_b"),
+        ]);
+        config
+            .validate_parts()
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+}
+
+#[pymethods]
+impl PyMSHPOutdoorUnit {
+    #[new]
+    #[pyo3(signature = (*, cooling, heating, piping_correction_factor_cooling=1.0, piping_correction_factor_heating=1.0, mode_priority="load_priority", master_head_id=None, min_mode_switch_time_s=300.0, capacity_allocation="water_filling", defrost_control="on_demand", defrost_strategy="reverse_cycle", defrost_time_fraction=None, defrost_max_oat_c=None, defrost_capacity_reduction_factor=1.0, defrost_power_w=0.0, defrost_eir_coeffs=None, defrost_resistive_capacity_w=0.0, defrost_resistive_zone_fraction=0.0, defrost_discrete_cycle=false, crankcase_heater_w=15.0, crankcase_max_temp_c=0.0, crankcase_capacity_curve_coeffs=None, pan_heater_w=150.0, pan_heater_temp_c=0.0, design_combination_ratio=1.0, cr_curve_cooling=None, cr_curve_heating=None, min_oat_compressor_cooling_c=None, max_oat_heating_c=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        cooling: &Bound<'_, PyAny>,
+        heating: &Bound<'_, PyAny>,
+        piping_correction_factor_cooling: f64,
+        piping_correction_factor_heating: f64,
+        mode_priority: &str,
+        master_head_id: Option<String>,
+        min_mode_switch_time_s: f64,
+        capacity_allocation: &str,
+        defrost_control: &str,
+        defrost_strategy: &str,
+        defrost_time_fraction: Option<f64>,
+        defrost_max_oat_c: Option<f64>,
+        defrost_capacity_reduction_factor: f64,
+        defrost_power_w: f64,
+        defrost_eir_coeffs: Option<Vec<f64>>,
+        defrost_resistive_capacity_w: f64,
+        defrost_resistive_zone_fraction: f64,
+        defrost_discrete_cycle: bool,
+        crankcase_heater_w: f64,
+        crankcase_max_temp_c: f64,
+        crankcase_capacity_curve_coeffs: Option<Vec<f64>>,
+        pan_heater_w: f64,
+        pan_heater_temp_c: f64,
+        design_combination_ratio: f64,
+        cr_curve_cooling: Option<&Bound<'_, PyAny>>,
+        cr_curve_heating: Option<&Bound<'_, PyAny>>,
+        min_oat_compressor_cooling_c: Option<f64>,
+        max_oat_heating_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let cooling = parse_mshp_axis(cooling, "cooling")?;
+        let heating = parse_mshp_axis(heating, "heating")?;
+        let mode_priority = parse_mshp_mode_priority(mode_priority, master_head_id)?;
+        let capacity_allocation = parse_mshp_capacity_allocation(capacity_allocation)?;
+        let mut defrost = defrost_default_vrf();
+        defrost.control = parse_mshp_defrost_control(defrost_control)?;
+        defrost.strategy = parse_mshp_defrost_strategy(defrost_strategy)?;
+        if let Some(value) = defrost_time_fraction {
+            defrost.defrost_time_fraction = value;
+        }
+        if let Some(value) = defrost_max_oat_c {
+            defrost.max_oat_defrost_c = value;
+        }
+        defrost.capacity_reduction_factor = defrost_capacity_reduction_factor;
+        defrost.defrost_power_w = defrost_power_w;
+        defrost.defrost_eir_coeffs =
+            parse_mshp_coefficients(defrost_eir_coeffs, "defrost_eir_coeffs")?;
+        defrost.resistive_defrost_capacity_w = defrost_resistive_capacity_w;
+        defrost.resistive_defrost_zone_fraction = defrost_resistive_zone_fraction;
+        defrost.defrost_discrete_cycle = defrost_discrete_cycle;
+        let crankcase_capacity_curve_coeffs = parse_mshp_coefficients(
+            crankcase_capacity_curve_coeffs,
+            "crankcase_capacity_curve_coeffs",
+        )?;
+        let cr_curve_cooling = parse_optional_mshp_curve(cr_curve_cooling, "cr_curve_cooling")?;
+        let cr_curve_heating = parse_optional_mshp_curve(cr_curve_heating, "cr_curve_heating")?;
+        let outdoor = Self {
+            cooling,
+            heating,
+            piping_correction_factor_cooling,
+            piping_correction_factor_heating,
+            mode_priority,
+            min_mode_switch_time_s,
+            capacity_allocation,
+            defrost,
+            crankcase_heater_w,
+            crankcase_max_temp_c,
+            crankcase_capacity_curve_coeffs,
+            pan_heater_w,
+            pan_heater_temp_c,
+            design_combination_ratio,
+            cr_curve_cooling,
+            cr_curve_heating,
+            min_oat_compressor_cooling_c,
+            max_oat_heating_c,
+        };
+        outdoor.validate()?;
+        Ok(outdoor)
+    }
+
+    #[getter]
+    fn cooling(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::py_tariff::json_value_to_py(py, &self.cooling.to_py_value()?)
+    }
+
+    #[getter]
+    fn heating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        crate::py_tariff::json_value_to_py(py, &self.heating.to_py_value()?)
+    }
+
+    #[getter]
+    fn piping_correction_factor_cooling(&self) -> f64 {
+        self.piping_correction_factor_cooling
+    }
+
+    #[getter]
+    fn piping_correction_factor_heating(&self) -> f64 {
+        self.piping_correction_factor_heating
+    }
+
+    #[getter]
+    fn mode_priority(&self) -> &'static str {
+        mshp_mode_priority_name(&self.mode_priority)
+    }
+
+    #[getter]
+    fn master_head_id(&self) -> Option<&str> {
+        match &self.mode_priority {
+            ModePriority::MasterZone { master_head_id } => Some(master_head_id.as_str()),
+            _ => None,
+        }
+    }
+
+    #[getter]
+    fn min_mode_switch_time_s(&self) -> f64 {
+        self.min_mode_switch_time_s
+    }
+
+    #[getter]
+    fn capacity_allocation(&self) -> &'static str {
+        mshp_capacity_allocation_name(self.capacity_allocation)
+    }
+
+    #[getter]
+    fn defrost_control(&self) -> &'static str {
+        mshp_defrost_control_name(self.defrost.control)
+    }
+
+    #[getter]
+    fn defrost_strategy(&self) -> &'static str {
+        mshp_defrost_strategy_name(self.defrost.strategy)
+    }
+
+    #[getter]
+    fn defrost_time_fraction(&self) -> f64 {
+        self.defrost.defrost_time_fraction
+    }
+
+    #[getter]
+    fn defrost_max_oat_c(&self) -> f64 {
+        self.defrost.max_oat_defrost_c
+    }
+
+    #[getter]
+    fn defrost_capacity_reduction_factor(&self) -> f64 {
+        self.defrost.capacity_reduction_factor
+    }
+
+    #[getter]
+    fn defrost_power_w(&self) -> f64 {
+        self.defrost.defrost_power_w
+    }
+
+    #[getter]
+    fn defrost_eir_coeffs(&self) -> Option<Vec<f64>> {
+        self.defrost
+            .defrost_eir_coeffs
+            .map(|coeffs| coeffs.to_vec())
+    }
+
+    #[getter]
+    fn defrost_resistive_capacity_w(&self) -> f64 {
+        self.defrost.resistive_defrost_capacity_w
+    }
+
+    #[getter]
+    fn defrost_resistive_zone_fraction(&self) -> f64 {
+        self.defrost.resistive_defrost_zone_fraction
+    }
+
+    #[getter]
+    fn defrost_discrete_cycle(&self) -> bool {
+        self.defrost.defrost_discrete_cycle
+    }
+
+    #[getter]
+    fn crankcase_heater_w(&self) -> f64 {
+        self.crankcase_heater_w
+    }
+
+    #[getter]
+    fn crankcase_max_temp_c(&self) -> f64 {
+        self.crankcase_max_temp_c
+    }
+
+    #[getter]
+    fn crankcase_capacity_curve_coeffs(&self) -> Option<Vec<f64>> {
+        self.crankcase_capacity_curve_coeffs
+            .map(|coeffs| coeffs.to_vec())
+    }
+
+    #[getter]
+    fn pan_heater_w(&self) -> f64 {
+        self.pan_heater_w
+    }
+
+    #[getter]
+    fn pan_heater_temp_c(&self) -> f64 {
+        self.pan_heater_temp_c
+    }
+
+    #[getter]
+    fn design_combination_ratio(&self) -> f64 {
+        self.design_combination_ratio
+    }
+
+    #[getter]
+    fn cr_curve_cooling(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mshp_curve_to_py(py, &self.cr_curve_cooling)
+    }
+
+    #[getter]
+    fn cr_curve_heating(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        mshp_curve_to_py(py, &self.cr_curve_heating)
+    }
+
+    #[getter]
+    fn min_oat_compressor_cooling_c(&self) -> Option<f64> {
+        self.min_oat_compressor_cooling_c
+    }
+
+    #[getter]
+    fn max_oat_heating_c(&self) -> Option<f64> {
+        self.max_oat_heating_c
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MSHPOutdoorUnit(mode_priority={:?}, capacity_allocation={:?}, pan_heater_w={})",
+            self.mode_priority, self.capacity_allocation, self.pan_heater_w
+        )
+    }
+}
+
+fn mshp_curve_to_py(
+    py: Python<'_>,
+    curve: &Option<CombinationRatioCurveConfig>,
+) -> PyResult<Py<PyAny>> {
+    match curve {
+        Some(curve) => crate::py_tariff::json_value_to_py(py, &to_json_value(curve, "cr_curve")?),
+        None => Ok(py.None()),
+    }
+}
+
+/// One indoor head of a multi-head mini-split. `zone` names the canonical
+/// conditioned indoor zone key; `zone_id` optionally pins the resolved zone
+/// id. Capacities left unset are autosized by the dwelling build.
+#[pyclass(name = "MSHPHead", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyMSHPHead {
+    #[pyo3(get)]
+    pub head_id: String,
+    #[pyo3(get)]
+    pub zone: String,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub heating_capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub rated_shr: f64,
+    #[pyo3(get)]
+    pub fan_power_w: f64,
+    #[pyo3(get)]
+    pub airflow_m3_s: Option<f64>,
+    #[pyo3(get)]
+    pub fraction_heat_load_served: f64,
+    #[pyo3(get)]
+    pub fraction_cool_load_served: f64,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub deadband_c: Option<f64>,
+    #[pyo3(get)]
+    pub min_cycle_time_s: Option<f64>,
+    #[pyo3(get)]
+    pub min_on_time_s: Option<f64>,
+    #[pyo3(get)]
+    pub min_off_time_s: Option<f64>,
+    #[pyo3(get)]
+    pub priority: Option<u32>,
+    #[pyo3(get)]
+    pub latent_degradation_gamma: f64,
+}
+
+impl PyMSHPHead {
+    fn to_head_config(&self) -> HeadConfig {
+        HeadConfig {
+            head_id: self.head_id.clone(),
+            zone_key: ZoneKey::from(self.zone.as_str()),
+            heating_capacity_w: self.heating_capacity_w.unwrap_or(1.0),
+            cooling_capacity_w: self.cooling_capacity_w.unwrap_or(1.0),
+            rated_shr: self.rated_shr,
+            fan_power_w: self.fan_power_w,
+            airflow_m3_s: self.airflow_m3_s,
+            fraction_heat_load_served: self.fraction_heat_load_served,
+            fraction_cool_load_served: self.fraction_cool_load_served,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: self.heating_setpoint_c,
+                cooling_setpoint_c: self.cooling_setpoint_c,
+                min_cycle_time_s: self.min_cycle_time_s,
+                min_on_time_s: self.min_on_time_s,
+                min_off_time_s: self.min_off_time_s,
+                ..HvacSetpointConfig::default()
+            },
+            deadband_c: self.deadband_c,
+            priority: self.priority,
+            latent_degradation_gamma: self.latent_degradation_gamma,
+        }
+    }
+
+    fn to_raw_value(&self) -> PyResult<Value> {
+        let mut map = Map::new();
+        map.insert("head_id".into(), json!(self.head_id));
+        map.insert("zone_key".into(), json!(self.zone));
+        insert_opt(&mut map, "heating_capacity_w", self.heating_capacity_w);
+        insert_opt(&mut map, "cooling_capacity_w", self.cooling_capacity_w);
+        map.insert("rated_shr".into(), json!(self.rated_shr));
+        map.insert("fan_power_w".into(), json!(self.fan_power_w));
+        insert_opt(&mut map, "airflow_m3_s", self.airflow_m3_s);
+        map.insert(
+            "fraction_heat_load_served".into(),
+            json!(self.fraction_heat_load_served),
+        );
+        map.insert(
+            "fraction_cool_load_served".into(),
+            json!(self.fraction_cool_load_served),
+        );
+        let setpoint = HvacSetpointConfig {
+            heating_setpoint_c: self.heating_setpoint_c,
+            cooling_setpoint_c: self.cooling_setpoint_c,
+            min_cycle_time_s: self.min_cycle_time_s,
+            min_on_time_s: self.min_on_time_s,
+            min_off_time_s: self.min_off_time_s,
+            ..HvacSetpointConfig::default()
+        };
+        map.insert("setpoint".into(), to_json_value(&setpoint, "setpoint")?);
+        insert_opt(&mut map, "deadband_c", self.deadband_c);
+        insert_opt(&mut map, "priority", self.priority);
+        map.insert(
+            "latent_degradation_gamma".into(),
+            json!(self.latent_degradation_gamma),
+        );
+        Ok(Value::Object(map))
+    }
+}
+
+#[pymethods]
+impl PyMSHPHead {
+    #[new]
+    #[pyo3(signature = (head_id, zone, *, rated_shr, fan_power_w, zone_id=None, heating_capacity_w=None, cooling_capacity_w=None, airflow_m3_s=None, fraction_heat_load_served=1.0, fraction_cool_load_served=1.0, heating_setpoint_c=None, cooling_setpoint_c=None, deadband_c=None, min_cycle_time_s=None, min_on_time_s=None, min_off_time_s=None, priority=None, latent_degradation_gamma=0.0))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        head_id: String,
+        zone: String,
+        rated_shr: f64,
+        fan_power_w: f64,
+        zone_id: Option<&Bound<'_, PyAny>>,
+        heating_capacity_w: Option<f64>,
+        cooling_capacity_w: Option<f64>,
+        airflow_m3_s: Option<f64>,
+        fraction_heat_load_served: f64,
+        fraction_cool_load_served: f64,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        deadband_c: Option<f64>,
+        min_cycle_time_s: Option<f64>,
+        min_on_time_s: Option<f64>,
+        min_off_time_s: Option<f64>,
+        priority: Option<u32>,
+        latent_degradation_gamma: f64,
+    ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "MSHPHead: zone_id")?;
+        if zone_id == Some(0) {
+            return Err(PyValueError::new_err("MSHPHead: zone_id must be >= 1"));
+        }
+        for (name, value) in [
+            ("heating_capacity_w", heating_capacity_w),
+            ("cooling_capacity_w", cooling_capacity_w),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value <= 0.0)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "MSHPHead: {name} must be finite and positive, got {value}"
+                )));
+            }
+        }
+        if let Some(airflow) = airflow_m3_s
+            && (!airflow.is_finite() || airflow <= 0.0)
+        {
+            return Err(PyValueError::new_err(format!(
+                "MSHPHead: airflow_m3_s must be finite and positive, got {airflow}"
+            )));
+        }
+        let head = Self {
+            head_id,
+            zone,
+            zone_id,
+            heating_capacity_w,
+            cooling_capacity_w,
+            rated_shr,
+            fan_power_w,
+            airflow_m3_s,
+            fraction_heat_load_served,
+            fraction_cool_load_served,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            deadband_c,
+            min_cycle_time_s,
+            min_on_time_s,
+            min_off_time_s,
+            priority,
+            latent_degradation_gamma,
+        };
+        head.to_head_config()
+            .validate(0)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(head)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MSHPHead(head_id={:?}, zone={:?}, priority={:?})",
+            self.head_id, self.zone, self.priority
+        )
+    }
+}
+
+/// A complete multi-head mini-split equipment declaration: one shared outdoor
+/// unit serving `N >= 2` indoor heads on unique conditioned zones.
+#[pyclass(name = "MultiHeadMiniSplit", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyMultiHeadMiniSplit {
+    pub name: String,
+    pub outdoor: PyMSHPOutdoorUnit,
+    pub heads: Vec<PyMSHPHead>,
+    pub electrical_bus_id: Option<u16>,
+}
+
+#[pymethods]
+impl PyMultiHeadMiniSplit {
+    #[new]
+    #[pyo3(signature = (name, outdoor, heads, *, electrical_bus_id=None))]
+    fn new(
+        name: String,
+        outdoor: PyRef<'_, PyMSHPOutdoorUnit>,
+        heads: Vec<PyRef<'_, PyMSHPHead>>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let outdoor = (*outdoor).clone();
+        let heads: Vec<PyMSHPHead> = heads.into_iter().map(|head| (*head).clone()).collect();
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "MultiHeadMiniSplit: electrical_bus_id")?;
+        if name.trim().is_empty() {
+            return Err(PyValueError::new_err(
+                "MultiHeadMiniSplit: name must not be empty",
+            ));
+        }
+        if heads.len() < 2 {
+            return Err(PyValueError::new_err(format!(
+                "Multi Head Mini Split requires at least two indoor heads; got {}",
+                heads.len()
+            )));
+        }
+        let validation_heads = heads.iter().map(PyMSHPHead::to_head_config).collect();
+        let config = outdoor.validation_config(validation_heads);
+        let explicit_axes =
+            !outdoor.cooling.is_pending_rating() && !outdoor.heating.is_pending_rating();
+        let all_capacities_declared = heads
+            .iter()
+            .all(|head| head.heating_capacity_w.is_some() && head.cooling_capacity_w.is_some());
+        if explicit_axes && all_capacities_declared {
+            config
+                .validate()
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        } else {
+            config
+                .validate_parts()
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        }
+        Ok(Self {
+            name,
+            outdoor,
+            heads,
+            electrical_bus_id,
+        })
+    }
+
+    #[getter]
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[getter]
+    fn outdoor(&self) -> PyMSHPOutdoorUnit {
+        self.outdoor.clone()
+    }
+
+    #[getter]
+    fn heads(&self) -> Vec<PyMSHPHead> {
+        self.heads.clone()
+    }
+
+    #[getter]
+    fn electrical_bus_id(&self) -> Option<u16> {
+        self.electrical_bus_id
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "MultiHeadMiniSplit(name={:?}, heads={})",
+            self.name,
+            self.heads.len()
+        )
+    }
+}
+
+/// Lower a Python `MultiHeadMiniSplit` declaration into the canonical
+/// `"Multi Head Mini Split"` composition spec. Heads are sorted by ascending
+/// resolved `(ZoneId, head_id)` so declaration order never reaches the
+/// resolver; a rating-based or capacity-deferred axis stays raw for the
+/// composition-time defaults bridge.
+pub fn multi_head_spec_from_py(
+    declaration: &PyMultiHeadMiniSplit,
+    building: &Building,
+) -> PyResult<EquipmentSpec> {
+    let mut ordered: Vec<(u16, &PyMSHPHead)> = Vec::with_capacity(declaration.heads.len());
+    for head in &declaration.heads {
+        let zone_key = ZoneKey::from(head.zone.as_str());
+        let zone_index = building.zone_index_by_key(&zone_key).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "MultiHeadMiniSplit: head '{}' references unknown zone '{}'",
+                head.head_id, head.zone
+            ))
+        })?;
+        let resolved = u16::try_from(zone_index + 1).map_err(|_| {
+            PyValueError::new_err(format!(
+                "MultiHeadMiniSplit: zone '{}' exceeds the u16 zone range",
+                head.zone
+            ))
+        })?;
+        let zone = &building.zones[zone_index];
+        if zone.kind != SpaceKind::Indoor || zone.conditioning != Conditioning::Conditioned {
+            return Err(PyValueError::new_err(format!(
+                "zone '{}': a Multi Head Mini Split head requires a conditioned indoor zone",
+                head.zone
+            )));
+        }
+        if let Some(explicit) = head.zone_id
+            && explicit != resolved
+        {
+            return Err(PyValueError::new_err(format!(
+                "MultiHeadMiniSplit: head '{}' zone_id {explicit} does not match zone '{}' id {resolved}",
+                head.head_id, head.zone
+            )));
+        }
+        ordered.push((resolved, head));
+    }
+    ordered.sort_by(|(zone_a, head_a), (zone_b, head_b)| {
+        zone_a
+            .cmp(zone_b)
+            .then_with(|| head_a.head_id.cmp(&head_b.head_id))
+    });
+    if ordered.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+        return Err(PyValueError::new_err(
+            "MultiHeadMiniSplit: every head must bind a unique conditioned indoor zone",
+        ));
+    }
+    let head_zone_keys: Vec<ZoneKey> = ordered
+        .iter()
+        .map(|(_, head)| ZoneKey::from(head.zone.as_str()))
+        .collect();
+    let mut params = Map::new();
+    let raw_heads = ordered
+        .iter()
+        .map(|(_, head)| head.to_raw_value())
+        .collect::<PyResult<Vec<_>>>()?;
+    params.insert("heads".into(), Value::Array(raw_heads));
+    params.insert(
+        "cooling".into(),
+        declaration.outdoor.cooling.to_raw_value("cooling")?,
+    );
+    params.insert(
+        "heating".into(),
+        declaration.outdoor.heating.to_raw_value("heating")?,
+    );
+    params.insert(
+        "piping_correction_factor_cooling".into(),
+        json!(declaration.outdoor.piping_correction_factor_cooling),
+    );
+    params.insert(
+        "piping_correction_factor_heating".into(),
+        json!(declaration.outdoor.piping_correction_factor_heating),
+    );
+    params.insert(
+        "mode_priority".into(),
+        to_json_value(&declaration.outdoor.mode_priority, "mode_priority")?,
+    );
+    params.insert(
+        "min_mode_switch_time_s".into(),
+        json!(declaration.outdoor.min_mode_switch_time_s),
+    );
+    params.insert(
+        "capacity_allocation_policy".into(),
+        to_json_value(
+            &declaration.outdoor.capacity_allocation,
+            "capacity_allocation_policy",
+        )?,
+    );
+    params.insert(
+        "defrost".into(),
+        to_json_value(&declaration.outdoor.defrost, "defrost")?,
+    );
+    params.insert(
+        "crankcase_heater_w".into(),
+        json!(declaration.outdoor.crankcase_heater_w),
+    );
+    params.insert(
+        "crankcase_max_temp_c".into(),
+        json!(declaration.outdoor.crankcase_max_temp_c),
+    );
+    if let Some(coeffs) = declaration.outdoor.crankcase_capacity_curve_coeffs {
+        params.insert("crankcase_capacity_curve_coeffs".into(), json!(coeffs));
+    }
+    params.insert(
+        "pan_heater_w".into(),
+        json!(declaration.outdoor.pan_heater_w),
+    );
+    params.insert(
+        "pan_heater_temp_c".into(),
+        json!(declaration.outdoor.pan_heater_temp_c),
+    );
+    params.insert(
+        "design_combination_ratio".into(),
+        json!(declaration.outdoor.design_combination_ratio),
+    );
+    if let Some(curve) = &declaration.outdoor.cr_curve_cooling {
+        let mut value = to_json_value(curve, "cr_curve_cooling")?;
+        remove_null_fields(&mut value);
+        params.insert("cr_curve_cooling".into(), value);
+    }
+    if let Some(curve) = &declaration.outdoor.cr_curve_heating {
+        let mut value = to_json_value(curve, "cr_curve_heating")?;
+        remove_null_fields(&mut value);
+        params.insert("cr_curve_heating".into(), value);
+    }
+    insert_opt(
+        &mut params,
+        "min_oat_compressor_cooling_c",
+        declaration.outdoor.min_oat_compressor_cooling_c,
+    );
+    insert_opt(
+        &mut params,
+        "max_oat_heating_c",
+        declaration.outdoor.max_oat_heating_c,
+    );
+    let mut spec = make_spec(
+        "Multi Head Mini Split",
+        &declaration.name,
+        FuelType::Electric,
+        params,
+        None,
+    )?;
+    spec.head_zone_keys = head_zone_keys;
+    Ok(spec)
 }
 
 // ---------------------------------------------------------------------------

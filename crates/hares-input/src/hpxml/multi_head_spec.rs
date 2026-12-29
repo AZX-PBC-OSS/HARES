@@ -195,7 +195,7 @@ impl RawOutdoorAxis {
             }
             RawOutdoorAxis::MultispeedStages(raw) => raw.validate(label),
             RawOutdoorAxis::Rating(raw) => {
-                validate_rating_supported(raw.rating, label.contains("heating"))?;
+                validate_multi_head_rating_supported(raw.rating, label.contains("heating"))?;
                 if raw.rating.value <= 0.0 || !raw.rating.value.is_finite() {
                     return Err(HpxmlError::Parse(
                         format!("{label}: rating value must be finite and positive").into(),
@@ -309,7 +309,11 @@ impl RawMultispeedAxis {
     }
 }
 
-fn validate_rating_supported(rating: HvacRating, is_heating: bool) -> Result<(), HpxmlError> {
+/// Validate one rating against the closed multi-head axis-specific v1 set.
+pub fn validate_multi_head_rating_supported(
+    rating: HvacRating,
+    is_heating: bool,
+) -> Result<(), HpxmlError> {
     if !rating.value.is_finite() || rating.value <= 0.0 {
         return Err(HpxmlError::Parse(
             format!(
@@ -733,7 +737,7 @@ fn append_canonical_rating(
     rating: HvacRating,
     is_heating: bool,
 ) -> Result<(), HpxmlError> {
-    validate_rating_supported(rating, is_heating)?;
+    validate_multi_head_rating_supported(rating, is_heating)?;
     let canonical = canonicalize_rating(rating.kind, rating.value, true);
     let (generic_value_key, generic_units_key) = if is_heating {
         ("heating_efficiency", "heating_efficiency_units")

@@ -66,6 +66,7 @@ pub use multi_head::{
     MultiHeadSpecHead, is_multi_head_mini_split, multi_head_spec_heads,
     resolve_multi_head_spec_with_defaults,
 };
+pub use multi_head_spec::validate_multi_head_rating_supported;
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;
 pub use resolve_loads::{

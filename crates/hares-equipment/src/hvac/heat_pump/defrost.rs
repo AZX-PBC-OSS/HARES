@@ -225,7 +225,7 @@ impl DefrostConfig {
     /// - `defrost_power_w` negative or non-finite
     /// - `defrost_time_fraction` outside [0.0, 1.0]
     /// - `max_oat_defrost_c` outside [-30.0, 21.0]
-    /// - `resistive_defrost_capacity_w` < 0
+    /// - `resistive_defrost_capacity_w` < 0 or non-finite
     /// - `resistive_defrost_zone_fraction` outside [0.0, 1.0]
     /// - `Resistive` strategy with `resistive_defrost_capacity_w == 0.0`
     ///   (a resistive defrost heater with zero capacity is a config error)
@@ -255,9 +255,10 @@ impl DefrostConfig {
                 self.max_oat_defrost_c
             ));
         }
-        if self.resistive_defrost_capacity_w < 0.0 {
+        if !self.resistive_defrost_capacity_w.is_finite() || self.resistive_defrost_capacity_w < 0.0
+        {
             return Err(format!(
-                "resistive_defrost_capacity_w must be >= 0, got {}",
+                "resistive_defrost_capacity_w must be finite and >= 0, got {}",
                 self.resistive_defrost_capacity_w
             ));
         }

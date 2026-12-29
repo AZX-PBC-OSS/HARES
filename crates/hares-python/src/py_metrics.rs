@@ -463,6 +463,31 @@ impl PyZoneMetrics {
             .map(|e| PyZoneEnvelopeLoadsKwh { inner: e.clone() })
     }
 
+    #[getter]
+    fn hvac_electric_kwh(&self) -> Option<f64> {
+        self.inner.hvac_electric_kwh
+    }
+
+    #[getter]
+    fn hvac_heating_delivered_kwh(&self) -> Option<f64> {
+        self.inner.hvac_heating_delivered_kwh
+    }
+
+    #[getter]
+    fn hvac_cooling_delivered_kwh(&self) -> Option<f64> {
+        self.inner.hvac_cooling_delivered_kwh
+    }
+
+    #[getter]
+    fn unmet_heating_kwh(&self) -> Option<f64> {
+        self.inner.unmet_heating_kwh
+    }
+
+    #[getter]
+    fn unmet_cooling_kwh(&self) -> Option<f64> {
+        self.inner.unmet_cooling_kwh
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "ZoneMetrics(zone_key='{}', display_name='{}', mean_temp_c={}, comfort_hours={}, unmet_load_hours={})",

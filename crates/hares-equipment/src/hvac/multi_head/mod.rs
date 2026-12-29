@@ -65,6 +65,7 @@ use self::telemetry::{
 pub use config::{
     CapacityAllocationPolicy, CombinationRatioCurveConfig, CondenserType, ModePriority,
     MultispeedOutdoorAxisConfig, OutdoorPerformanceModel, VrfSysCurveAxisConfig,
+    defrost_default_vrf,
 };
 pub use stage_table::{
     MultiHeadHeadSummary, MultiHeadOutdoorAxisSummary, MultiHeadOutdoorModelKind,

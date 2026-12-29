@@ -1839,6 +1839,55 @@ impl PySignal {
     }
 
     #[staticmethod]
+    #[pyo3(signature = (zone, capacity_w, degraded=false))]
+    fn ideal_capacity_for_zone(
+        zone: &Bound<'_, PyAny>,
+        capacity_w: f64,
+        degraded: bool,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::ideal_capacity_for_zone(
+            zone, capacity_w, degraded,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_c=None, cooling_c=None, deadband_c=None))]
+    fn zone_thermal_setpoint(
+        zone: &Bound<'_, PyAny>,
+        heating_c: Option<f64>,
+        cooling_c: Option<f64>,
+        deadband_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_thermal_setpoint(
+            zone, heating_c, cooling_c, deadband_c,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_delta_c=None, cooling_delta_c=None))]
+    fn zone_thermal_setpoint_delta(
+        zone: &Bound<'_, PyAny>,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_thermal_setpoint_delta(
+            zone,
+            heating_delta_c,
+            cooling_delta_c,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, mode))]
+    fn zone_mode_override(zone: &Bound<'_, PyAny>, mode: Option<PyMode>) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_mode_override(zone, mode)?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
     fn ev_plug_in(state: PyEvConnectionState) -> Self {
         PySignal::EvPlugIn { state }
     }
