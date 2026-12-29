@@ -5046,10 +5046,10 @@ same prepared TARP coefficient.
 The dead explicit `PerStepTarp` runtime path is retired: `FilmCoefficientModel`,
 `InteriorConvectionInjection`, diagonal convection coupling entries, and the
 legacy identity-coupled stepping branches are removed.
-`ThermalSnapshot::last_diag_coupling` remains in the v10 wire layout for
-schema compatibility, is always serialized as `None`, and fails closed at
-restore if a payload supplies `Some(_)`; the schema versions stay
-`CHECKPOINT_VERSION = 41`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 10`, and
+`ThermalSnapshot::last_diag_coupling` remains in the v11 snapshot wire
+layout for schema compatibility, is always serialized as `None`, and fails
+closed at restore if a payload supplies `Some(_)`; the schema versions stay
+`CHECKPOINT_VERSION = 42`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 11`, and
 `ENVELOPE_VERSION = 3`.
 
 ## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
@@ -7093,7 +7093,7 @@ interior floor optics, Rough exterior texture, resolved site metadata),
 (`tilt_180_exterior_longwave_exchanges_with_ground_at_air_temperature`),
 `tests/bestest_strict_b8.rs`, `tests/bestest_strict_b8/residual_arms.rs`,
 `tests/python/test_ochre_bestest_600.py`, and the OCHRE script identity
-checks. `CHECKPOINT_VERSION` (41), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (10),
+checks. `CHECKPOINT_VERSION` (42), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (11),
 and `ENVELOPE_VERSION` (3) are unchanged; production goldens are not
 recaptured here.
 
@@ -7752,8 +7752,8 @@ nonlinear delta per step in two ordered projections:
 - **Performance constraints:** all response columns, sensitivities,
   geometry, enclosure coefficients, and scratch buffers are preallocated
   at construction; the per-step path performs no heap allocation, no
-  schema or version change (`THERMAL_SNAPSHOT_SCHEMA_VERSION` 10,
-  `CHECKPOINT_VERSION` 41, `ENVELOPE_VERSION` 3), and the checkpoint
+  schema or version change (`THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
+  `CHECKPOINT_VERSION` 42, `ENVELOPE_VERSION` 3), and the checkpoint
   restore path stays bitwise identical.
 
 Measured on the ten active BESTEST fixtures (8760 hourly steps, exact annual

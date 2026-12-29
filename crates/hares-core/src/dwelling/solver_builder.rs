@@ -10,12 +10,11 @@ use hares_envelope::{
     GroundDriver, GroundInterface, GroundInterfaceReconstruction, HumiditySolver,
     HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionSurface,
     InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
-    InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, NaturalVentilationConfig, NaturalVentilationPolicy, NodeId,
-    SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring,
-    SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NaturalVentilationConfig,
+    NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER,
+    StateSpaceWiring, SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
     WindowInteriorConvectionSurface, WindowSolarProperties,
-    assemble_building_rc_with_schur_targets, derive_zone_capacitances, skin_rad_coupling,
+    assemble_building_rc_with_schur_and_outer_targets, derive_zone_capacitances, skin_rad_coupling,
     star_mesh_window_interior_convection_w_m2_k,
 };
 use hares_input::{
@@ -798,7 +797,6 @@ fn exterior_face_solar_absorptance(
         .and_then(|over| over.solar_absorptance)
         .unwrap_or_else(|| face_solar_absorptance(boundary, exterior_zone_type))
 }
-
 
 /// Whether a boundary whose interior face lies in `zone` participates in
 /// that zone's interior longwave and solar distribution.
@@ -1834,12 +1832,23 @@ pub(crate) fn build_default_solvers(
         })
         .map(|(idx, _)| idx)
         .collect();
-    let (rc, envelope_diagnostics) = assemble_building_rc_with_schur_targets(
+    let outer_schur_boundary_indices: Vec<usize> = building
+        .boundaries
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, boundary)| {
+            let interior_idx = resolve_interior_zone_idx(building, boundary, n_zones).ok()?;
+            boundary_is_indoor_interzone(building, interior_idx, boundary_inputs[idx].exterior)
+                .then_some(idx)
+        })
+        .collect();
+    let (rc, envelope_diagnostics) = assemble_building_rc_with_schur_and_outer_targets(
         &boundary_inputs,
         n_zones,
         &zone_capacitances,
         interior_lwr_method,
         Some(&interior_convection_boundary_indices),
+        Some(&outer_schur_boundary_indices),
     )
     .map_err(HaresError::Envelope)?;
 
@@ -1854,6 +1863,7 @@ pub(crate) fn build_default_solvers(
         n_ext,
         node_capacitances,
         surface_schur_maps,
+        outer_surface_schur_maps,
         ..
     } = rc;
     let n_states = a_c.nrows();
@@ -1908,7 +1918,22 @@ pub(crate) fn build_default_solvers(
             })
         })
         .collect();
-
+    let outer_schur_surfaces: HashMap<usize, SchurSurface<'_>> = solver_boundaries
+        .iter()
+        .filter(|sb| sb.exterior_is_indoor_zone && sb.outer_wiring.is_some())
+        .filter_map(|sb| {
+            let ow = sb.outer_wiring.as_ref()?;
+            outer_surface_schur_maps.get(&sb.surface_idx).map(|map| {
+                (
+                    sb.surface_idx,
+                    SchurSurface {
+                        input_col: ow.b_col,
+                        map,
+                    },
+                )
+            })
+        })
+        .collect();
     // Conditioned exterior windows carry one dedicated glass-node input
     // column (Norton weights from the floating-surface map) for the dynamic
     // ISO 15099 interior convection transfer and the exact-T^4 longwave
@@ -1952,6 +1977,36 @@ pub(crate) fn build_default_solvers(
             )
         })
         .collect();
+
+    let face_col_by_zone_boundary: HashMap<(ZoneId, usize), usize> = {
+        let mut map = HashMap::new();
+        for sb in &solver_boundaries {
+            if let Some(&col) = window_input_col_by_surface.get(&sb.surface_idx) {
+                map.insert((sb.zone_id, sb.surface_idx), col);
+            } else if let Some(schur) = schur_surfaces.get(&sb.surface_idx) {
+                map.insert((sb.zone_id, sb.surface_idx), schur.input_col);
+            }
+            if let Some(schur) = outer_schur_surfaces.get(&sb.surface_idx)
+                && let Some(ext_idx) = sb.inter_zone_idx
+                && let Some(ext_zone) = env.zones.get(ext_idx)
+            {
+                map.insert((ext_zone.id, sb.surface_idx), schur.input_col);
+            }
+        }
+        map
+    };
+    let mut inner_face_col_by_boundary: HashMap<usize, usize> = HashMap::new();
+    let mut outer_face_col_by_boundary: HashMap<usize, usize> = HashMap::new();
+    for sb in &solver_boundaries {
+        if let Some(&col) = window_input_col_by_surface.get(&sb.surface_idx) {
+            inner_face_col_by_boundary.insert(sb.surface_idx, col);
+        } else if let Some(schur) = schur_surfaces.get(&sb.surface_idx) {
+            inner_face_col_by_boundary.insert(sb.surface_idx, schur.input_col);
+        }
+        if let Some(schur) = outer_schur_surfaces.get(&sb.surface_idx) {
+            outer_face_col_by_boundary.insert(sb.surface_idx, schur.input_col);
+        }
+    }
 
     // Augment B_c: [B_ext | ext-surface columns | int-surface columns | window glass-node columns | zone sensible heat].
     let n_total_inputs =
@@ -2006,17 +2061,25 @@ pub(crate) fn build_default_solvers(
                 .max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
         }
         for sb in &solver_boundaries {
-            let Some(schur) = schur_surfaces.get(&sb.surface_idx) else {
-                continue;
-            };
-            let Some(iw) = sb.inner_wiring.as_ref() else {
-                continue;
-            };
-            for row in 0..n_states {
-                b_c[(row, iw.b_col)] = 0.0;
+            if let Some(schur) = schur_surfaces.get(&sb.surface_idx)
+                && let Some(iw) = sb.inner_wiring.as_ref()
+            {
+                for row in 0..n_states {
+                    b_c[(row, iw.b_col)] = 0.0;
+                }
+                for &(row, weight) in &schur.map.state_weights {
+                    b_c[(row, iw.b_col)] = weight / c_by_row[row];
+                }
             }
-            for &(row, weight) in &schur.map.state_weights {
-                b_c[(row, iw.b_col)] = weight / c_by_row[row];
+            if let Some(schur) = outer_schur_surfaces.get(&sb.surface_idx)
+                && let Some(ow) = sb.outer_wiring.as_ref()
+            {
+                for row in 0..n_states {
+                    b_c[(row, ow.b_col)] = 0.0;
+                }
+                for &(row, weight) in &schur.map.state_weights {
+                    b_c[(row, ow.b_col)] = weight / c_by_row[row];
+                }
             }
         }
     }
@@ -2236,15 +2299,19 @@ pub(crate) fn build_default_solvers(
                                 .cross_r_th_k_w
                                 .iter()
                                 .filter_map(|&(sibling_bd, weight)| {
-                                    schur_surfaces
+                                    inner_face_col_by_boundary
                                         .get(&sibling_bd)
-                                        .map(|sibling| (sibling.input_col, weight))
-                                        .or_else(|| {
-                                            window_input_col_by_surface
-                                                .get(&sibling_bd)
-                                                .map(|&col| (col, weight))
-                                        })
+                                        .copied()
+                                        .map(|col| (col, weight))
                                 })
+                                .chain(map.cross_outer_r_th_k_w.iter().filter_map(
+                                    |&(sibling_bd, weight)| {
+                                        outer_face_col_by_boundary
+                                            .get(&sibling_bd)
+                                            .copied()
+                                            .map(|col| (col, weight))
+                                    },
+                                ))
                                 .collect(),
                         })
                     } else {
@@ -2543,6 +2610,11 @@ pub(crate) fn build_default_solvers(
                     (1.0, sb.r_film_exterior_m2_k_w / sb.area_m2.max(1e-9)),
                     |c| (c.rad_frac, c.rad_res_k_w),
                 );
+            let radiation_frac = if outer_schur_surfaces.contains_key(&sb.surface_idx) {
+                1.0
+            } else {
+                radiation_frac
+            };
             // The face's outward normal is the opposite of the boundary's
             // zone-facing normal: flipping both the tilt and the azimuth keeps
             // the cosine beam distribution correct for the adjacent zone.
@@ -2762,15 +2834,23 @@ pub(crate) fn build_default_solvers(
             .cross_r_th_k_w
             .iter()
             .filter_map(|&(sibling_bd, weight)| {
-                schur_surfaces
+                inner_face_col_by_boundary
                     .get(&sibling_bd)
-                    .map(|sibling| (sibling.input_col, weight))
-                    .or_else(|| {
-                        window_input_col_by_surface
-                            .get(&sibling_bd)
-                            .map(|&col| (col, weight))
-                    })
+                    .copied()
+                    .map(|col| (col, weight))
             })
+            .chain(
+                schur
+                    .map
+                    .cross_outer_r_th_k_w
+                    .iter()
+                    .filter_map(|&(sibling_bd, weight)| {
+                        outer_face_col_by_boundary
+                            .get(&sibling_bd)
+                            .copied()
+                            .map(|col| (col, weight))
+                    }),
+            )
             .collect();
         let diagnostic_index = thermal_cfg
             .boundary_diagnostics
@@ -2797,6 +2877,76 @@ pub(crate) fn build_default_solvers(
                 cross_surface_inputs,
             });
     }
+    for sb in &solver_boundaries {
+        let Some(schur) = outer_schur_surfaces.get(&sb.surface_idx) else {
+            continue;
+        };
+        let Some(outer_wiring) = sb.outer_wiring.as_ref() else {
+            continue;
+        };
+        let Some(ext_idx) = sb.inter_zone_idx else {
+            continue;
+        };
+        let Some(ext_zone) = env.zones.get(ext_idx) else {
+            continue;
+        };
+        let Some(&zone_state_row) = wiring.zone_state_indices.get(&ext_zone.id) else {
+            continue;
+        };
+        let Some(&zone_input_col) = wiring.zone_sensible_input_indices.get(&ext_zone.id) else {
+            continue;
+        };
+        let h_static_w_m2_k = 1.0 / sb.r_film_exterior_m2_k_w;
+        let cross_surface_inputs: Vec<(usize, f64)> = schur
+            .map
+            .cross_r_th_k_w
+            .iter()
+            .filter_map(|&(sibling_bd, weight)| {
+                inner_face_col_by_boundary
+                    .get(&sibling_bd)
+                    .copied()
+                    .map(|col| (col, weight))
+            })
+            .chain(
+                schur
+                    .map
+                    .cross_outer_r_th_k_w
+                    .iter()
+                    .filter_map(|&(sibling_bd, weight)| {
+                        outer_face_col_by_boundary
+                            .get(&sibling_bd)
+                            .copied()
+                            .map(|col| (col, weight))
+                    }),
+            )
+            .collect();
+        let diagnostic_index = thermal_cfg
+            .boundary_diagnostics
+            .iter()
+            .position(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::RCNode {
+                    inner_state_index,
+                    zone_id,
+                    ..
+                } => *inner_state_index == outer_wiring.state_row && *zone_id == ext_zone.id,
+                BoundaryDiagnosticInfo::SteadyState { .. } => false,
+            });
+        thermal_cfg
+            .interior_convection_surfaces
+            .push(InteriorConvectionSurface {
+                surface_input_col: outer_wiring.b_col,
+                zone_state_row,
+                zone_input_col,
+                diagnostic_index,
+                area_m2: sb.area_m2,
+                tilt_deg: 180.0 - sb.tilt_deg,
+                h_static_w_m2_k,
+                r_th_k_w: schur.map.r_th_k_w,
+                temp_from_state: schur.map.state_weights.clone(),
+                temp_from_ext: schur.map.ext_weights.clone(),
+                cross_surface_inputs,
+            });
+    }
 
     // -- Exact-T^4 interior longwave and dynamic ISO 15099 window exchange ----
     // Every conditioned interior RC surface and every conditioned exterior
@@ -2804,15 +2954,6 @@ pub(crate) fn build_default_solvers(
     // column. Group them into one radiation enclosure per zone (contiguous
     // ranges in the flat surface list) and record each window's dynamic
     // convection metadata against its own glass node.
-    let mut radiating_input_col_by_surface: HashMap<usize, usize> = HashMap::new();
-    for sb in &solver_boundaries {
-        if let Some(schur) = schur_surfaces.get(&sb.surface_idx) {
-            radiating_input_col_by_surface.insert(sb.surface_idx, schur.input_col);
-        }
-    }
-    for (&surface_idx, &col) in &window_input_col_by_surface {
-        radiating_input_col_by_surface.insert(surface_idx, col);
-    }
     let mut radiation_by_zone: BTreeMap<ZoneId, Vec<(usize, InteriorRadiationSurface)>> =
         BTreeMap::new();
     let mut radiation_surface_count = 0_usize;
@@ -2825,23 +2966,31 @@ pub(crate) fn build_default_solvers(
         if sb.boundary_category == Some(hares_envelope::BoundaryCategory::InternalMass) {
             continue;
         }
-        let Some(&input_col) = radiating_input_col_by_surface.get(&sb.surface_idx) else {
+        let Some(map) = surface_schur_maps.get(&sb.surface_idx) else {
             continue;
         };
-        let Some(map) = surface_schur_maps.get(&sb.surface_idx) else {
-            return Err(HaresError::Envelope(format!(
-                "interior radiation surface {} has no floating-surface Schur map",
-                sb.surface_idx
-            )));
+        let Some(&input_col) = face_col_by_zone_boundary.get(&(sb.zone_id, sb.surface_idx)) else {
+            continue;
         };
         let cross_surface_inputs = map
             .cross_r_th_k_w
             .iter()
             .filter_map(|&(sibling_bd, weight)| {
-                radiating_input_col_by_surface
+                inner_face_col_by_boundary
                     .get(&sibling_bd)
-                    .map(|&col| (col, weight))
+                    .copied()
+                    .map(|col| (col, weight))
             })
+            .chain(
+                map.cross_outer_r_th_k_w
+                    .iter()
+                    .filter_map(|&(sibling_bd, weight)| {
+                        outer_face_col_by_boundary
+                            .get(&sibling_bd)
+                            .copied()
+                            .map(|col| (col, weight))
+                    }),
+            )
             .collect();
         radiation_surface_count += 1;
         radiation_by_zone.entry(sb.zone_id).or_default().push((
@@ -2856,6 +3005,44 @@ pub(crate) fn build_default_solvers(
                 cross_surface_inputs,
             },
         ));
+        if let Some(outer_map) = outer_surface_schur_maps.get(&sb.surface_idx)
+            && let Some(ow) = sb.outer_wiring.as_ref()
+            && let Some(ext_idx) = sb.inter_zone_idx
+            && let Some(ext_zone) = env.zones.get(ext_idx)
+        {
+            let cross_surface_inputs =
+                outer_map
+                    .cross_r_th_k_w
+                    .iter()
+                    .filter_map(|&(sibling_bd, weight)| {
+                        inner_face_col_by_boundary
+                            .get(&sibling_bd)
+                            .copied()
+                            .map(|col| (col, weight))
+                    })
+                    .chain(outer_map.cross_outer_r_th_k_w.iter().filter_map(
+                        |&(sibling_bd, weight)| {
+                            outer_face_col_by_boundary
+                                .get(&sibling_bd)
+                                .copied()
+                                .map(|col| (col, weight))
+                        },
+                    ))
+                    .collect();
+            radiation_surface_count += 1;
+            radiation_by_zone.entry(ext_zone.id).or_default().push((
+                sb.surface_idx,
+                InteriorRadiationSurface {
+                    input_col: ow.b_col,
+                    area_m2: sb.area_m2,
+                    emissivity: boundary_inputs[sb.surface_idx].exterior_emissivity,
+                    r_th_k_w: outer_map.r_th_k_w,
+                    temp_from_state: outer_map.state_weights.clone(),
+                    temp_from_ext: outer_map.ext_weights.clone(),
+                    cross_surface_inputs,
+                },
+            ));
+        }
     }
     let mut radiation_surfaces: Vec<InteriorRadiationSurface> =
         Vec::with_capacity(radiation_surface_count);
@@ -2864,7 +3051,9 @@ pub(crate) fn build_default_solvers(
     for entries in radiation_by_zone.into_values() {
         let surface_start = radiation_surfaces.len();
         for (surface_idx, surface) in entries {
-            radiation_surface_index_by_boundary.insert(surface_idx, radiation_surfaces.len());
+            if window_input_col_by_surface.contains_key(&surface_idx) {
+                radiation_surface_index_by_boundary.insert(surface_idx, radiation_surfaces.len());
+            }
             radiation_surfaces.push(surface);
         }
         radiation_enclosures.push(InteriorRadiationEnclosure {
@@ -4283,13 +4472,13 @@ mod tests {
         use hares_types::PortSlots;
 
         let mut dirt = dirt_floor_boundary();
-        dirt.interior_zone = Some(ZoneType::Conditioned);
+        dirt.interior = hares_types::ZoneRef::modelled("conditioned");
         let mut window = dirt_floor_boundary();
         window.id = "south-window".to_string();
         window.boundary_type = BoundaryType::Window;
         window.area_m2 = 12.0;
-        window.interior_zone = Some(ZoneType::Conditioned);
-        window.exterior_zone = Some(ZoneType::Outdoor);
+        window.interior = hares_types::ZoneRef::modelled("conditioned");
+        window.exterior = hares_types::ZoneRef::Outdoor;
         window.tilt_deg = Some(90.0);
         window.perimeter_m = None;
         window.foundation_depth_m = None;
@@ -4418,8 +4607,8 @@ mod tests {
         window.id = "south-window".to_string();
         window.boundary_type = BoundaryType::Window;
         window.area_m2 = 12.0;
-        window.interior_zone = Some(ZoneType::Conditioned);
-        window.exterior_zone = Some(ZoneType::Outdoor);
+        window.interior = hares_types::ZoneRef::modelled("conditioned");
+        window.exterior = hares_types::ZoneRef::Outdoor;
         window.tilt_deg = Some(90.0);
         window.perimeter_m = None;
         window.foundation_depth_m = None;
@@ -5328,7 +5517,7 @@ mod tests {
             let mut wall = concrete_slab_boundary();
             wall.id = "conditioned-wall".to_string();
             wall.boundary_type = BoundaryType::Wall;
-            wall.exterior_zone = Some(ZoneType::Outdoor);
+            wall.exterior = hares_types::ZoneRef::Outdoor;
             wall.tilt_deg = Some(90.0);
             wall.slab_spec = None;
             wall.material_layers = floor.material_layers.clone();
@@ -5910,8 +6099,8 @@ mod tests {
     #[test]
     fn inter_zone_exterior_solar_override_leaves_the_interior_face_unchanged() {
         let mut boundary = attic_roof_boundary(Some(0.6), None, false);
-        boundary.interior_zone = Some(ZoneType::Conditioned);
-        boundary.exterior_zone = Some(ZoneType::Attic);
+        boundary.interior = hares_types::ZoneRef::modelled("conditioned");
+        boundary.exterior = hares_types::ZoneRef::modelled("attic");
         boundary.exterior_override = Some(hares_input::hpxml::BoundaryExteriorOverride {
             solar_absorptance: Some(0.0),
             emittance: None,
@@ -5919,8 +6108,14 @@ mod tests {
             wind_factor: None,
         });
 
-        assert_eq!(exterior_face_solar_absorptance(&boundary), 0.0);
-        assert_eq!(interior_solar_absorptance(&boundary), 0.6);
+        assert_eq!(
+            exterior_face_solar_absorptance(&boundary, &ZoneType::Attic),
+            0.0
+        );
+        assert_eq!(
+            interior_solar_absorptance(&boundary, &ZoneType::Conditioned),
+            0.6
+        );
     }
 
     #[test]
@@ -9907,6 +10102,7 @@ occupancy = 1.0
             lut_boundary_name: None,
             partition_finish: None,
             conductive_door_link: None,
+            exterior_override: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -10323,27 +10519,31 @@ occupancy = 1.0
                 }
             }
 
-            // TARP metadata covers both faces with distinct surface and zone
-            // state capacitances and opposite tilts.
+            // In StarMesh, TARP metadata covers both faces with distinct
+            // surface and zone couplings and opposite tilts. ScriptF carries
+            // no Schur-wired interior convection surfaces.
             let tarp: Vec<_> = config
-                .interior_convection_injections
+                .interior_convection_surfaces
                 .iter()
-                .filter(|injection| (injection.area_m2 - 12.0).abs() < 1e-9)
+                .filter(|surface| (surface.area_m2 - 12.0).abs() < 1e-9)
                 .collect();
-            assert_eq!(
-                tarp.len(),
-                2,
-                "{method:?}: both partition faces carry TARP metadata"
-            );
-            assert_ne!(tarp[0].surface_state_index, tarp[1].surface_state_index);
-            assert_ne!(tarp[0].zone_state_index, tarp[1].zone_state_index);
-            assert!(
-                tarp.iter()
-                    .all(|injection| injection.c_surface_j_k > 0.0 && injection.c_zone_j_k > 0.0)
-            );
-            let mut tilts: Vec<f64> = tarp.iter().map(|injection| injection.tilt_deg).collect();
-            tilts.sort_by(f64::total_cmp);
-            assert!((tilts[0] - 60.0).abs() < 1e-9 && (tilts[1] - 120.0).abs() < 1e-9);
+            if method == InteriorLwrMethod::StarMesh {
+                assert_eq!(
+                    tarp.len(),
+                    2,
+                    "{method:?}: both partition faces carry TARP metadata"
+                );
+                assert_ne!(tarp[0].surface_input_col, tarp[1].surface_input_col);
+                assert_ne!(tarp[0].zone_state_row, tarp[1].zone_state_row);
+                assert!(tarp.iter().all(|surface| surface.h_static_w_m2_k > 0.0
+                    && surface.r_th_k_w > 0.0
+                    && surface.zone_input_col != surface.surface_input_col));
+                let mut tilts: Vec<f64> = tarp.iter().map(|surface| surface.tilt_deg).collect();
+                tilts.sort_by(f64::total_cmp);
+                assert!((tilts[0] - 60.0).abs() < 1e-9 && (tilts[1] - 120.0).abs() < 1e-9);
+            } else {
+                assert!(tarp.is_empty());
+            }
             // Every partition face diagnostic is an RCNode tagged with its own
             // zone, never the single indoor-zone fallback.
             assert!(config.boundary_diagnostics.iter().any(|diag| matches!(
@@ -10462,9 +10662,9 @@ occupancy = 1.0
                 "the floating room's partition face must have its own RCNode diagnostic"
             );
             let sunroom_tarp: Vec<_> = star_config
-                .interior_convection_injections
+                .interior_convection_surfaces
                 .iter()
-                .filter(|injection| (injection.area_m2 - 12.0).abs() < 1e-9)
+                .filter(|surface| (surface.area_m2 - 12.0).abs() < 1e-9)
                 .collect();
             assert_eq!(
                 sunroom_tarp.len(),
@@ -10474,7 +10674,7 @@ occupancy = 1.0
             assert!(
                 sunroom_tarp
                     .iter()
-                    .all(|injection| injection.c_zone_j_k > 0.0)
+                    .all(|surface| surface.h_static_w_m2_k > 0.0 && surface.r_th_k_w > 0.0)
             );
         }
 

@@ -313,6 +313,7 @@ impl ThermalSolver {
             std::mem::take(&mut self.interior_exchange_state.window_base_zone_temps);
         let result = (|| -> Result<(), HaresError> {
             self.predict_linear_step_rows_into(u, &mut base_state, "interior exchange prediction")?;
+            self.apply_doorway_operator_to_needed_rows(base_state.as_mut_slice())?;
             {
                 let row_local = self.interior_exchange_state.row_local_basis();
                 for (i, surface) in self
@@ -394,6 +395,7 @@ impl ThermalSolver {
         {
             return Ok(());
         }
+        self.ensure_doorway_operator()?;
         let Self {
             model,
             config,
@@ -403,6 +405,12 @@ impl ThermalSolver {
             interior_convection_coupled_responses,
             interior_convection_r_port_buf,
             interior_convection_r_port_const,
+            doorway_connections,
+            last_mixing,
+            doorway_lu,
+            doorway_rhs_buf,
+            doorway_g_buf,
+            doorway_operator_active,
             ..
         } = self;
         let active_model = match active_flow_model {
@@ -432,6 +440,10 @@ impl ThermalSolver {
             coupling_u_rows_buf,
             coupling_input_cols_buf,
             correction_dq_buf,
+            row_local,
+            surface_direct_weight,
+            radiation_state_terms,
+            window_zone_local,
             ..
         } = state;
         let basis_index = match active_flow_model {
@@ -516,6 +528,36 @@ impl ThermalSolver {
             window_zone_sensitivity[..config.interior_exchange.window_surfaces.len() * m]
                 .copy_from_slice(&basis.window_sens_raw);
         }
+        if *doorway_operator_active {
+            Self::apply_doorway_operator_to_row_columns(
+                doorway_connections,
+                last_mixing,
+                doorway_lu,
+                doorway_rhs_buf,
+                doorway_g_buf,
+                nrows,
+                needed_rows,
+                row_local,
+                correction_responses,
+                m,
+                false,
+            )?;
+            for surface_idx in 0..config.interior_exchange.radiation_surfaces.len() {
+                let out = &mut temperature_sensitivity[surface_idx * m..(surface_idx + 1) * m];
+                out.copy_from_slice(&surface_direct_weight[surface_idx * m..(surface_idx + 1) * m]);
+                for &(local, weight) in &radiation_state_terms[surface_idx] {
+                    let response = &correction_responses[local * m..(local + 1) * m];
+                    for (slot, &value) in out.iter_mut().zip(response.iter()) {
+                        *slot += weight * value;
+                    }
+                }
+            }
+            for slot in 0..config.interior_exchange.window_surfaces.len() {
+                let local = window_zone_local[slot];
+                window_zone_sensitivity[slot * m..(slot + 1) * m]
+                    .copy_from_slice(&correction_responses[local * m..(local + 1) * m]);
+            }
+        }
         for enclosure in config.interior_exchange.radiation_enclosures.iter() {
             let start = enclosure.surface_start;
             let len = enclosure.surface_len;
@@ -578,6 +620,35 @@ impl ThermalSolver {
                     interior_convection_r_port_buf[i * n_tarp + j] =
                         -interior_convection_r_port_const[i * n_tarp + j]
                             + basis.r_port_raw[i * n_tarp + j];
+                }
+            }
+        }
+        if *doorway_operator_active && n_tarp > 0 {
+            Self::apply_doorway_operator_to_row_columns(
+                doorway_connections,
+                last_mixing,
+                doorway_lu,
+                doorway_rhs_buf,
+                doorway_g_buf,
+                nrows,
+                needed_rows,
+                row_local,
+                interior_convection_coupled_responses,
+                n_tarp,
+                false,
+            )?;
+            for j in 0..n_tarp {
+                let response_buf =
+                    &interior_convection_coupled_responses[j * row_count..(j + 1) * row_count];
+                for i in 0..n_tarp {
+                    let surface = &config.interior_convection_surfaces[i];
+                    interior_convection_r_port_buf[i * n_tarp + j] =
+                        super::super::interior_convection::interior_convection_r_port_entry_rows_with_const(
+                            surface,
+                            response_buf,
+                            row_local,
+                            interior_convection_r_port_const[i * n_tarp + j],
+                        );
                 }
             }
         }

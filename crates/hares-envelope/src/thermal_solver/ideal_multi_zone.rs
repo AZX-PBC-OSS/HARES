@@ -77,10 +77,10 @@ impl IdealCapacityRequest {
     }
 }
 
-const TARGET_KIND_HEATING: u8 = 0;
-const TARGET_KIND_FIXED: u8 = 1;
-const TARGET_KIND_BAND: u8 = 2;
-const TARGET_KIND_COOLING: u8 = 3;
+pub(super) const TARGET_KIND_HEATING: u8 = 0;
+pub(super) const TARGET_KIND_FIXED: u8 = 1;
+pub(super) const TARGET_KIND_BAND: u8 = 2;
+pub(super) const TARGET_KIND_COOLING: u8 = 3;
 
 fn decompose_target(target: IdealCapacityTarget) -> (u8, f64, f64) {
     match target {
@@ -635,11 +635,17 @@ impl ThermalSolver {
                 self.ideal_gain_matrix[row_pos * request_count + col_pos] = sensitivity;
             }
             self.ideal_response_buf = response;
+            if self.config.interior_exchange.is_active() {
+                self.store_multi_zone_response_rows(col_pos);
+            }
         }
 
         if convection_surface_count > 0 {
             self.compute_ideal_convection_coefficients(request_count, convection_surface_count)?;
             self.ideal_convection_flux.fill(0.0);
+        }
+        if self.config.interior_exchange.is_active() {
+            return self.solve_joint_exact_capacities(request_count, out);
         }
 
         for pos in 0..request_count {
@@ -652,7 +658,8 @@ impl ThermalSolver {
             };
         }
 
-        let max_iterations = 2 * request_count + 4 + if convection_surface_count > 0 { 36 } else { 0 };
+        let max_iterations =
+            2 * request_count + 4 + if convection_surface_count > 0 { 36 } else { 0 };
         for iteration in 0..=max_iterations {
             self.solve_active_band_system(request_count)?;
             self.evaluate_joint_final_temps(request_count);
@@ -778,7 +785,8 @@ impl ThermalSolver {
             let convection_surface_count = self.config.interior_convection_surfaces.len();
             if convection_surface_count > 0 {
                 for surface in 0..convection_surface_count {
-                    rhs -= self.ideal_convection_coeff[row_pos * convection_surface_count + surface]
+                    rhs -= self.ideal_convection_coeff
+                        [row_pos * convection_surface_count + surface]
                         * self.ideal_convection_flux[surface];
                 }
             }
@@ -881,7 +889,8 @@ impl ThermalSolver {
                 let coeff = (model.c().row(output_idx) * &*response)[0]
                     + model.d()[(output_idx, zone_input_col)]
                     - model.d()[(output_idx, surface_input_col)];
-                self.ideal_convection_coeff[row_pos * convection_surface_count + surface_index] = coeff;
+                self.ideal_convection_coeff[row_pos * convection_surface_count + surface_index] =
+                    coeff;
             }
             self.ideal_response_buf = response;
         }

@@ -2,6 +2,14 @@ use super::*;
 use super::{linear_algebra::*, response_basis::*};
 
 impl InteriorExchangeState {
+    pub(in crate::thermal_solver) fn invalidate_operator_cache(&mut self) {
+        self.operator_valid = false;
+    }
+
+    pub(in crate::thermal_solver) fn invalidate_capacity_cache(&mut self) {
+        self.capacity_cache_valid = false;
+    }
+
     pub(in crate::thermal_solver) fn new(
         config: &ThermalSolverConfig,
         env: &EnvironmentState,
@@ -126,6 +134,13 @@ impl InteriorExchangeState {
                 capacity_tarp_x0_const: Vec::new(),
                 capacity_tarp_x0_z: Vec::new(),
                 capacity_tarp_x0_d: Vec::new(),
+                multi_zone_response_rows: Vec::new(),
+                multi_zone_correction_coeff: Vec::new(),
+                multi_zone_dd_dz: Vec::new(),
+                multi_zone_dx0_dz: Vec::new(),
+                multi_zone_tarp_dq_dz: Vec::new(),
+                multi_zone_state_rows: Vec::new(),
+                multi_zone_jac: Vec::new(),
             });
         }
 
@@ -409,6 +424,13 @@ impl InteriorExchangeState {
             capacity_tarp_x0_const: vec![0.0; config.interior_convection_surfaces.len()],
             capacity_tarp_x0_z: vec![0.0; config.interior_convection_surfaces.len()],
             capacity_tarp_x0_d: vec![0.0; config.interior_convection_surfaces.len() * m],
+            multi_zone_response_rows: vec![0.0; zone_state_rows.len() * row_count],
+            multi_zone_correction_coeff: vec![0.0; zone_state_rows.len() * m],
+            multi_zone_dd_dz: vec![0.0; m],
+            multi_zone_dx0_dz: vec![0.0; config.interior_convection_surfaces.len()],
+            multi_zone_tarp_dq_dz: vec![0.0; config.interior_convection_surfaces.len()],
+            multi_zone_state_rows: vec![0.0; row_count],
+            multi_zone_jac: vec![0.0; zone_state_rows.len() * zone_state_rows.len()],
         })
     }
 

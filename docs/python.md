@@ -2803,7 +2803,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   EPW-backed synthetic site provenance reports the weather file, non-finite
   ground temperature overrides fail closed for both weather suppliers, and an
   inter-zone exterior solar absorptance override is rejected under StarMesh.
-  `CHECKPOINT_VERSION` (`41`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`),
+  `CHECKPOINT_VERSION` (`42`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
   `HARESFS\0 ENVELOPE_VERSION` (`3`), the ASHRAE bands, tolerances,
   `THRESHOLD_RATIO` (`1.20`), and `ACCEPTED_RATIOS` are unchanged.
 
@@ -2884,8 +2884,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `resstock_2025_fleet` carries no metrics rows and moves its aggregate product
   columns; and `weather_wrap_900s` moves gross 246.173 => 239.492 kWh,
   envelope heating 317.667 => 304.803 kWh, and duct loss 48.759 => 46.785 kWh
-  (frame columns). `CHECKPOINT_VERSION` (`41`),
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
+  (frame columns). `CHECKPOINT_VERSION` (`42`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
   the ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and
   `ACCEPTED_RATIOS` are unchanged.
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve

@@ -87,7 +87,10 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// zone's scheduled or bypassed effective flow resumes the written run's
 /// value instead of the construction-time rated flow. The shared balance and
 /// direction also travel with the snapshot because live roster replacement
-/// can change them after construction.
+/// can change them after construction. The input-vector layout reserves one
+/// dedicated glass-node column per conditioned exterior window before the
+/// zone sensible columns; payloads written before that layout are migrated on
+/// restore by zero-filling those slots and shifting later coupling indices.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 11;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
@@ -168,12 +171,12 @@ pub struct ThermalSnapshot {
     pub last_u: Vec<f64>,
     /// Pre-projection (raw) input vector of the last prepare or integrate
     /// phase, the background the next ideal-capacity solve folds the interior
-    /// convection transfer against. Field name retained for schema v10 wire
-    /// compatibility. Empty when no interior convection surface is configured,
-    /// or in a legacy v10 payload whose model had no floor-buoyancy surface;
-    /// restore reads the legacy raw background from `last_u` in that case.
-    /// Payloads from before dedicated window-glass columns are zero-filled at
-    /// the old zone-input offset during restore.
+    /// convection transfer against. Field name retained for wire compatibility
+    /// with the earlier snapshot layout. Empty when no interior convection
+    /// surface is configured, or in a legacy payload whose model had no
+    /// floor-buoyancy surface; restore reads the legacy raw background from
+    /// `last_u` in that case. Payloads from before dedicated window-glass
+    /// columns are zero-filled at the old zone-input offset during restore.
     pub floor_buoyancy_pre_u: Vec<f64>,
     pub lwr_t_prev_c: Vec<f64>,
     pub interior_surface_temps: Vec<Vec<f64>>,
@@ -181,9 +184,9 @@ pub struct ThermalSnapshot {
     /// Typed column couplings of the last prepared or integrated step.
     pub last_coupling: Vec<ColumnCoupling>,
     /// Legacy diagonal coupling tuples `(state_idx, d_implicit, forcing)`
-    /// retained for wire compatibility with schema v10. The explicit
-    /// per-step TARP diagonal path is retired: this is always serialized as
-    /// `None` and a restored `Some(_)` payload fails closed.
+    /// retained for wire compatibility with the earlier snapshot layout. The
+    /// explicit per-step TARP diagonal path is retired: this is always
+    /// serialized as `None` and a restored `Some(_)` payload fails closed.
     pub last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
     /// The last step's active ventilation-flow model variant (an index into
     /// the configured variants), or `None` when the base model governed.
@@ -411,11 +414,12 @@ impl ThermalSolver {
         records
     }
 
-    /// Migrates the v10 input layout used before dedicated window-glass input
-    /// columns. Those columns were inserted immediately before the zone
-    /// sensible inputs, so legacy vectors need zero-filled slots and legacy
-    /// zone coupling indices need the corresponding shift. Returns `None` for
-    /// the current layout and for malformed shapes that must fail validation
+    /// Migrates the input layout used before dedicated window-glass input
+    /// columns, including snapshots written under the live schema version.
+    /// Those columns were inserted immediately before the zone sensible
+    /// inputs, so legacy vectors need zero-filled slots and legacy zone
+    /// coupling indices need the corresponding shift. Returns `None` for the
+    /// current layout and for malformed shapes that must fail validation
     /// rather than be mistaken for a legacy payload.
     fn migrate_legacy_window_inputs(&self, snap: &ThermalSnapshot) -> Option<ThermalSnapshot> {
         let window_count = self.config.interior_exchange.window_surfaces.len();
@@ -498,9 +502,9 @@ impl ThermalSolver {
         check_len("last_u", snap.last_u.len(), self.last_u.len())?;
         check_finite("last_u", &snap.last_u)?;
         // The pre-projection background is either absent (no convection
-        // surfaces) or the full input vector. A v10 snapshot from before the
-        // unified projection may carry an empty vector when the old model had
-        // no floor-buoyancy surface; its `last_u` is already the raw
+        // surfaces) or the full input vector. A legacy snapshot from before
+        // the unified projection may carry an empty vector when the old model
+        // had no floor-buoyancy surface; its `last_u` is already the raw
         // background because that model applied no projection. Any non-empty
         // vector must be full-length and finite so a mismatch fails before
         // mutation.
@@ -1025,8 +1029,8 @@ impl ThermalSolver {
     ///
     /// The non-port environmental zone-column injection, the prepare non-HVAC
     /// port input vector, the late-arrival delta, and the input phase are all
-    /// restored from the snapshot. A pre-window-column v10 payload is migrated
-    /// by zero-filling those new input slots and shifting later zone coupling
+    /// restored from the snapshot. A pre-window-column payload is migrated by
+    /// zero-filling those new input slots and shifting later zone coupling
     /// indices before validation. The pressure and zone-humidity inputs of
     /// the dynamic window correlation are not part of the snapshot and reset
     /// to their construction-time values; callers that solve ideal capacity
@@ -1071,7 +1075,7 @@ impl ThermalSolver {
             self.interior_convection_pre_u
                 .copy_from_slice(&snap.floor_buoyancy_pre_u);
         } else if self.config.has_nonlinear_interior_exchange() {
-            // Legacy v10 payloads with no floor-buoyancy surface stored no
+            // Legacy payloads with no floor-buoyancy surface stored no
             // separate background and applied no projection, so `last_u` is
             // the raw input the unified fold needs before the next prepare.
             self.interior_convection_pre_u.copy_from_slice(&snap.last_u);

@@ -3893,8 +3893,8 @@ flow_schedule_m3_s = {schedule}
         ] {
             let config: SyntheticTomlConfig =
                 toml::from_str(&toml_for(declared)).expect("the ventilation table parses");
-            let building =
-                build_synthetic_building(&config, None, None, None).expect("the building builds");
+            let building = build_synthetic_building(&config, None, None, None, None)
+                .expect("the building builds");
             assert_eq!(
                 building.ventilation_flow_schedule_combination, expected,
                 "declared {declared:?} must reach the building as {expected:?}"
@@ -6470,7 +6470,7 @@ specific_heat_j_kg_k = 900.0
         let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
         config.boundaries.as_mut().expect("boundaries")[0].exterior_wind_factor = Some(-0.1);
 
-        let err = build_synthetic_building(&config, None, None, None)
+        let err = build_synthetic_building(&config, None, None, None, None)
             .expect_err("negative exterior wind factor must be rejected")
             .to_string();
         assert!(err.contains("south-wall"), "names the boundary: {err}");

@@ -219,7 +219,7 @@ enum OutputMode {
 
 /// Discrete-time state-space model (ZOH base step) with per-step coupling corrections.
 ///
-/// The uncoupled step is `x[k+1] = N·x[k] + B_eff·u[k]`. For `from_continuous`:
+/// The uncoupled step is `x[k+1] = N*x[k] + B_eff*u[k]`. For `from_continuous`:
 /// N = A_d = expm(A_c·dt), B_eff = B_d = A_c⁻¹·(A_d − I)·B_c. For
 /// `from_discrete`: N and B_eff are caller-supplied.
 ///
@@ -253,16 +253,16 @@ pub struct StateSpaceModel {
     /// records the event on itself, so the diagnostic reads per model
     /// instead of a process-global counter.
     gershgorin_false_positive: bool,
-    /// Precomputed `N·0`: the zero-operand state product of the immutable
+    /// Precomputed `N*0`: the zero-operand state product of the immutable
     /// `n_mat`. The coupled balance decomposition's affine term and its
     /// state-zero variants reuse it in place of a per-call dense product.
     /// The value is the same `mul_to` the dense path computes from the same
     /// immutable matrix, so reuse is bitwise identical.
     n_zero: DVector<f64>,
-    /// Precomputed `B·0`: the zero-operand input product of the immutable
+    /// Precomputed `B*0`: the zero-operand input product of the immutable
     /// `b_eff`. See `n_zero`.
     b_zero: DVector<f64>,
-    /// Whether adding `b_zero` reproduces the dense `B·0` accumulation.
+    /// Whether adding `b_zero` reproduces the dense `B*0` accumulation.
     /// Non-finite matrices require the original operation order, and an empty
     /// input matrix's dense product scales the destination by one instead.
     b_zero_reusable: bool,
@@ -391,11 +391,11 @@ pub struct SolveScratch {
     /// The tails fail closed on an unprimed scratch instead of solving
     /// against zero-filled buffers.
     prefix_input_dim: Option<usize>,
-    /// Receives `N·x`: the shared per-step prefix.
+    /// Receives `N*x`: the shared per-step prefix.
     n_x: DVector<f64>,
-    /// Receives `B_eff·u`: the shared per-step prefix.
+    /// Receives `B_eff*u`: the shared per-step prefix.
     b_u: DVector<f64>,
-    /// Receives the shared per-step prefix `N·x + B_eff·u`: the fixed-input
+    /// Receives the shared per-step prefix `N*x + B_eff*u`: the fixed-input
     /// RHS before the target-dependent tail. The tails must not write it:
     /// they copy it into `tail_rhs` first, so the prefix survives across the
     /// step's calls.
@@ -534,7 +534,7 @@ impl SolveScratch {
         }
     }
 
-    /// The cached `N·x` shared-prefix half, filled by
+    /// The cached `N*x` shared-prefix half, filled by
     /// [`StateSpaceModel::fill_n_x`] or [`StateSpaceModel::fill_shared_prefix`].
     /// The step and balance paths read it here so one state product serves the
     /// whole step.
@@ -551,7 +551,7 @@ impl SolveScratch {
         &self.d_agg
     }
 
-    /// The shared per-step fixed-input prefix `N·x + B_eff·u`, filled by
+    /// The shared per-step fixed-input prefix `N*x + B_eff*u`, filled by
     /// [`StateSpaceModel::fill_shared_prefix`] or
     /// [`StateSpaceModel::fill_shared_prefix_from_nx`].
     #[must_use]
@@ -1150,7 +1150,7 @@ pub enum StabilityVerdict {
 impl StateSpaceModel {
     /// Constructs a fully-discrete model from pre-discretized matrices.
     ///
-    /// The step is `x[k+1] = A_d·x + B_d·u`.
+    /// The step is `x[k+1] = A_d*x + B_d*u`.
     pub fn from_discrete(
         a_d: DMatrix<f64>,
         b_d: DMatrix<f64>,
@@ -1245,7 +1245,7 @@ impl StateSpaceModel {
     /// Computes the steady-state solution for constant input u.
     ///
     /// Continuous path: solves `A_c·x = -B_c·u`.
-    /// Discrete path: solves `(I - N)·x = B_eff·u`.
+    /// Discrete path: solves `(I - N)*x = B_eff*u`.
     /// Returns None if the system matrix is singular (e.g., integrating
     /// system) or if the LU solve yields a non-finite entry (a subnormal
     /// pivot can overflow the triangular back-substitution without the
@@ -1315,7 +1315,7 @@ impl StateSpaceModel {
     /// Constructs from continuous A_c, B_c using ZOH (matrix exponential) discretization.
     ///
     /// ZOH is unconditionally stable and matches OCHRE's approach. The step becomes:
-    /// `x[k+1] = A_d·x[k] + B_d·u[k]`. State-dependent conductance coupling enters
+    /// `x[k+1] = A_d*x[k] + B_d*u[k]`. State-dependent conductance coupling enters
     /// through the per-step coupling APIs.
     pub fn from_continuous(
         a_c: &DMatrix<f64>,
@@ -1385,7 +1385,7 @@ impl StateSpaceModel {
         //   1. Fast Gershgorin pass (O(n²)) for the common stable case.
         //   2. Singular A_c exemption: ZOH maps a singular A_c's zero pole
         //      to a discrete eigenvalue at exactly |λ|=1; the explicit step
-        //      x[k+1] = N·x[k] + B_eff·u[k] amplifies each mode by its
+        //      x[k+1] = N*x[k] + B_eff*u[k] amplifies each mode by its
         //      eigenvalue magnitude in N, so a pole at unity is bounded
         //      (non-amplifying), not divergent.
         //   3. Full eigenvalue fallback: Gershgorin is sufficient but not
@@ -1484,8 +1484,8 @@ impl StateSpaceModel {
 
     /// Zero-allocation step: x[k+1] = N·`x[k]` + B_eff·`u[k]`.
     pub fn step_into(&self, x: &DVector<f64>, u: &DVector<f64>, buf: &mut DVector<f64>) {
-        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N·x
-        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N*x
+        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
     }
 
     /// Convenience step that allocates a new vector (use `step_into` for hot paths).
@@ -1637,7 +1637,7 @@ impl StateSpaceModel {
         self.solve_for_scalar_input(x, u, y_target, 0, input_index, scratch)
     }
 
-    /// Builds the coupled RHS into `buf`: `(N - D)·x + B_eff·u + f`.
+    /// Builds the coupled RHS into `buf`: `(N - D)·x + B_eff*u + f`.
     ///
     /// Each coupling entry `(state_idx, d, forcing)` subtracts `d * x[idx]`
     /// from the explicit half and adds `forcing` to the RHS.
@@ -1648,26 +1648,26 @@ impl StateSpaceModel {
         buf: &mut DVector<f64>,
         couplings: &[(usize, f64, f64)],
     ) {
-        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N·x
+        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N*x
         for &(idx, d, _) in couplings {
             debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
-            buf[idx] -= d * x[idx]; // subtract D·x from explicit half
+            buf[idx] -= d * x[idx]; // subtract D*x from explicit half
         }
-        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
         for &(idx, _, forcing) in couplings {
             buf[idx] += forcing; // add forcing
         }
     }
 
     /// Builds the coupled RHS from an already-computed state product `n_x =
-    /// N·x` and, when `u` is `Some`, an input product computed into `buf`.
+    /// N*x` and, when `u` is `Some`, an input product computed into `buf`.
     /// When `u` is `None` the zero-input product comes from the cached-or-
     /// dense mechanism below. When `x` is `None` the coupling subtraction is
     /// `d * 0.0`, reproducing the original zero operand's sign.
     ///
-    /// `buf = n_x - D·x + b_u + f`, bitwise identical to
+    /// `buf = n_x - D*x + b_u + f`, bitwise identical to
     /// `build_coupled_rhs`, including signed zeros and NaN payloads. The
-    /// step and balance paths use it to share one `N·x` across the whole
+    /// step and balance paths use it to share one `N*x` across the whole
     /// coupled step.
     #[cfg(test)]
     fn build_coupled_rhs_from_products(
@@ -1688,7 +1688,7 @@ impl StateSpaceModel {
         }
         match u {
             Some(u) => {
-                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
             }
             None => self.add_b_zero_into(buf),
         }
@@ -1711,8 +1711,8 @@ impl StateSpaceModel {
         }
     }
 
-    /// Coupled RHS for a zero state and zero input: `N·0 + B·0 + f` with the
-    /// `-D·0` coupling subtraction. Reuses the construction-time `N·0` and
+    /// Coupled RHS for a zero state and zero input: `N*0 + B*0 + f` with the
+    /// `-D·0` coupling subtraction. Reuses the construction-time `N*0` and
     /// the cached-or-dense zero-input product.
     #[cfg(test)]
     pub(crate) fn build_coupled_rhs_zero(
@@ -1723,9 +1723,9 @@ impl StateSpaceModel {
         self.build_coupled_rhs_from_products(None, &self.n_zero, None, buf, couplings);
     }
 
-    /// Coupled RHS for a zero state and the given input: `N·0 + B_eff·u + f`
+    /// Coupled RHS for a zero state and the given input: `N*0 + B_eff*u + f`
     /// with the `-D·0` coupling subtraction. Reuses the construction-time
-    /// `N·0` and computes only `B_eff·u`.
+    /// `N*0` and computes only `B_eff*u`.
     #[cfg(test)]
     pub(crate) fn build_coupled_rhs_u_only(
         &self,
@@ -1737,7 +1737,7 @@ impl StateSpaceModel {
     }
 
     /// Coupled RHS for the given state and a zero input, reusing an
-    /// already-computed `n_x = N·x`: `n_x - D·x + B·0 + f`. A finite,
+    /// already-computed `n_x = N*x`: `n_x - D*x + B*0 + f`. A finite,
     /// non-empty `B` reuses its precomputed zero product; other matrices use
     /// the original dense operation with a preallocated zero operand.
     #[cfg(test)]
@@ -1752,7 +1752,7 @@ impl StateSpaceModel {
     }
 
     /// Coupled RHS for the given state and input, reusing an already-computed
-    /// `n_x = N·x`: `n_x - D·x + B_eff·u + f`. This is the coupled step's RHS
+    /// `n_x = N*x`: `n_x - D*x + B_eff*u + f`. This is the coupled step's RHS
     /// build; the balance decomposition then reuses the same `n_x`.
     #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx(
@@ -1766,8 +1766,8 @@ impl StateSpaceModel {
         self.build_coupled_rhs_from_products(Some(x), n_x, Some(u), buf, couplings);
     }
 
-    /// Uncoupled step for a zero state and the given input: `N·0 + B_eff·u`.
-    /// Reuses the construction-time `N·0` and computes only `B_eff·u`.
+    /// Uncoupled step for a zero state and the given input: `N*0 + B_eff*u`.
+    /// Reuses the construction-time `N*0` and computes only `B_eff*u`.
     #[inline]
     pub(crate) fn step_u_only_into(&self, u: &DVector<f64>, buf: &mut DVector<f64>) {
         buf.copy_from(&self.n_zero);
@@ -1775,7 +1775,7 @@ impl StateSpaceModel {
     }
 
     /// Uncoupled step for the given state and a zero input, reusing an
-    /// already-computed `n_x = N·x`: `n_x + B·0`. The zero-input product uses
+    /// already-computed `n_x = N*x`: `n_x + B*0`. The zero-input product uses
     /// the same cached-or-dense mechanism as the coupled RHS helpers.
     #[inline]
     pub(crate) fn step_from_nx_u_zero_into(&self, n_x: &DVector<f64>, buf: &mut DVector<f64>) {
@@ -1784,7 +1784,7 @@ impl StateSpaceModel {
     }
 
     /// Uncoupled step for the given state and input, reusing an already
-    /// computed `n_x = N·x`: `n_x + B_eff·u`. This is the uncoupled step's
+    /// computed `n_x = N*x`: `n_x + B_eff*u`. This is the uncoupled step's
     /// state advance; the balance decomposition then reuses the same `n_x`.
     #[inline]
     pub(crate) fn step_from_nx_into(
@@ -1797,7 +1797,7 @@ impl StateSpaceModel {
         buf.gemv(1.0, &self.b_eff, u, 1.0);
     }
 
-    /// Fills `scratch.n_x` with this model's `N·x`. The step reuses the
+    /// Fills `scratch.n_x` with this model's `N*x`. The step reuses the
     /// ideal-capacity solve's fill when the active model and state are
     /// unchanged; otherwise it refills through here.
     pub(crate) fn fill_n_x(&self, x: &DVector<f64>, scratch: &mut SolveScratch) {
@@ -2022,13 +2022,13 @@ impl StateSpaceModel {
     /// Like `solve_for_scalar_input` but with per-step diagonal coupling.
     ///
     /// Applies the same D perturbation and forcing as the coupled step:
-    ///   RHS uses (N - D)·x instead of N·x, plus forcing terms.
+    ///   RHS uses (N - D)·x instead of N*x, plus forcing terms.
     ///   LHS solves (I + D)·x_next = rhs by closed-form diagonal scaling.
     ///
     /// `couplings` entries are `(state_idx, d_diag, forcing)` -- same format as
     /// `step_with_identity_coupling_into`.
     ///
-    /// Zero allocation: every intermediate (`N·x`, `B_eff·u`, the RHS, the
+    /// Zero allocation: every intermediate (`N*x`, `B_eff*u`, the RHS, the
     /// gain column and the aggregated damping) lives in `scratch` (sized to
     /// the state dimension and reused across calls). The computation is the
     /// same operations in the same order as the allocating form
@@ -3435,7 +3435,7 @@ impl StateSpaceModel {
     }
 
     /// Computes the step-shared prefix of the scalar ideal-input solves:
-    /// `N·x` into `scratch.n_x`, `B_eff·u` into `scratch.b_u`, and their
+    /// `N*x` into `scratch.n_x`, `B_eff*u` into `scratch.b_u`, and their
     /// elementwise sum into `scratch.rhs`.
     ///
     /// The prefix depends only on the step's `x` and `u`, so a caller solving
@@ -3456,8 +3456,8 @@ impl StateSpaceModel {
         self.fill_shared_prefix_from_nx(u, scratch);
     }
 
-    /// Completes the shared prefix (`B_eff·u` and `rhs = n_x + b_u`) when
-    /// `scratch.n_x` already holds this model's `N·x`.
+    /// Completes the shared prefix (`B_eff*u` and `rhs = n_x + b_u`) when
+    /// `scratch.n_x` already holds this model's `N*x`.
     pub(crate) fn fill_shared_prefix_from_nx(&self, u: &DVector<f64>, scratch: &mut SolveScratch) {
         let n = self.state_dim();
         self.b_eff.mul_to(u, &mut scratch.b_u);
@@ -4504,7 +4504,7 @@ mod tests {
     }
 
     /// LU-oracle reference for the coupled scalar solve: builds the coupled RHS
-    /// `(N - D)·x + B_eff·u + f` and resolves both the state and the gain
+    /// `(N - D)·x + B_eff*u + f` and resolves both the state and the gain
     /// column with a freshly factored `(I + D)` instead of the closed-form
     /// diagonal scaling.
     fn reference_coupled_scalar_solve(
@@ -4807,7 +4807,7 @@ mod tests {
     }
 
     /// A well-conditioned discrete model's `steady_state` satisfies the
-    /// equilibrium `(I - N)·x - B_eff·u = 0` to a tight backward error.
+    /// equilibrium `(I - N)*x - B_eff*u = 0` to a tight backward error.
     #[test]
     fn steady_state_discrete_equilibrium_has_tight_backward_error() {
         let a_d = DMatrix::from_row_slice(2, 2, &[0.9, 0.05, 0.0, 0.85]);
@@ -5259,11 +5259,11 @@ mod tests {
     /// The zero-operand step and RHS helpers must be bitwise identical to the
     /// dense `build_coupled_rhs`/`step_into` path they replace, across
     /// negative entries, signed zeros (`+0.0` and `-0.0` operands), and
-    /// non-finite operands. The model's `N·0`/`B·0` are the same `mul_to` the
+    /// non-finite operands. The model's `N*0`/`B*0` are the same `mul_to` the
     /// dense path computes, so reuse cannot shift a bit.
     #[test]
     fn zero_operand_helpers_match_dense_path_bit_for_bit() {
-        // Mixed-sign entries plus an all-negative row, so `N·0` and `B·0`
+        // Mixed-sign entries plus an all-negative row, so `N*0` and `B*0`
         // carry both `+0.0` and `-0.0`.
         let a_d =
             DMatrix::from_row_slice(3, 3, &[0.9, -0.1, 0.0, 0.05, 0.8, -0.2, -0.1, -0.2, -0.3]);
@@ -5342,7 +5342,7 @@ mod tests {
     }
 
     /// An empty input matrix's dense product scales the existing buffer by
-    /// one, preserving a negative zero. Adding the cached empty `B·0` must
+    /// one, preserving a negative zero. Adding the cached empty `B*0` must
     /// not turn that into a positive zero.
     #[test]
     fn empty_input_helpers_preserve_dense_signed_zero() {
@@ -5418,7 +5418,7 @@ mod tests {
         );
     }
 
-    /// A non-finite matrix entry makes the precomputed `N·0`/`B·0`
+    /// A non-finite matrix entry makes the precomputed `N*0`/`B*0`
     /// non-finite. The zero-operand helpers must still match the dense path
     /// bit for bit, using the original dense operation where cached addition
     /// would change NaN payload propagation.
@@ -5961,7 +5961,7 @@ mod tests {
         // Explicit closed-form check on state 0: the aggregated divisor must
         // be (1 + 0.5 + 0.3) = 1.8, NOT the sequential product (1.5 * 1.3) = 1.95.
         // Rebuild the raw RHS (before damping) the same way build_coupled_rhs does:
-        //   rhs = N·x + B_eff·u, then for each coupling subtract d·x[idx] and add f.
+        //   rhs = N*x + B_eff*u, then for each coupling subtract d*x[idx] and add f.
         let raw_rhs = model.n_mat() * &x + model.b_eff() * &u;
         let mut rhs0 = raw_rhs[0];
         for &(idx, d_diag, forcing) in &couplings {

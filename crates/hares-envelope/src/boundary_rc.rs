@@ -1413,6 +1413,11 @@ pub struct BuildingRC {
     /// and the self and cross-surface source terms) instead of the
     /// convection-only two-path divider.
     pub surface_schur_maps: HashMap<usize, FloatingSurfaceSchurMap>,
+    /// Per-boundary exact Schur-complement reduction of the boundary's
+    /// floating exterior surface node for a non-same-zone inter-zone boundary,
+    /// keyed by boundary index. StarMesh only; empty for ScriptF and for
+    /// boundaries without a distinct exterior floating surface node.
+    pub outer_surface_schur_maps: HashMap<usize, FloatingSurfaceSchurMap>,
 }
 
 /// The exact Schur-complement (Norton/Thevenin) reduction of one boundary's
@@ -1426,11 +1431,15 @@ pub struct FloatingSurfaceSchurMap {
     pub state_weights: Vec<(usize, f64)>,
     /// `(external_col, M_FE[s, e])` pairs.
     pub ext_weights: Vec<(usize, f64)>,
-    /// Self Thevenin resistance `G_FF⁻¹[s, s]` [K/W].
+    /// Self Thevenin resistance `G_FF^-1[s, s]` [K/W].
     pub r_th_k_w: f64,
-    /// `(sibling_boundary_idx, G_FF⁻¹[s, s'])` cross terms to the other mapped
-    /// surface nodes in the same connected block (a shared radiation star).
+    /// `(sibling_boundary_idx, G_FF^-1[s, s'])` cross terms to the other mapped
+    /// interior surface nodes in the same connected block (a shared radiation
+    /// star).
     pub cross_r_th_k_w: Vec<(usize, f64)>,
+    /// `(sibling_boundary_idx, G_FF^-1[s, s'])` cross terms to mapped exterior
+    /// surface nodes in the same connected block.
+    pub cross_outer_r_th_k_w: Vec<(usize, f64)>,
 }
 
 // ── Interior LWR method ─────────────────────────────────────────────────────
@@ -1680,6 +1689,28 @@ pub fn assemble_building_rc_with_schur_targets(
     zone_capacitances: &[f64],
     interior_lwr_method: InteriorLwrMethod,
     schur_boundary_indices: Option<&[usize]>,
+) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
+    assemble_building_rc_with_schur_and_outer_targets(
+        boundaries,
+        n_zones,
+        zone_capacitances,
+        interior_lwr_method,
+        schur_boundary_indices,
+        None,
+    )
+}
+
+/// Assemble with an optional explicit list of boundaries whose floating
+/// exterior surface node also receives a Schur map. Only indoor-to-indoor
+/// partitions need that second-face map; other inter-zone boundaries keep
+/// their established single-face map.
+pub fn assemble_building_rc_with_schur_and_outer_targets(
+    boundaries: &[BoundaryInput],
+    n_zones: usize,
+    zone_capacitances: &[f64],
+    interior_lwr_method: InteriorLwrMethod,
+    schur_boundary_indices: Option<&[usize]>,
+    outer_schur_boundary_indices: Option<&[usize]>,
 ) -> Result<(BuildingRC, EnvelopeDiagnostics), String> {
     let outdoor_node = NodeId(OUTDOOR_NODE_ID);
 
@@ -2479,6 +2510,7 @@ pub fn assemble_building_rc_with_schur_targets(
     // they are resolved to state rows and
     // external columns once `build_matrices` fixes that ordering below.
     let mut schur_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
+    let mut outer_schur_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
     let mut raw_schur_maps: HashMap<NodeId, FloatingNodeSchur> = HashMap::new();
     let collect_schur = interior_lwr_method == InteriorLwrMethod::StarMesh
         && !matches!(schur_boundary_indices, Some(&[]));
@@ -2491,12 +2523,22 @@ pub fn assemble_building_rc_with_schur_targets(
                 Some(allowed) => allowed.contains(&bd_idx),
             }
         };
+        let outer_allowed: HashSet<usize> = outer_schur_boundary_indices
+            .map(|indices| indices.iter().copied().collect())
+            .unwrap_or_default();
+        let include_outer_bd = |bd_idx: usize| -> bool { outer_allowed.contains(&bd_idx) };
         let mut target_by_bd: Vec<(usize, NodeId)> = Vec::new();
+        let mut outer_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
         for (&bd_idx, info) in &layer_info {
-            if include_bd(bd_idx)
-                && let Some(surface_node) = info.surface_node
-            {
-                target_by_bd.push((bd_idx, surface_node));
+            if include_bd(bd_idx) {
+                if let Some(surface_node) = info.surface_node {
+                    target_by_bd.push((bd_idx, surface_node));
+                }
+                if let Some(outer_surface_node) = info.outer_surface_node
+                    && include_outer_bd(bd_idx)
+                {
+                    outer_target_by_bd.push((bd_idx, outer_surface_node));
+                }
             }
         }
         for &(bd_idx, surface_node) in &floating_surface_nodes {
@@ -2504,8 +2546,21 @@ pub fn assemble_building_rc_with_schur_targets(
                 target_by_bd.push((bd_idx, surface_node));
             }
         }
+        for &(bd_idx, outer_surface_node) in &floating_exterior_surface_nodes {
+            if include_bd(bd_idx)
+                && include_outer_bd(bd_idx)
+                && !outer_target_by_bd.iter().any(|&(b, _)| b == bd_idx)
+            {
+                outer_target_by_bd.push((bd_idx, outer_surface_node));
+            }
+        }
         target_by_bd.sort_unstable_by_key(|&(bd_idx, _)| bd_idx);
-        let mut target_nodes: Vec<NodeId> = target_by_bd.iter().map(|&(_, node)| node).collect();
+        outer_target_by_bd.sort_unstable_by_key(|&(bd_idx, _)| bd_idx);
+        let mut target_nodes: Vec<NodeId> = target_by_bd
+            .iter()
+            .chain(&outer_target_by_bd)
+            .map(|&(_, node)| node)
+            .collect();
         target_nodes.sort_unstable();
         target_nodes.dedup();
         if !target_nodes.is_empty() {
@@ -2517,6 +2572,7 @@ pub fn assemble_building_rc_with_schur_targets(
             )
             .map_err(|err| format!("floating-node Schur reduction failed: {err}"))?;
             schur_target_by_bd = target_by_bd;
+            outer_schur_target_by_bd = outer_target_by_bd;
         }
     }
 
@@ -2646,84 +2702,96 @@ pub fn assemble_building_rc_with_schur_targets(
     // Resolve the raw NodeId-keyed Schur maps to state rows and external
     // columns now that `build_matrices` has fixed the internal-node ordering
     // and `external_nodes()` exposes the sorted external column order.
-    let surface_schur_maps: HashMap<usize, FloatingSurfaceSchurMap> = {
+    let (surface_schur_maps, outer_surface_schur_maps) = {
         let external_order = rc.external_nodes();
-        let bd_of_node: HashMap<NodeId, usize> = schur_target_by_bd
+        let inner_bd_of_node: HashMap<NodeId, usize> = schur_target_by_bd
             .iter()
             .map(|&(bd_idx, node)| (node, bd_idx))
             .collect();
-        let mut resolved = HashMap::with_capacity(schur_target_by_bd.len());
-        for &(bd_idx, node) in &schur_target_by_bd {
-            // Every mapped surface node must have a map: the reduction either
-            // produces one or fails closed. A missing entry is a wiring error,
-            // not a surface to skip silently.
-            let schur = raw_schur_maps.get(&node).ok_or_else(|| {
-                format!(
-                    "boundary {bd_idx}: surface node {node:?} has no Schur map; \
-                     the floating-node reduction must produce one for every mapped node"
-                )
-            })?;
-            // Every weight names a node the assembly already resolved: a
-            // capacitance node (a state), a fixed external node (a column), or
-            // a sibling mapped surface node. A miss would silently drop an
-            // energy-carrying term, so each lookup fails closed instead.
-            let state_weights = schur
-                .state_weights
-                .iter()
-                .map(|&(state_node, weight)| {
-                    node_index
-                        .get(&state_node)
-                        .map(|&row| (row, weight))
-                        .ok_or_else(|| {
-                            format!(
-                                "boundary {bd_idx}: Schur state weight references node \
-                             {state_node:?}, which is not an assembled state node"
-                            )
-                        })
-                })
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            let ext_weights = schur
-                .ext_weights
-                .iter()
-                .map(|&(ext_node, weight)| {
-                    external_order
-                        .iter()
-                        .position(|&candidate| candidate == ext_node)
-                        .map(|col| (col, weight))
-                        .ok_or_else(|| {
-                            format!(
-                                "boundary {bd_idx}: Schur external weight references node \
-                                 {ext_node:?}, which is not a fixed external node"
-                            )
-                        })
-                })
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            let cross_r_th_k_w = schur
-                .cross_r_th_k_w
-                .iter()
-                .map(|&(sibling, weight)| {
-                    bd_of_node
-                        .get(&sibling)
-                        .map(|&sibling_bd| (sibling_bd, weight))
-                        .ok_or_else(|| {
-                            format!(
-                                "boundary {bd_idx}: Schur cross term references sibling node \
-                                 {sibling:?}, which has no mapped boundary"
-                            )
-                        })
-                })
-                .collect::<std::result::Result<Vec<_>, String>>()?;
-            resolved.insert(
-                bd_idx,
-                FloatingSurfaceSchurMap {
-                    state_weights,
-                    ext_weights,
-                    r_th_k_w: schur.r_th_k_w,
-                    cross_r_th_k_w,
-                },
-            );
-        }
-        resolved
+        let outer_bd_of_node: HashMap<NodeId, usize> = outer_schur_target_by_bd
+            .iter()
+            .map(|&(bd_idx, node)| (node, bd_idx))
+            .collect();
+        let resolve_targets = |targets: &[(usize, NodeId)]| -> std::result::Result<
+            HashMap<usize, FloatingSurfaceSchurMap>,
+            String,
+        > {
+            let mut resolved = HashMap::with_capacity(targets.len());
+            for &(bd_idx, node) in targets {
+                // Every mapped surface node must have a map: the reduction either
+                // produces one or fails closed. A missing entry is a wiring error,
+                // not a surface to skip silently.
+                let schur = raw_schur_maps.get(&node).ok_or_else(|| {
+                    format!(
+                        "boundary {bd_idx}: surface node {node:?} has no Schur map; \
+                         the floating-node reduction must produce one for every mapped node"
+                    )
+                })?;
+                // Every weight names a node the assembly already resolved: a
+                // capacitance node (a state), a fixed external node (a column), or
+                // a sibling mapped surface node. A miss would silently drop an
+                // energy-carrying term, so each lookup fails closed instead.
+                let state_weights = schur
+                    .state_weights
+                    .iter()
+                    .map(|&(state_node, weight)| {
+                        node_index
+                            .get(&state_node)
+                            .map(|&row| (row, weight))
+                            .ok_or_else(|| {
+                                format!(
+                                    "boundary {bd_idx}: Schur state weight references node \
+                                 {state_node:?}, which is not an assembled state node"
+                                )
+                            })
+                    })
+                    .collect::<std::result::Result<Vec<_>, String>>()?;
+                let ext_weights = schur
+                    .ext_weights
+                    .iter()
+                    .map(|&(ext_node, weight)| {
+                        external_order
+                            .iter()
+                            .position(|&candidate| candidate == ext_node)
+                            .map(|col| (col, weight))
+                            .ok_or_else(|| {
+                                format!(
+                                    "boundary {bd_idx}: Schur external weight references node \
+                                     {ext_node:?}, which is not a fixed external node"
+                                )
+                            })
+                    })
+                    .collect::<std::result::Result<Vec<_>, String>>()?;
+                let mut cross_r_th_k_w = Vec::new();
+                let mut cross_outer_r_th_k_w = Vec::new();
+                for &(sibling, weight) in &schur.cross_r_th_k_w {
+                    if let Some(&sibling_bd) = inner_bd_of_node.get(&sibling) {
+                        cross_r_th_k_w.push((sibling_bd, weight));
+                    } else if let Some(&sibling_bd) = outer_bd_of_node.get(&sibling) {
+                        cross_outer_r_th_k_w.push((sibling_bd, weight));
+                    } else {
+                        return Err(format!(
+                            "boundary {bd_idx}: Schur cross term references sibling node \
+                             {sibling:?}, which has no mapped boundary"
+                        ));
+                    }
+                }
+                resolved.insert(
+                    bd_idx,
+                    FloatingSurfaceSchurMap {
+                        state_weights,
+                        ext_weights,
+                        r_th_k_w: schur.r_th_k_w,
+                        cross_r_th_k_w,
+                        cross_outer_r_th_k_w,
+                    },
+                );
+            }
+            Ok(resolved)
+        };
+        let surface_schur_maps = resolve_targets(&schur_target_by_bd)?;
+        let outer_surface_schur_maps = resolve_targets(&outer_schur_target_by_bd)?;
+        (surface_schur_maps, outer_surface_schur_maps)
     };
 
     let node_capacitances = rc.capacitances.clone();
@@ -2877,6 +2945,7 @@ pub fn assemble_building_rc_with_schur_targets(
             n_ext,
             node_capacitances,
             surface_schur_maps,
+            outer_surface_schur_maps,
             #[cfg(test)]
             resistances: rc.resistances.clone(),
         },

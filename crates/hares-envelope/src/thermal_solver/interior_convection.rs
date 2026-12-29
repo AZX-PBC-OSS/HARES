@@ -1018,6 +1018,11 @@ impl ThermalSolver {
             return Ok(());
         }
         self.interior_convection_r_port_validated = false;
+        self.ensure_doorway_operator().map_err(|err| {
+            InteriorConvectionProjectionError::Operation {
+                detail: format!("doorway operator build failed: {err}"),
+            }
+        })?;
         let Self {
             model,
             config,
@@ -1028,6 +1033,12 @@ impl ThermalSolver {
             interior_convection_r_port_const,
             woodbury_scratch,
             interior_exchange_state,
+            doorway_connections,
+            last_mixing,
+            doorway_lu,
+            doorway_rhs_buf,
+            doorway_g_buf,
+            doorway_operator_active,
             ..
         } = self;
         let response = match *active_flow_model {
@@ -1071,6 +1082,49 @@ impl ThermalSolver {
         } else {
             interior_convection_r_port_buf.copy_from_slice(&response.r_port);
         }
+        if *doorway_operator_active && n_surfaces > 0 {
+            let n_states = model.state_dim();
+            let rows = interior_exchange_state.needed_rows();
+            let row_count = rows.len();
+            if !coupled {
+                for j in 0..n_surfaces {
+                    let raw = response.d[j].as_slice();
+                    for (local, &row) in rows.iter().enumerate() {
+                        interior_convection_coupled_responses[j * row_count + local] = raw[row];
+                    }
+                }
+            }
+            Self::apply_doorway_operator_to_row_columns(
+                doorway_connections,
+                last_mixing,
+                doorway_lu,
+                doorway_rhs_buf,
+                doorway_g_buf,
+                n_states,
+                rows,
+                interior_exchange_state.row_local_basis(),
+                interior_convection_coupled_responses,
+                n_surfaces,
+                true,
+            )
+            .map_err(|err| InteriorConvectionProjectionError::Operation {
+                detail: format!("TARP doorway response failed: {err}"),
+            })?;
+            for j in 0..n_surfaces {
+                let response_buf =
+                    &interior_convection_coupled_responses[j * row_count..(j + 1) * row_count];
+                for i in 0..n_surfaces {
+                    let surface = &config.interior_convection_surfaces[i];
+                    interior_convection_r_port_buf[i * n_surfaces + j] =
+                        interior_convection_r_port_entry_rows_with_const(
+                            surface,
+                            response_buf,
+                            interior_exchange_state.row_local_basis(),
+                            interior_convection_r_port_const[i * n_surfaces + j],
+                        );
+                }
+            }
+        }
         for i in 0..n_surfaces {
             let r_eff = self.interior_convection_r_port_buf[i * n_surfaces + i];
             validate_diagonal_port(i, &self.config.interior_convection_surfaces[i], r_eff)?;
@@ -1091,7 +1145,8 @@ impl ThermalSolver {
         surface_idx: usize,
         zone_row: usize,
     ) -> f64 {
-        if self.coupling_buf.is_empty() || self.coupling_is_inert {
+        if (self.coupling_buf.is_empty() || self.coupling_is_inert) && !self.doorway_operator_active
+        {
             let response = match self.active_flow_model {
                 None => &self.interior_convection_responses.base,
                 Some(idx) => &self.interior_convection_responses.variants[idx],
@@ -1102,6 +1157,102 @@ impl ThermalSolver {
             let local = self.interior_exchange_state.row_local_index(zone_row);
             self.interior_convection_coupled_responses[surface_idx * row_count + local]
         }
+    }
+
+    /// Implicit derivative of every surface's TARP transfer flux with respect
+    /// to a scalar direction, given the derivative of each unaugmented
+    /// surface-air difference. Uses the solved TARP state and coupled port
+    /// response matrix currently in the solver scratch. Returns false when the
+    /// surface count exceeds the compact dense capacity or factorization fails.
+    pub(super) fn interior_convection_tarp_flux_derivative(
+        &mut self,
+        dx0_dz: &[f64],
+        out: &mut [f64],
+    ) -> bool {
+        let n = self.config.interior_convection_surfaces.len();
+        if n == 0 {
+            return true;
+        }
+        if n > 16 || dx0_dz.len() < n || out.len() < n {
+            return false;
+        }
+        let mut dq_dx = [0.0_f64; 16];
+        for (i, dq_slot) in dq_dx[..n].iter_mut().enumerate() {
+            let surface = &self.config.interior_convection_surfaces[i];
+            let mut x = self.interior_convection_x0_buf[i];
+            let row = i * n;
+            for (j, &flux_j) in self.interior_convection_flux_buf[..n].iter().enumerate() {
+                x -= self.interior_convection_r_port_buf[row + j] * flux_j;
+            }
+            if !x.is_finite() {
+                return false;
+            }
+            let slope_delta = TARP_LOW_H_CONV_LIMIT_W_M2_K - surface.h_static_w_m2_k;
+            let low_limit = surface.area_m2 * slope_delta;
+            *dq_slot = if x == 0.0 {
+                low_limit
+            } else {
+                let y = if x < 0.0 {
+                    -libm::cbrt(-x)
+                } else {
+                    libm::cbrt(x)
+                };
+                let (_, _, dq_dy) = tarp_flux_and_derivative_y(
+                    &self.prepared_interior_convection[i],
+                    surface.h_static_w_m2_k,
+                    surface.area_m2,
+                    y,
+                );
+                if !dq_dy.is_finite() {
+                    return false;
+                }
+                let y2 = y * y;
+                if y2 == 0.0 {
+                    low_limit
+                } else {
+                    let candidate = dq_dy / (3.0 * y2);
+                    if !candidate.is_finite() {
+                        return false;
+                    }
+                    candidate
+                }
+            };
+        }
+        for (i, &dx0_i) in dx0_dz[..n].iter().enumerate() {
+            let row = i * n;
+            for (j, &dq_j) in dq_dx[..n].iter().enumerate() {
+                let mut value = self.interior_convection_r_port_buf[row + j] * dq_j;
+                if i == j {
+                    value += 1.0;
+                }
+                self.interior_convection_newton_jac_buf[row + j] = value;
+            }
+            self.interior_convection_newton_rhs_buf[i] = dx0_i;
+        }
+        let mut pivots = [0usize; 16];
+        if !factor_dense_lu(
+            &mut self.interior_convection_newton_jac_buf[..n * n],
+            n,
+            &mut pivots[..n],
+        ) {
+            return false;
+        }
+        if !solve_dense_lu_factored(
+            &self.interior_convection_newton_jac_buf[..n * n],
+            n,
+            &pivots[..n],
+            &mut self.interior_convection_newton_rhs_buf[..n],
+        ) {
+            return false;
+        }
+        for i in 0..n {
+            let dx = self.interior_convection_newton_rhs_buf[i];
+            if !dx.is_finite() {
+                return false;
+            }
+            out[i] = dq_dx[i] * dx;
+        }
+        true
     }
 
     /// Implicit derivative of the TARP zone-temperature contribution with
@@ -1121,7 +1272,8 @@ impl ThermalSolver {
         if n > 16 || dx0_dz.len() < n {
             return None;
         }
-        let coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
+        let coupled = (!self.coupling_buf.is_empty() && !self.coupling_is_inert)
+            || self.doorway_operator_active;
         let active_flow_model = self.active_flow_model;
         let Self {
             config,

@@ -2571,7 +2571,7 @@ mod tests {
         bd.boundary_type = BoundaryType::Floor;
         bd.tilt_deg = Some(180.0);
         bd.assembly_r_value_m2_k_w = Some(4.0);
-        bd.exterior_zone = Some(ZoneType::Outdoor);
+        bd.exterior = hares_types::ZoneRef::Outdoor;
         bd.emittance = Some(0.9);
         bd.exterior_override = Some(BoundaryExteriorOverride {
             solar_absorptance: Some(0.0),
@@ -2632,10 +2632,12 @@ mod tests {
         let avg_ground = 10.0;
 
         let mut attic = conditioned_zone();
-        attic.zone_type = ZoneType::Attic;
+        attic.key = hares_types::ZoneKey::from("attic");
+        attic.kind = hares_types::SpaceKind::Attic;
+        attic.conditioning = hares_types::Conditioning::Unconditioned;
         let mut base = lut_wall("inter-zone-attic-floor", None);
         base.boundary_type = BoundaryType::Floor;
-        base.exterior_zone = Some(ZoneType::Attic);
+        base.exterior = hares_types::ZoneRef::modelled("attic");
         base.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
         base.tilt_deg = Some(0.0);
         base.emittance = Some(0.9);
@@ -6261,6 +6263,7 @@ mod tests {
             lut_boundary_name: None,
             partition_finish: None,
             conductive_door_link: None,
+            exterior_override: None,
             floor_or_ceiling: Some(hares_input::hpxml::building::FloorOrCeiling::Floor),
             tilt_deg: Some(tilt_deg),
             framing_factor: None,

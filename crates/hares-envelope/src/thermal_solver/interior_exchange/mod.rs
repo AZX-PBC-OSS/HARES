@@ -227,11 +227,27 @@ pub(super) struct InteriorExchangeState {
     capacity_tarp_x0_const: Vec<f64>,
     capacity_tarp_x0_z: Vec<f64>,
     capacity_tarp_x0_d: Vec<f64>,
+    /// Per-request-zone state rows in `needed_rows` basis for the coupled
+    /// multi-zone ideal-capacity fold.
+    multi_zone_response_rows: Vec<f64>,
+    /// Per-request-zone output response to each correction column.
+    multi_zone_correction_coeff: Vec<f64>,
+    /// Implicit derivative of the correction vector for one zone direction.
+    multi_zone_dd_dz: Vec<f64>,
+    /// TARP unaugmented surface-air derivative and implicit flux derivative
+    /// buffers for one zone direction.
+    multi_zone_dx0_dz: Vec<f64>,
+    multi_zone_tarp_dq_dz: Vec<f64>,
+    /// Scratch state rows in `needed_rows` basis for one trial input.
+    multi_zone_state_rows: Vec<f64>,
+    /// Full requested-zone Jacobian of final zone temperature wrt zone input.
+    multi_zone_jac: Vec<f64>,
 }
 
 mod capacity;
 mod capacity_root;
 mod linear_algebra;
+mod multi_zone;
 mod projection;
 mod response_basis;
 mod state;

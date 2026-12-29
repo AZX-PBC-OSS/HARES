@@ -215,7 +215,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
   (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
   fixture U-factor or SHGC, timestep, or schema version changed
-  (`CHECKPOINT_VERSION` 41, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 10,
+  (`CHECKPOINT_VERSION` 42, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
   `ENVELOPE_VERSION` 3).
 
 - Added: the opt-in additive combination for unbalanced scheduled ventilation.
@@ -239,9 +239,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   site pressure and solved zone humidity before restoring thermal state, so an
   immediate post-restore ideal-capacity solve stays bitwise identical; plain
   `restore_state` keeps the construction-time dynamic-window environment.
-  Snapshot version 10 legacy payloads saved before the dedicated window-glass
-  input columns migrate on restore by zero-filling the new slots and shifting
-  later coupling indices, with fail-closed validation unchanged.
+  Legacy snapshot payloads saved before the dedicated window-glass input
+  columns migrate on restore by zero-filling the new slots and shifting later
+  coupling indices, with fail-closed validation unchanged.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default

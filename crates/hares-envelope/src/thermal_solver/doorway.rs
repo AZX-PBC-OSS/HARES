@@ -18,8 +18,8 @@
 
 use hares_types::{DomainUpdate, EnvironmentState, HaresError, InterzoneExchange, ZoneId};
 
-use super::ThermalSolver;
-use crate::interzone_mixing::{InterzoneMixingRecord, brown_solvason_doorway_flow};
+use super::{DoorwayConnection, ThermalSolver};
+use crate::interzone_mixing::{InterzoneMixingRecord, PivotedLu, brown_solvason_doorway_flow};
 
 impl ThermalSolver {
     /// Whether the solver models more than one zone or carries configured
@@ -54,6 +54,10 @@ impl ThermalSolver {
     pub(super) fn invalidate_doorway_operator(&mut self) {
         self.doorway_operator_valid = false;
         self.doorway_operator_active = false;
+        if !self.doorway_connections.is_empty() {
+            self.interior_exchange_state.invalidate_operator_cache();
+            self.interior_convection_r_port_validated = false;
+        }
     }
 
     /// Saves the doorway mixing state before a transactional prepare or
@@ -341,6 +345,101 @@ impl ThermalSolver {
             }
         }
         Ok(())
+    }
+
+    /// Applies the doorway operator to a row-major `rows.len() x n_cols` block
+    /// of state vectors evaluated on `rows` (the interior-exchange needed-row
+    /// basis). `row_local` maps global state rows to positions in `rows`; it is
+    /// only read for the doorway endpoint zone rows, which the basis includes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the helper borrows the doorway fields separately to stay allocation-free"
+    )]
+    pub(super) fn apply_doorway_operator_to_row_columns(
+        doorway_connections: &[DoorwayConnection],
+        last_mixing: &[InterzoneMixingRecord],
+        doorway_lu: &mut PivotedLu,
+        doorway_rhs_buf: &mut [f64],
+        doorway_g_buf: &[f64],
+        n_states: usize,
+        rows: &[usize],
+        row_local: &[usize],
+        data: &mut [f64],
+        n_cols: usize,
+        col_major: bool,
+    ) -> std::result::Result<(), HaresError> {
+        let doorway_count = doorway_connections.len();
+        if doorway_count == 0 {
+            return Ok(());
+        }
+        let n_rows = rows.len();
+        let index = |local: usize, col: usize| -> usize {
+            if col_major {
+                col * n_rows + local
+            } else {
+                local * n_cols + col
+            }
+        };
+        for col in 0..n_cols {
+            for edge in 0..doorway_count {
+                let h_edge = last_mixing[edge].sensible_conductance_w_k;
+                let connection = &doorway_connections[edge];
+                let a = row_local[connection.state_a];
+                let b = row_local[connection.state_b];
+                debug_assert!(a != usize::MAX && b != usize::MAX);
+                doorway_rhs_buf[edge] = h_edge * (data[index(b, col)] - data[index(a, col)]);
+            }
+            doorway_lu
+                .solve(doorway_count, &mut doorway_rhs_buf[..doorway_count])
+                .map_err(|err| HaresError::Envelope(format!("doorway coupling solve: {err}")))?;
+            for (edge, &flow) in doorway_rhs_buf.iter().enumerate().take(doorway_count) {
+                if flow != 0.0 {
+                    let offset = edge * n_states;
+                    for (local, &row) in rows.iter().enumerate() {
+                        let g = doorway_g_buf[offset + row];
+                        if g != 0.0 {
+                            data[index(local, col)] += g * flow;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the active doorway operator to the interior-exchange needed-row
+    /// block of a state vector.
+    pub(super) fn apply_doorway_operator_to_needed_rows(
+        &mut self,
+        values: &mut [f64],
+    ) -> std::result::Result<(), HaresError> {
+        self.ensure_doorway_operator()?;
+        if !self.doorway_operator_active {
+            return Ok(());
+        }
+        let n_states = self.model.state_dim();
+        let Self {
+            doorway_connections,
+            last_mixing,
+            doorway_lu,
+            doorway_rhs_buf,
+            doorway_g_buf,
+            interior_exchange_state,
+            ..
+        } = self;
+        Self::apply_doorway_operator_to_row_columns(
+            doorway_connections,
+            last_mixing,
+            doorway_lu,
+            doorway_rhs_buf,
+            doorway_g_buf,
+            n_states,
+            interior_exchange_state.needed_rows(),
+            interior_exchange_state.row_local_basis(),
+            values,
+            1,
+            false,
+        )
     }
 
     /// Linear response of the combined fixed-plus-doorway operator to a raw

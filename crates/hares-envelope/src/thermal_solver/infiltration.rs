@@ -131,9 +131,8 @@ pub(crate) fn recompute_sensible_airflow_conductances(
     } else {
         match scheduled_combination {
             ScheduledVentilationCombination::Quadrature => {
-                let combined = (total_nat_flow * total_nat_flow
-                    + forced_flow_m3_s * forced_flow_m3_s)
-                    .sqrt();
+                let combined =
+                    (total_nat_flow * total_nat_flow + forced_flow_m3_s * forced_flow_m3_s).sqrt();
                 let nat_flow_ratio = if total_nat_flow > 0.0 {
                     (combined - forced_flow_m3_s) / total_nat_flow
                 } else {
@@ -531,7 +530,6 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
         // same shape with the latent recovery effectiveness.
         let total_nat_flow = q_inf_m3_s + q_nat_m3_s;
         let mut coupling = InfiltrationCoupling {
-
             zone: zone.id,
             h_inf_w_k: 0.0,
             h_infiltration_w_k: 0.0,

@@ -10408,6 +10408,7 @@ mod tests {
             slab_spec: None,
             foundation_wall_spec: None,
             subsurface_area_m2: 0.0,
+            exterior_override: None,
         }
     }
 

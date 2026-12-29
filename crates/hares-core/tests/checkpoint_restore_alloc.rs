@@ -638,20 +638,20 @@ fn commit_prepared_restore_with_kiva_ground_domains_allocates_nothing() {
 /// tiers above its 10 KiB floor.
 const KIVA_NO_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
     ("base.xml", 19 * 1024, 10 * 1024),
-    ("base-appliances-dehumidifier.xml", 20 * 1024, 10 * 1024),
-    ("base-pv.xml", 22 * 1024 - 512, 12 * 1024),
-    ("base-dhw-multiple.xml", 23 * 1024, 12 * 1024),
+    (
+        "base-appliances-dehumidifier.xml",
+        20 * 1024 + 512,
+        10 * 1024,
+    ),
+    ("base-pv.xml", 22 * 1024, 12 * 1024),
+    ("base-dhw-multiple.xml", 23 * 1024 + 512, 12 * 1024),
     ("base-enclosure-garage.xml", 23 * 1024 + 512, 12 * 1024),
     (
         "base-foundation-basement-garage.xml",
         23 * 1024 + 512,
         12 * 1024,
     ),
-    (
-        "base-misc-loads-large-uncommon.xml",
-        29 * 1024 + 512,
-        14 * 1024,
-    ),
+    ("base-misc-loads-large-uncommon.xml", 30 * 1024, 14 * 1024),
     ("base-hvac-multiple.xml", 48 * 1024, 28 * 1024),
 ];
 
@@ -849,10 +849,14 @@ fn tick_checkpoint_serialization_allocates_only_output_buffers() {
 /// exact-T^4 interior longwave with dynamic ISO 15099 window convection
 /// glass-node input columns.
 const KIVA_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
-    ("base.xml", 20 * 1024, 10 * 1024),
+    ("base.xml", 20 * 1024 + 512, 10 * 1024),
     ("base-pv.xml", 23 * 1024, 12 * 1024),
-    ("base-misc-loads-large-uncommon.xml", 32 * 1024, 16 * 1024),
-    ("base-hvac-multiple.xml", 49 * 1024, 30 * 1024),
+    (
+        "base-misc-loads-large-uncommon.xml",
+        32 * 1024 + 512,
+        16 * 1024,
+    ),
+    ("base-hvac-multiple.xml", 49 * 1024 + 512, 30 * 1024),
 ];
 
 const BASE_KIVA_REPORT_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\

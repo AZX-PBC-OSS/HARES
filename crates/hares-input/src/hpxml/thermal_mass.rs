@@ -368,7 +368,6 @@ mod tests {
             partition_finish: None,
             conductive_door_link: None,
             exterior_override: None,
-        exterior_override: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,

@@ -1643,7 +1643,7 @@ fn multi_zone_zero_design_loads_use_positive_capacity_floors() {
         .replacen("heating_setpoint_c = 24.0", "heating_setpoint_c = 10.0", 1)
         .replacen("cooling_setpoint_c = 22.0", "cooling_setpoint_c = 18.0", 1)
         .replacen("cooling_setpoint_c = 27.0", "cooling_setpoint_c = 30.0", 1)
-        .replacen("area_m2 = 10.0", "area_m2 = 20.0", 1)
+        .replacen("area_m2 = 10.0", "area_m2 = 45.0", 1)
         .replacen("r_value_m2_k_w = 0.65", "r_value_m2_k_w = 0.25", 1);
     config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(manifest)));
 

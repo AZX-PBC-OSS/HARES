@@ -27,8 +27,9 @@ pub use boundary_rc::{
     ExteriorTarget, FloatingSurfaceSchurMap, GroundDriver, InteriorLwrMethod, LayerInput,
     MAX_UNIQUE_GROUND_DRIVERS, PlannedMaterialLayer, PlannedMaterialStack, PrecomputedRCLayer,
     RCPath, SkinCoupling, SurfaceLayerInfo, ZoneInput, assemble_building_rc,
-    assemble_building_rc_with_schur_targets, derive_zone_capacitances, parallel_path_conductivity,
-    plan_material_layers, skin_rad_coupling, star_mesh_window_interior_convection_w_m2_k,
+    assemble_building_rc_with_schur_and_outer_targets, assemble_building_rc_with_schur_targets,
+    derive_zone_capacitances, parallel_path_conductivity, plan_material_layers, skin_rad_coupling,
+    star_mesh_window_interior_convection_w_m2_k,
 };
 pub use electrical_solver::{
     BusElectricalState, ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError,

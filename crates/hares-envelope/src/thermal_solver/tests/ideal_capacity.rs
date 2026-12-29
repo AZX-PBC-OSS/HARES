@@ -426,16 +426,19 @@ fn directed_interior_convection_folds_two_sided_targets() {
     assert_eq!(counters.roots_solved, 1);
     assert_eq!(counters.floor_folds, 1);
 
-    // A heating bound below the pre-fold free-float temperature is proven
-    // non-delivering even with the monotone floor fold.
+    // Interior convection is two-sided, so a heating bound below the
+    // pre-fold free-float temperature still resolves the full root through
+    // the fold instead of being skipped as a monotone floor fold would be.
     let skipped = solver
         .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Heating(11.0));
     assert_eq!(skipped, 0.0);
-    assert_eq!(solver.ideal_capacity_counters().roots_skipped, 1);
-    assert_eq!(solver.ideal_capacity_counters().floor_folds, 1);
+    let counters = solver.ideal_capacity_counters();
+    assert_eq!(counters.roots_skipped, 0);
+    assert_eq!(counters.roots_solved, 2);
+    assert_eq!(counters.floor_folds, 2);
 
-    // An in-band pair with floor buoyancy skips the heating root and still
-    // pays the cooling root, matching the legacy band selection bitwise.
+    // An in-band pair with interior convection folds both roots and matches
+    // the legacy band selection bitwise.
     let before = solver.ideal_capacity_counters();
     let mut band_reference = solver.clone();
     let expected_band = band_reference.solve_ideal_capacity_for_target(zone, target);
@@ -449,9 +452,9 @@ fn directed_interior_convection_folds_two_sided_targets() {
     assert!(band < 0.0);
     assert_eq!(band.to_bits(), expected_band.to_bits());
     let after = solver.ideal_capacity_counters();
-    assert_eq!(after.roots_skipped, before.roots_skipped + 1);
-    assert_eq!(after.roots_solved, before.roots_solved + 1);
-    assert_eq!(after.floor_folds, before.floor_folds + 1);
+    assert_eq!(after.roots_skipped, before.roots_skipped);
+    assert_eq!(after.roots_solved, before.roots_solved + 2);
+    assert_eq!(after.floor_folds, before.floor_folds + 2);
 }
 
 fn two_zone_shortcut_solver(env: &EnvironmentState) -> ThermalSolver {

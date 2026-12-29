@@ -63,11 +63,11 @@ pub use config::{
     DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
     GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionSurface,
     InteriorExchangeConfig, InteriorLwrZoneConfig, InteriorRadiationEnclosure,
-    InteriorRadiationSurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
-    NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
-    ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowInteriorConvectionSurface,
-    WindowSolarProperties, ZoneEnvelopeGains,
+    InteriorRadiationSurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
+    InteriorSurfaceInfo, KivaGroundDomainConfig, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, ScheduledVentilationCombination,
+    StateSpaceWiring, ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare,
+    WindowInteriorConvectionSurface, WindowSolarProperties, ZoneEnvelopeGains,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -107,7 +107,7 @@ use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, 
 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 
-/// Names the flow-model variant a cached `N·x` product was computed against.
+/// Names the flow-model variant a cached `N*x` product was computed against.
 /// Step selection reads `active_flow_model` by this same index, so a product
 /// cached under one variant can never be consumed under another: a model
 /// switch that leaves `x` unchanged still invalidates the reuse.
@@ -444,7 +444,6 @@ struct ThermalResolveBackup {
     window_humidity: Vec<f64>,
 }
 
-
 /// Construction-time geometry and connectivity of one configured doorway.
 /// Its step-start flow state lives in `ThermalSolver::last_mixing`, in the
 /// same order.
@@ -609,7 +608,7 @@ pub struct ThermalSolver {
     u_buf: DVector<f64>,
     /// Reusable latent-load accumulator: cleared at the start of each infiltration pass.
     latent_buf: ZoneLatentLoads,
-    /// Reusable state-step buffer: receives N·x + B_eff·u (coupling-scaled
+    /// Reusable state-step buffer: receives N*x + B_eff*u (coupling-scaled
     /// when couplings are active).
     rhs_buf: DVector<f64>,
     /// Reusable output buffer: receives C·x + D·u in `integrate_inner` via
@@ -633,8 +632,8 @@ pub struct ThermalSolver {
     /// validity window is exactly "same x and u as when the prefix was
     /// filled".
     shared_prefix_valid: bool,
-    /// Whether `solve_scratch.n_x` holds `N·x` for the current `x` and the
-    /// model named by `n_x_model`. Unlike the full solve prefix, `N·x` does
+    /// Whether `solve_scratch.n_x` holds `N*x` for the current `x` and the
+    /// model named by `n_x_model`. Unlike the full solve prefix, `N*x` does
     /// not depend on `u`, so the ideal solve's fill survives into the same
     /// step's integrate phase when neither `x` nor the model changed; the
     /// post-step swap and `restore_state` clear it. The step and balance
@@ -647,7 +646,7 @@ pub struct ThermalSolver {
     /// number of shared-prefix fills in `solve_ideal_capacity_for_target`.
     #[cfg(test)]
     shared_prefix_fills: usize,
-    /// Test-visible instrumentation: number of `N·x` fills in the step, i.e.
+    /// Test-visible instrumentation: number of `N*x` fills in the step, i.e.
     /// reuses missed because the ideal solve did not run, the model token
     /// changed, or `x` was restored. Read by
     /// `production_step_matches_dense_path_bit_for_bit` and
@@ -4288,9 +4287,9 @@ impl ThermalSolver {
 
     /// Clears the shared ideal-capacity solve prefix: the caller is about to
     /// change (or has changed) the step's `x` or `last_u` that the prefix was
-    /// computed from, so a cached prefix would be stale. The cached `N·x` is
+    /// computed from, so a cached prefix would be stale. The cached `N*x` is
     /// cleared with it because it depends on `x`; callers that only change
-    /// `u` use [`Self::invalidate_solve_prefix`] to keep the `N·x` reuse.
+    /// `u` use [`Self::invalidate_solve_prefix`] to keep the `N*x` reuse.
     #[inline]
     fn invalidate_shared_prefix(&mut self) {
         self.shared_prefix_valid = false;
@@ -4299,8 +4298,8 @@ impl ThermalSolver {
     }
 
     /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
-    /// cached `N·x`. The `integrate` phase rebuilds `u` but not `x`, so its
-    /// `N·x` survives into the step and balance; the token check in the step
+    /// cached `N*x`. The `integrate` phase rebuilds `u` but not `x`, so its
+    /// `N*x` survives into the step and balance; the token check in the step
     /// guards a model switch.
     #[inline]
     fn invalidate_solve_prefix(&mut self) {
@@ -4308,7 +4307,7 @@ impl ThermalSolver {
         self.solve_scratch.invalidate_prefix();
     }
 
-    /// Clears the cached `N·x` after the step's state swap: the next step's
+    /// Clears the cached `N*x` after the step's state swap: the next step's
     /// `x` differs, so the product is stale.
     #[inline]
     fn invalidate_n_x(&mut self) {
@@ -4621,12 +4620,18 @@ impl ThermalSolver {
         let n_convection = self.config.interior_convection_surfaces.len();
         reserve(&mut self.interior_convection_flux_buf, n_convection);
         reserve(&mut self.interior_convection_zone_gain, n_states);
-        reserve(&mut self.interior_convection_coupled_responses, n_convection * n_states);
-        reserve(&mut self.interior_convection_r_port_buf, n_convection * n_convection);
+        reserve(
+            &mut self.interior_convection_coupled_responses,
+            n_convection * n_states,
+        );
+        reserve(
+            &mut self.interior_convection_r_port_buf,
+            n_convection * n_convection,
+        );
         reserve(&mut self.interior_convection_x0_buf, n_convection);
-        self.interior_convection_base_next = nalgebra::DVector::zeros(n_states).into();
-        self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states).into();
-        self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs).into();
+        self.interior_convection_base_next = nalgebra::DVector::zeros(n_states);
+        self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states);
+        self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs);
         self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
             self.config.ventilation.zone_flow_schedule_cols.len(),
         ));
@@ -16136,8 +16141,8 @@ mod tests {
         );
     }
 
-    /// The ideal-capacity solves of one step share the prefix (`N·x`,
-    /// `B_eff·u`, rhs): exactly one prefix fill per step no matter how many
+    /// The ideal-capacity solves of one step share the prefix (`N*x`,
+    /// `B_eff*u`, rhs): exactly one prefix fill per step no matter how many
     /// targets run against the unchanged solver state, one target-dependent
     /// tail per target, and every returned capacity is bitwise the per-call
     /// computation's (same-run A/B against the full solve with a local
@@ -17017,7 +17022,7 @@ mod tests {
     }
 
     /// Recomputes a step's next state through the original dense
-    /// `step_with_identity_coupling_into_scratch` path (which computes `N·x`
+    /// `step_with_identity_coupling_into_scratch` path (which computes `N*x`
     /// fresh and, with no couplings, is `step_into`), from the solver's
     /// post-step `rhs_buf` (the pre-step state), `last_u` and `last_coupling`,
     /// on the model the step actually used.
@@ -17038,7 +17043,7 @@ mod tests {
         buf
     }
 
-    /// The production step reuses the ideal-capacity solve's `N·x` and the
+    /// The production step reuses the ideal-capacity solve's `N*x` and the
     /// construction-time zero products; the resulting state must be bitwise
     /// the dense `build_coupled_rhs`/`step_into` path's. Covers coupled and
     /// uncoupled steps, with and without an ideal solve, and after a
@@ -17059,7 +17064,7 @@ mod tests {
                 one_zone_solver(&env)
             };
 
-            // With an ideal solve: the step reuses the solve's `N·x`, so it
+            // With an ideal solve: the step reuses the solve's `N*x`, so it
             // refills nothing.
             solver.prepare_inputs(&ports, &env).unwrap();
             let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
@@ -17072,10 +17077,10 @@ mod tests {
             );
             assert_eq!(
                 solver.step_n_x_fills, 0,
-                "{scenario}: the step must reuse the ideal solve's N·x"
+                "{scenario}: the step must reuse the ideal solve's N*x"
             );
 
-            // Without an ideal solve: the step fills `N·x` exactly once.
+            // Without an ideal solve: the step fills `N*x` exactly once.
             solver.prepare_inputs(&ports, &env).unwrap();
             solver.step_n_x_fills = 0;
             solver.integrate(&ports, &env, &mut out).unwrap();
@@ -17086,7 +17091,7 @@ mod tests {
             );
             assert_eq!(
                 solver.step_n_x_fills, 1,
-                "{scenario}: the step must fill N·x exactly once when no ideal solve ran"
+                "{scenario}: the step must fill N*x exactly once when no ideal solve ran"
             );
 
             // Restore over a valid cache for a different state, then integrate
@@ -17106,7 +17111,7 @@ mod tests {
             );
             assert_eq!(
                 solver.step_n_x_fills, 1,
-                "{scenario}: restore_state must invalidate the cached N·x"
+                "{scenario}: restore_state must invalidate the cached N*x"
             );
         }
     }
@@ -17274,7 +17279,7 @@ mod tests {
     }
 
     /// A flow-model switch between the ideal solve and the step invalidates
-    /// the cached `N·x`: the step must refill against the step's model and
+    /// the cached `N*x`: the step must refill against the step's model and
     /// produce that model's dense result, never the prepare model's product.
     #[test]
     fn step_refills_n_x_when_the_flow_model_switches() {
@@ -17300,7 +17305,7 @@ mod tests {
         solver.x[1] = 30.0;
 
         // Prepare selects the fan-on variant and the ideal solve caches its
-        // `N·x`; the integrate phase's zero schedule selects the base model.
+        // `N*x`; the integrate phase's zero schedule selects the base model.
         solver.prepare_inputs(&ports, &env_flow).unwrap();
         assert_eq!(solver.active_flow_model, Some(0));
         let _ = solver.solve_ideal_capacity_for_target(ZoneId(1), 25.0);
@@ -17313,7 +17318,7 @@ mod tests {
         );
         assert_eq!(
             solver.step_n_x_fills, 1,
-            "a flow-model switch must invalidate the cached N·x and force a refill"
+            "a flow-model switch must invalidate the cached N*x and force a refill"
         );
         assert_state_bits_equal(
             &solver.x,

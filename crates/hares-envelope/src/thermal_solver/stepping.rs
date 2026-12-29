@@ -4086,9 +4086,7 @@ impl ThermalSolver {
                             (total - zone_non_hvac_w, true)
                         } else {
                             let (required, fluxes_ready) = work
-                                .interior_exchange_capacity_share(
-                                    zone, target_c, total, coupled,
-                                )
+                                .interior_exchange_capacity_share(zone, target_c, total, coupled)
                                 .map_err(|err| {
                                     ThermalSolverError::Configuration(format!(
                                         "design-day interior exchange capacity fold failed at \
@@ -4199,26 +4197,28 @@ impl ThermalSolver {
                     u[input_indices[pos]] = capacity;
                 }
                 if has_interior_exchange {
-                    for pos in 0..target_count {
-                        let target_c = zone_targets[pos].1;
-                        if super::interior_exchange::interior_exchange_target_is_physical(target_c)
-                        {
-                            work.apply_interior_exchange_forcing_at(&mut u)
-                                .map_err(|err| {
-                                    ThermalSolverError::Configuration(format!(
-                                        "design-day interior exchange projection failed at \
-                                         timestep {t}: {err}"
-                                    ))
-                                })?;
-                        } else if !work.config.interior_convection_surfaces.is_empty() {
-                            work.apply_interior_convection_forcing(&mut u)
-                                .map_err(|err| {
-                                    ThermalSolverError::Configuration(format!(
-                                        "design-day interior convection projection failed at \
-                                         timestep {t}: {err}"
-                                    ))
-                                })?;
-                        }
+                    let all_targets_physical =
+                        zone_targets.iter().take(target_count).all(|(_, target_c)| {
+                            super::interior_exchange::interior_exchange_target_is_physical(
+                                *target_c,
+                            )
+                        });
+                    if all_targets_physical {
+                        work.apply_interior_exchange_forcing_at(&mut u)
+                            .map_err(|err| {
+                                ThermalSolverError::Configuration(format!(
+                                    "design-day interior exchange projection failed at \
+                                     timestep {t}: {err}"
+                                ))
+                            })?;
+                    } else if !work.config.interior_convection_surfaces.is_empty() {
+                        work.apply_interior_convection_forcing(&mut u)
+                            .map_err(|err| {
+                                ThermalSolverError::Configuration(format!(
+                                    "design-day interior convection projection failed at \
+                                     timestep {t}: {err}"
+                                ))
+                            })?;
                     }
                     if work.ground_system.has_cross_surface_sources() {
                         work.refresh_kiva_ground_temperatures(&mut u)

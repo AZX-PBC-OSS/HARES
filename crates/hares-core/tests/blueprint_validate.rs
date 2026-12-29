@@ -277,10 +277,10 @@ fn inter_zone_exterior_solar_absorptance_override_is_rejected_under_starmesh() {
             .boundaries
             .iter()
             .position(|boundary| {
-                boundary.interior_zone == Some(ZoneType::Conditioned)
+                boundary.interior.is_modelled("conditioned")
                     && matches!(
-                        boundary.exterior_zone,
-                        Some(ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation)
+                        &boundary.exterior,
+                        hares_types::ZoneRef::Modelled(key) if key.as_str() != "conditioned"
                     )
             })
             .expect("the fixture carries an inter-zone boundary");

@@ -237,7 +237,7 @@ allocation-free.
 The explicit `PerStepTarp` diagonal runtime path is retired: there is no
 `FilmCoefficientModel`, no diagonal convection injection, and no legacy
 identity-coupled stepping branch. `ThermalSnapshot::last_diag_coupling`
-remains in the v10 wire layout as an always-`None` field; a restored snapshot
+remains in the v11 snapshot wire layout as an always-`None` field; a restored snapshot
 supplying `Some(_)` fails closed with a clear validation error.
 
 ### Discretization Fallback: Van Loan

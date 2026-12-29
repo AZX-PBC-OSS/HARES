@@ -1222,9 +1222,11 @@ impl DwellingCheckpoint {
     const CHECKPOINT_JSON_MIN_INITIAL_CAPACITY: usize = 19 * 1024;
 
     /// JSON capacity tier granularity above the floor. 512-byte steps keep
-    /// larger checkpoints close to their payload while the 256-byte allowance
-    /// absorbs small estimate underestimates, so no fixture doubles.
+    /// larger checkpoints close to their payload while the one-step 512-byte
+    /// allowance absorbs estimate underestimates across the decimal vector
+    /// fields, so no fixture doubles.
     const CHECKPOINT_JSON_CAPACITY_TIER_STEP: usize = 512;
+    const CHECKPOINT_JSON_CAPACITY_TIER_ALLOWANCE: usize = 512;
 
     /// Minimum postcard initial capacity. The compact `base.xml` checkpoint
     /// measures ~8.7 KiB, so this floor covers the base dwelling in one
@@ -1253,7 +1255,7 @@ impl DwellingCheckpoint {
             return Self::CHECKPOINT_JSON_MIN_INITIAL_CAPACITY;
         }
         estimate
-            .saturating_add(Self::CAPACITY_TIER_ALLOWANCE)
+            .saturating_add(Self::CHECKPOINT_JSON_CAPACITY_TIER_ALLOWANCE)
             .div_ceil(Self::CHECKPOINT_JSON_CAPACITY_TIER_STEP)
             .saturating_mul(Self::CHECKPOINT_JSON_CAPACITY_TIER_STEP)
             .max(Self::CHECKPOINT_JSON_MIN_INITIAL_CAPACITY)
