@@ -1,16 +1,17 @@
 # OCHRE BESTEST Case 600 comparison: the input identity ledger, the one-factor arms, and the verdict
 
 The independent OCHRE runner (`scripts/ochre_bestest_600.py`) reports an
-annual heating load of 4282.765378156318 kWh against the ASHRAE 140-2023
-Annex B8 Case 600 band [3993, 4504] kWh (inside the band) after the
-conformant Section 7 raised floor, the 0/0 underfloor insulation, the 25 mm
-timber floor (650 kg/m3, 1200 J/(kg K)), and the non-leap 2023 year. Its
-reference cooling load is 5260.786031935196 kWh, below the [5432, 6162]
-band floor. This report records the comparison's input identity ledger, the
-one-factor arms measured over the pre-conformance construction as historical
-attribution, and the verdict: **the runner is not an acceptance oracle for
-the Annex B8 bands**; it is a reference tool whose model semantics still
-diverge from the case. The bands are untouched.
+annual heating load of 4540.268903721844 kWh against the ASHRAE 140-2023
+Annex B8 Case 600 band [3993, 4504] kWh, 36.27 kWh above the band ceiling,
+and a reference cooling load of 5614.803577254101 kWh inside the
+[5432, 6162] band, after enforcing the conformant `600.toml` input identity:
+`mass_multiplier = 1.0`, the conformant Section 7 raised floor, the 0/0
+underfloor insulation, the 25 mm timber floor (650 kg/m3, 1200 J/(kg K)),
+and the non-leap 2023 year. This report records the comparison's input
+identity ledger, the one-factor arms measured over the pre-conformance
+construction as historical attribution, and the verdict: **the runner is not
+an acceptance oracle for the Annex B8 bands**; it is a reference tool whose
+model semantics still diverge from the case. The bands are untouched.
 
 Everything here is OCHRE-side evidence. The runner imports the vendored
 OCHRE (`vendors/OCHRE` at 58f39d8746520786c26c02ce4c08618d3053c422) and
@@ -20,8 +21,8 @@ itself.
 ## The baseline and its determinism
 
 The runner rerun twice in a fresh process each time: the annual totals
-agree to 12 significant digits (heating 4282.765378156318 kWh, cooling
-5260.786031935196 kWh). Individual hourly rows carry float noise at the
+agree to 12 significant digits (heating 4540.268903721844 kWh, cooling
+5614.803577254101 kWh). Individual hourly rows carry float noise at the
 5e-12 relative level from the linear solves; the noise's contribution to
 an annual sum is about 1e-12 kWh. The one-factor arms' deltas are many
 orders of magnitude larger, so every attribution below is safe.
@@ -33,10 +34,11 @@ value and its source, and the disposition.
 
 | Item | The fixture (tests/fixtures/bestest/600.toml) | The script's OCHRE construction | Disposition |
 | --- | --- | --- | --- |
-| Weather file | `[weather] epw_path` → `data/examples/USA_CO_Denver.epw` | `vendors/OCHRE/ochre/defaults/Weather/USA_CO_Denver.Intl.AP.725650_TMY3.epw` | **Identical bytes** (md5 4747d7fae85d1b1dccf7f66154ad8cb4): the same Denver TMY3, 8760 rows |
+| Weather file | `[weather] epw_path` -> `data/examples/USA_CO_Denver.epw` | `vendors/OCHRE/ochre/defaults/Weather/USA_CO_Denver.Intl.AP.725650_TMY3.epw` | **Identical bytes** (md5 4747d7fae85d1b1dccf7f66154ad8cb4): the same Denver TMY3, 8760 rows |
 | Weather timestamps | The engine reads each record by its own month/day/hour stamp, the site's standard offset, never a running index (docs/PHYSICS_DECISIONS.md, the weather section) | `set_annual_index` discards the stamps and re-indexes the 8760 rows sequentially at :30 (the EPW hour-ending convention's midpoint); `resample_and_reindex` bins them to the next hour | **Mismatch, OCHRE's own convention**: schedule step n carries EPW row n-1. Row 0 doubles at steps 0 and 1; row 8759 (Dec 31, -19.4 C) never enters. One-factor arm I: -4.13 kWh heating, -23.57 kWh cooling |
 | Duration | `[simulation] duration` = 31536000 s = 365 days | `duration = dt.timedelta(hours=8760)` | **Match** (8760 hourly steps) |
 | Calendar year | `[simulation] start_time` = 2023-01-01T00:00:00-07:00 (non-leap) | `SIM_YEAR = 2023` (non-leap) | **Match** (both run the 2023 typical year) |
+| Thermal mass multiplier | `[geometry] mass_multiplier = 1.0` | `_build_envelope` passes `"Thermal Mass Multiplier": THERMAL_MASS_MULTIPLIER = 1.0`; OCHRE's `Envelope` defaults the multiplier to 7 when the key is omitted (`Models/Envelope.py:445`) | **Match** (the runner passes the fixture value explicitly; the preflight witness pins the fixture value and the assembled zone capacitance at the 1x air capacitance the fixture declares, not OCHRE's 7x default) |
 | Warmup | The `[simulation]` comment names the default converging warm-up (the EnergyPlus criteria), prepended and replayed until the loads converge | A fixed 24 h warmup consumed from the year's head: the reported window is 8736 h (Jan 2 through Dec 31) | **Mismatch, measured**: the warmup is nearly converged by 24 h (extending it to 168 h and 336 h moves the annual load -0.22 and -0.62 kWh), but the consumed window drops Jan 1's 37.3 kWh of heating. The prepended-warmup arm (the full year reported): +35.70 kWh heating |
 | Schedule indexing (gains, setpoints) | Constant 200 W gains, occupancy 0, setpoints 20/27 C, deadband 0 (the `[schedule]`, `[setpoints]`, `[simulation]` tables) | The same constants written onto every schedule row (`_build_schedule`) | **Match** |
 | Internal gains representation | `internal_gains_radiant_fraction = 0.6`: 200 W, 100% sensible, 60% radiative / 40% convective (ASHRAE 140-2017 Addendum a Section 5.2.1.7; docs/PHYSICS_DECISIONS.md, "The BESTEST internal-gain radiant fraction is the standard's case input") | 200 W at the zone air node only: OCHRE hardcodes "Radiative Gain Fraction (-)": 0 (`utils/hpxml.py:1567`), folds convective and radiative into one sensible fraction (`Equipment/Equipment.py:80-87`, the FUTURE comment), and the Envelope schedule path injects "Internal Gains (W)" into `zone.internal_sens_gain` (`Models/Envelope.py:1274`) with no surface term | **Unrepresentable**: no OCHRE input carries the split. The runner reports the case at 0% radiant. Kept explicit in the comparison's metadata; it disqualifies the runner as an acceptance oracle |
@@ -70,10 +72,10 @@ One factor per arm against the runner's own construction, everything
 else byte-equal. The harness drives the Envelope by per-step row dicts
 (the script's own loop, verbatim, with `hvac_gain` reset in the deadband
 branch exactly as the script's loop has it) and switches off the
-Envelope's redundant internal schedule feed; the BASE control reproduces
-the script's runner exactly (4402.009434401147 kWh heating), proving the
-harness equivalent. Each arm's delta is the named factor's annual
-leverage.
+Envelope's redundant internal schedule feed; the BASE control reproduced
+the pre-conformance script's runner exactly (4402.009434401147 kWh
+heating), proving the harness equivalent. Each arm's delta is the named
+factor's annual leverage.
 
 | Arm | The one changed factor | Heating (kWh) | Cooling (kWh) | d heating | d cooling |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -113,17 +115,23 @@ Reading the table:
 
 ## The verdict
 
-After the Section 7 conformance corrections the OCHRE reference runner's
-annual heating is 4282.77 kWh (inside [3993, 4504]) and its annual cooling
-is 5260.79 kWh (below [5432, 6162]). The reference construction now carries
-the same raised-floor boundary, separate floor optics, 0/0 underfloor
-insulation, and non-leap 2023 year as the HARES fixture, but OCHRE's own
-model semantics (air-node-only internal gains at 0% radiant, convection-only
-films, its solar transposition, its weather alignment, its fixed 24 h
-warmup) still keep it a reference tool rather than an acceptance oracle.
-The measured cooling value is recorded and pinned in
-`tests/python/test_ochre_bestest_600.py` rather than asserting a band the
-reference construction does not meet; no HARES-side conclusion is drawn
+With the conformant `600.toml` input identity (`mass_multiplier = 1.0`, the
+Section 7 raised floor and separate floor optics, the 0/0 underfloor
+insulation, the corrected 25 mm timber floor, and the non-leap 2023 year)
+the OCHRE reference runner's annual heating is 4540.27 kWh (above the
+[3993, 4504] ceiling by 36.27 kWh) and its annual cooling is 5614.80 kWh
+(inside [5432, 6162]). OCHRE's own model semantics still keep it a
+reference tool rather than an acceptance oracle: air-node-only internal
+gains at 0% radiant (the case's 60% radiant / 40% convective split is
+unrepresentable), convection-only films, its solar transposition, its
+one-hour weather alignment, and its fixed 24 h warmup. Those known
+simplifications shift OCHRE's annual loads relative to the standard; they
+are OCHRE limitations, not evidence against HARES. The case's prescribed
+input identity is the authority, HARES implements that declared physics
+directly, and HARES's conformant result is therefore the authoritative one
+rather than a value adjusted to match OCHRE. Both measured reference loads
+are recorded and pinned in `tests/python/test_ochre_bestest_600.py` with
+their documented band comparison status; no HARES-side conclusion is drawn
 from this OCHRE-only evidence, and both ASHRAE bands are untouched.
 
 The one-factor arm table above was measured on the pre-conformance 2024
@@ -138,9 +146,9 @@ raised-floor construction.
 
 - the bands' byte identity with the published Annex B8 values;
 - the script's input identity against `600.toml` item by item (gains,
-  setpoints, deadband, infiltration, timestep, duration, volume, optics,
-  areas, orientations, windows, and every material layer with the
-  derived R sums);
+  setpoints, deadband, infiltration, timestep, duration, volume, mass
+  multiplier and assembled zone capacitance, optics, areas, orientations,
+  windows, and every material layer with the derived R sums);
 - the weather file's byte identity between the runner and the fixture;
 - OCHRE's leap-year raise (the conformant fixture now starts in 2023, so
   this is a reference-tool constraint rather than a fixture mismatch);
@@ -152,10 +160,10 @@ raised-floor construction.
   the acceptance-oracle disposition.
 
 The existing slow tests continue to repeat the output-schema,
-thermostat, and integration-length checks: the heating band is asserted
-directly and held to its measured record, and the cooling load is held to
-its measured record with the +/-15% band-minimum allowance and the declared
-`raised_floor_representation` limitation.
+thermostat, and integration-length checks: both reference loads are held to
+their measured records, the heating load is asserted above the unchanged
+band ceiling, the cooling load is asserted inside its unchanged band, and
+the comparison limitation metadata records the OCHRE-side attribution.
 
 ## Reproducing the arms
 

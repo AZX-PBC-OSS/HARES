@@ -3,11 +3,12 @@
 Runs the completed OCHRE BESTEST runner and verifies that:
   1. The script produces a time-series CSV with the expected columns.
   2. Zone temperature stays within the thermostat setpoints (20-27 C).
-  3. Annual heating and cooling loads are computed and recorded against
-     their measured values: heating sits inside the ASHRAE 140-2023 Annex B8
-     Case 600 band and the reference cooling load is below the band floor on
-     the conformant raised-floor construction; see
-     docs/ochre-bestest-600-comparison-diagnosis.md.
+  3. Annual heating and cooling loads match their recorded reference values
+     and the documented band comparison status: on the conformant input
+     identity OCHRE's reference heating load is above the ASHRAE 140-2023
+     Annex B8 Case 600 band ceiling while its reference cooling load is
+     inside the band. OCHRE is a reference comparator, not an acceptance
+     oracle for the bands; see docs/ochre-bestest-600-comparison-diagnosis.md.
 
 Requires the OCHRE dependency group::
 
@@ -29,14 +30,15 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-# The runner's measured annual heating and cooling loads after the
-# conformant raised floor and underfloor 0/0 insulation. Heating sits inside
-# the ASHRAE 140-2023 Annex B8 Case 600 band [3993, 4504] kWh; the reference
-# cooling load falls below the band floor [5432, 6162] kWh for the reasons
-# declared in COMPARISON_LIMITATIONS["raised_floor_representation"]. The
-# record checks keep both measurements from drifting silently.
-BESTEST_600_MEASURED_HEATING_KWH = 4282.765378156318
-BESTEST_600_MEASURED_COOLING_KWH = 5260.786031935196
+# The runner's measured annual heating and cooling loads on the conformant
+# 600.toml input identity (mass_multiplier = 1.0, raised floor, underfloor
+# 0/0 insulation, non-leap 2023 year). OCHRE's reference heating load is
+# above the ASHRAE 140-2023 Annex B8 Case 600 band ceiling [3993, 4504] kWh
+# by 36.27 kWh, while its reference cooling load is inside [5432, 6162] kWh.
+# The record checks keep both reference measurements from drifting silently;
+# they are OCHRE comparison records, not HARES conformance evidence.
+BESTEST_600_MEASURED_HEATING_KWH = 4540.268903721844
+BESTEST_600_MEASURED_COOLING_KWH = 5614.803577254101
 
 
 @pytest.fixture(scope="module")
@@ -58,8 +60,6 @@ def test_ochre_bestest_600_produces_valid_results(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
     """Run the OCHRE BESTEST 600 runner and validate output."""
-    from ochre_bestest_600 import ASHRAE_140_BANDS
-
     metrics, output_dir = bestest_600_run
 
     # 1. CSV file was produced
@@ -80,36 +80,10 @@ def test_ochre_bestest_600_produces_valid_results(
     assert mn >= 19.9, f"Zone temp dropped below heating setpoint: {mn}"
     assert peak <= 27.1, f"Zone temp exceeded cooling setpoint: {peak}"
 
-    # 4. Annual heating load sits inside the band; the dedicated band test
-    # below pins the measured load and asserts the standard's band.
+    # 4. The dedicated reference-outcome test below pins the measured loads
+    # and asserts their documented band comparison status.
 
-    # 5. Annual cooling load should be within a tight range of the band.
-    # Measured actual is 5260.8 kWh, 96.8% of the 5432 kWh band minimum
-    # (below the band floor on the conformant raised-floor construction). The
-    # +-15% allowance stays from the comparison's original contract: it
-    # admits OCHRE's weather-alignment and film semantics without licensing
-    # any band change. A +/-15% band is tight enough to catch a meaningful
-    # regression (e.g. broken solar gains, wrong RC network) while allowing
-    # headroom for weather-year variation.
-    c_min, _ = ASHRAE_140_BANDS["annual_cooling_load_kwh"]
-    cooling_ratio = cooling / c_min
-    assert 0.85 <= cooling_ratio <= 1.15, (
-        f"Annual cooling load {cooling:.0f} kWh is {cooling_ratio:.1%} of "
-        f"ASHRAE 140 band minimum {c_min} kWh -- expected 85-115% for "
-        f"OCHRE's reference model construction"
-    )
-    # OCHRE's reference construction now records 5260.79 kWh, below the
-    # [5432, 6162] band floor; the declared reference-tool limitation
-    # COMPARISON_LIMITATIONS["raised_floor_representation"] owns that
-    # divergence. The record check pins the measured value tighter than the
-    # band would.
-    check_record(
-        "OCHRE BESTEST 600 annual cooling load (kWh)",
-        cooling,
-        BESTEST_600_MEASURED_COOLING_KWH,
-    )
-
-    # 6. The time-series CSV carries the expected columns and complete year.
+    # 5. The time-series CSV carries the expected columns and complete year.
     import pandas as pd
 
     df = pd.read_csv(csv_path, index_col="Time", parse_dates=True)
@@ -129,29 +103,48 @@ def test_ochre_bestest_600_produces_valid_results(
 
 @pytest.mark.slow
 @pytest.mark.ochre
-def test_ochre_bestest_600_heating_load_sits_inside_the_band(
+def test_ochre_bestest_600_reference_loads_match_recorded_outcome(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
-    """The runner's annual heating load sits inside the Annex B8 band.
+    """The runner matches its recorded reference loads and band comparison.
 
-    The conformant construction keeps the reference heating load in band.
-    The measured load is recorded first so drift beyond the record margin
-    fails loudly, then the standard's band is asserted directly.
+    OCHRE is a reference comparator, not an acceptance oracle: its known
+    simplifications (internal gains at 0% radiant, one-hour weather
+    alignment, convection-only films, solar transposition, fixed 24 h
+    warmup) leave the conformant reference heating load above the Annex B8
+    ceiling while cooling stays inside its band. Both measurements are held
+    to their records and that documented comparison outcome is asserted
+    directly, without claiming HARES conformance depends on OCHRE.
     """
     from ochre_bestest_600 import ASHRAE_140_BANDS
 
     metrics, _ = bestest_600_run
     heating = metrics["annual_heating_load_kwh"]
-    h_min, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
+    cooling = metrics["annual_cooling_load_kwh"]
     check_record(
         "OCHRE BESTEST 600 annual heating load (kWh)",
         heating,
         BESTEST_600_MEASURED_HEATING_KWH,
     )
-    assert h_min <= heating <= h_max, (
-        f"Annual heating load {heating:.0f} kWh outside ASHRAE 140 "
-        f"band [{h_min}, {h_max}] kWh"
+    check_record(
+        "OCHRE BESTEST 600 annual cooling load (kWh)",
+        cooling,
+        BESTEST_600_MEASURED_COOLING_KWH,
     )
+
+    _, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
+    c_min, c_max = ASHRAE_140_BANDS["annual_cooling_load_kwh"]
+    assert heating > h_max, (
+        f"OCHRE reference heating {heating:.2f} kWh is expected above the "
+        f"ASHRAE 140 band ceiling {h_max} kWh; its known model simplifications "
+        "move the load and HARES conformance does not depend on OCHRE"
+    )
+    assert c_min <= cooling <= c_max, (
+        f"OCHRE reference cooling {cooling:.2f} kWh is expected inside "
+        f"ASHRAE 140 band [{c_min}, {c_max}] kWh"
+    )
+    assert not metrics["heating_in_band"]
+    assert metrics["cooling_in_band"]
 
 
 # ---------------------------------------------------------------------------
@@ -219,6 +212,7 @@ def test_input_identity_against_the_fixture_toml() -> None:
     assert script.ZONE_VOLUME_M3 == pytest.approx(
         fixture["geometry"]["zone_volume_m3"], rel=1e-9
     )
+    assert fixture["geometry"]["mass_multiplier"] == script.THERMAL_MASS_MULTIPLIER
 
     # Surface optics: the stored absorptance and emittance pair is the
     # interior face optics (the raised floor keeps interior absorptance 0.6
@@ -312,6 +306,33 @@ def test_input_identity_against_the_fixture_toml() -> None:
             for layer in toml_boundary["material_layers"]
         )
         assert r_by_name[boundary_name] == pytest.approx(r_sum, abs=1e-3), boundary_name
+
+
+@pytest.mark.ochre
+def test_envelope_zone_uses_fixture_thermal_mass_multiplier(tmp_path: Path) -> None:
+    """The assembled zone capacitance carries 600.toml mass_multiplier."""
+    from ochre.Models.Envelope import cp_air, rho_air
+
+    script = _load_script()
+    fixture = _load_fixture()
+    schedule, loc_for_envelope, sim_start, duration, time_res = (
+        script._build_schedule_for_year()
+    )
+    envelope = script._build_envelope(
+        schedule, loc_for_envelope, sim_start, duration, time_res, tmp_path
+    )
+
+    expected = (
+        script.ZONE_VOLUME_M3
+        * rho_air
+        * cp_air
+        * fixture["geometry"]["mass_multiplier"]
+    )
+    assert envelope.indoor_zone.capacitance == pytest.approx(expected, rel=1e-12), (
+        "the assembled zone does not use the fixture's mass_multiplier "
+        "(OCHRE's Envelope defaults Thermal Mass Multiplier to 7 when the "
+        "key is omitted)"
+    )
 
 
 @pytest.mark.ochre
@@ -455,4 +476,8 @@ def test_comparison_limitations_declare_the_mismatches() -> None:
         "verdict",
     }
     assert "0% radiant" in COMPARISON_LIMITATIONS["internal_gains_radiant_fraction"]
-    assert "not an acceptance oracle" in COMPARISON_LIMITATIONS["verdict"]
+    verdict = COMPARISON_LIMITATIONS["verdict"]
+    assert "not an acceptance oracle" in verdict
+    assert "mass_multiplier = 1.0" in verdict
+    assert "4540.27" in verdict and "above [3993, 4504]" in verdict
+    assert "5614.80" in verdict and "inside [5432, 6162]" in verdict
