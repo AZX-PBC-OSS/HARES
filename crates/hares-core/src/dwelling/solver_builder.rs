@@ -2222,6 +2222,11 @@ pub(crate) fn build_default_solvers(
                                     schur_surfaces
                                         .get(&sibling_bd)
                                         .map(|sibling| (sibling.input_col, weight))
+                                        .or_else(|| {
+                                            window_input_col_by_surface
+                                                .get(&sibling_bd)
+                                                .map(|&col| (col, weight))
+                                        })
                                 })
                                 .collect(),
                         })
@@ -2884,12 +2889,23 @@ pub(crate) fn build_default_solvers(
             .unwrap_or(NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M);
         let h_static_w_m2_k =
             star_mesh_window_interior_convection_w_m2_k(1.0 / sb.r_film_int_m2_k_w);
+        let diagnostic_index = thermal_cfg
+            .boundary_diagnostics
+            .iter()
+            .position(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::SteadyState {
+                    surface_id: Some(surface_id),
+                    ..
+                } => *surface_id == sb.surface_id,
+                _ => false,
+            });
         window_surfaces.push(WindowInteriorConvectionSurface {
             zone_id: sb.zone_id,
             zone_state_row,
             zone_input_col,
             surface_input_col,
             radiation_surface_index,
+            diagnostic_index,
             area_m2: sb.area_m2,
             tilt_deg: sb.tilt_deg,
             height_m,
@@ -4230,6 +4246,296 @@ mod tests {
             (integrated.last_u[ground_col] - expected_integrated).abs() < 1.0e-9,
             "integrate must refresh the ground driver after buoyancy: got {}, expected {expected_integrated}",
             integrated.last_u[ground_col]
+        );
+    }
+
+    /// A conditioned window's nonlinear glass-node correction is a source on
+    /// the same radiation star as a massless Kiva slab. The ground driver's
+    /// implicit interface solve must include that source after the interior
+    /// exchange projection, just as it includes an opaque sibling's source.
+    #[test]
+    fn window_corrected_source_refreshes_the_massless_ground_interface() {
+        use hares_types::PortSlots;
+
+        let mut dirt = dirt_floor_boundary();
+        dirt.interior_zone = Some(ZoneType::Conditioned);
+        let mut window = dirt_floor_boundary();
+        window.id = "south-window".to_string();
+        window.boundary_type = BoundaryType::Window;
+        window.area_m2 = 12.0;
+        window.interior_zone = Some(ZoneType::Conditioned);
+        window.exterior_zone = Some(ZoneType::Outdoor);
+        window.tilt_deg = Some(90.0);
+        window.perimeter_m = None;
+        window.foundation_depth_m = None;
+        window.slab_spec = None;
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.boundaries = vec![dirt, window];
+        building.windows = vec![hares_input::hpxml::Window {
+            id: "south-window".to_string(),
+            area_m2: 12.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(3.0),
+            shgc: Some(0.769),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: None,
+            height: None,
+            overhang: None,
+        }];
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let reference_maps = reference_surface_schur_maps(&building, &defaults, &weather_avgs);
+        let window_cross_weight = reference_maps
+            .get(&0)
+            .and_then(|map| {
+                map.cross_r_th_k_w
+                    .iter()
+                    .find_map(|&(sibling, weight)| (sibling == 1).then_some(weight))
+            })
+            .expect("the massless slab and window share a radiation-star cross term");
+        assert!(window_cross_weight.abs() > 0.0);
+
+        let mut bundle = slab_bundle(&building, &defaults, &weather_avgs);
+        let before_x = bundle.thermal.state_vector().to_vec();
+        let ground_interfaces = bundle.thermal.config().ground_interfaces.clone();
+        let massless = ground_interfaces
+            .iter()
+            .find(|interface| interface.reconstruction.is_some())
+            .expect("the dirt slab has the massless ground interface");
+        let reconstruction = massless.reconstruction.as_ref().unwrap();
+        let (ground_col, _) = reconstruction.temp_from_ext[0];
+        let window_col =
+            bundle.thermal.config().interior_exchange.window_surfaces[0].surface_input_col;
+        let domain = bundle.thermal.ground_domain(0).unwrap();
+        let soil_conductance_w_k = domain
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let soil_temperature_c = domain
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let expected_ground_temperature = |snapshot: &hares_envelope::ThermalSnapshot| {
+            let mut rhs = soil_conductance_w_k * soil_temperature_c;
+            let mut diagonal = soil_conductance_w_k;
+            for interface in ground_interfaces
+                .iter()
+                .filter(|interface| interface.driver == massless.driver)
+            {
+                diagonal += interface.conductance_w_k;
+                let reconstruction = interface.reconstruction.as_ref().unwrap();
+                let mut base_c = 0.0;
+                for &(row, weight) in &reconstruction.temp_from_state {
+                    base_c += weight * before_x[row];
+                }
+                for &(col, weight) in &reconstruction.temp_from_ext {
+                    if col == ground_col {
+                        diagonal -= interface.conductance_w_k * weight;
+                    } else {
+                        base_c += weight * snapshot.last_u[col];
+                    }
+                }
+                base_c += window_cross_weight * snapshot.last_u[window_col];
+                rhs += interface.conductance_w_k * base_c;
+            }
+            rhs / diagonal
+        };
+
+        let ports = PortSlots::default();
+        let env = env_with_zone_temps(&[22.0]);
+        bundle
+            .thermal
+            .prepare_inputs(&ports, &env)
+            .expect("the window and massless slab prepare");
+        let prepared = bundle.thermal.snapshot_state();
+        assert!(
+            prepared.floor_buoyancy_pre_u[window_col] != prepared.last_u[window_col],
+            "the fixture must apply a nonzero window exchange correction"
+        );
+        let expected = expected_ground_temperature(&prepared);
+        assert!(
+            (prepared.last_u[ground_col] - expected).abs() < 1.0e-9,
+            "the ground driver must include the corrected window source: got {} C, expected {expected} C",
+            prepared.last_u[ground_col]
+        );
+
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        bundle
+            .thermal
+            .integrate(&ports, &env, &mut out)
+            .expect("the window and massless slab integrate");
+        let integrated = bundle.thermal.snapshot_state();
+        let expected = expected_ground_temperature(&integrated);
+        assert!(
+            (integrated.last_u[ground_col] - expected).abs() < 1.0e-9,
+            "integrate must refresh the same window-driven ground source: got {} C, expected {expected} C",
+            integrated.last_u[ground_col]
+        );
+    }
+
+    /// The window heat-gain diagnostic includes the same dynamic interior
+    /// convection and longwave corrections that moved the committed glass-node
+    /// and zone-air state, evaluated at the committed temperatures.
+    #[test]
+    fn window_heat_gain_includes_dynamic_interior_exchange() {
+        use hares_envelope::thermal_solver::{BoundaryDiagnosticInfo, DrivingTemp};
+        use hares_physics::window_convection::WindowInteriorConvectionPrepared;
+        use hares_types::{DomainSolver, PortSlots};
+
+        let mut window = dirt_floor_boundary();
+        window.id = "south-window".to_string();
+        window.boundary_type = BoundaryType::Window;
+        window.area_m2 = 12.0;
+        window.interior_zone = Some(ZoneType::Conditioned);
+        window.exterior_zone = Some(ZoneType::Outdoor);
+        window.tilt_deg = Some(90.0);
+        window.perimeter_m = None;
+        window.foundation_depth_m = None;
+        window.slab_spec = None;
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.boundaries = vec![concrete_slab_boundary(), window];
+        building.windows = vec![hares_input::hpxml::Window {
+            id: "south-window".to_string(),
+            area_m2: 12.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(3.0),
+            shgc: Some(0.769),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: None,
+            height: None,
+            overhang: None,
+        }];
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let mut bundle = slab_bundle(&building, &defaults, &weather_avgs);
+        let mut env = env_with_zone_temps(&[22.0]);
+        env.weather.outdoor_temp_c = 10.0;
+        env.weather.sky_temp_c = 10.0;
+        env.weather.wind_speed_m_s = 2.0;
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        bundle
+            .thermal
+            .resolve(
+                &PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+                &mut out,
+            )
+            .expect("the window step resolves");
+
+        let snapshot = bundle.thermal.snapshot_state();
+        let config = bundle.thermal.config();
+        let window = &config.interior_exchange.window_surfaces[0];
+        let surface_temperature = |surface: &hares_envelope::InteriorRadiationSurface| {
+            let mut temperature = surface.r_th_k_w * snapshot.last_u[surface.input_col];
+            for &(row, weight) in &surface.temp_from_state {
+                temperature += weight * snapshot.x[row];
+            }
+            for &(col, weight) in &surface.temp_from_ext {
+                temperature += weight * snapshot.last_u[col];
+            }
+            for &(col, weight) in &surface.cross_surface_inputs {
+                temperature += weight * snapshot.last_u[col];
+            }
+            temperature
+        };
+        let glass_c = surface_temperature(
+            &config.interior_exchange.radiation_surfaces[window.radiation_surface_index],
+        );
+        let zone_c = snapshot.x[window.zone_state_row];
+        let h_live = WindowInteriorConvectionPrepared::new(window.height_m, window.tilt_deg)
+            .h_w_m2_k(
+                glass_c,
+                zone_c,
+                env.weather.pressure_pa(),
+                env.zones[0].humidity_ratio,
+            );
+        let convection_w = (h_live - window.h_static_w_m2_k) * window.area_m2 * (glass_c - zone_c);
+        let geometry: Vec<hares_envelope::InteriorSurface> = config
+            .interior_exchange
+            .radiation_surfaces
+            .iter()
+            .map(|surface| hares_envelope::InteriorSurface {
+                area_m2: surface.area_m2,
+                emissivity: surface.emissivity,
+            })
+            .collect();
+        let temperatures: Vec<f64> = config
+            .interior_exchange
+            .radiation_surfaces
+            .iter()
+            .map(surface_temperature)
+            .collect();
+        let coefficients =
+            hares_envelope::longwave_radiation::ScriptFCoefficients::compute(&geometry);
+        let mut exact_w = vec![0.0; geometry.len()];
+        coefficients.net_flux_w_into_slice(&temperatures, &mut exact_w);
+        let mut linear_w = vec![0.0; geometry.len()];
+        hares_envelope::longwave_radiation::interior_longwave_linearised_w_into_slice(
+            &geometry,
+            &temperatures,
+            20.0,
+            &mut linear_w,
+        );
+        let longwave_w =
+            exact_w[window.radiation_surface_index] - linear_w[window.radiation_surface_index];
+        let dynamic_w = convection_w + longwave_w;
+        assert!(
+            dynamic_w.abs() > 1.0e-6,
+            "the fixture must exercise the dynamic films"
+        );
+        let (ua_w_k, outdoor_c) = config
+            .boundary_diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::SteadyState {
+                    ua_w_k,
+                    driving_temp: DrivingTemp::Outdoor,
+                    category: hares_envelope::BoundaryCategory::Window,
+                    ..
+                } => Some((*ua_w_k, env.weather.outdoor_temp_c)),
+                _ => None,
+            })
+            .expect("the window has a steady-state diagnostic");
+        let exterior = config
+            .exterior_surfaces
+            .iter()
+            .find(|surface| {
+                surface.boundary_category == Some(hares_envelope::BoundaryCategory::Window)
+            })
+            .expect("the window has an exterior surface");
+        let exterior_live_w: f64 = snapshot
+            .last_coupling
+            .iter()
+            .filter(|coupling| {
+                coupling.state_idx == exterior.state_index
+                    && coupling.input_col == exterior.input_index
+            })
+            .map(|coupling| {
+                coupling.conductance_w_k * (outdoor_c - snapshot.x[exterior.state_index])
+            })
+            .sum();
+        let expected_w = ua_w_k * (outdoor_c - zone_c) + exterior_live_w + dynamic_w;
+        assert!(
+            (bundle.thermal.component_gains().window_heat_gain_w - expected_w).abs() < 1.0e-8,
+            "window diagnostic {} W must include the dynamic correction {dynamic_w} W; expected {expected_w} W",
+            bundle.thermal.component_gains().window_heat_gain_w
         );
     }
 

@@ -263,6 +263,8 @@ pub struct WindowInteriorConvectionSurface {
     /// Index of the window's entry in
     /// [`InteriorExchangeConfig::radiation_surfaces`].
     pub radiation_surface_index: usize,
+    /// Index of this window's steady-state boundary diagnostic, when configured.
+    pub diagnostic_index: Option<usize>,
     /// Window area (`m^2`).
     pub area_m2: f64,
     /// Interior-face tilt from horizontal [degrees], HPXML convention.
@@ -1778,11 +1780,11 @@ impl ThermalSolverConfig {
                 ));
             }
             if !(surface.emissivity.is_finite()
-                && surface.emissivity > 0.0
+                && surface.emissivity >= 0.0
                 && surface.emissivity <= 1.0)
             {
                 return Err(format!(
-                    "{label}: emissivity must be in (0, 1], got {}",
+                    "{label}: emissivity must be in [0, 1], got {}",
                     surface.emissivity
                 ));
             }
@@ -1856,8 +1858,33 @@ impl ThermalSolverConfig {
             ));
         }
         let mut seen_window_cols = std::collections::HashSet::new();
+        let mut seen_window_diagnostics = std::collections::HashSet::new();
         for (idx, window) in exchange.window_surfaces.iter().enumerate() {
             let label = format!("window interior convection surface {idx}");
+            if let Some(diagnostic_index) = window.diagnostic_index {
+                if diagnostic_index >= self.boundary_diagnostics.len() {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} out of range ({} diagnostics)",
+                        self.boundary_diagnostics.len()
+                    ));
+                }
+                if !matches!(
+                    self.boundary_diagnostics[diagnostic_index],
+                    BoundaryDiagnosticInfo::SteadyState {
+                        category: BoundaryCategory::Window,
+                        ..
+                    }
+                ) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} does not name a window diagnostic"
+                    ));
+                }
+                if !seen_window_diagnostics.insert(diagnostic_index) {
+                    return Err(format!(
+                        "{label}: diagnostic_index {diagnostic_index} is shared by multiple windows"
+                    ));
+                }
+            }
             if window.zone_state_row >= n_states {
                 return Err(format!(
                     "{label}: zone_state_row {} out of range (model has {n_states} states)",
@@ -3019,6 +3046,37 @@ mod tests {
                 "sky_dome_factor {good} is physical and must validate"
             );
         }
+    }
+
+    #[test]
+    fn validate_accepts_zero_emissivity_radiation_enclosure() {
+        let radiation_surfaces = (0..2)
+            .map(|input_col| InteriorRadiationSurface {
+                input_col,
+                area_m2: 20.0,
+                emissivity: 0.0,
+                r_th_k_w: 1.0,
+                temp_from_state: Vec::new(),
+                temp_from_ext: Vec::new(),
+                cross_surface_inputs: Vec::new(),
+            })
+            .collect();
+        let config = ThermalSolverConfig {
+            interior_exchange: InteriorExchangeConfig {
+                radiation_surfaces,
+                radiation_enclosures: vec![InteriorRadiationEnclosure {
+                    surface_start: 0,
+                    surface_len: 2,
+                }],
+                window_surfaces: Vec::new(),
+            },
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+
+        assert!(
+            config.validate(1, 2).is_ok(),
+            "zero-emissivity surfaces disable radiative exchange; they are not invalid geometry"
+        );
     }
 
     #[test]

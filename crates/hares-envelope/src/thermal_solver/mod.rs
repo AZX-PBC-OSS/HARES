@@ -440,7 +440,10 @@ struct ThermalResolveBackup {
     ideal_capacity_degraded_zones: HashSet<ZoneId>,
     last_prepared_natural_vent_flow_m3_s: f64,
     doorway_mixing: Vec<InterzoneMixingRecord>,
+    pressure_pa: f64,
+    window_humidity: Vec<f64>,
 }
+
 
 /// Construction-time geometry and connectivity of one configured doorway.
 /// Its step-start flow state lives in `ThermalSolver::last_mixing`, in the
@@ -3826,6 +3829,8 @@ impl ThermalSolver {
             ideal_capacity_degraded_zones: HashSet::with_capacity(n_zones_for_latent),
             last_prepared_natural_vent_flow_m3_s: 0.0,
             doorway_mixing: last_mixing.clone(),
+            pressure_pa: interior_exchange_state.window_environment().0,
+            window_humidity: interior_exchange_state.window_environment().1.to_vec(),
         };
         Ok(Self {
             aggregate_conditioned_zones,

@@ -20,11 +20,12 @@ use hares_envelope::boundary_rc::{
 };
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnosticInfo, ExteriorSurfaceInfo, FloatingSurfaceSchurMap,
-    InfiltrationMethod, InteriorConvectionSurface, InteriorExchangeConfig,
-    InteriorRadiationEnclosure, InteriorRadiationSurface, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, NaturalVentilationConfig, NodeId, OutputMapping, StateSpaceModel,
-    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowInteriorConvectionSurface,
-    WindowSolarProperties, star_mesh_window_interior_convection_w_m2_k,
+    GroundDomainInitialization, InfiltrationMethod, InteriorConvectionSurface,
+    InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, KivaGroundDomainConfig,
+    NaturalVentilationConfig, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig, WindowInteriorConvectionSurface, WindowSolarProperties,
+    star_mesh_window_interior_convection_w_m2_k,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -689,6 +690,44 @@ pub fn interior_exchange_solver_with_ach(
     enable_tarp: bool,
     ach: Option<f64>,
 ) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        enable_exchange,
+        enable_tarp,
+        ach,
+        false,
+    )
+}
+
+/// The enclosure fixture with a ground domain whose grade wind overflows only
+/// under non-zero wind, failing the integrate phase after prepare succeeds.
+pub fn interior_exchange_solver_with_failing_ground(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        None,
+        true,
+    )
+}
+
+fn interior_exchange_solver_with_ach_and_failing_ground(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    enable_exchange: bool,
+    enable_tarp: bool,
+    ach: Option<f64>,
+    failing_ground: bool,
+) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
     let zone_caps = derive_zone_capacitances(
         &[ZoneInput {
             floor_area_m2: Some(24.0),
@@ -868,6 +907,7 @@ pub fn interior_exchange_solver_with_ach(
         zone_input_col: zone_col,
         surface_input_col: surface_cols[2],
         radiation_surface_index: 2,
+        diagnostic_index: None,
         area_m2: window_area,
         tilt_deg: 90.0,
         height_m: NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M,
@@ -919,6 +959,26 @@ pub fn interior_exchange_solver_with_ach(
             .map(|ach| (ZONE, InfiltrationMethod::Ach { ach }))
             .into_iter()
             .collect(),
+        ground_domains: if failing_ground {
+            vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0e308,
+            }]
+        } else {
+            Vec::new()
+        },
         ..ThermalSolverConfig::new(ZONE)
     };
 

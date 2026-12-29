@@ -574,6 +574,40 @@ fn legacy_window_column_layout_restores_raw_capacity_and_couplings() {
 }
 
 #[test]
+fn failed_resolve_restores_window_environment_for_immediate_capacity() {
+    let (mut solver, mut env, _) =
+        common::interior_exchange_solver_with_failing_ground(DT_S, 25.0, 0.0);
+    env.weather.wind_speed_m_s = 0.0;
+    env.weather.pressure_kpa = 95.0;
+    env.zones[0].humidity_ratio = 0.006;
+    let ports = gain_ports(300.0);
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .expect("the calm step resolves");
+    let committed = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
+    let committed_snapshot = solver.snapshot_state();
+
+    let mut failing_env = env.clone();
+    failing_env.weather.wind_speed_m_s = 10.0;
+    failing_env.weather.pressure_kpa = 85.0;
+    failing_env.zones[0].humidity_ratio = 0.016;
+    solver
+        .resolve_new(&ports, &failing_env, Duration::from_secs_f64(DT_S))
+        .expect_err("the ground advance must fail after prepare commits");
+
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed resolve must restore every checkpointed field"
+    );
+    assert_eq!(
+        solver.solve_ideal_capacity_for_target(ZONE, 21.0).to_bits(),
+        committed.to_bits(),
+        "a failed resolve must also restore the pre-prepare pressure and humidity"
+    );
+}
+
+#[test]
 fn combined_ideal_capacity_fold_lands_on_target_with_interior_exchange() {
     for (initial_c, target_c, label) in [(26.0, 21.0, "cooling"), (16.0, 23.0, "heating")] {
         let (mut solver, env, fixture) =

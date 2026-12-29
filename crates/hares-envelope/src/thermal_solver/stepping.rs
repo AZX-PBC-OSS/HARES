@@ -3034,6 +3034,7 @@ impl ThermalSolver {
                     delta_ua * (self.cached_outdoor_temp_c - self.x[state_idx]);
             }
         }
+        self.apply_dynamic_window_diagnostic_residuals(u);
         for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
             use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
             let (q, category, zone_id) = match diag {
@@ -3309,6 +3310,12 @@ impl ThermalSolver {
         if self.config.has_nonlinear_interior_exchange() {
             self.capture_interior_convection_resolve_backup();
         }
+        if self.config.interior_exchange.is_active() {
+            let (pressure_pa, window_humidity) = self.interior_exchange_state.window_environment();
+            let backup = &mut self.resolve_backup;
+            backup.pressure_pa = pressure_pa;
+            backup.window_humidity.copy_from_slice(window_humidity);
+        }
         if !self.interior_surface_temps.is_empty() || !self.interior_surface_prev_temps.is_empty() {
             self.capture_interior_resolve_backup();
         }
@@ -3378,6 +3385,10 @@ impl ThermalSolver {
         if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u
                 .copy_from(&backup.interior_convection_pre_u);
+        }
+        if self.config.interior_exchange.is_active() {
+            self.interior_exchange_state
+                .restore_window_environment(backup.pressure_pa, &backup.window_humidity);
         }
         if !self.interior_surface_temps.is_empty() {
             for (committed, save) in self

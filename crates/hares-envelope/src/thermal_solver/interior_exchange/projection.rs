@@ -117,6 +117,88 @@ impl ThermalSolver {
         result.map_err(|err| HaresError::Envelope(format!("{context}: {err}")))
     }
 
+    /// Add the dynamic interior-exchange contributions to every configured
+    /// window diagnostic. Surface temperatures and each enclosure's exact-T^4
+    /// correction are evaluated once at the committed state and corrected input.
+    pub(in crate::thermal_solver) fn apply_dynamic_window_diagnostic_residuals(
+        &mut self,
+        u: &DVector<f64>,
+    ) {
+        let Self {
+            config,
+            x,
+            interior_exchange_state: state,
+            window_diagnostic_residual_w,
+            ..
+        } = self;
+        let u_slice = u.as_slice();
+        for (surface_idx, surface) in config
+            .interior_exchange
+            .radiation_surfaces
+            .iter()
+            .enumerate()
+        {
+            let mut temperature = surface.r_th_k_w * u_slice[surface.input_col];
+            for &(row, weight) in &surface.temp_from_state {
+                temperature += weight * x[row];
+            }
+            for &(col, weight) in &surface.temp_from_ext {
+                temperature += weight * u_slice[col];
+            }
+            for &(col, weight) in &surface.cross_surface_inputs {
+                temperature += weight * u_slice[col];
+            }
+            state.radiation_temps_buf[surface_idx] = temperature;
+        }
+        for (enclosure_idx, enclosure) in config
+            .interior_exchange
+            .radiation_enclosures
+            .iter()
+            .enumerate()
+        {
+            let start = enclosure.surface_start;
+            let len = enclosure.surface_len;
+            let end = start + len;
+            if !config
+                .interior_exchange
+                .window_surfaces
+                .iter()
+                .any(|window| {
+                    (start..end).contains(&window.radiation_surface_index)
+                        && window.diagnostic_index.is_some()
+                })
+            {
+                continue;
+            }
+            state.enclosure_coeffs[enclosure_idx].exact_correction_w_into_slice(
+                &state.radiation_ea[start..end],
+                &state.radiation_linear_h_area[start..end],
+                &state.radiation_temps_buf[start..end],
+                &mut state.radiation_delta_buf[..len],
+            );
+            for (slot, window) in config.interior_exchange.window_surfaces.iter().enumerate() {
+                if !(start..end).contains(&window.radiation_surface_index) {
+                    continue;
+                }
+                let Some(diag_idx) = window.diagnostic_index else {
+                    continue;
+                };
+                let glass_c = state.radiation_temps_buf[window.radiation_surface_index];
+                let zone_c = x[window.zone_state_row];
+                let h_live = state.prepared_window_convection[slot].h_w_m2_k(
+                    glass_c,
+                    zone_c,
+                    state.pressure_pa,
+                    state.window_humidity[slot],
+                );
+                let convection_w =
+                    (h_live - window.h_static_w_m2_k) * window.area_m2 * (glass_c - zone_c);
+                let longwave_w = state.radiation_delta_buf[window.radiation_surface_index - start];
+                window_diagnostic_residual_w[diag_idx] += convection_w + longwave_w;
+            }
+        }
+    }
+
     /// Applies the exact-T^4 interior longwave and dynamic window-convection
     /// corrections to the step input vector using the environment's site
     /// pressure and solved zone humidity, then the existing TARP convection

@@ -433,6 +433,19 @@ impl InteriorExchangeState {
             .copy_from_slice(&self.initial_window_humidity);
     }
 
+    pub(in crate::thermal_solver) fn window_environment(&self) -> (f64, &[f64]) {
+        (self.pressure_pa, &self.window_humidity)
+    }
+
+    pub(in crate::thermal_solver) fn restore_window_environment(
+        &mut self,
+        pressure_pa: f64,
+        window_humidity: &[f64],
+    ) {
+        self.pressure_pa = pressure_pa;
+        self.window_humidity.copy_from_slice(window_humidity);
+    }
+
     pub(in crate::thermal_solver) fn save_environment(&mut self) {
         self.environment_save_pressure_pa = self.pressure_pa;
         self.environment_save_window_humidity
