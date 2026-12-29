@@ -14,7 +14,7 @@ use crate::hvac::speed_control::SpeedControlMode;
 pub const MULTI_HEAD_MINI_SPLIT_TYPE_NAME: &str = "Multi Head Mini Split";
 
 /// Version of the equipment-local composite checkpoint blob.
-pub const MULTI_HEAD_MSHP_CHECKPOINT_VERSION: u32 = 1;
+pub const MULTI_HEAD_MSHP_CHECKPOINT_VERSION: u32 = 2;
 
 /// Default minimum interval between an active heating/cooling reversal `[s]`.
 pub const DEFAULT_MIN_MODE_SWITCH_TIME_S: f64 = 300.0;
@@ -46,6 +46,10 @@ pub const HEAD_FRACTION_MAX: f64 = 1.01;
 
 /// Minimum internal EIR curve value accepted before EIR safety-floor runtime clamp.
 const EIR_CURVE_FLOOR: f64 = 1e-6;
+
+/// Upper PLR domain bound on which the EIR-FPLR cubics are validated and
+/// evaluated. Shared by [`validate_eir_cubic`] and the runtime cycling solve.
+pub(crate) const EIR_FPLR_MAX_PLR: f64 = 1.5;
 
 fn default_one() -> f64 {
     1.0
@@ -196,9 +200,6 @@ pub struct MultispeedOutdoorAxisConfig {
     pub stage_capacities_w: Vec<f64>,
     /// Stage energy input ratios `[W/W]`.
     pub stage_eirs: Vec<f64>,
-    /// Optional per-stage sensible heat ratios (cooling axes).
-    #[serde(default)]
-    pub stage_shrs: Vec<f64>,
     /// Continuous multi-speed control mode (single/two-speed rejected in v1).
     #[serde(default = "default_multispeed_mode")]
     pub speed_control_mode: SpeedControlMode,
@@ -478,13 +479,6 @@ impl MultispeedOutdoorAxisConfig {
                 self.stage_eirs.len()
             )));
         }
-        if !self.stage_shrs.is_empty() && self.stage_shrs.len() != self.stage_capacities_w.len() {
-            return Err(HaresError::Equipment(format!(
-                "{label}: stage_shrs length {} must match stage count {}",
-                self.stage_shrs.len(),
-                self.stage_capacities_w.len()
-            )));
-        }
         let mut previous = 0.0;
         for (index, &cap) in self.stage_capacities_w.iter().enumerate() {
             if !cap.is_finite() || cap <= 0.0 {
@@ -504,13 +498,6 @@ impl MultispeedOutdoorAxisConfig {
             if !eir.is_finite() || eir <= 0.0 {
                 return Err(HaresError::Equipment(format!(
                     "{label}: stage_eirs[{index}] must be finite and positive, got {eir}"
-                )));
-            }
-        }
-        for (index, &shr) in self.stage_shrs.iter().enumerate() {
-            if !shr.is_finite() || shr <= 0.0 || shr > 1.0 {
-                return Err(HaresError::Equipment(format!(
-                    "{label}: stage_shrs[{index}] must be finite in (0.0, 1.0], got {shr}"
                 )));
             }
         }
@@ -540,6 +527,27 @@ impl MultispeedOutdoorAxisConfig {
             )));
         }
         if let Some(curves) = &self.curves {
+            // Ductless multi-head condensers have no single ducted
+            // air-handler flow-fraction variable: reject flow-fraction curves
+            // and bounds fail-closed instead of accepting inert inputs.
+            let has_flow_bounds = curves
+                .bounds
+                .as_ref()
+                .is_some_and(|bounds| bounds.ff_min.is_some() || bounds.ff_max.is_some())
+                || curves.stages.iter().any(|stage| {
+                    stage.capacity_ff.is_some()
+                        || stage.eir_ff.is_some()
+                        || stage.bounds.as_ref().is_some_and(|bounds| {
+                            bounds.ff_min.is_some() || bounds.ff_max.is_some()
+                        })
+                });
+            if has_flow_bounds {
+                return Err(HaresError::Equipment(format!(
+                    "{label}: flow-fraction curves and bounds (capacity_ff, eir_ff, ff_min, ff_max) \
+                     are not supported for multi-head mini-splits; cooling SHR is governed \
+                     per indoor head and there is no ducted air-handler flow fraction"
+                )));
+            }
             use crate::hvac::curve_config::{CurveParentBounds, HvacCurveMode, resolve_curve_set};
             let mode = if label.to_ascii_lowercase().contains("cooling") {
                 HvacCurveMode::CoolingAir
@@ -755,6 +763,30 @@ impl HeadConfig {
 }
 
 impl MultiHeadMiniSplitConfig {
+    /// Validate the composite's shared outdoor defrost configuration: the
+    /// common defrost rules plus the multi-head-only rejection of inert fixed
+    /// power and unsupported resistive defrost zone heat leakage.
+    pub fn validate_defrost(defrost: &DefrostConfig) -> crate::Result<()> {
+        defrost.validate().map_err(|err| {
+            HaresError::Equipment(format!("Multi Head Mini Split defrost config: {err}"))
+        })?;
+        if defrost.defrost_power_w != 0.0 {
+            return Err(HaresError::Equipment(
+                "Multi Head Mini Split: defrost_power_w must be 0.0; the VrfEnergyPlus model \
+                 does not use the legacy fixed defrost power term"
+                    .to_string(),
+            ));
+        }
+        if defrost.resistive_defrost_zone_fraction > 0.0 {
+            return Err(HaresError::Equipment(
+                "Multi Head Mini Split: resistive_defrost_zone_fraction must be 0.0; outdoor \
+                 resistive defrost zone heat leakage is not supported for multi-head mini-splits"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate every composite field except the post-capacity combination
     /// ratio envelope. Used by input layers to fail closed on an
     /// autosize-pending declaration whose capacities are not final yet.
@@ -871,31 +903,26 @@ impl MultiHeadMiniSplitConfig {
                 )));
             }
         }
-        self.defrost.validate().map_err(|err| {
-            HaresError::Equipment(format!("Multi Head Mini Split defrost config: {err}"))
-        })?;
-
-        let mut head_ids: Vec<&str> = Vec::with_capacity(self.heads.len());
-        let mut zone_keys: Vec<&str> = Vec::with_capacity(self.heads.len());
+        Self::validate_defrost(&self.defrost)?;
+        let mut head_ids: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut zone_keys: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (index, head) in self.heads.iter().enumerate() {
             head.validate(index)?;
-            if head_ids.iter().any(|&id| id == head.head_id) {
+            if !head_ids.insert(head.head_id.as_str()) {
                 return Err(HaresError::Equipment(format!(
                     "Multi Head Mini Split: duplicate head id '{}'",
                     head.head_id
                 )));
             }
-            if zone_keys.iter().any(|&key| key == head.zone_key.as_str()) {
+            if !zone_keys.insert(head.zone_key.as_str()) {
                 return Err(HaresError::Equipment(format!(
                     "Multi Head Mini Split: duplicate head zone '{}'",
                     head.zone_key
                 )));
             }
-            head_ids.push(head.head_id.as_str());
-            zone_keys.push(head.zone_key.as_str());
         }
         if let ModePriority::MasterZone { master_head_id } = &self.mode_priority
-            && !head_ids.iter().any(|id| *id == master_head_id)
+            && !head_ids.contains(master_head_id.as_str())
         {
             return Err(HaresError::Equipment(format!(
                 "Multi Head Mini Split: ModePriority::MasterZone names unknown master head '{master_head_id}'"
@@ -968,11 +995,11 @@ fn validate_biquadratic_coefficients(
 }
 
 fn validate_eir_cubic(label: &str, name: &str, coeffs: &[f64; 4]) -> crate::Result<()> {
-    let extrema = cubic_extrema(*coeffs, (0.0, 1.5))
+    let extrema = cubic_extrema(*coeffs, (0.0, EIR_FPLR_MAX_PLR))
         .map_err(|err| HaresError::Equipment(format!("{label}: {name}: {err}")))?;
     if extrema.minimum < EIR_CURVE_FLOOR {
         return Err(HaresError::Equipment(format!(
-            "{label}: {name} minimum {} over PLR [0, 1.5] is below the {EIR_CURVE_FLOOR} safety floor",
+            "{label}: {name} minimum {} over PLR [0, {EIR_FPLR_MAX_PLR}] is below the {EIR_CURVE_FLOOR} safety floor",
             extrema.minimum
         )));
     }

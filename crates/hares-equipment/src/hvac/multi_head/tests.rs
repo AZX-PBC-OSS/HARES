@@ -6,8 +6,8 @@ use chrono::{FixedOffset, TimeZone};
 use hares_physics::psychrometrics::wet_bulb_from_humidity_ratio;
 use hares_types::{
     Conditioning, ControlSignal, EnvironmentState, EquipmentId, GridState, IdealZoneCapacity,
-    OperatingMode, PortSlots, SpaceKind, SurfaceIrradiance, UnavailablePeriodState, WeatherState,
-    ZoneId, ZoneKey, ZoneMap, ZoneRecord, ZoneState, telemetry_keys as tk,
+    OperatingMode, PortSlots, SpaceKind, SurfaceIrradiance, UnavailablePeriodState, VariableKind,
+    WeatherState, ZoneId, ZoneKey, ZoneMap, ZoneRecord, ZoneState, telemetry_keys as tk,
 };
 
 use super::config::{
@@ -458,7 +458,6 @@ fn fail_closed_v1_scope_rejects_every_excluded_configuration() {
     cfg.cooling = OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
         stage_capacities_w: vec![3000.0, 6000.0],
         stage_eirs: vec![0.4, 0.28],
-        stage_shrs: Vec::new(),
         speed_control_mode: crate::hvac::speed_control::SpeedControlMode::MultiSpeedInterpolated,
         plf_cd: 0.25,
         min_plr: None,
@@ -1182,7 +1181,6 @@ fn multispeed_stages_modulate_clamp_and_emit_one_proxy_warning_per_axis() {
         OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
             stage_capacities_w: caps,
             stage_eirs: eirs,
-            stage_shrs: Vec::new(),
             speed_control_mode:
                 crate::hvac::speed_control::SpeedControlMode::MultiSpeedInterpolated,
             plf_cd: 0.25,
@@ -1253,6 +1251,44 @@ fn multispeed_stages_modulate_clamp_and_emit_one_proxy_warning_per_axis() {
     );
     assert!(cycle_eq.last_rtf > 0.0 && cycle_eq.last_rtf < 1.0);
     assert!(cycle_eq.last_plf < 1.0);
+}
+
+#[test]
+fn multispeed_speed_labels_cover_every_configured_stage() {
+    let mut config = base_config();
+    let stages = MultispeedOutdoorAxisConfig {
+        stage_capacities_w: vec![1000.0, 2000.0, 3000.0, 4000.0, 6000.0],
+        stage_eirs: vec![0.5, 0.45, 0.4, 0.35, 0.3],
+        speed_control_mode: crate::hvac::SpeedControlMode::MultiSpeedInterpolated,
+        plf_cd: 0.25,
+        min_plr: None,
+        curves: None,
+    };
+    config.cooling = OutdoorPerformanceModel::MultispeedStages(stages.clone());
+    config.heating = OutdoorPerformanceModel::MultispeedStages(stages);
+    let env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    let mut eq = initialize(config, &env);
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 3500.0), (ZoneId(2), 3500.0)],
+    );
+    assert_eq!(eq.telemetry().get(tk::SPEED_INDEX), Some(4.0));
+    let field = eq
+        .descriptor()
+        .telemetry_fields
+        .iter()
+        .find(|field| field.name == tk::SPEED_INDEX)
+        .expect("speed index is declared");
+    let VariableKind::Enum { labels } = &field.kind else {
+        panic!("speed index must be an enumerated channel")
+    };
+    assert_eq!(
+        labels.get(4),
+        Some("4"),
+        "the top configured stage has a label"
+    );
 }
 
 #[test]
@@ -1616,7 +1652,7 @@ fn checkpoint_rejects_version_topology_trailing_and_corruption_atomically() {
 
     // Version mismatch.
     let mut wrong_version = state_before.clone();
-    wrong_version[..4].copy_from_slice(&2u32.to_le_bytes());
+    wrong_version[..4].copy_from_slice(&(MULTI_HEAD_MSHP_CHECKPOINT_VERSION + 1).to_le_bytes());
     let err = eq.load_state(&wrong_version).unwrap_err();
     assert!(matches!(err, hares_types::HaresError::Equipment(_)));
     assert!(err.to_string().contains("version"), "{err}");
@@ -1832,7 +1868,6 @@ fn checkpoint_restore_accepts_valid_multispeed_speed_index() {
         OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
             stage_capacities_w: capacities,
             stage_eirs: eirs,
-            stage_shrs: Vec::new(),
             speed_control_mode:
                 crate::hvac::speed_control::SpeedControlMode::MultiSpeedInterpolated,
             plf_cd: 0.25,
@@ -2484,4 +2519,689 @@ fn cross_tier_thermostat_collisions_flow_to_health_and_warnings() {
         "collision warning must name the composite and head tiers, got {warnings:?}"
     );
     assert_eq!(eq.take_health_counts().cross_tier_deadband_events, 0);
+}
+
+#[test]
+fn active_mode_end_use_split_is_non_negative_and_checkpoint_restores() {
+    let mut cfg = MultiHeadMiniSplitConfig {
+        equipment_id: None,
+        heads: vec![
+            head("h1", "z1", 3255.2443514112383, 3263.0006580613554),
+            head("h2", "z2", 3573.509939853102, 3597.5336293224245),
+            head("h3", "z3", 3842.2351866494864, 3859.158853068948),
+        ],
+        cooling: identity_vrf(10_500.0, 0.28),
+        heating: identity_vrf(10_500.0, 0.34),
+        ..base_config()
+    };
+    cfg.heads[0].fan_power_w = 84.78260680567473;
+    cfg.heads[1].fan_power_w = 81.5216808533296;
+    cfg.heads[2].fan_power_w = 33.70377314276993;
+
+    let env = env_with_zones(
+        &[(1, 16.0), (2, 16.0), (3, 16.0)],
+        5.8816092112101614,
+        0.005,
+    );
+    let mut eq = initialize(cfg, &env);
+    eq.prepare_control(&env);
+    for (zone, cap) in [
+        (1u16, 2948.9910502918065),
+        (2u16, 1012.4037049710751),
+        (3u16, 210.27978817000985),
+    ] {
+        eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+            zone: ZoneId(zone),
+            capacity_w: cap,
+            degraded: false,
+        }))
+        .unwrap();
+    }
+    eq.update_control(&env);
+    let mut ports = ports_for(&eq);
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+    let heating_w = eq.electric_power_for_end_use(&hares_types::EndUse::HVAC_HEATING);
+    let cooling_w = eq.electric_power_for_end_use(&hares_types::EndUse::HVAC_COOLING);
+    assert!(
+        heating_w > 0.0 && cooling_w == 0.0,
+        "active heating assigns meter power to heating and exact 0.0 to cooling: heating_w={heating_w} cooling_w={cooling_w}"
+    );
+    assert_eq!(heating_w, metered_electric_w(&eq));
+
+    let saved = eq.save_state().unwrap();
+    eq.load_state(&saved)
+        .expect("checkpoint saved after a valid heating step must restore cleanly");
+}
+
+#[test]
+fn checkpoint_rejects_impossible_outdoor_mode_combinations() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+        &state_before,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+        EquipmentId(0),
+    )
+    .unwrap();
+    decoded.outdoor.active_mode = OutdoorMode::Off;
+    decoded.outdoor.last_non_off_mode = Some(OutdoorMode::Off);
+    let bytes = crate::try_save_versioned(
+        &decoded,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+    )
+    .unwrap();
+
+    assert!(
+        eq.load_state(&bytes).is_err(),
+        "last_non_off_mode = Some(Off) is an impossible checkpoint state and must fail closed"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+}
+
+#[test]
+fn non_addressable_hvac_controller_exposes_metadata_and_rejects_remote_dr() {
+    let env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    let mut cfg = equipment_config(base_config(), "mh");
+    cfg.hvac_controller = hares_types::HvacControllerMetadata::new(
+        hares_types::HvacControllerConnectivity::Smart {
+            remote_dr_addressable: hares_types::RemoteDrAddressability::NotAddressable,
+        },
+        hares_types::HvacControllerWiring::LowVoltage,
+    );
+    let mut eq = MultiHeadMiniSplit::new(cfg.clone());
+    eq.init(&cfg, &env).expect("init succeeds");
+
+    let controller = eq
+        .hvac_controller()
+        .expect("composite must expose resolved HVAC controller metadata");
+    assert!(
+        !controller.accepts_remote_dr(),
+        "non-addressable controller metadata must report accepts_remote_dr() == false"
+    );
+
+    eq.prepare_control(&env);
+    let dr_result = eq.apply_control(&ControlSignal::DemandResponse {
+        level: hares_types::DRLevel::Moderate,
+        duration_s: None,
+    });
+    assert!(
+        dr_result.is_err(),
+        "non-addressable composite must reject active remote DR signals"
+    );
+}
+
+#[test]
+fn vrf_overload_clamps_eir_curve_evaluation_to_validated_domain() {
+    let mut cfg = base_config();
+    cfg.heads[0].cooling_capacity_w = 3500.0;
+    cfg.heads[1].cooling_capacity_w = 3500.0;
+    cfg.piping_correction_factor_cooling = 0.8;
+    let OutdoorPerformanceModel::VrfSysCurve(cooling) = &mut cfg.cooling else {
+        panic!("base cooling axis is VRF");
+    };
+    cooling.rated_capacity_w = 5000.0;
+    cooling.rated_eir = 0.3;
+    cooling.eir_fplr_high = Some([3.1, -0.45, -2.55, 1.0]);
+    cfg.validate()
+        .expect("CR 1.4 is in the envelope and the high-PLR cubic is valid on [0, 1.5]");
+    let mut warnings = Vec::new();
+    let axis = physics::resolve_outdoor_axis(
+        &cfg.cooling,
+        None,
+        cfg.piping_correction_factor_cooling,
+        7000.0,
+        "mh",
+        "cooling",
+        &mut warnings,
+    )
+    .expect("axis resolves");
+    let input = OutdoorEvalInput {
+        is_heating: false,
+        oat_c: 35.0,
+        entering_db_c: 24.0,
+        entering_wb_c: 17.0,
+        total_request_w: 7000.0,
+        f_max: 1.0,
+        defrost: EffectiveDefrost::inactive(),
+    };
+    let out = evaluate_outdoor(&axis, &input, &mut [], "mh").expect("outdoor evaluates");
+    assert!(
+        (out.plr_raw - 1.75).abs() < 1e-12,
+        "raw PLR is reported unclamped"
+    );
+    assert!(
+        (out.plr_eval - 1.5).abs() < 1e-12,
+        "PLR_eval clamps to the validated upper bound"
+    );
+    assert!(
+        (out.eir_fplr - 0.0625).abs() < 1e-12,
+        "the cubic evaluates at PLR 1.5, not at the extrapolated 1.75"
+    );
+}
+
+#[test]
+fn curve_validators_reject_negative_boundary_configurations() {
+    let base = base_config();
+    base.validate().expect("base config valid");
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.cap_ft[0] = f64::NAN;
+    }
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("must be finite")
+    );
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.eir_fplr_low = [1.0, -8.0, 12.0, 0.0];
+    }
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("safety floor")
+    );
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.eir_fplr_high = Some([3.1, -0.45, -2.55, 1.0]);
+    }
+    // The high cubic alone is valid; a second check uses an interior-negative cubic.
+    cfg.validate().expect("valid high cubic accepted");
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.eir_fplr_high = Some([1.0, -8.0, 12.0, 0.0]);
+    }
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("safety floor")
+    );
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.plf_fplr = [0.5, -2.0, 1.0];
+    }
+    assert!(cfg.validate().unwrap_err().to_string().contains("plf_fplr"));
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.cap_ft_high = Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("supplied together")
+    );
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.cap_ft_high = Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        axis.eir_ft_high = Some([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("outdoor_temp_boundary_c")
+    );
+
+    let mut cfg = base.clone();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut cfg.cooling {
+        axis.min_plr = 1.5;
+    }
+    assert!(cfg.validate().unwrap_err().to_string().contains("min_plr"));
+
+    for (label, coeffs, input_min, input_max, output_min, output_max) in [
+        (
+            "inverted domain",
+            [0.618055, 0.381945, 0.0, 0.0],
+            1.5,
+            0.5,
+            None,
+            None,
+        ),
+        (
+            "non-finite coefficient",
+            [f64::INFINITY, 0.0, 0.0, 0.0],
+            0.5,
+            1.5,
+            None,
+            None,
+        ),
+        (
+            "output_max below one",
+            [0.618055, 0.381945, 0.0, 0.0],
+            0.5,
+            1.5,
+            Some(1.0),
+            Some(0.5),
+        ),
+        (
+            "inverted output limits",
+            [0.618055, 0.381945, 0.0, 0.0],
+            0.5,
+            1.5,
+            Some(1.5),
+            Some(1.2),
+        ),
+    ] {
+        let mut cfg = base.clone();
+        cfg.cr_curve_cooling = Some(CombinationRatioCurveConfig {
+            coeffs,
+            input_min,
+            input_max,
+            output_min,
+            output_max,
+        });
+        let err = cfg
+            .validate()
+            .expect_err("invalid combination-ratio curve must fail closed");
+        assert!(
+            err.to_string().contains("cr_curve_cooling"),
+            "{label}: {err}"
+        );
+    }
+
+    let mut cfg = base.clone();
+    cfg.defrost.resistive_defrost_zone_fraction = 0.25;
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("resistive_defrost_zone_fraction")
+    );
+
+    let stage_shrs_json = serde_json::json!({
+        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+        "stage_eirs": [0.3, 0.28, 0.26],
+        "stage_shrs": [0.85, 0.8, 0.75],
+        "speed_control_mode": "MultiSpeedInterpolated",
+        "plf_cd": 0.25
+    });
+    assert!(
+        serde_json::from_value::<MultispeedOutdoorAxisConfig>(stage_shrs_json).is_err(),
+        "stage_shrs is not a multi-head axis field"
+    );
+
+    let flow_bounds_json = serde_json::json!({
+        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+        "stage_eirs": [0.3, 0.28, 0.26],
+        "speed_control_mode": "MultiSpeedInterpolated",
+        "plf_cd": 0.25,
+        "curves": {
+            "stages": [{}, {}, {}],
+            "bounds": {"ff_min": 0.5, "ff_max": 1.2}
+        }
+    });
+    let flow_axis: MultispeedOutdoorAxisConfig =
+        serde_json::from_value(flow_bounds_json).expect("shape deserializes");
+    let mut cfg = base.clone();
+    cfg.cooling = OutdoorPerformanceModel::MultispeedStages(flow_axis);
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("flow-fraction")
+    );
+
+    let flow_curve_json = serde_json::json!({
+        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+        "stage_eirs": [0.3, 0.28, 0.26],
+        "speed_control_mode": "MultiSpeedInterpolated",
+        "plf_cd": 0.25,
+        "curves": {
+            "stages": [
+                {"capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "capacity_ff": [1.0, 0.0, 0.0], "eir_ff": [1.0, 0.0, 0.0]},
+                {"capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "capacity_ff": [1.0, 0.0, 0.0], "eir_ff": [1.0, 0.0, 0.0]},
+                {"capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "capacity_ff": [1.0, 0.0, 0.0], "eir_ff": [1.0, 0.0, 0.0]}
+            ]
+        }
+    });
+    let flow_curve_axis: MultispeedOutdoorAxisConfig =
+        serde_json::from_value(flow_curve_json).expect("shape deserializes");
+    let mut cfg = base.clone();
+    cfg.cooling = OutdoorPerformanceModel::MultispeedStages(flow_curve_axis);
+    assert!(
+        cfg.validate()
+            .unwrap_err()
+            .to_string()
+            .contains("flow-fraction")
+    );
+}
+
+#[test]
+fn legacy_fixed_defrost_power_fails_closed() {
+    let mut config = base_config();
+    config.defrost.defrost_power_w = 50.0;
+
+    let err = config
+        .validate_parts()
+        .expect_err("the VRF model must not accept an inert fixed-power override");
+    assert!(err.to_string().contains("defrost_power_w"), "{err}");
+}
+
+#[test]
+fn defrost_capacity_reduction_factor_scales_capacity_and_resistive_zone_fraction_fails_closed() {
+    let weather = crate::hvac::heat_pump::defrost::DefrostWeatherEval {
+        active: true,
+        time_fraction: 0.1,
+        capacity_multiplier: 0.8,
+        power_multiplier: 1.1,
+        q_defrost_w: 100.0,
+        runtime_scaled_power_w: 50.0,
+        fixed_power_w: 0.0,
+    };
+    let cfg = DefrostConfig {
+        capacity_reduction_factor: 0.5,
+        defrost_discrete_cycle: false,
+        ..DefrostConfig::on_demand(1.0, 0.0)
+    };
+    let continuous = physics::compose_effective_defrost(&cfg, Some(&weather), false, 0.0, false);
+    assert!((continuous.capacity_multiplier - 0.4).abs() < 1e-12);
+
+    let discrete_cfg = DefrostConfig {
+        defrost_discrete_cycle: true,
+        ..cfg
+    };
+    let accumulating =
+        physics::compose_effective_defrost(&discrete_cfg, Some(&weather), false, 0.0, true);
+    assert!((accumulating.capacity_multiplier - 0.4375).abs() < 1e-12);
+
+    let mut base = base_config();
+    base.defrost = DefrostConfig {
+        strategy: crate::hvac::heat_pump::defrost::DefrostStrategy::Resistive,
+        resistive_defrost_capacity_w: 4000.0,
+        resistive_defrost_zone_fraction: 0.25,
+        ..DefrostConfig::on_demand(1.0, 0.0)
+    };
+    let message = base.validate().unwrap_err().to_string();
+    assert!(
+        message.contains("resistive_defrost_zone_fraction"),
+        "{message}"
+    );
+}
+
+#[test]
+fn controller_update_applies_deadband_to_every_head_and_detects_per_head_change() {
+    let env = env_with_zones(&[(1, 20.0), (2, 20.0)], 5.0, 0.004);
+    let mut config = base_config();
+    config.heads[0].deadband_c = Some(1.0);
+    config.heads[1].deadband_c = Some(2.0);
+    let mut eq = initialize(config, &env);
+    assert_eq!(
+        eq.hvac_controller()
+            .expect("composite exposes controller metadata")
+            .deadband_precision_c(),
+        1.0
+    );
+
+    let smart_only = hares_types::HvacControllerUpdate {
+        smart_thermostat: Some(true),
+        ..Default::default()
+    };
+    assert!(
+        eq.apply_hvac_controller(smart_only)
+            .expect("metadata update applies")
+    );
+
+    // The candidate band equals head 0's configured band but differs on head 1,
+    // so it must not be swallowed as a no-op.
+    let band_update = hares_types::HvacControllerUpdate {
+        deadband_precision_c: Some(1.0),
+        ..Default::default()
+    };
+    let candidate = eq
+        .prepare_hvac_controller_update(band_update)
+        .expect("band update validates against every head");
+    assert!(
+        eq.hvac_controller_update_changes(band_update, candidate),
+        "a per-head band difference makes the update effective"
+    );
+    assert!(
+        eq.apply_hvac_controller(band_update)
+            .expect("band update applies")
+    );
+    for idx in 0..2 {
+        assert_eq!(eq.heads[idx].thermostat.configured_hysteresis_c(), 1.0);
+    }
+    assert!(
+        !eq.apply_hvac_controller(band_update)
+            .expect("repeating the update is a valid no-op"),
+        "all heads and metadata now match, so the update is a no-op"
+    );
+}
+
+#[test]
+fn controller_update_rejects_out_of_range_band_naming_the_head() {
+    let env = env_with_zones(&[(1, 20.0), (2, 20.0)], 5.0, 0.004);
+    let mut eq = initialize(base_config(), &env);
+    let before = eq.save_state().expect("state saves");
+    let err = eq
+        .apply_hvac_controller(hares_types::HvacControllerUpdate {
+            deadband_precision_c: Some(0.0),
+            ..Default::default()
+        })
+        .expect_err("a zero configured band is outside the cycling range");
+    let message = err.to_string();
+    assert!(
+        message.contains("head_a") && message.contains("thermostat band"),
+        "{message}"
+    );
+    assert_eq!(eq.save_state().expect("state still saves"), before);
+}
+
+#[test]
+fn checkpoint_restores_controller_metadata_and_configured_head_bands() {
+    let env = env_with_zones(&[(1, 20.0), (2, 20.0)], 5.0, 0.004);
+    let mut config = base_config();
+    config.heads[0].deadband_c = Some(1.0);
+    config.heads[1].deadband_c = Some(2.0);
+    let mut source = initialize(config.clone(), &env);
+    source
+        .apply_hvac_controller(hares_types::HvacControllerUpdate {
+            smart_thermostat: Some(true),
+            deadband_precision_c: Some(1.5),
+            ..Default::default()
+        })
+        .expect("controller update applies");
+    let saved = source.save_state().expect("state saves");
+    let mut restored = initialize(config, &env);
+    restored.load_state(&saved).expect("state restores");
+    assert_eq!(
+        restored.hvac_controller(),
+        source.hvac_controller(),
+        "controller metadata and bands round-trip through the checkpoint"
+    );
+    for idx in 0..2 {
+        assert_eq!(
+            restored.heads[idx].thermostat.configured_hysteresis_c(),
+            1.5
+        );
+    }
+}
+
+#[test]
+fn checkpoint_rejects_impossible_operating_mode_and_reports_equipment_and_head_identity() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let decode = |bytes: &[u8]| -> checkpoint::MultiHeadCheckpointState {
+        crate::load_versioned(
+            bytes,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            EquipmentId(0),
+        )
+        .unwrap()
+    };
+    let encode = |state: &checkpoint::MultiHeadCheckpointState| -> Vec<u8> {
+        crate::try_save_versioned(
+            state,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+        )
+        .unwrap()
+    };
+
+    let mut contradictory_active = decode(&state_before);
+    contradictory_active.outdoor.active_mode = OutdoorMode::Heating;
+    contradictory_active.outdoor.last_non_off_mode = Some(OutdoorMode::Cooling);
+    assert!(
+        eq.load_state(&encode(&contradictory_active)).is_err(),
+        "active_mode vs last_non_off_mode contradiction fails closed"
+    );
+
+    let mut contradictory_operating = decode(&state_before);
+    contradictory_operating.last_operating_mode = OperatingMode::Heating;
+    contradictory_operating.outdoor.active_mode = OutdoorMode::Off;
+    assert!(
+        eq.load_state(&encode(&contradictory_operating)).is_err(),
+        "last_operating_mode vs active_mode contradiction fails closed"
+    );
+
+    let mut bad_head = decode(&state_before);
+    bad_head.heads[0].last_bypass_factor = 2.0;
+    let err = eq
+        .load_state(&encode(&bad_head))
+        .expect_err("per-head validation rejects an out-of-range bypass factor");
+    let message = err.to_string();
+    assert!(
+        message.contains("'mh'") && message.contains("head_a"),
+        "the error names the equipment instance and canonical head id: {message}"
+    );
+
+    let mut bad_band = decode(&state_before);
+    bad_band.heads[0].thermostat_hysteresis_c = 5.0;
+    let err = eq
+        .load_state(&encode(&bad_band))
+        .expect_err("a mismatched thermostat hysteresis fails restore");
+    let message = err.to_string();
+    assert!(
+        message.contains("'mh'") && message.contains("head_a"),
+        "the thermostat restore error names the equipment instance and head id: {message}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+}
+
+#[test]
+fn forced_off_gates_preserve_end_use_label_in_preview_and_step() {
+    let env = env_with_zones(&[(1, 28.0), (2, 28.0)], 35.0, 0.012);
+    let mut eq = initialize(base_config(), &env);
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), -1500.0), (ZoneId(2), -1500.0)],
+    );
+    assert_eq!(eq.active_mode, OutdoorMode::Cooling);
+    assert_eq!(eq.descriptor().end_use, hares_types::EndUse::HVAC_COOLING);
+
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 0.0,
+        ramp_rate_w_per_s: None,
+    })
+    .expect("zero power limit accepted");
+    eq.prepare_control(&env);
+    assert_eq!(
+        eq.descriptor().end_use,
+        hares_types::EndUse::HVAC_COOLING,
+        "a forced-Off preview gate keeps the previous end-use label"
+    );
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(1),
+        capacity_w: -1500.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(2),
+        capacity_w: -1500.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.update_control(&env);
+    assert_eq!(
+        eq.descriptor().end_use,
+        hares_types::EndUse::HVAC_COOLING,
+        "a forced-Off commit keeps the previous end-use label"
+    );
+    let mut ports = ports_for(&eq);
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(eq.active_mode, OutdoorMode::Off);
+    assert_eq!(
+        eq.descriptor().end_use,
+        hares_types::EndUse::HVAC_COOLING,
+        "a forced-Off step keeps the previous end-use label"
+    );
+}
+
+#[test]
+fn mixed_axis_load_priority_preview_keeps_label_and_commit_uses_demand_weights() {
+    let mut config = base_config();
+    config.mode_priority = ModePriority::LoadPriority;
+    config.min_mode_switch_time_s = 0.0;
+    let cold_env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    let mut eq = initialize(config, &cold_env);
+    run_step(
+        &mut eq,
+        &cold_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 1500.0), (ZoneId(2), 1500.0)],
+    );
+    assert_eq!(eq.active_mode, OutdoorMode::Heating);
+    assert_eq!(eq.descriptor().end_use, hares_types::EndUse::HVAC_HEATING);
+
+    // Force one head into heating and the other into cooling so both axes call
+    // in the preview under LoadPriority with no global override.
+    eq.apply_control(&ControlSignal::ZoneModeOverride {
+        zone: ZoneId(1),
+        mode: Some(OperatingMode::Heating),
+    })
+    .expect("head override accepted");
+    eq.apply_control(&ControlSignal::ZoneModeOverride {
+        zone: ZoneId(2),
+        mode: Some(OperatingMode::Cooling),
+    })
+    .expect("head override accepted");
+    eq.prepare_control(&cold_env);
+    assert_eq!(
+        eq.descriptor().end_use,
+        hares_types::EndUse::HVAC_HEATING,
+        "the ambiguous mixed-axis LoadPriority preview preserves the previous label"
+    );
+
+    // The demand-weighted cooling request dominates Stage 3 / Stage 9.
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(1),
+        capacity_w: 1000.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(2),
+        capacity_w: -4000.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.update_control(&cold_env);
+    assert_eq!(
+        eq.descriptor().end_use,
+        hares_types::EndUse::HVAC_COOLING,
+        "commit weights the exact pending demands and labels the cooling axis"
+    );
+    let mut ports = ports_for(&eq);
+    eq.step(&cold_env, Duration::from_secs(60), &mut ports)
+        .unwrap();
+    assert_eq!(eq.active_mode, OutdoorMode::Cooling);
+    assert_eq!(eq.descriptor().end_use, hares_types::EndUse::HVAC_COOLING);
 }

@@ -353,7 +353,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 42).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 43).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -770,7 +770,7 @@ temperature; non-annual weather history takes an
 explicitly labeled approximate harmonic fallback and emits one structured
 `WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
 persist soil temperatures and pending interface state under
-`CHECKPOINT_VERSION` 42 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
+`CHECKPOINT_VERSION` 43 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
@@ -885,16 +885,17 @@ Every typed equipment config class can enter a roster from Python:
   leaves the dwelling unchanged.
 
 The accepted classes are the union `hares.BlueprintEquipmentInput` for
-blueprints and the wider `hares.EquipmentInput` for live mutations: all typed
+blueprints and the union `hares.EquipmentInput` for live mutations: all typed
 HVAC configs (`GasFurnace`, `ElectricFurnace`, `AirConditioner`, `RoomAC`,
 `ASHPHeater`, `ASHPCooler`, `MSHPHeater`, `MSHPCooler`, `GSHPHeater`,
-`GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`,
-`MultiHeadMiniSplit`), all five water heaters (`GasWaterHeater`,
+`GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`),
+all five water heaters (`GasWaterHeater`,
 `ElectricResistanceWH`, `HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`),
 both appliance configs (`CookingRange`, `ClothesDryer`), the plug-in
 `PortableHeater`, and for live mutations also `Battery`, `PV`, `EV`,
-`ProtocolBridge`, and `CustomEquipment`. A `MultiHeadMiniSplit` may be added
-to a blueprint before `build()` and removed from a live dwelling; live add and
+`ProtocolBridge`, and `CustomEquipment`. `MultiHeadMiniSplit` is accepted by
+`BlueprintEquipmentInput` only: it may be added to a blueprint before
+`build()` and removed from a live dwelling; live add and
 replace of a composite fail closed with `HaresEquipmentError` before any
 mutation (see
 [Multi-head mini-split systems](#multi-head-mini-split-systems)).
@@ -993,19 +994,26 @@ zones. The Python API is three strictly typed objects re-exported from
   `cap_ft_high`, `eir_ft_high`, `outdoor_temp_boundary_c`, `eir_fplr_low`,
   `eir_fplr_high`, `plf_fplr`, `min_plr`). A `multispeed_stages` axis carries
   at least three non-decreasing `stage_capacities_w`, matching `stage_eirs`,
-  optional `stage_shrs`, a continuous `speed_control_mode`
+  a continuous `speed_control_mode`
   (`"multi_speed_interpolated"` or `"variable_speed"`), `plf_cd`, `min_plr`,
-  and an optional typed `curves` set. The remaining outdoor settings carry
-  their typed defaults and are exposed by the object's read-only properties:
+  and an optional typed `curves` set. Cooling SHR is governed per indoor
+  head (`rated_shr`); outdoor `curves` accept temperature (`capacity_ft`,
+  `eir_ft`) and part-load (`plf_fplr`) curves only. `stage_shrs` and
+  flow-fraction curves or bounds (`capacity_ff`, `eir_ff`, `ff_min`,
+  `ff_max`) are rejected fail-closed on a multi-head axis. The remaining
+  outdoor settings carry their typed defaults and are exposed by the object's
+  read-only properties:
   `piping_correction_factor_cooling`/`_heating`, `mode_priority`
   (`"load_priority"`, `"zone_count_priority"`, or `"master_zone"` with
   `master_head_id`), `min_mode_switch_time_s`, `capacity_allocation`
   (`"water_filling"`, `"pro_rata"`, or `"priority_order"`), the `defrost_*`
   fields (`defrost_control` as `"on_demand"`, `"timed"`, or `"disabled"`,
   `defrost_strategy` as `"reverse_cycle"` or `"resistive"`, time fraction,
-  maximum outdoor temperature, capacity reduction factor, power, EIR
-  coefficients, resistive capacity and zone fraction, and the discrete-cycle
-  flag), `crankcase_heater_w`, `crankcase_max_temp_c`,
+  maximum outdoor temperature, capacity reduction factor, EIR coefficients,
+  resistive capacity and `defrost_resistive_zone_fraction`, and the
+  discrete-cycle flag). `defrost_power_w` must be `0.0`: the VRF defrost model
+  does not use the legacy fixed-power term. The remaining settings are
+  `crankcase_heater_w`, `crankcase_max_temp_c`,
   `crankcase_capacity_curve_coeffs`, `pan_heater_w`, `pan_heater_temp_c`,
   `design_combination_ratio`, `cr_curve_cooling`/`_heating`, and optional
   compressor temperature limits `min_oat_compressor_cooling_c` and
@@ -1013,7 +1021,8 @@ zones. The Python API is three strictly typed objects re-exported from
 - `MultiHeadMiniSplit(name, outdoor, heads, *, electrical_bus_id=None)`
   combines the outdoor unit with a list of heads. Construction raises
   `ValueError` for fewer than two heads, duplicate head ids or zones, partial
-  delivery fractions, invalid curves or stage tables, and invalid outdoor
+  delivery fractions, invalid curves or stage tables, an unsupported
+  `defrost_resistive_zone_fraction` above `0.0`, and invalid outdoor
   settings. Blueprint assembly also raises `ValueError` for unknown or
   mismatched zones and for final combination ratios outside the supported
   envelope after rating resolution and autosizing.
@@ -1085,13 +1094,16 @@ the typed `MshpStageTable` dict, or `None` when `name` is missing or is not a
 summaries and an ordered `heads` list. Each axis summary carries `model`
 (`"vrf_sys_curve"` or `"multispeed_stages"`), `rated_capacity_w`,
 `rated_eir`, `stage_capacities_w`, `capacity_ratios`, `stage_eirs`,
-`stage_shrs`, `speed_control_mode` (Python literal token or `None`),
+`speed_control_mode` (Python literal token or `None`),
 `curve_summary` (the VRF curve fields or `None`), and `autosize`. Each head
 entry carries `head_id`, `zone_key`, `heating_capacity_w`,
 `cooling_capacity_w`, `rated_shr`, `fan_power_w`, and `priority`. Before the
 build, an outdoor axis whose own capacity is pending autosizing reports empty
-`stage_capacities_w` and `autosize = True` while its stage ratios are already
-populated. When only head capacities are pending, explicit outdoor stage
+`stage_capacities_w`, `rated_capacity_w = 0.0`, `rated_eir = None` and
+`autosize = True` while its stage ratios are already
+populated; a head whose capacity is pending reports `0.0` placeholder
+capacities on its own entry (the axis `autosize` flag names the deferral).
+When only head capacities are pending, explicit outdoor stage
 capacities remain populated and `autosize = True` records the head work.
 After `build()` the pending capacities are filled. The frozen blueprint keeps
 the pre-build summary, and the built dwelling reports the post-autosize
@@ -1100,7 +1112,9 @@ summary.
 ### Zone-scoped controls
 
 The composite accepts four zone-scoped control signals addressing one head
-zone by its 1-based zone id (`ZoneInfoDict["id"]` in `Dwelling.zones`):
+zone by its 1-based zone id (`ZoneInfoDict["id"]` in `Dwelling.zones`). An
+end-use broadcast applies a zone-scoped signal only to the composite serving
+that zone, not to other composites:
 
 ```python
 from hares import ControlSignal, Mode
@@ -1142,8 +1156,16 @@ dwelling.apply_control(
 `heating_setpoint_c`/`cooling_setpoint_c`/`deadband_c`, delta keys are
 `heating_delta_c`/`cooling_delta_c`, and a missing `mode` releases the head).
 The numeric zone-scoped constructors reject non-finite or out-of-range
-values with `ValueError`, including setpoint bands and relative deltas
-outside +/-20 C; `zone_mode_override` rejects an invalid mode at parse time.
+values with `ValueError`. Ideal capacity is signed: positive watts request
+heating, negative watts request cooling, and zero requests no delivery.
+Absolute setpoints follow the shared per-field
+domains: `heating_setpoint_c` in `[-50, 100]` C and `cooling_setpoint_c` in
+`[0, 60]` C; `deadband_c` must be finite and non-negative within the tank
+ceiling (up to `44.4` C) at parse time, and a paired setpoint signal also
+requires `cooling_setpoint_c - heating_setpoint_c >= deadband_c`. A cycling
+HVAC device holds the applied deadband to `[0.1, 10.0]` C. The relative
+deltas (`heating_delta_c`, `cooling_delta_c`) are bounded to `[-20, 20]` C;
+`zone_mode_override` rejects an invalid mode at parse time.
 Unscoped `IdealCapacity`, `ThermalSetpoint`, and `ThermalSetpointDelta` and
 unknown zone ids fail closed on a multi-head composite; legacy equipment
 fails the zone-scoped capability gate (`validate_control` returns `False` and
@@ -1324,7 +1346,11 @@ dw.update_hvac_controller(
 dw.update_all_hvac_controllers(line_voltage_controller=True)  # -> changed count
 ```
 
-Omitted keywords leave that capability unchanged. `update_hvac_controller(name, ...)`
+Omitted keywords leave that capability unchanged. For a multi-head composite,
+`deadband_precision_c` reads back the first canonical head's configured band,
+and naming a band applies it to every head after validating it against each
+head's setpoint gap; a metadata-only update preserves heterogeneous per-head
+bands. `update_hvac_controller(name, ...)`
 targets only the single named equipment entry: paired heat-pump heating and
 cooling entries (such as `"ASHP Heater"` and `"ASHP Cooler"`) are independent
 entries, so update each name explicitly or use `update_all_hvac_controllers`
@@ -1383,8 +1409,10 @@ dwelling resumes the same trajectory as the continuous run.
 equipment roster and its controller metadata instead of restoring equipment
 blobs, reinstalls the target's declared ventilation roster (rated flows, not
 last-step dynamics), resets the building shell state, and clears the transient
-non-addressable count. The six HVAC per-equipment checkpoint versions persist the controller and
-band fields; the current global `CHECKPOINT_VERSION` is `42`.
+non-addressable count. The per-equipment HVAC checkpoint versions persist the
+controller and band fields, including the multi-head composite's version 2 blob
+(carrying its controller metadata and every head's configured switching band);
+the current global `CHECKPOINT_VERSION` is `43`.
 
 ```python
 dw.queue_end_use_control(
@@ -2380,7 +2408,7 @@ flows and declared shared physics, including live equipment changes), not the
 prior run's last-step dynamic flows. A checkpoint written after
 a tick-driven or external-weather step records the committed historical tick
 (`last_external_weather`, with authoritative optional fields such as
-`dew_point_c`, under `CHECKPOINT_VERSION` 42) so restore rebuilds
+`dew_point_c`, under `CHECKPOINT_VERSION` 43) so restore rebuilds
 `latest_env` bitwise; it is never reused as the next step's runtime input, and
 an external-weather dwelling still requires a fresh tick for the next step.
 
@@ -2541,7 +2569,7 @@ for error in errors:
 ```
 
 The frame is the engine's own binary form: a `HARESFS` header at envelope
-version 3, a per-dwelling directory, each dwelling's checkpoint beside
+version 4, a per-dwelling directory, each dwelling's checkpoint beside
 its runtime sidecar (grid voltage and frequency overrides, price signal,
 queued controls, actor-interest history), and a trailing CRC-32/ISCSI.
 The envelope version covers the pending dispatch queue's control-signal

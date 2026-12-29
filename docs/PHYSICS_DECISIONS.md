@@ -7184,17 +7184,22 @@ Pinning tests: `crates/hares-envelope/src/thermal_solver/snapshot.rs`,
 
 The `"Multi Head Mini Split"` composite is one equipment instance with one
 shared variable-speed outdoor condenser and `N >= 2` indoor heads bound to
-distinct conditioned indoor zones. Its descriptor keeps the canonical
-`HVAC_HEATING` end use while declaring both `HVAC_HEATING` and `HVAC_COOLING`
-as dual end uses. Heads are sorted once at construction by `(ZoneId, head_id)`
+distinct conditioned indoor zones. Its descriptor labels its end use by the
+active (or last non-off) outdoor mode (`HVAC_HEATING` or `HVAC_COOLING`).
+Mode-sensitive `ByEndUse` broadcasts reach it only in that mode, while
+thermostat-setpoint broadcasts can address either served axis. It declares
+both `HVAC_HEATING` and `HVAC_COOLING` as dual end uses. Heads are
+sorted once at construction by `(ZoneId, head_id)`
 and every calculation, port deposit, telemetry write, residual attribution and
 checkpoint blob follows that order, so declaration-order permutations are
-bitwise identical. The composite's outdoor and head state is persisted in one
-equipment-local `MULTI_HEAD_MSHP_CHECKPOINT_VERSION = 1` blob inside the
+bitwise identical. The composite's outdoor and head state, including its HVAC
+controller metadata and each head's configured switching band, is persisted in one
+equipment-local `MULTI_HEAD_MSHP_CHECKPOINT_VERSION = 2` blob inside the
 existing opaque equipment checkpoint; validation decodes and checks the whole
-canonical topology, finite values, bounded fractions, defrost tracker and
-version before any field mutates, so a mismatched version or malformed blob
-fails closed with a typed equipment error and leaves the composite unchanged.
+canonical topology, outdoor-mode enum invariants, finite values, bounded
+fractions, defrost tracker and version before any field mutates, so a
+mismatched version or malformed blob fails closed with a typed equipment error
+naming the equipment and head and leaves the composite unchanged.
 
 Each timestep runs the same ordered sequence into pre-allocated scratch and
 commits state and ports atomically only after every value validates finite.
@@ -7226,8 +7231,10 @@ without `M_cap` on cooling), then `Q_eff = Q_avail * F_max`. The pre-cap raw
 PLR is `(sum Q_cap / piping_factor) / Q_eff`, multiplied on heating by
 `(1 + Q_defrost_load / Q_eff)` and never clamped before high-curve selection.
 For positive raw PLR, `C = min(1, PLR_raw / min_plr)`, `PLR_eval =
-max(min_plr, PLR_raw)`, `PLF = clamp(plf_fplr(C), 0.7, 1.0)` and `RTF =
-min(1, C / PLF)`. `eir_fplr_high` is selected strictly when raw PLR exceeds
+clamp(PLR_raw, min_plr, 1.5)`, `PLF = clamp(plf_fplr(C), 0.7, 1.0)` and `RTF =
+min(1, C / PLF)`. The clamp keeps every cubic evaluation inside the `[0, 1.5]`
+domain its validator proved safe while `plr_raw` is reported unclamped.
+`eir_fplr_high` is selected strictly when raw PLR exceeds
 `1.0`, otherwise `eir_fplr_low`. Compressor power is `rated_capacity *
 rated_eir * CAPFT * EIRFT * EIRFPLR(PLR_eval) * RTF * M_defrost_power`
 with no `f_cr` factor in rated compressor power, and defrost power is its base
@@ -7261,7 +7268,13 @@ attributes by rated capacity across all heads in the last non-off mode
 fans are directly owned. In each shared group the last canonical positive
 weight head `k*` receives the residual `max(0, meter - prefix)` for real power
 (and the signed residual for reactive power), while inactive heads receive
-exact `0.0`. The electrical meter written to the single port and to
+exact `0.0`. The end-use electric channels split the meter exactly: an active
+non-off mode books the whole meter to its active channel and exact `0.0` to
+the inactive channel, while standby books to the last non-off channel. The
+defrost `capacity_reduction_factor` multiplies the active defrost capacity
+multiplier, and `resistive_defrost_zone_fraction` must be `0.0` (positive
+values fail closed because outdoor resistive zone leakage is not modelled).
+The electrical meter written to the single port and to
 `CoreOutput` carries identical `f64` bits, per-head electric sums close on the
 meter within `1e-12 W`, and `CoreOutput` thermal output equals the signed sum
 of per-zone thermal output. Stage 9 commits the state, defrost tracker and
@@ -7352,7 +7365,9 @@ The `space_fraction` residual attribution semantics and exact meter/port bit
 identity described above are HARES conventions shared with the other classes.
 
 The composite uses the shared frost core with the `VrfEnergyPlus` defrost power
-model, which omits the legacy single-head `defrost_power_w` term: on-demand
+model, which omits the legacy single-head `defrost_power_w` term. The field
+must therefore be `0.0`; any nonzero value fails closed rather than silently
+changing no physics. On-demand
 `M_cap = 0.875 * (1 - f)` and `M_power = 0.954 * (1 - f)`; timed `M_cap =
 clamp(0.909 - 107.33 * delta_omega, 0, 1)` and `M_power = clamp(0.90 - 36.45
 * delta_omega, 0, 1)`, with the `[0, 1]` clamps documented as HARES safety

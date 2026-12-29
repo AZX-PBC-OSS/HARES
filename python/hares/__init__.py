@@ -246,7 +246,7 @@ from ._hares_types import (
     ZoneRoleName,
 )
 
-type BlueprintEquipmentInput = (
+type _LiveBlueprintEquipmentInput = (
     GasFurnace
     | ElectricFurnace
     | AirConditioner
@@ -255,7 +255,6 @@ type BlueprintEquipmentInput = (
     | ASHPCooler
     | MSHPHeater
     | MSHPCooler
-    | MultiHeadMiniSplit
     | GSHPHeater
     | GSHPCooler
     | IdealHVAC
@@ -272,8 +271,10 @@ type BlueprintEquipmentInput = (
     | PortableHeater
 )
 
+type BlueprintEquipmentInput = _LiveBlueprintEquipmentInput | MultiHeadMiniSplit
+
 type EquipmentInput = (
-    BlueprintEquipmentInput
+    _LiveBlueprintEquipmentInput
     | Battery
     | PV
     | EV

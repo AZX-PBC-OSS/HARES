@@ -423,8 +423,10 @@ fn rating_from_params(
 ///
 /// A concrete typed config summarizes its resolved axes and heads; a spec
 /// still pending autosize summarizes the resolved ratio ladder with
-/// `autosize` set on each pending axis and zero capacities where the build has
-/// not sized them yet.
+/// `autosize` set on each pending axis, `rated_capacity_w = 0.0` and
+/// `rated_eir = None` on a pending outdoor axis, empty `stage_capacities_w`
+/// with populated `capacity_ratios`, and `0.0` placeholder head capacities
+/// where the build has not sized them yet.
 ///
 /// # Errors
 ///
@@ -491,7 +493,6 @@ pub fn multi_head_stage_table_from_spec(
                     let model = hares_equipment::MultispeedOutdoorAxisConfig {
                         stage_capacities_w: capacities,
                         stage_eirs: raw.stage_eirs,
-                        stage_shrs: raw.stage_shrs,
                         speed_control_mode: raw.speed_control_mode,
                         plf_cd: raw.plf_cd,
                         min_plr: raw.min_plr,
@@ -515,7 +516,6 @@ pub fn multi_head_stage_table_from_spec(
                     stage_capacities_w: Vec::new(),
                     capacity_ratios,
                     stage_eirs: raw.stage_eirs,
-                    stage_shrs: raw.stage_shrs,
                     speed_control_mode: Some(raw.speed_control_mode),
                     curve_summary: None,
                     autosize: true,

@@ -4082,6 +4082,17 @@ pub(super) fn resolve_hvac(
     let mut cooling_fractions: Vec<(String, f64, Option<u16>)> = Vec::new();
 
     for (heating_idx, heating) in heating_nodes.iter().enumerate() {
+        if let Some(extension) = heating.child(&EXTENSION)
+            && extension.child(&MULTI_HEAD_MINI_SPLIT).is_some()
+        {
+            let heating_id = element_id(heating).unwrap_or_else(|| "unknown".to_string());
+            return Err(HpxmlError::Parse(
+                format!(
+                    "HeatingSystem '{heating_id}': a MultiHeadMiniSplit extension is only supported under a HeatPump, not a HeatingSystem"
+                )
+                .into(),
+            ));
+        }
         let system = super::hvac_values::extract_system(heating, HvacSystemKind::HeatingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(heating, &HEATING_SYSTEM_FUEL)

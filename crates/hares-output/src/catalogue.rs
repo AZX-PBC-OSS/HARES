@@ -15,6 +15,8 @@
 //! same key with different properties contradict each other, and a static
 //! telemetry-derived column whose key the equipment declare differently
 //! contradicts the declaration; both are assembly errors naming both sides.
+//! The `speed_index` enum labels are the exception: stage ladders are
+//! instance metadata, and each core `Speed (-)` column carries its own labels.
 //! The static tables are corrected to the declarations where they disagree
 //! (the declarations are the authority; the tables mirror them).
 //!
@@ -1306,7 +1308,20 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
             // fraction, capacity, COP.
             let core = |i: usize| {
                 let t = &CORE_OUTPUT_VARIABLES[i].1;
-                variable_for(t.clone(), &format!("{name} {}", t.name), eq.id)
+                let mut def = variable_for(t.clone(), &format!("{name} {}", t.name), eq.id);
+                if i == HVAC_V7_CORE_COLUMNS_START
+                    && let Some(speed) = eq
+                        .telemetry
+                        .iter()
+                        .find(|field| field.name == "speed_index")
+                    && let (
+                        VariableKind::Enum { labels: declared },
+                        VariableKind::Enum { labels: output },
+                    ) = (&speed.kind, &mut def.kind)
+                {
+                    *output = declared.clone();
+                }
+                def
             };
             let mut hvac_v7: Vec<VariableDef> = Vec::with_capacity(6);
             hvac_v7.push(core(HVAC_V7_CORE_COLUMNS_START));
@@ -1680,8 +1695,19 @@ fn kind_summary(kind: &VariableKind) -> String {
 /// property. Prose (the description) may differ; the unit, kind,
 /// aggregation, sampling and nullability may not.
 fn fields_contradict(a: &TelemetryField, b: &TelemetryField) -> bool {
+    // Speed ladders are instance metadata: two composites can legitimately
+    // declare different stage counts. Their per-instance core speed columns
+    // carry their own labels, so only a non-enum speed declaration conflicts.
+    let kind_conflicts = if a.name == "speed_index" && b.name == "speed_index" {
+        !matches!(
+            (&a.kind, &b.kind),
+            (VariableKind::Enum { .. }, VariableKind::Enum { .. })
+        )
+    } else {
+        a.kind != b.kind
+    };
     a.unit != b.unit
-        || a.kind != b.kind
+        || kind_conflicts
         || a.aggregation != b.aggregation
         || a.sampling != b.sampling
         || a.nullable != b.nullable
@@ -3924,10 +3950,11 @@ mod digest_tests {
 #[cfg(test)]
 mod host_equipment_columns_tests {
     use std::borrow::Cow;
+    use std::sync::Arc;
 
     use hares_types::{
-        Aggregation, CoreCapabilities, EndUse, EquipmentId, FuelType, Sampling, TelemetryField,
-        Unit, VariableKind,
+        Aggregation, CoreCapabilities, EndUse, EnumLabels, EquipmentId, FuelType, Sampling,
+        TelemetryField, Unit, VariableKind,
     };
 
     use super::{
@@ -4381,5 +4408,44 @@ mod host_equipment_columns_tests {
                 .is_none(),
             "a single-end-use furnace emits only its own aggregate"
         );
+    }
+
+    #[test]
+    fn configured_speed_labels_reach_the_core_speed_column() {
+        let labels: Arc<[Arc<str>]> = (0..6)
+            .map(|index| Arc::<str>::from(index.to_string()))
+            .collect();
+        let dual = CatalogueEquipment {
+            name: "Multi Head Mini Split".to_string(),
+            instance_name: Some("Multi Head Mini Split".to_string()),
+            id: EquipmentId(1),
+            fuel: FuelType::Electric,
+            end_use: EndUse::HVAC_HEATING,
+            declared_end_uses: vec![EndUse::HVAC_HEATING, EndUse::HVAC_COOLING],
+            is_dual_mode_hvac: true,
+            core_capabilities: CoreCapabilities::HAS_SPEED,
+            telemetry: vec![TelemetryField {
+                name: Cow::Borrowed("speed_index"),
+                unit: Unit::Code,
+                kind: VariableKind::Enum {
+                    labels: EnumLabels::Runtime(labels),
+                },
+                aggregation: Aggregation::Mode,
+                sampling: Sampling::InstantAtEnd,
+                nullable: true,
+                description: Cow::Borrowed("Selected compressor speed stage"),
+            }],
+            has_integrated_dc_pv: false,
+            publishes_declared_telemetry_columns: false,
+        };
+        let catalogue = build_catalogue(&catalogue_input(vec![dual]))
+            .expect("a custom six-stage ladder builds");
+        let speed = catalogue
+            .resolve("Multi Head Mini Split Speed (-)")
+            .expect("the core speed column is emitted");
+        let VariableKind::Enum { labels } = &speed.kind else {
+            panic!("speed must stay enumerated")
+        };
+        assert_eq!(labels.get(5), Some("5"));
     }
 }

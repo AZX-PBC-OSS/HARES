@@ -157,8 +157,6 @@ pub(crate) struct RawMultispeedAxis {
     pub(crate) stage_capacity_ratios: Option<Vec<f64>>,
     #[serde(default)]
     pub(crate) stage_eirs: Vec<f64>,
-    #[serde(default)]
-    pub(crate) stage_shrs: Vec<f64>,
     #[serde(default = "default_speed_control_mode")]
     pub(crate) speed_control_mode: SpeedControlMode,
     #[serde(default = "default_plf_cd")]
@@ -242,7 +240,6 @@ impl RawMultispeedAxis {
         let config = MultispeedOutdoorAxisConfig {
             stage_capacities_w: stages,
             stage_eirs: self.stage_eirs.clone(),
-            stage_shrs: self.stage_shrs.clone(),
             speed_control_mode: self.speed_control_mode,
             plf_cd: self.plf_cd,
             min_plr: self.min_plr,
@@ -298,7 +295,6 @@ impl RawMultispeedAxis {
         let config = MultispeedOutdoorAxisConfig {
             stage_capacities_w: capacities,
             stage_eirs: self.stage_eirs,
-            stage_shrs: self.stage_shrs,
             speed_control_mode: self.speed_control_mode,
             plf_cd: self.plf_cd,
             min_plr: self.min_plr,
@@ -612,7 +608,6 @@ pub(crate) fn validate_raw_multi_head_config(
                 OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
                     stage_capacities_w: stages,
                     stage_eirs: raw.stage_eirs,
-                    stage_shrs: raw.stage_shrs,
                     speed_control_mode: raw.speed_control_mode,
                     plf_cd: raw.plf_cd,
                     min_plr: raw.min_plr,
@@ -844,12 +839,7 @@ pub(crate) fn resolve_multispeed_outdoor_axis(
             ),
         }
     })?;
-    let stage_shrs = if is_heating {
-        Vec::new()
-    } else {
-        extract_stage_values(temp, "shr").unwrap_or_default()
-    };
-    let curves = temp
+    let curves: Option<hares_equipment::HvacCurveSetConfig> = temp
         .get("curves")
         .cloned()
         .map(serde_json::from_value)
@@ -860,6 +850,37 @@ pub(crate) fn resolve_multispeed_outdoor_axis(
                     .into(),
             )
         })?;
+    // The residential single-split MSHP proxy defaults emit identity
+    // flow-fraction curves on every stage. A ductless multi-head condenser has
+    // no air-handler flow fraction, so strip only identity curves and fail
+    // closed if a non-identity default ever appears rather than silently
+    // dropping physics the input declared.
+    let curves = match curves {
+        Some(mut set) => {
+            for (index, stage) in set.stages.iter_mut().enumerate() {
+                for (name, curve) in [
+                    ("capacity_ff", &mut stage.capacity_ff),
+                    ("eir_ff", &mut stage.eir_ff),
+                ] {
+                    if let Some(coeffs) = curve {
+                        if *coeffs != [1.0, 0.0, 0.0] {
+                            return Err(HpxmlError::Parse(
+                                format!(
+                                    "Multi Head Mini Split '{system_id}' {axis_label} axis: \
+                                     stage {index} flow-fraction curve {name} is not supported \
+                                     for multi-head mini-splits"
+                                )
+                                .into(),
+                            ));
+                        }
+                        *curve = None;
+                    }
+                }
+            }
+            Some(set)
+        }
+        None => None,
+    };
     let plf_cd = temp
         .get("plf_cd")
         .and_then(Value::as_f64)
@@ -875,7 +896,6 @@ pub(crate) fn resolve_multispeed_outdoor_axis(
         stage_capacities_w,
         stage_capacity_ratios,
         stage_eirs,
-        stage_shrs,
         speed_control_mode: SpeedControlMode::MultiSpeedInterpolated,
         plf_cd,
         min_plr: None,
@@ -1075,27 +1095,28 @@ pub fn resolve_multi_head_spec_with_defaults(
         }
     }
     let (pending_heating, pending_cooling) = multi_head_pending_axes(&spec.parameters)?;
-    if pending_heating
-        && spec
-            .parameters
-            .get("autosize_heating")
-            .and_then(Value::as_bool)
-            != Some(true)
-    {
-        spec.parameters
-            .insert("autosize_heating".to_string(), json!(true));
-        changed = true;
-    }
-    if pending_cooling
-        && spec
-            .parameters
-            .get("autosize_cooling")
-            .and_then(Value::as_bool)
-            != Some(true)
-    {
-        spec.parameters
-            .insert("autosize_cooling".to_string(), json!(true));
-        changed = true;
+    let unbuilt = spec.typed_config.is_none();
+    for (axis_label, key, pending) in [
+        ("heating", "autosize_heating", pending_heating),
+        ("cooling", "autosize_cooling", pending_cooling),
+    ] {
+        let declared = spec.parameters.get(key).and_then(Value::as_bool);
+        if unbuilt
+            && let Some(declared) = declared
+            && declared != pending
+        {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "equipment '{display}': {axis_label} autosize flag {declared} contradicts \
+                     the declared capacities (pending autosize: {pending})"
+                )
+                .into(),
+            ));
+        }
+        if pending && declared != Some(true) {
+            spec.parameters.insert(key.to_string(), json!(true));
+            changed = true;
+        }
     }
     if pending_heating || pending_cooling {
         validate_raw_multi_head_config(&display, &spec.parameters)?;

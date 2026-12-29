@@ -2157,6 +2157,12 @@ impl MetricsCalculator {
         Ok(restored)
     }
 
+    /// The plan this calculator is accumulating against.
+    #[must_use]
+    pub fn plan(&self) -> &MetricsInputPlan {
+        &self.plan
+    }
+
     /// Evolves this calculator onto a rebuilt input plan against an extended
     /// producer surface, leaving the source calculator untouched: the clone
     /// carries the new plan only once the plan proves compatible. Every
@@ -2993,8 +2999,12 @@ impl MetricsCalculator {
                 ) = if zone.multi_head {
                     (
                         Some(kwh(accumulator.hvac_electric_j)),
-                        Some(kwh(accumulator.envelope_hvac_heating_j)),
-                        Some(kwh(accumulator.envelope_hvac_cooling_j)),
+                        zone.envelope
+                            .hvac_heating
+                            .map(|_| kwh(accumulator.envelope_hvac_heating_j)),
+                        zone.envelope
+                            .hvac_cooling
+                            .map(|_| kwh(accumulator.envelope_hvac_cooling_j)),
                         Some(kwh(accumulator.unmet_heating_j)),
                         Some(kwh(accumulator.unmet_cooling_j)),
                     )
@@ -3546,6 +3556,40 @@ fn build_zone_metric_inputs(
                 &[&format!("Runtime Cooling Setpoint - {label} (C)")],
             )?,
         };
+        let multi_head_slots = if zone.multi_head {
+            Some((
+                required_slot(
+                    available,
+                    &format!("Multi-Head HVAC Electric Power - {label} (W)"),
+                )?,
+                required_slot(
+                    available,
+                    &format!("Multi-Head Unmet Heating - {label} (W)"),
+                )?,
+                required_slot(
+                    available,
+                    &format!("Multi-Head Unmet Cooling - {label} (W)"),
+                )?,
+            ))
+        } else {
+            None
+        };
+        let hvac_heating_slot_name = format!("HVAC Heating Delivered - {label} (W)");
+        let hvac_cooling_slot_name = format!("HVAC Cooling Delivered - {label} (W)");
+        let (hvac_heating, hvac_cooling) = if zone.multi_head {
+            // A multi-head zone's five-field metrics contract requires both
+            // delivered columns, so an absent slot fails closed at plan build
+            // instead of fabricating 0.0 kWh at finish.
+            (
+                Some(required_slot(available, &hvac_heating_slot_name)?),
+                Some(required_slot(available, &hvac_cooling_slot_name)?),
+            )
+        } else {
+            (
+                optional_slot(available, &[&hvac_heating_slot_name])?,
+                optional_slot(available, &[&hvac_cooling_slot_name])?,
+            )
+        };
         let envelope = ZoneEnvelopeSlots {
             window_solar: optional_slot(
                 available,
@@ -3579,14 +3623,8 @@ fn build_zone_metric_inputs(
                 available,
                 &[&format!("Internal Heat Gain - {label} (W)")],
             )?,
-            hvac_heating: optional_slot(
-                available,
-                &[&format!("HVAC Heating Delivered - {label} (W)")],
-            )?,
-            hvac_cooling: optional_slot(
-                available,
-                &[&format!("HVAC Cooling Delivered - {label} (W)")],
-            )?,
+            hvac_heating,
+            hvac_cooling,
             interzone_partition: optional_slot(
                 available,
                 &[&format!("Interzone Partition Heat Gain - {label} (W)")],
@@ -3621,23 +3659,11 @@ fn build_zone_metric_inputs(
             }
         }
         let (multi_head_hvac_electric, multi_head_unmet_heating, multi_head_unmet_cooling) =
-            if zone.multi_head {
-                (
-                    Some(required_slot(
-                        available,
-                        &format!("Multi-Head HVAC Electric Power - {label} (W)"),
-                    )?),
-                    Some(required_slot(
-                        available,
-                        &format!("Multi-Head Unmet Heating - {label} (W)"),
-                    )?),
-                    Some(required_slot(
-                        available,
-                        &format!("Multi-Head Unmet Cooling - {label} (W)"),
-                    )?),
-                )
-            } else {
-                (None, None, None)
+            match multi_head_slots {
+                Some((electric, unmet_heating, unmet_cooling)) => {
+                    (Some(electric), Some(unmet_heating), Some(unmet_cooling))
+                }
+                None => (None, None, None),
             };
         inputs.push(ZoneMetricInputs {
             zone_key: zone.zone_key.clone(),
@@ -8198,6 +8224,28 @@ mod tests {
                 .contains("Multi-Head HVAC Electric Power - Living (W)"),
             "the failure names the missing multi-head column: {err}"
         );
+    }
+
+    #[test]
+    fn multi_head_zone_metrics_plan_requires_delivered_energy_columns() {
+        let specs = multi_head_zone_metric_test_specs();
+        for omitted in [
+            "HVAC Heating Delivered - Living (W)",
+            "HVAC Cooling Delivered - Living (W)",
+        ] {
+            let available: Vec<String> = multi_head_zone_metric_test_columns()
+                .into_iter()
+                .filter(|name| name != omitted)
+                .collect();
+            let err =
+                MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                    .expect_err("a multi-head zone missing a delivered column fails closed");
+            assert!(
+                matches!(err, MetricsError::MissingRequiredColumn(_)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(omitted), "{err}");
+        }
     }
 
     #[test]

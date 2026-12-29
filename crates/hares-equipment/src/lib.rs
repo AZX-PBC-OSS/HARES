@@ -1429,6 +1429,21 @@ pub trait Equipment: Send + Sync {
         )))
     }
 
+    /// Whether a validated controller `update` would change this unit's
+    /// controller state, i.e. whether `apply_hvac_controller` is not a no-op.
+    ///
+    /// Single-thermostat units inherit the default comparison of the resolved
+    /// controller; units that fan one controller out across several
+    /// thermostats override it so a per-head band difference is not missed.
+    fn hvac_controller_update_changes(
+        &self,
+        _update: HvacControllerUpdate,
+        candidate: ResolvedHvacController,
+    ) -> bool {
+        self.hvac_controller()
+            .is_some_and(|current| candidate != current)
+    }
+
     /// Whether this equipment accepts live duct-sealing updates.
     ///
     /// The default is `false` for equipment that models no duct distribution.

@@ -5,9 +5,10 @@
 //! allocating.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use hares_types::{
-    Aggregation, Sampling, TelemetryField, Unit, VariableKind, telemetry_keys as tk,
+    Aggregation, EnumLabels, Sampling, TelemetryField, Unit, VariableKind, telemetry_keys as tk,
 };
 
 /// System-level telemetry field declarations shared by every instance.
@@ -58,6 +59,24 @@ pub fn system_telemetry_fields() -> Vec<TelemetryField> {
             "External max-capacity fraction control [0..1]",
         ),
     ]
+}
+
+/// System fields with one label per configured outdoor stage. The class-level
+/// declaration keeps the residential four-speed default; a typed axis with a
+/// longer custom ladder gets a runtime label table instead of truncating it.
+pub fn system_telemetry_fields_for_stage_count(stage_count: usize) -> Vec<TelemetryField> {
+    let mut fields = system_telemetry_fields();
+    let labels: Arc<[Arc<str>]> = (0..stage_count.max(1))
+        .map(|index| Arc::<str>::from(index.to_string()))
+        .collect();
+    let speed = fields
+        .iter_mut()
+        .find(|field| field.name == tk::SPEED_INDEX)
+        .expect("system telemetry declares speed_index");
+    speed.kind = VariableKind::Enum {
+        labels: EnumLabels::Runtime(labels),
+    };
+    fields
 }
 
 /// Runtime key names and slot caches for one head's telemetry channels.
@@ -118,6 +137,16 @@ pub fn head_telemetry_fields(head_ids: &[String]) -> Vec<TelemetryField> {
 /// Build the complete telemetry declaration list for the ordered head IDs.
 pub fn all_telemetry_fields(head_ids: &[String]) -> Vec<TelemetryField> {
     let mut fields = system_telemetry_fields();
+    fields.extend(head_telemetry_fields(head_ids));
+    fields
+}
+
+/// Build complete declarations with labels for every configured stage.
+pub fn all_telemetry_fields_for_stage_count(
+    head_ids: &[String],
+    stage_count: usize,
+) -> Vec<TelemetryField> {
+    let mut fields = system_telemetry_fields_for_stage_count(stage_count);
     fields.extend(head_telemetry_fields(head_ids));
     fields
 }

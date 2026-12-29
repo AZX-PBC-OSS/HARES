@@ -14,7 +14,7 @@ use crate::hvac::heat_pump::defrost::{
 use crate::hvac::speed_control::{SpeedSelection, interpolate_speed_stages};
 
 use super::config::{
-    COMBINATION_RATIO_MAX, COMBINATION_RATIO_MIN, CombinationRatioCurveConfig,
+    COMBINATION_RATIO_MAX, COMBINATION_RATIO_MIN, CombinationRatioCurveConfig, EIR_FPLR_MAX_PLR,
     MultispeedOutdoorAxisConfig, OutdoorPerformanceModel, VrfSysCurveAxisConfig,
 };
 
@@ -309,15 +309,18 @@ pub fn combination_ratio_factor(
 ///
 /// Returns `(plr_eval, plf, rtf, cycling_ratio)` following EnergyPlus
 /// `CalcVRFCondenser`: `C = min(1, PLR_raw / min_plr)`,
-/// `PLR_eval = max(min_plr, PLR_raw)`, `PLF = clamp(plf_fplr(C), 0.7, 1.0)`,
-/// `RTF = min(1, C / PLF)`.
+/// `PLR_eval = clamp(PLR_raw, min_plr, EIR_FPLR_MAX_PLR)`,
+/// `PLF = clamp(plf_fplr(C), 0.7, 1.0)`, `RTF = min(1, C / PLF)`.
+/// Clamping `PLR_eval` keeps every cubic evaluation inside the domain its
+/// validator proved safe (`[0, EIR_FPLR_MAX_PLR]`); `plr_raw` is reported
+/// unclamped for diagnostics.
 #[must_use]
 pub fn vrf_plr_cycling(plr_raw: f64, min_plr: f64, plf_fplr: [f64; 3]) -> (f64, f64, f64, f64) {
     if !plr_raw.is_finite() || plr_raw <= 0.0 {
         return (min_plr, 1.0, 0.0, 0.0);
     }
     let cycling_ratio = (plr_raw / min_plr).min(1.0);
-    let plr_eval = plr_raw.max(min_plr);
+    let plr_eval = plr_raw.clamp(min_plr, EIR_FPLR_MAX_PLR);
     let plf = quadratic(&plf_fplr, cycling_ratio).clamp(PLF_FLOOR, PLF_CEILING);
     let rtf = if plf > 0.0 {
         (cycling_ratio / plf).min(1.0)
@@ -366,6 +369,7 @@ pub(crate) fn compose_effective_defrost(
     let Some(weather) = weather else {
         return EffectiveDefrost::inactive();
     };
+    let derate = config.capacity_reduction_factor.clamp(0.0, 1.0);
     if discrete_cycle && tracker_is_defrosting {
         let duty = if weather.active && weather.time_fraction > 0.0 {
             weather.time_fraction
@@ -398,7 +402,7 @@ pub(crate) fn compose_effective_defrost(
             }
             DefrostControl::Timed => 0.0,
             DefrostControl::Disabled => 1.0,
-        };
+        } * derate;
         let power_multiplier = match config.control {
             DefrostControl::OnDemand => DEFROST_POWER_MULTIPLIER_NUMERATOR,
             DefrostControl::Timed if active_fraction > 0.0 => {
@@ -420,7 +424,7 @@ pub(crate) fn compose_effective_defrost(
     EffectiveDefrost {
         active: true,
         time_fraction: weather.time_fraction,
-        capacity_multiplier: weather.capacity_multiplier,
+        capacity_multiplier: weather.capacity_multiplier * derate,
         power_multiplier: weather.power_multiplier,
         q_defrost_load_w: weather.q_defrost_w.max(0.0),
         power_base_w: weather.runtime_scaled_power_w,

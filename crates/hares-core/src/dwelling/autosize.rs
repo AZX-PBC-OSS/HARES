@@ -625,8 +625,31 @@ fn autosize_multi_head_spec(
         .parameters
         .get("autosize_cooling_max_w")
         .and_then(Value::as_f64);
+    for (axis, min_w, max_w) in [
+        ("heating", heating_min, heating_max),
+        ("cooling", cooling_min, cooling_max),
+    ] {
+        for (name, value) in [("min", min_w), ("max", max_w)] {
+            if let Some(value) = value
+                && (!value.is_finite() || value <= 0.0)
+            {
+                return Err(hares_types::HaresError::Dwelling(format!(
+                    "autosizing: equipment '{display}' {axis} autosize {name} limit must be finite and positive, got {value}"
+                )));
+            }
+        }
+        if let (Some(min_w), Some(max_w)) = (min_w, max_w)
+            && min_w > max_w
+        {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{display}' {axis} autosize limits are inverted: min {min_w} W exceeds max {max_w} W"
+            )));
+        }
+    }
     let mut heating_sum = 0.0;
     let mut cooling_sum = 0.0;
+    let mut heating_heads_pending = false;
+    let mut cooling_heads_pending = false;
     {
         let heads = spec
             .parameters
@@ -664,6 +687,7 @@ fn autosize_multi_head_spec(
                 ))
             })?);
             let heating_missing = object.get("heating_capacity_w").is_none_or(Value::is_null);
+            heating_heads_pending |= heating_missing;
             let heating_capacity = if heating_missing {
                 let load = heating_loads
                     .iter()
@@ -675,17 +699,11 @@ fn autosize_multi_head_spec(
                             zone_id.0
                         ))
                     })?;
-                let mut sized = if load == 0.0 {
+                let sized = if load == 0.0 {
                     POSITIVE_CAPACITY_FLOOR_W
                 } else {
                     load * heating_factor
                 };
-                if let Some(min_w) = heating_min {
-                    sized = sized.max(min_w);
-                }
-                if let Some(max_w) = heating_max {
-                    sized = sized.min(max_w);
-                }
                 object.insert("heating_capacity_w".to_string(), json!(sized));
                 sized
             } else {
@@ -700,6 +718,7 @@ fn autosize_multi_head_spec(
                     })?
             };
             let cooling_missing = object.get("cooling_capacity_w").is_none_or(Value::is_null);
+            cooling_heads_pending |= cooling_missing;
             let cooling_capacity = if cooling_missing {
                 let load = cooling_loads
                     .iter()
@@ -711,17 +730,11 @@ fn autosize_multi_head_spec(
                             zone_id.0
                         ))
                     })?;
-                let mut sized = if load == 0.0 {
+                let sized = if load == 0.0 {
                     POSITIVE_CAPACITY_FLOOR_W
                 } else {
                     load * cooling_factor
                 };
-                if let Some(min_w) = cooling_min {
-                    sized = sized.max(min_w);
-                }
-                if let Some(max_w) = cooling_max {
-                    sized = sized.min(max_w);
-                }
                 object.insert("cooling_capacity_w".to_string(), json!(sized));
                 sized
             } else {
@@ -751,9 +764,23 @@ fn autosize_multi_head_spec(
             "Multi Head Mini Split: design_combination_ratio must be in [{COMBINATION_RATIO_MIN}, {COMBINATION_RATIO_MAX}], got {design_cr}"
         )));
     }
-    for (axis_key, label, head_sum) in [
-        ("cooling", "cooling", cooling_sum),
-        ("heating", "heating", heating_sum),
+    for (axis_key, label, head_sum, heads_pending, axis_min, axis_max) in [
+        (
+            "cooling",
+            "cooling",
+            cooling_sum,
+            cooling_heads_pending,
+            cooling_min,
+            cooling_max,
+        ),
+        (
+            "heating",
+            "heating",
+            heating_sum,
+            heating_heads_pending,
+            heating_min,
+            heating_max,
+        ),
     ] {
         let axis_value = spec.parameters.get(axis_key).ok_or_else(|| {
             hares_types::HaresError::Dwelling(format!(
@@ -766,7 +793,13 @@ fn autosize_multi_head_spec(
         )
         .map_err(|err| hares_types::HaresError::Dwelling(format!("autosizing: {err}")))?;
         if outdoor_pending {
-            let target_top = head_sum / design_cr;
+            let mut target_top = head_sum / design_cr;
+            if let Some(min_w) = axis_min {
+                target_top = target_top.max(min_w);
+            }
+            if let Some(max_w) = axis_max {
+                target_top = target_top.min(max_w);
+            }
             if !target_top.is_finite() || target_top <= 0.0 {
                 return Err(hares_types::HaresError::Equipment(format!(
                     "Multi Head Mini Split {label}: autosized outdoor capacity must be finite and positive, got {target_top}"
@@ -807,6 +840,12 @@ fn autosize_multi_head_spec(
             let stages: Vec<f64> = ratios.iter().map(|ratio| ratio * scale).collect();
             axis_object.remove("stage_capacity_ratios");
             axis_object.insert("stage_capacities_w".to_string(), json!(stages));
+        } else if heads_pending && (axis_min.is_some() || axis_max.is_some()) {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{display}' {label}: parent AutosizingLimits apply to the \
+                 autosized outdoor unit capacity and cannot be combined with an explicit outdoor \
+                 axis and autosized indoor heads"
+            )));
         }
         let axis_value = spec.parameters.get(axis_key).ok_or_else(|| {
             hares_types::HaresError::Dwelling(format!(
@@ -8366,7 +8405,6 @@ mod tests {
             "model": "multispeed_stages",
             "stage_capacity_ratios": [0.25, 0.5, 0.75, 1.0],
             "stage_eirs": [0.3, 0.32, 0.34, 0.36],
-            "stage_shrs": [0.85, 0.8, 0.75, 0.7],
             "speed_control_mode": "MultiSpeedInterpolated",
             "plf_cd": 0.25,
             "curves": curves.clone()
@@ -8416,7 +8454,6 @@ mod tests {
             assert!((capacity / 5750.0 - ratio).abs() < 1e-12);
         }
         assert_eq!(stages.stage_eirs, vec![0.3, 0.32, 0.34, 0.36]);
-        assert_eq!(stages.stage_shrs, vec![0.85, 0.8, 0.75, 0.7]);
         assert_eq!(
             stages.speed_control_mode,
             hares_equipment::hvac::SpeedControlMode::MultiSpeedInterpolated
@@ -8512,7 +8549,6 @@ mod tests {
             "model": "multispeed_stages",
             "stage_capacities_w": [100.0, 150.0, 200.0, 300.0],
             "stage_eirs": [0.3, 0.32, 0.34, 0.36],
-            "stage_shrs": [0.85, 0.8, 0.75, 0.7],
             "speed_control_mode": "MultiSpeedInterpolated",
             "plf_cd": 0.25
         });
@@ -8540,5 +8576,150 @@ mod tests {
             message.contains("combination ratio") && message.contains("outside the supported"),
             "got: {message}"
         );
+    }
+
+    fn autosize_stage_axes() -> (Value, Value) {
+        let cooling = json!({
+            "model": "multispeed_stages",
+            "stage_capacity_ratios": [0.25, 0.5, 0.75, 1.0],
+            "stage_eirs": [0.3, 0.32, 0.34, 0.36],
+            "speed_control_mode": "MultiSpeedInterpolated",
+            "plf_cd": 0.25
+        });
+        let heating = json!({
+            "model": "multispeed_stages",
+            "stage_capacity_ratios": [0.3, 0.5, 0.75, 1.0],
+            "stage_eirs": [0.5, 0.52, 0.54, 0.56],
+            "speed_control_mode": "MultiSpeedInterpolated",
+            "plf_cd": 0.22
+        });
+        (cooling, heating)
+    }
+
+    #[test]
+    fn multi_head_autosize_applies_parent_limits_to_outdoor_capacity_not_each_head() {
+        let (cooling, heating) = autosize_stage_axes();
+        let mut spec = multi_head_raw_spec(cooling, heating, 0.8);
+        spec.parameters
+            .insert("autosize_cooling_max_w".to_string(), json!(5000.0));
+        spec.parameters
+            .insert("autosize_heating_min_w".to_string(), json!(6000.0));
+        autosize_multi_head_spec(
+            &mut spec,
+            &two_zone_autosize_building(),
+            &[(ZoneId(1), 1000.0), (ZoneId(2), 2000.0)],
+            &[(ZoneId(1), 1500.0), (ZoneId(2), 2500.0)],
+            &fraction_ctx(),
+        )
+        .expect("the composite autosizes within the outdoor limits");
+        let hares_equipment::ConfigPayload::Typed { data, .. } = &spec
+            .typed_config
+            .as_ref()
+            .expect("typed config rebuilt")
+            .payload
+        else {
+            panic!("typed payload");
+        };
+        let config: hares_equipment::MultiHeadMiniSplitConfig =
+            serde_json::from_value(data.clone()).expect("typed config deserializes");
+        assert!((config.heads[0].cooling_capacity_w - 1725.0).abs() < 1e-9);
+        assert!((config.heads[1].cooling_capacity_w - 2875.0).abs() < 1e-9);
+        assert!((config.heads[0].heating_capacity_w - 1250.0).abs() < 1e-9);
+        assert!((config.heads[1].heating_capacity_w - 2500.0).abs() < 1e-9);
+        let hares_equipment::OutdoorPerformanceModel::MultispeedStages(cooling) = &config.cooling
+        else {
+            panic!("cooling stages");
+        };
+        assert!(
+            (cooling.stage_capacities_w.last().copied().unwrap() - 5000.0).abs() < 1e-9,
+            "the cooling max limit clamps the outdoor terminal capacity once"
+        );
+        let hares_equipment::OutdoorPerformanceModel::MultispeedStages(heating) = &config.heating
+        else {
+            panic!("heating stages");
+        };
+        assert!(
+            (heating.stage_capacities_w.last().copied().unwrap() - 6000.0).abs() < 1e-9,
+            "the heating min limit raises the outdoor terminal capacity once"
+        );
+    }
+
+    #[test]
+    fn multi_head_autosize_rejects_outdoor_limits_that_force_an_impossible_ratio() {
+        let (cooling, heating) = autosize_stage_axes();
+        let mut spec = multi_head_raw_spec(cooling, heating, 0.8);
+        spec.parameters
+            .insert("autosize_cooling_max_w".to_string(), json!(1500.0));
+        let err = autosize_multi_head_spec(
+            &mut spec,
+            &two_zone_autosize_building(),
+            &[(ZoneId(1), 1000.0), (ZoneId(2), 2000.0)],
+            &[(ZoneId(1), 1500.0), (ZoneId(2), 2500.0)],
+            &fraction_ctx(),
+        )
+        .expect_err("a limit that forces CR outside the envelope fails closed");
+        assert!(err.to_string().contains("combination ratio"), "{err}");
+    }
+
+    #[test]
+    fn multi_head_autosize_rejects_parent_limits_with_explicit_outdoor_and_pending_heads() {
+        let cooling = json!({
+            "model": "multispeed_stages",
+            "stage_capacities_w": [2000.0, 4000.0, 6000.0, 8000.0],
+            "stage_eirs": [0.3, 0.32, 0.34, 0.36],
+            "speed_control_mode": "MultiSpeedInterpolated",
+            "plf_cd": 0.25
+        });
+        let heating = json!({
+            "model": "multispeed_stages",
+            "stage_capacities_w": [2000.0, 4000.0, 6000.0, 8000.0],
+            "stage_eirs": [0.5, 0.52, 0.54, 0.56],
+            "speed_control_mode": "MultiSpeedInterpolated",
+            "plf_cd": 0.22
+        });
+        let mut spec = multi_head_raw_spec(cooling, heating, 1.0);
+        spec.parameters
+            .insert("autosize_cooling_max_w".to_string(), json!(5000.0));
+        let err = autosize_multi_head_spec(
+            &mut spec,
+            &two_zone_autosize_building(),
+            &[(ZoneId(1), 1000.0), (ZoneId(2), 2000.0)],
+            &[(ZoneId(1), 1500.0), (ZoneId(2), 2500.0)],
+            &fraction_ctx(),
+        )
+        .expect_err("mixed explicit outdoor and pending heads with limits fails closed");
+        assert!(err.to_string().contains("explicit outdoor"), "{err}");
+    }
+
+    #[test]
+    fn multi_head_autosize_rejects_non_positive_or_inverted_parent_limits() {
+        let (cooling, heating) = autosize_stage_axes();
+        for (min_key, max_key, min, max) in [
+            (
+                "autosize_cooling_min_w",
+                "autosize_cooling_max_w",
+                6000.0,
+                5000.0,
+            ),
+            (
+                "autosize_heating_min_w",
+                "autosize_heating_max_w",
+                -1.0,
+                5000.0,
+            ),
+        ] {
+            let mut spec = multi_head_raw_spec(cooling.clone(), heating.clone(), 1.0);
+            spec.parameters.insert(min_key.to_string(), json!(min));
+            spec.parameters.insert(max_key.to_string(), json!(max));
+            let err = autosize_multi_head_spec(
+                &mut spec,
+                &two_zone_autosize_building(),
+                &[(ZoneId(1), 1000.0), (ZoneId(2), 2000.0)],
+                &[(ZoneId(1), 1500.0), (ZoneId(2), 2500.0)],
+                &fraction_ctx(),
+            )
+            .expect_err("invalid parent limits fail closed");
+            assert!(err.to_string().contains("autosize"), "{err}");
+        }
     }
 }

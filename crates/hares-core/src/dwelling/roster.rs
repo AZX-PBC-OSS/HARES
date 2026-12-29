@@ -2603,7 +2603,11 @@ impl Dwelling {
     /// metrics plan. The prospective equipment slice, not the previously
     /// installed roster, determines HVAC service and setpoint axes during a
     /// mid-run change.
-    fn zone_metric_specs(&self, equipment: &[&dyn Equipment]) -> Vec<hares_output::ZoneMetricSpec> {
+    fn zone_metric_specs(
+        &self,
+        equipment: &[&dyn Equipment],
+        frozen_plan: Option<&hares_output::MetricsInputPlan>,
+    ) -> Vec<hares_output::ZoneMetricSpec> {
         let zone_names = self.zone_names();
         let building_zones = &self.blueprint.building.zones;
         self.latest_env
@@ -2639,7 +2643,12 @@ impl Dwelling {
                     .any(|eq| matches!(serves_zone(*eq), (true, true)));
                 let multi_head = equipment
                     .iter()
-                    .any(|eq| eq.is_dual_mode_hvac() && eq.serves_hvac_zone(zone.id));
+                    .any(|eq| eq.is_dual_mode_hvac() && eq.serves_hvac_zone(zone.id))
+                    || frozen_plan.is_some_and(|plan| {
+                        plan.zone_inputs
+                            .iter()
+                            .any(|input| input.multi_head && input.zone_id == zone.id)
+                    });
                 let equipment_serves = |axis| {
                     equipment.iter().any(|eq| {
                         let (binds_zone, _) = serves_zone(*eq);
@@ -2729,7 +2738,8 @@ impl Dwelling {
             equipment: equipment_input,
             zones,
             zone_metrics: if multi_zone {
-                self.zone_metric_specs(equipment)
+                let frozen_plan = self.metrics_calculator.as_ref().map(|c| c.plan());
+                self.zone_metric_specs(equipment, frozen_plan)
             } else {
                 Vec::new()
             },
@@ -3341,7 +3351,12 @@ impl Dwelling {
         )?;
         let metrics_calculator = match self.metrics_calculator.as_ref() {
             Some(calculator) => {
-                match self.metrics_input_plan(equipment, &union_schema, catalogue)? {
+                match self.metrics_input_plan(
+                    equipment,
+                    &union_schema,
+                    catalogue,
+                    Some(calculator.plan()),
+                )? {
                     Some(plan) => Some(calculator.evolve_plan(plan).map_err(|err| {
                         HaresError::InvalidState(format!("metrics plan evolution failed: {err}"))
                     })?),
@@ -3368,6 +3383,7 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         union_schema: &Schema,
         catalogue: &Catalogue,
+        frozen_plan: Option<&hares_output::MetricsInputPlan>,
     ) -> Result<Option<hares_output::MetricsInputPlan>> {
         if !self.sim_config.metrics {
             return Ok(None);
@@ -3379,7 +3395,7 @@ impl Dwelling {
             .map(|f| f.name().clone())
             .collect();
         let plan = if self.thermal_solver.is_multi_zone() {
-            let specs = self.zone_metric_specs(equipment);
+            let specs = self.zone_metric_specs(equipment, frozen_plan);
             hares_output::MetricsInputPlan::build_with_zones(
                 &available,
                 &self.sim_config,
@@ -3407,7 +3423,7 @@ impl Dwelling {
         union_schema: &Schema,
         catalogue: &Catalogue,
     ) -> Result<Option<MetricsCalculator>> {
-        let Some(plan) = self.metrics_input_plan(equipment, union_schema, catalogue)? else {
+        let Some(plan) = self.metrics_input_plan(equipment, union_schema, catalogue, None)? else {
             return Ok(None);
         };
         let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {

@@ -1870,8 +1870,8 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     .expect("serialize envelope and sidecar schema")
 }
 
-const PINNED_ENVELOPE_VERSION: u16 = 3;
-const PINNED_RUNTIME_STATE_VERSION: u32 = 1;
+const PINNED_ENVELOPE_VERSION: u16 = 4;
+const PINNED_RUNTIME_STATE_VERSION: u32 = 2;
 const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
     "cd35e99137c6c0b6a7cf8b1ca66e06c531dc81f8dce7950a52c082e06b33713d";
 

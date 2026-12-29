@@ -2170,8 +2170,6 @@ struct MshpMultispeedStagesInput {
     stage_capacities_w: Vec<f64>,
     stage_eirs: Vec<f64>,
     #[serde(default)]
-    stage_shrs: Vec<f64>,
-    #[serde(default)]
     speed_control_mode: Option<String>,
     #[serde(default)]
     plf_cd: Option<f64>,
@@ -2333,10 +2331,6 @@ fn parse_mshp_axis(value: &Bound<'_, PyAny>, axis: &str) -> PyResult<MshpOutdoor
     map.insert(
         "stage_eirs".into(),
         to_json_value(&raw.stage_eirs, "stage_eirs")?,
-    );
-    map.insert(
-        "stage_shrs".into(),
-        to_json_value(&raw.stage_shrs, "stage_shrs")?,
     );
     if let Some(mode) = raw.speed_control_mode {
         let mode = parse_speed_control_mode(Some(mode))?

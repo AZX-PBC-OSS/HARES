@@ -532,3 +532,131 @@ fn mini_split_systems_materialization_rejects_duplicate_identity_and_stages_atom
         "no warning from the materialized head leaks on failure"
     );
 }
+
+#[test]
+fn apply_manifest_mini_split_systems_rejects_unvalidated_empty_head_list() {
+    let mut manifest =
+        parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest").expect("parses");
+    manifest.mini_split_systems[0].heads.clear();
+
+    let mut specs = Vec::new();
+    let mut warnings = Vec::new();
+    let err = apply_manifest_mini_split_systems(
+        Some(&manifest),
+        &building(),
+        &mut specs,
+        &defaults(),
+        &mut warnings,
+    )
+    .expect_err("an unvalidated zero-head manifest must return a typed error, not panic");
+    assert!(
+        err.to_string().contains("head"),
+        "error should explain the head-count violation: {err}"
+    );
+    assert!(specs.is_empty());
+}
+
+#[test]
+fn manifest_autosize_flags_must_match_the_declared_capacities() {
+    let contradictory = manifest_toml("SEER2", "HSPF2").replace(
+        "pan_heater_w = 120.0",
+        "pan_heater_w = 120.0\nautosize_heating = true",
+    );
+    let err = parse_zone_manifest_str(&contradictory, "manifest")
+        .expect_err("autosize=true beside explicit capacities must fail closed");
+    assert!(
+        err.to_string().contains("contradicts"),
+        "error names the contradiction: {err}"
+    );
+
+    let consistent = manifest_toml("SEER2", "HSPF2").replace(
+        "pan_heater_w = 120.0",
+        "pan_heater_w = 120.0\nautosize_heating = false",
+    );
+    let manifest = parse_zone_manifest_str(&consistent, "manifest").expect("parses");
+    let spec = materialize(&manifest);
+    let table = hares_input::multi_head_stage_table_from_spec(&spec)
+        .expect("stage table extracts")
+        .expect("multi-head spec");
+    assert!(
+        !table.heating.autosize && !table.cooling.autosize,
+        "explicit capacities report autosize provenance false"
+    );
+}
+
+#[test]
+fn manifest_autosized_capacities_report_autosize_provenance_true() {
+    let autosized_headers = manifest_toml("SEER2", "HSPF2")
+        .replace("cooling_capacity_w = 4000.0\n", "")
+        .replace("heating_capacity_w = 4200.0\n", "")
+        .replace("cooling_capacity_w = 3000.0\n", "")
+        .replace("heating_capacity_w = 3200.0\n", "");
+    let manifest = parse_zone_manifest_str(&autosized_headers, "manifest").expect("parses");
+    let spec = materialize(&manifest);
+    let table = hares_input::multi_head_stage_table_from_spec(&spec)
+        .expect("stage table extracts")
+        .expect("multi-head spec");
+    assert!(table.heating.autosize && table.cooling.autosize);
+}
+
+#[test]
+fn manifest_rejects_stage_shrs_and_flow_fraction_curves() {
+    let stage_shrs = manifest_toml("SEER2", "HSPF2").replace(
+        "[mini_split_systems.outdoor.cooling]\nrating = { kind = \"SEER2\", value = 18.0 }\nrated_capacity_w = 8000.0",
+        r#"[mini_split_systems.outdoor.cooling]
+multispeed_stages = { stage_capacities_w = [2000.0, 4000.0, 6000.0, 8000.0], stage_eirs = [0.3, 0.28, 0.26, 0.25], stage_shrs = [0.85, 0.8, 0.75, 0.7] }"#,
+    );
+    let err = parse_zone_manifest_str(&stage_shrs, "manifest")
+        .expect_err("stage_shrs is not a multi-head axis field");
+    assert!(err.to_string().contains("stage_shrs"), "{err}");
+
+    let flow_bounds = manifest_toml("SEER2", "HSPF2").replace(
+        "[mini_split_systems.outdoor.cooling]\nrating = { kind = \"SEER2\", value = 18.0 }\nrated_capacity_w = 8000.0",
+        r#"[mini_split_systems.outdoor.cooling]
+multispeed_stages = { stage_capacities_w = [2000.0, 4000.0, 6000.0, 8000.0], stage_eirs = [0.3, 0.28, 0.26, 0.25], curves = { stages = [{}], bounds = { ff_min = 0.6, ff_max = 1.2 } } }"#,
+    );
+    let err = parse_zone_manifest_str(&flow_bounds, "manifest")
+        .expect_err("flow-fraction bounds are not supported on a multi-head axis");
+    assert!(err.to_string().contains("flow-fraction"), "{err}");
+}
+
+#[test]
+fn manifest_materialization_rejects_conflicting_per_head_controllers() {
+    let xml = std::fs::read_to_string(
+        project_root().join("tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"),
+    )
+    .expect("fixture reads");
+    let conventional = "<ConnectedDevice><IsConnected>false</IsConnected></ConnectedDevice>";
+    let smart = "<ConnectedDevice><IsConnected>true</IsConnected><DemandResponseCapability>false</DemandResponseCapability></ConnectedDevice>";
+    let xml = xml
+        .replace(
+            "<SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>",
+            &format!(
+                "<SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            {conventional}"
+            ),
+        )
+        .replace(
+            "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>",
+            &format!(
+                "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>\n            {smart}"
+            ),
+        );
+    let building = parse_hpxml_str(&xml).expect("the conflicting-control fixture parses");
+    let manifest =
+        parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest").expect("parses");
+    let mut specs = Vec::new();
+    let mut warnings = Vec::new();
+    let err = apply_manifest_mini_split_systems(
+        Some(&manifest),
+        &building,
+        &mut specs,
+        &defaults(),
+        &mut warnings,
+    )
+    .expect_err("conflicting per-head controllers must fail closed");
+    assert!(
+        err.to_string().contains("hvac_controller") && err.to_string().contains("conflicting"),
+        "{err}"
+    );
+    assert!(specs.is_empty());
+}

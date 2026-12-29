@@ -131,7 +131,6 @@ fn multi_head_hpxml_resolves_one_typed_canonical_spec() {
     let heating = multispeed(&config, true);
     assert_eq!(cooling.stage_capacities_w.len(), 4);
     assert_eq!(cooling.stage_eirs.len(), 4);
-    assert_eq!(cooling.stage_shrs.len(), 4);
     assert_eq!(heating.stage_capacities_w.len(), 4);
     assert_eq!(heating.stage_eirs.len(), 4);
     assert!(cooling.curves.is_some());
@@ -467,6 +466,39 @@ fn multi_head_cooling_system_extension_fails_closed() {
 }
 
 #[test]
+fn multi_head_heating_system_extension_fails_closed() {
+    let xml = super::minimal_xml_with_systems(
+        r#"<Systems><HVAC><HVACPlant><HeatingSystem>
+          <SystemIdentifier id="Heat1"/>
+          <HeatingSystemType><Furnace/></HeatingSystemType>
+          <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+          <HeatingCapacity>36000</HeatingCapacity>
+          <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.8</Value></AnnualHeatingEfficiency>
+          <extension>
+            <MultiHeadMiniSplit>
+              <ModePriority>LoadPriority</ModePriority>
+            </MultiHeadMiniSplit>
+          </extension>
+        </HeatingSystem></HVACPlant></HVAC></Systems>"#,
+    );
+    let building = parse_hpxml_str(&xml).expect("the document parses");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &defaults(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("a HeatingSystem extension fails closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("HeatingSystem") && message.contains("MultiHeadMiniSplit"),
+        "the rejection names the heating system and extension: {message}"
+    );
+}
+
+#[test]
 fn apply_zone_hvac_control_profile_binds_each_head_and_rejects_missing_profile() {
     let base_xml = fixture_xml();
     let (spec, _) = multi_head_spec(&base_xml);
@@ -570,13 +602,20 @@ fn multi_head_equipment_metadata_is_declaration_order_independent() {
         .typed_config
         .as_ref()
         .expect("typed config");
+    let reconciled = config
+        .setpoints_reconciled
+        .as_ref()
+        .expect("the canonical second head's inverted setpoints aggregate into equipment metadata");
     assert!(
-        config.setpoints_reconciled.is_none()
-            && living_declared_first
-                .parameters
-                .get("setpoints_reconciled")
-                .is_none(),
-        "the canonical bedroom head has no inverted setpoints, so its metadata is empty"
+        !reconciled.is_empty(),
+        "the living head's reconciliation records survive aggregation"
+    );
+    assert!(
+        living_declared_first
+            .parameters
+            .get("setpoints_reconciled")
+            .is_some(),
+        "the materialized parameters carry the aggregated reconciliation records"
     );
     assert_eq!(
         living_declared_first, bedroom_declared_first,
@@ -636,4 +675,88 @@ fn multi_head_spec_heads_rejects_missing_typed_configuration() {
             .contains("requires a resolved typed configuration"),
         "got: {err}"
     );
+}
+
+#[test]
+fn multi_head_parent_partial_fractions_and_minimum_capacity_fail_closed() {
+    let partial_heat = fixture_xml().replace(
+        "<CompressorType>variable speed</CompressorType>",
+        "<CompressorType>variable speed</CompressorType>\n            <FractionHeatLoadServed>0.8</FractionHeatLoadServed>",
+    );
+    let err = resolve_with_warnings(&partial_heat)
+        .expect_err("a partial parent heating fraction is rejected");
+    assert!(
+        err.contains("FractionHeatLoadServed") && err.contains("MultiHeadMiniSplit"),
+        "{err}"
+    );
+
+    let partial_cool = fixture_xml().replace(
+        "<CompressorType>variable speed</CompressorType>",
+        "<CompressorType>variable speed</CompressorType>\n            <FractionCoolLoadServed>0.7</FractionCoolLoadServed>",
+    );
+    let err = resolve_with_warnings(&partial_cool)
+        .expect_err("a partial parent cooling fraction is rejected");
+    assert!(
+        err.contains("FractionCoolLoadServed") && err.contains("MultiHeadMiniSplit"),
+        "{err}"
+    );
+
+    let min_capacity = fixture_xml().replace(
+        "<CompressorType>variable speed</CompressorType>",
+        "<CompressorType>variable speed</CompressorType>\n            <MinimumCapacity units=\"Btu/hr\">6000</MinimumCapacity>",
+    );
+    let err =
+        resolve_with_warnings(&min_capacity).expect_err("a parent MinimumCapacity is rejected");
+    assert!(err.contains("MinimumCapacity"), "{err}");
+
+    let full_service = fixture_xml().replace(
+        "<CompressorType>variable speed</CompressorType>",
+        "<CompressorType>variable speed</CompressorType>\n            <FractionHeatLoadServed>1.0</FractionHeatLoadServed>\n            <FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+    );
+    multi_head_spec(&full_service);
+}
+
+#[test]
+fn multi_head_conflicting_per_head_controller_declarations_fail_closed() {
+    let conventional = "<ConnectedDevice>\n              <IsConnected>false</IsConnected>\n            </ConnectedDevice>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>";
+    let smart = "<ConnectedDevice>\n              <IsConnected>true</IsConnected>\n              <DemandResponseCapability>false</DemandResponseCapability>\n            </ConnectedDevice>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>";
+    let conflicting = fixture_xml()
+        .replacen(
+            "<SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>",
+            conventional,
+            1,
+        )
+        .replacen(
+            "<SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>",
+            smart,
+            1,
+        );
+    assert!(
+        conflicting.contains("<IsConnected>false</IsConnected>")
+            && conflicting.contains("<IsConnected>true</IsConnected>")
+    );
+    let err = resolve_with_warnings(&conflicting)
+        .expect_err("conflicting per-head controllers must fail closed");
+    assert!(
+        err.contains("hvac_controller") && err.contains("conflicting"),
+        "{err}"
+    );
+}
+
+#[test]
+fn multi_head_agreed_per_head_controller_metadata_reaches_the_composite() {
+    let smart = "<ConnectedDevice>\n              <IsConnected>true</IsConnected>\n              <DemandResponseCapability>false</DemandResponseCapability>\n            </ConnectedDevice>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>";
+    let agreed = fixture_xml().replace(
+        "<SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>",
+        smart,
+    );
+    let (spec, _) = multi_head_spec(&agreed);
+    let controller = spec
+        .parameters
+        .get("hvac_controller")
+        .and_then(|value| {
+            serde_json::from_value::<hares_types::HvacControllerMetadata>(value.clone()).ok()
+        })
+        .expect("the agreed controller metadata reaches the spec");
+    assert_eq!(controller.remote_dr_addressable(), Some(false));
 }

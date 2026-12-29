@@ -108,14 +108,14 @@ impl Dwelling {
         let mut changed_positions = Vec::new();
         for &position in positions {
             let eq = self.equipment[position].as_ref();
-            let Some(current) = eq.hvac_controller() else {
+            if eq.hvac_controller().is_none() {
                 return Err(HaresError::Control(format!(
                     "{}: this equipment has no HVAC controller to update",
                     eq.descriptor().name
                 )));
-            };
+            }
             let candidate = eq.prepare_hvac_controller_update(update)?;
-            if candidate != current {
+            if eq.hvac_controller_update_changes(update, candidate) {
                 changed_positions.push(position);
             }
         }

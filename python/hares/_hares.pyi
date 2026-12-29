@@ -3234,7 +3234,9 @@ class MSHPOutdoorUnit:
     rating conversion happens in Python. ``mode_priority`` is
     ``"load_priority"``, ``"zone_count_priority"``, or ``"master_zone"``
     (which requires ``master_head_id``). ``capacity_allocation`` is
-    ``"water_filling"``, ``"pro_rata"``, or ``"priority_order"``."""
+    ``"water_filling"``, ``"pro_rata"``, or ``"priority_order"``.
+    ``defrost_power_w`` must be ``0.0`` because the VRF defrost model does
+    not use the legacy fixed-power term."""
 
     def __init__(
         self,

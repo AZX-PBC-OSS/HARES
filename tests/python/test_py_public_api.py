@@ -48,9 +48,20 @@ class TestAllConsistency:
         )
 
     def test_equipment_input_unions_cover_every_equipment_wrapper(self) -> None:
+        import types
         import typing
 
-        blueprint = set(typing.get_args(hares.BlueprintEquipmentInput.__value__))
+        def _flatten(alias: object) -> set[object]:
+            value = getattr(alias, "__value__", alias)
+            origin = typing.get_origin(value)
+            if origin is typing.Union or isinstance(value, types.UnionType):
+                members: set[object] = set()
+                for member in typing.get_args(value):
+                    members |= _flatten(member)
+                return members
+            return {value}
+
+        blueprint = _flatten(hares.BlueprintEquipmentInput)
         expected_blueprint = {
             hares.GasFurnace,
             hares.ElectricFurnace,
@@ -78,13 +89,12 @@ class TestAllConsistency:
         }
         assert blueprint == expected_blueprint
 
-        equipment: set[type] = set()
-        for member in typing.get_args(hares.EquipmentInput.__value__):
-            if member is hares.BlueprintEquipmentInput:
-                equipment.update(blueprint)
-            else:
-                equipment.add(member)
-        assert equipment == expected_blueprint | {
+        live_base = _flatten(hares._LiveBlueprintEquipmentInput)
+        assert live_base == expected_blueprint - {hares.MultiHeadMiniSplit}
+
+        equipment = _flatten(hares.EquipmentInput)
+        assert hares.MultiHeadMiniSplit not in equipment
+        assert equipment == live_base | {
             hares.Battery,
             hares.PV,
             hares.EV,

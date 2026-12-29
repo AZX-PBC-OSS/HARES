@@ -310,7 +310,6 @@ impl MultiHeadMiniSplit {
             * self.dr_load_fraction)
             .clamp(0.0, 1.0);
         let f_max = self.max_capacity_fraction.clamp(0.0, 1.0);
-        let power_limit_active = self.ctrl_power_limit_w.is_some_and(|limit| limit <= 0.0);
 
         // Stage 2: fan-aware per-head coil capacity solve.
         let pressure_pa = env.weather.pressure_kpa * 1000.0;
@@ -369,48 +368,12 @@ impl MultiHeadMiniSplit {
             }
         }
 
-        // Stage 3: mode arbitration and reversal lock.
-        let desired_from_arbitration = {
-            let input = ModeArbitrationInput {
-                priority: &self.config.mode_priority,
-                master_index: self.master_head_index,
-                heating_demands: &scratch.heating_demands,
-                cooling_demands: &scratch.cooling_demands,
-            };
-            arbitrate_mode(&input)
-        };
-        let override_mode = self.ctrl_mode_override.map(OutdoorMode::from_override);
-        let mut desired = override_mode.unwrap_or(desired_from_arbitration);
-        if override_mode == Some(OutdoorMode::Off)
-            || !bus_ok
-            || effective_load <= 0.0
-            || f_max <= 0.0
-            || power_limit_active
-            || (self
-                .heads
-                .iter()
-                .all(|h| h.mode_override == Some(OperatingMode::Off)))
-        {
-            desired = OutdoorMode::Off;
-        }
-        if desired == OutdoorMode::Heating && env.unavailable_periods.zeroes_space_heating() {
-            desired = OutdoorMode::Off;
-        }
-        if desired == OutdoorMode::Cooling && env.unavailable_periods.zeroes_space_cooling() {
-            desired = OutdoorMode::Off;
-        }
-        let last_mode_has_demand = match self.last_non_off_mode {
-            Some(OutdoorMode::Heating) => scratch.heating_demands.iter().any(|d| *d > 0.0),
-            Some(OutdoorMode::Cooling) => scratch.cooling_demands.iter().any(|d| *d > 0.0),
-            _ => false,
-        };
-        let decision = apply_reversal_lock(
-            desired,
-            self.active_mode,
-            self.last_non_off_mode,
-            self.elapsed_since_reversal_s,
-            self.config.min_mode_switch_time_s,
-            last_mode_has_demand,
+        // Stage 3: mode arbitration, global gates, unavailable periods, and
+        // reversal lock through the shared mode-decision source of truth.
+        let decision = self.resolve_outdoor_mode_decision_with(
+            env,
+            |idx| scratch.heating_demands[idx],
+            |idx| scratch.cooling_demands[idx],
         );
         let active_mode = decision.mode;
         let mut elapsed_next = self.elapsed_since_reversal_s + dt_s;
@@ -830,29 +793,13 @@ impl MultiHeadMiniSplit {
         }
         let p_meter: f64 = scratch.head_p.iter().sum();
         let q_meter: f64 = scratch.head_q.iter().sum();
-        let active_shared_meter: f64 = scratch.p_act.iter().sum();
-        let standby_meter: f64 = scratch.p_amb.iter().sum();
-        let active_with_fan_meter = active_shared_meter + fan_total_meter;
         let standby_for_channel = last_non_off_new.unwrap_or(OutdoorMode::Heating);
+        // A non-off active mode owns the whole meter and the inactive channel
+        // is exact 0.0, so the channel split is closed under IEEE-754
+        // summation order and always non-negative.
         let (electric_heating_w, electric_cooling_w) = match active_mode {
-            OutdoorMode::Heating => {
-                let primary = active_with_fan_meter
-                    + if standby_for_channel == OutdoorMode::Heating {
-                        standby_meter
-                    } else {
-                        0.0
-                    };
-                (primary, p_meter - primary)
-            }
-            OutdoorMode::Cooling => {
-                let primary = active_with_fan_meter
-                    + if standby_for_channel == OutdoorMode::Cooling {
-                        standby_meter
-                    } else {
-                        0.0
-                    };
-                (p_meter - primary, primary)
-            }
+            OutdoorMode::Heating => (p_meter, 0.0),
+            OutdoorMode::Cooling => (0.0, p_meter),
             OutdoorMode::Off => {
                 if standby_for_channel == OutdoorMode::Heating {
                     (p_meter, 0.0)
@@ -899,6 +846,13 @@ impl MultiHeadMiniSplit {
             return Err(HaresError::Equipment(format!(
                 "Multi Head Mini Split '{}': non-finite electrical contribution: \
                  active_power_w={p_meter}, reactive_power_var={q_meter}",
+                self.descriptor.name
+            )));
+        }
+        if p_meter < 0.0 || electric_heating_w < 0.0 || electric_cooling_w < 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{}': negative electrical contribution: \
+                 meter={p_meter}, heating={electric_heating_w}, cooling={electric_cooling_w}",
                 self.descriptor.name
             )));
         }
@@ -1033,6 +987,12 @@ impl MultiHeadMiniSplit {
         self.last_defrost_active = outdoor_eval.defrost_active;
         self.last_crankcase_w = p_crankcase;
         self.last_pan_heater_w = p_pan;
+        let label_mode = if active_mode == OutdoorMode::Off {
+            last_non_off_new.unwrap_or(OutdoorMode::Heating)
+        } else {
+            active_mode
+        };
+        self.route_end_use_by_outdoor_mode(label_mode);
         self.publish_current_values_to_outputs_and_telemetry();
         Ok(())
     }

@@ -259,10 +259,10 @@ class TestMultiHeadApiConstruction:
             defrost_time_fraction=0.1,
             defrost_max_oat_c=3.0,
             defrost_capacity_reduction_factor=0.9,
-            defrost_power_w=50.0,
+            defrost_power_w=0.0,
             defrost_eir_coeffs=[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
             defrost_resistive_capacity_w=4000.0,
-            defrost_resistive_zone_fraction=0.25,
+            defrost_resistive_zone_fraction=0.0,
             defrost_discrete_cycle=True,
             crankcase_heater_w=12.0,
             crankcase_max_temp_c=-2.0,
@@ -288,10 +288,10 @@ class TestMultiHeadApiConstruction:
         assert outdoor.defrost_time_fraction == 0.1
         assert outdoor.defrost_max_oat_c == 3.0
         assert outdoor.defrost_capacity_reduction_factor == 0.9
-        assert outdoor.defrost_power_w == 50.0
+        assert outdoor.defrost_power_w == 0.0
         assert outdoor.defrost_eir_coeffs == [1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
         assert outdoor.defrost_resistive_capacity_w == 4000.0
-        assert outdoor.defrost_resistive_zone_fraction == 0.25
+        assert outdoor.defrost_resistive_zone_fraction == 0.0
         assert outdoor.defrost_discrete_cycle is True
         assert outdoor.crankcase_heater_w == 12.0
         assert outdoor.crankcase_max_temp_c == -2.0
@@ -324,7 +324,6 @@ class TestMultiHeadApiConstruction:
                 "multispeed_stages": {
                     "stage_capacities_w": [2000.0, 4000.0, 6000.0, 8000.0],
                     "stage_eirs": [0.22, 0.24, 0.26, 0.28],
-                    "stage_shrs": [0.85, 0.8, 0.75, 0.7],
                     "speed_control_mode": "multi_speed_interpolated",
                 }
             },
@@ -339,7 +338,6 @@ class TestMultiHeadApiConstruction:
         assert cooling_stages is not None
         assert cooling_stages["stage_capacities_w"] == [2000.0, 4000.0, 6000.0, 8000.0]
         assert cooling_stages.get("speed_control_mode") == "multi_speed_interpolated"
-        assert cooling_stages.get("stage_shrs") == [0.85, 0.8, 0.75, 0.7]
         heating_stages = stages.heating.get("multispeed_stages")
         assert heating_stages is not None
         assert heating_stages.get("speed_control_mode") == "multi_speed_interpolated"
@@ -807,7 +805,6 @@ class TestMultiHeadStageTable:
         assert cooling["stage_capacities_w"] == [8000.0]
         assert cooling["capacity_ratios"] == [1.0]
         assert cooling["stage_eirs"] == [0.3]
-        assert cooling["stage_shrs"] == []
         assert cooling["speed_control_mode"] is None
         curve = cooling["curve_summary"]
         assert curve is not None
@@ -841,18 +838,73 @@ class TestMultiHeadStageTable:
         assert dwelling.multi_head_stage_table("VRF MSH") == pre
 
     def test_optional_combination_ratio_curve_bounds_survive_blueprint_assembly(self) -> None:
-        outdoor = MSHPOutdoorUnit(
-            cooling={"vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.3}},
-            heating={"vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.35}},
-            cr_curve_cooling={"coeffs": [0.618055, 0.381945, 0.0, 0.0]},
-            cr_curve_heating={"coeffs": [0.96034, 0.03966, 0.0, 0.0]},
+        def outdoor(with_cr_curves: bool) -> MSHPOutdoorUnit:
+            cr_kwargs: dict[str, Any] = {}
+            if with_cr_curves:
+                cr_kwargs["cr_curve_cooling"] = {
+                    "coeffs": [0.618055, 0.381945, 0.0, 0.0]
+                }
+                cr_kwargs["cr_curve_heating"] = {
+                    "coeffs": [0.96034, 0.03966, 0.0, 0.0]
+                }
+            return MSHPOutdoorUnit(
+                cooling={
+                    "vrf_sys_curve": {"rated_capacity_w": 4000.0, "rated_eir": 0.3}
+                },
+                heating={
+                    "vrf_sys_curve": {"rated_capacity_w": 4000.0, "rated_eir": 0.35}
+                },
+                **cr_kwargs,
+            )
+
+        def high_cr_heads() -> list[MSHPHead]:
+            return [
+                MSHPHead(
+                    "h_liv",
+                    "living",
+                    rated_shr=0.8,
+                    fan_power_w=30.0,
+                    heating_capacity_w=3000.0,
+                    cooling_capacity_w=3000.0,
+                    heating_setpoint_c=5.0,
+                    cooling_setpoint_c=10.0,
+                    priority=1,
+                ),
+                MSHPHead(
+                    "h_bed",
+                    "bedroom",
+                    rated_shr=0.8,
+                    fan_power_w=25.0,
+                    heating_capacity_w=2500.0,
+                    cooling_capacity_w=2500.0,
+                    heating_setpoint_c=5.0,
+                    cooling_setpoint_c=10.0,
+                    priority=2,
+                ),
+            ]
+
+        manifest = multi_head_manifest(heating_c=5.0, cooling_c=10.0)
+        baseline = _built_dwelling(
+            start_time="2023-07-01T12:00:00",
+            manifest=manifest,
+            outdoor=outdoor(False),
+            heads=high_cr_heads(),
         )
-        bp = _blueprint()
-        bp.add_equipment(MultiHeadMiniSplit(EQUIPMENT, outdoor, _heads()))
-
-        dwelling = bp.build()
-
-        assert dwelling.multi_head_stage_table(EQUIPMENT) is not None
+        curved = _built_dwelling(
+            start_time="2023-07-01T12:00:00",
+            manifest=manifest,
+            outdoor=outdoor(True),
+            heads=high_cr_heads(),
+        )
+        baseline_steps = [baseline.step() for _ in range(8)]
+        curved_steps = [curved.step() for _ in range(8)]
+        baseline_cooling = max(step["hvac_cooling_w"] for step in baseline_steps)
+        curved_cooling = max(step["hvac_cooling_w"] for step in curved_steps)
+        assert baseline_cooling > 0.0
+        assert curved_cooling > baseline_cooling * 1.01, (
+            "a high-CR cooling combination-ratio curve must raise delivered capacity: "
+            f"curved={curved_cooling} baseline={baseline_cooling}"
+        )
 
     def test_explicit_multispeed_axes_survive_blueprint_assembly(self) -> None:
         outdoor = MSHPOutdoorUnit(
@@ -860,7 +912,6 @@ class TestMultiHeadStageTable:
                 "multispeed_stages": {
                     "stage_capacities_w": [2000.0, 4000.0, 6000.0, 8000.0],
                     "stage_eirs": [0.22, 0.24, 0.26, 0.28],
-                    "stage_shrs": [0.85, 0.8, 0.75, 0.7],
                     "speed_control_mode": "variable_speed",
                     "plf_cd": 0.2,
                     "min_plr": 0.3,
@@ -882,7 +933,6 @@ class TestMultiHeadStageTable:
         assert pre["cooling"]["model"] == "multispeed_stages"
         assert pre["cooling"]["speed_control_mode"] == "variable_speed"
         assert pre["cooling"]["stage_capacities_w"] == [2000.0, 4000.0, 6000.0, 8000.0]
-        assert pre["cooling"]["stage_shrs"] == [0.85, 0.8, 0.75, 0.7]
         assert pre["heating"]["speed_control_mode"] == "multi_speed_interpolated"
 
         dwelling = bp.build()
@@ -1092,6 +1142,77 @@ class TestMultiHeadControls:
 
 
 class TestMultiHeadLiveMutation:
+    def test_inert_stage_shrs_and_flow_fraction_curves_are_rejected(self) -> None:
+        stage_shrs_cooling: Any = {
+            "multispeed_stages": {
+                "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+                "stage_eirs": [0.22, 0.24, 0.28],
+                "stage_shrs": [0.85, 0.8, 0.75],
+            }
+        }
+        with pytest.raises(ValueError, match="stage_shrs"):
+            MSHPOutdoorUnit(
+                cooling=stage_shrs_cooling,
+                heating={
+                    "multispeed_stages": {
+                        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+                        "stage_eirs": [0.3, 0.32, 0.36],
+                    }
+                },
+            )
+
+        flow_curves: Any = {
+            "stages": [
+                {
+                    "capacity_ff": [1.0, 0.0, 0.0],
+                    "eir_ff": [1.0, 0.0, 0.0],
+                }
+                for _ in range(3)
+            ]
+        }
+        with pytest.raises(ValueError, match="flow-fraction"):
+            MSHPOutdoorUnit(
+                cooling={
+                    "multispeed_stages": {
+                        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+                        "stage_eirs": [0.22, 0.24, 0.28],
+                        "curves": flow_curves,
+                    }
+                },
+                heating={
+                    "multispeed_stages": {
+                        "stage_capacities_w": [2000.0, 4000.0, 6000.0],
+                        "stage_eirs": [0.3, 0.32, 0.36],
+                    }
+                },
+            )
+
+    def test_legacy_fixed_defrost_power_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="defrost_power_w"):
+            MSHPOutdoorUnit(
+                cooling={
+                    "vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.3}
+                },
+                heating={
+                    "vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.35}
+                },
+                defrost_power_w=50.0,
+            )
+
+    def test_resistive_defrost_zone_heat_fraction_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="resistive_defrost_zone_fraction"):
+            MSHPOutdoorUnit(
+                cooling={
+                    "vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.3}
+                },
+                heating={
+                    "vrf_sys_curve": {"rated_capacity_w": 8000.0, "rated_eir": 0.35}
+                },
+                defrost_strategy="resistive",
+                defrost_resistive_capacity_w=4000.0,
+                defrost_resistive_zone_fraction=0.25,
+            )
+
     def test_live_add_and_replace_fail_closed_and_remove_succeeds(self) -> None:
         bp = _blueprint(
             config=_config("2023-01-01T00:00:00", reports=[]),
@@ -1104,14 +1225,16 @@ class TestMultiHeadLiveMutation:
         with pytest.raises(
             HaresEquipmentError, match="live add/replace of a Multi Head Mini Split"
         ):
-            dwelling.add_equipment(replacement)
+            # Blueprint-only input: exercise the live API's runtime rejection too.
+            dwelling.add_equipment(replacement)  # type: ignore[arg-type]
         assert dwelling.equipment_names() == before_names
         assert dwelling.resolved_model() == before_model
 
         with pytest.raises(
             HaresEquipmentError, match="live add/replace of a Multi Head Mini Split"
         ):
-            dwelling.replace_equipment(EQUIPMENT, replacement)
+            # Blueprint-only input: exercise the live API's runtime rejection too.
+            dwelling.replace_equipment(EQUIPMENT, replacement)  # type: ignore[arg-type]
         assert dwelling.equipment_names() == before_names
         assert dwelling.resolved_model() == before_model
 

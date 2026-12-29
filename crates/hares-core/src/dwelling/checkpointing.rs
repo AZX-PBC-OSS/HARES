@@ -2006,7 +2006,31 @@ impl Dwelling {
 
     fn load_component_blobs(&mut self, equipment: &[&[u8]], actors: &[&[u8]]) -> Result<()> {
         for (eq, blob) in self.equipment.iter_mut().zip(equipment) {
-            eq.load_state(blob)?;
+            eq.load_state(blob).map_err(|err| {
+                let descriptor = eq.descriptor();
+                let prefix = format!("equipment '{}' (id {}): ", descriptor.name, descriptor.id.0);
+                match err {
+                    HaresError::Equipment(message) => {
+                        HaresError::Equipment(format!("{prefix}{message}"))
+                    }
+                    HaresError::Control(message) => {
+                        HaresError::Control(format!("{prefix}{message}"))
+                    }
+                    HaresError::InvalidState(message) => {
+                        HaresError::InvalidState(format!("{prefix}{message}"))
+                    }
+                    HaresError::ThermostatBand {
+                        field,
+                        value_c,
+                        class,
+                    } => HaresError::ThermostatBand {
+                        field: format!("{prefix}{field}"),
+                        value_c,
+                        class,
+                    },
+                    other => other,
+                }
+            })?;
         }
         // The sequential-allocation mode is transient and `load_state` clears
         // it; re-apply the roster-frozen plan so a restored sequential group

@@ -751,12 +751,14 @@ class MshpMultispeedAxis(TypedDict):
     """One resolved multi-speed outdoor stage axis.
 
     ``stage_capacities_w`` and ``stage_eirs`` are required and length-matched;
-    a v1 multi-head axis needs at least three non-decreasing stages.
+    a v1 multi-head axis needs at least three non-decreasing stages. Cooling
+    SHR is governed per indoor head (``rated_shr``); outdoor ``curves`` accept
+    temperature (``capacity_ft``, ``eir_ft``) and part-load (``plf_fplr``)
+    curves only (no flow-fraction curves or bounds).
     """
 
     stage_capacities_w: list[float]
     stage_eirs: list[float]
-    stage_shrs: NotRequired[list[float]]
     speed_control_mode: NotRequired[MshpSpeedControlModeName]
     plf_cd: NotRequired[float]
     min_plr: NotRequired[float | None]
@@ -802,7 +804,13 @@ class MshpVrfCurveSummary(TypedDict):
 
 
 class MshpOutdoorAxisSummary(TypedDict):
-    """One outdoor axis of the ``MshpStageTable`` summary."""
+    """One outdoor axis of the ``MshpStageTable`` summary.
+
+    While the axis is deferred to autosizing (pre-build inspection),
+    ``rated_capacity_w`` is ``0.0``, ``rated_eir`` is ``None``, and
+    ``stage_capacities_w`` is empty while ``capacity_ratios`` carries the
+    resolved ratio ladder; ``autosize`` is then ``True``.
+    """
 
     model: MshpOutdoorModelName
     rated_capacity_w: float
@@ -810,14 +818,18 @@ class MshpOutdoorAxisSummary(TypedDict):
     stage_capacities_w: list[float]
     capacity_ratios: list[float]
     stage_eirs: list[float]
-    stage_shrs: list[float]
     speed_control_mode: MshpSpeedControlModeName | None
     curve_summary: MshpVrfCurveSummary | None
     autosize: bool
 
 
 class MshpHeadSummary(TypedDict):
-    """One ordered indoor-head entry of the ``MshpStageTable`` summary."""
+    """One ordered indoor-head entry of the ``MshpStageTable`` summary.
+
+    While a head's capacity is deferred to autosizing (pre-build inspection),
+    ``heating_capacity_w`` and ``cooling_capacity_w`` are ``0.0`` placeholders
+    rather than real ratings; the axis ``autosize`` flag names the deferral.
+    """
 
     head_id: str
     zone_key: str

@@ -43,22 +43,26 @@ pub struct MultiHeadVrfCurveSummary {
 }
 
 /// One outdoor axis summary in the [`MultiHeadStageTable`].
+///
+/// When the input layer deferred this axis to autosizing (pre-build
+/// inspection), `rated_capacity_w` is `0.0`, `rated_eir` is `None`, and
+/// `stage_capacities_w` is empty while `capacity_ratios` carries the resolved
+/// ratio ladder; `autosize` is `true`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiHeadOutdoorAxisSummary {
     /// Which outdoor model produced the summary.
     pub model: MultiHeadOutdoorModelKind,
-    /// Rated capacity `[W]`.
+    /// Rated capacity `[W]` (`0.0` while the axis is pending autosize).
     pub rated_capacity_w: f64,
-    /// Rated EIR `[W/W]` for a VRF curve axis.
+    /// Rated EIR `[W/W]` for a VRF curve axis (`None` while pending).
     pub rated_eir: Option<f64>,
-    /// Stage capacities `[W]` (one entry for a VRF curve axis).
+    /// Stage capacities `[W]` (one entry for a VRF curve axis; empty while the
+    /// axis is pending autosize).
     pub stage_capacities_w: Vec<f64>,
     /// Stage capacities relative to the top stage.
     pub capacity_ratios: Vec<f64>,
     /// Stage energy input ratios `[W/W]`.
     pub stage_eirs: Vec<f64>,
-    /// Optional per-stage sensible heat ratios.
-    pub stage_shrs: Vec<f64>,
     /// Speed-control mode for a multi-speed axis.
     pub speed_control_mode: Option<SpeedControlMode>,
     /// VRF curve summary when the axis uses `VrfSysCurve`.
@@ -68,6 +72,11 @@ pub struct MultiHeadOutdoorAxisSummary {
 }
 
 /// One ordered indoor-head summary in the [`MultiHeadStageTable`].
+///
+/// When the input layer deferred a head's capacity to autosizing (pre-build
+/// inspection), `heating_capacity_w` / `cooling_capacity_w` is `0.0` as a
+/// pending placeholder; the axis-level `autosize` flag names that the build
+/// has not fixed the capacity yet.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MultiHeadHeadSummary {
     /// Stable head identifier.
@@ -131,7 +140,6 @@ pub fn axis_summary(
                 stage_capacities_w: config.stage_capacities_w.clone(),
                 capacity_ratios,
                 stage_eirs: config.stage_eirs.clone(),
-                stage_shrs: config.stage_shrs.clone(),
                 speed_control_mode: Some(config.speed_control_mode),
                 curve_summary: None,
                 autosize,
@@ -148,7 +156,6 @@ fn vrf_summary(config: &VrfSysCurveAxisConfig, autosize: bool) -> MultiHeadOutdo
         stage_capacities_w: vec![config.rated_capacity_w],
         capacity_ratios: vec![1.0],
         stage_eirs: vec![config.rated_eir],
-        stage_shrs: Vec::new(),
         speed_control_mode: None,
         curve_summary: Some(MultiHeadVrfCurveSummary {
             cap_ft: config.cap_ft,

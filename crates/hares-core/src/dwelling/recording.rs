@@ -71,6 +71,9 @@ pub(crate) fn attributed_end_use_electric_w(eq: &dyn Equipment, end_use: &EndUse
         }
         return 0.0;
     }
+    if eq.declared_end_uses().len() > 1 {
+        return eq.electric_power_for_end_use(end_use);
+    }
     if eq.descriptor().end_use == *end_use {
         eq.core_output()
             .flows
@@ -109,6 +112,12 @@ pub(crate) fn accumulate_end_use_power(
     if let Some(attribution) = eq.power_attribution() {
         electric_w[EndUse::BATTERY_STANDARD_INDEX] += hybrid_battery_electric_w(attribution);
         electric_w[EndUse::PV_STANDARD_INDEX] += hybrid_pv_electric_w(attribution);
+    } else if eq.declared_end_uses().len() > 1 {
+        for declared in eq.declared_end_uses() {
+            if let Some(idx) = declared.standard_index() {
+                electric_w[idx] += eq.electric_power_for_end_use(declared);
+            }
+        }
     } else if let Some(idx) = standard_idx
         && let Some(electric) = flows.electric_w
     {

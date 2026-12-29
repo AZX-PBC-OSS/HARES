@@ -311,10 +311,14 @@ fn thermostat_hvac_classes_delegate_controller_init_prepare_apply_and_restore() 
     }
 
     // Every non-HVAC canonical equipment class (including Dehumidifier) must
-    // report no HVAC controller.
+    // report no HVAC controller. The composite multi-head MSHP owns thermostat
+    // heads and exposes a controller through the same trait; its table-shaped
+    // controller and checkpoint contract lives in the multi_head module tests,
+    // where its multi-zone sample config is available.
     let hvac_names: std::collections::HashSet<&str> = THERMOSTAT_HVAC_CLASSES
         .iter()
         .map(|spec| spec.class)
+        .chain(["Multi Head Mini Split"])
         .collect();
     for &class in CANONICAL_EQUIPMENT_NAMES {
         if hvac_names.contains(class) {

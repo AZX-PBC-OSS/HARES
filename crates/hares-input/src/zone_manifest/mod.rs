@@ -1307,6 +1307,33 @@ fn validate_mini_split_systems(manifest: &ZoneManifest) -> Result<(), HaresError
                 |err| HaresError::Dwelling(format!("mini_split_systems entry '{identity}': {err}")),
             )?;
         }
+        // A manifest axis is pending autosize only when it declares a rating
+        // without fixing rated_capacity_w: explicit VRF and multispeed axes
+        // always carry concrete capacities.
+        let axis_pending =
+            |axis: &ManifestMiniSplitAxis| axis.rating.is_some() && axis.rated_capacity_w.is_none();
+        let pending_heating = system
+            .heads
+            .iter()
+            .any(|head| head.heating_capacity_w.is_none())
+            || axis_pending(&outdoor.heating);
+        let pending_cooling = system
+            .heads
+            .iter()
+            .any(|head| head.cooling_capacity_w.is_none())
+            || axis_pending(&outdoor.cooling);
+        for (axis, declared, pending) in [
+            ("heating", outdoor.autosize_heating, pending_heating),
+            ("cooling", outdoor.autosize_cooling, pending_cooling),
+        ] {
+            if let Some(declared) = declared
+                && declared != pending
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {axis} autosize flag {declared} contradicts the declared capacities (pending autosize: {pending})"
+                )));
+            }
+        }
         for (name, value) in [
             (
                 "piping_correction_factor_cooling",
@@ -1377,7 +1404,10 @@ fn validate_mini_split_systems(manifest: &ZoneManifest) -> Result<(), HaresError
             )));
         }
         if let Some(defrost) = &outdoor.defrost {
-            defrost.validate().map_err(|err| {
+            hares_equipment::hvac::multi_head::config::MultiHeadMiniSplitConfig::validate_defrost(
+                defrost,
+            )
+            .map_err(|err| {
                 HaresError::Dwelling(format!(
                     "mini_split_systems entry '{identity}': defrost: {err}"
                 ))

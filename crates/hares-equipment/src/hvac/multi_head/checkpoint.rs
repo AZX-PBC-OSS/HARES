@@ -1,7 +1,9 @@
 //! Versioned equipment-local checkpoint blob for the composite model.
 
 use chrono::{DateTime, FixedOffset};
-use hares_types::{DRLevel, HaresError, OperatingMode, ScheduleSourceState, ThermostatAxis};
+use hares_types::{
+    DRLevel, HaresError, HvacControllerMetadata, OperatingMode, ScheduleSourceState, ThermostatAxis,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::hvac::heat_pump::defrost::DefrostCycleTracker;
@@ -26,6 +28,8 @@ pub struct OutdoorCheckpointState {
     pub dr_duty_cycle: f64,
     pub dr_duration_remaining_s: Option<f64>,
     pub max_capacity_fraction: f64,
+    /// Persisted HVAC controller capability metadata.
+    pub controller: HvacControllerMetadata,
 }
 
 /// Persisted per-head state in canonical `(ZoneId, head_id)` order.
@@ -36,6 +40,9 @@ pub struct HeadCheckpointState {
     pub last_mode_switch_at: Option<DateTime<FixedOffset>>,
     pub mode_start_at: Option<DateTime<FixedOffset>>,
     pub thermostat_hysteresis_c: f64,
+    /// Configured switching band `[C]` the head's thermostat restores when no
+    /// explicit event band is active.
+    pub configured_hysteresis_c: f64,
     pub mode_override: Option<OperatingMode>,
     pub last_shr: Option<f64>,
     pub last_adp_c: f64,
@@ -82,37 +89,37 @@ pub struct MultiHeadCheckpointState {
     pub last_pan_heater_w: f64,
 }
 
-fn check_finite_non_negative(name: &str, value: f64) -> crate::Result<()> {
+fn check_finite_non_negative(owner: &str, name: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() || value < 0.0 {
         return Err(HaresError::Equipment(format!(
-            "Multi Head Mini Split checkpoint: {name} must be finite and non-negative, got {value}"
+            "Multi Head Mini Split '{owner}' checkpoint: {name} must be finite and non-negative, got {value}"
         )));
     }
     Ok(())
 }
 
-fn check_finite(name: &str, value: f64) -> crate::Result<()> {
+fn check_finite(owner: &str, name: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() {
         return Err(HaresError::Equipment(format!(
-            "Multi Head Mini Split checkpoint: {name} must be finite, got {value}"
+            "Multi Head Mini Split '{owner}' checkpoint: {name} must be finite, got {value}"
         )));
     }
     Ok(())
 }
 
-fn check_finite_non_positive(name: &str, value: f64) -> crate::Result<()> {
+fn check_finite_non_positive(owner: &str, name: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() || value > 0.0 {
         return Err(HaresError::Equipment(format!(
-            "Multi Head Mini Split checkpoint: {name} has an invalid delivery sign; expected a finite non-positive value, got {value}"
+            "Multi Head Mini Split '{owner}' checkpoint: {name} has an invalid delivery sign; expected a finite non-positive value, got {value}"
         )));
     }
     Ok(())
 }
 
-fn check_unit(name: &str, value: f64) -> crate::Result<()> {
+fn check_unit(owner: &str, name: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() || !(0.0..=1.0).contains(&value) {
         return Err(HaresError::Equipment(format!(
-            "Multi Head Mini Split checkpoint: {name} must be finite in [0, 1], got {value}"
+            "Multi Head Mini Split '{owner}' checkpoint: {name} must be finite in [0, 1], got {value}"
         )));
     }
     Ok(())
@@ -120,99 +127,163 @@ fn check_unit(name: &str, value: f64) -> crate::Result<()> {
 
 impl MultiHeadCheckpointState {
     /// Validate the whole blob before any state mutation.
-    pub fn validate(&self, expected_topology: &[(u16, String)]) -> crate::Result<()> {
+    pub fn validate(
+        &self,
+        equipment_name: &str,
+        expected_topology: &[(u16, String)],
+    ) -> crate::Result<()> {
+        let owner = equipment_name;
         if self.topology != expected_topology {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint topology mismatch: expected {expected_topology:?}, got {:?}",
+                "Multi Head Mini Split '{owner}' checkpoint topology mismatch: expected {expected_topology:?}, got {:?}",
                 self.topology
             )));
         }
         if self.heads.len() != expected_topology.len() {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint head count {} does not match topology count {}",
+                "Multi Head Mini Split '{owner}' checkpoint head count {} does not match topology count {}",
                 self.heads.len(),
                 expected_topology.len()
             )));
         }
         let outdoor = &self.outdoor;
+        if outdoor.last_non_off_mode == Some(OutdoorMode::Off) {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: outdoor.last_non_off_mode must not be Off"
+            )));
+        }
+        if outdoor.active_mode != OutdoorMode::Off
+            && outdoor.last_non_off_mode != Some(outdoor.active_mode)
+        {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: outdoor.active_mode {:?} contradicts last_non_off_mode {:?}",
+                outdoor.active_mode, outdoor.last_non_off_mode
+            )));
+        }
+        let operating_mode_consistent = matches!(
+            (self.last_operating_mode, outdoor.active_mode),
+            (OperatingMode::Heating, OutdoorMode::Heating)
+                | (OperatingMode::Cooling, OutdoorMode::Cooling)
+                | (
+                    OperatingMode::Off | OperatingMode::Standby,
+                    OutdoorMode::Off
+                )
+        );
+        if !operating_mode_consistent {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: last_operating_mode {:?} contradicts outdoor.active_mode {:?}",
+                self.last_operating_mode, outdoor.active_mode
+            )));
+        }
         check_finite_non_negative(
+            owner,
             "outdoor.elapsed_since_reversal_s",
             outdoor.elapsed_since_reversal_s,
         )?;
-        check_unit("outdoor.ctrl_duty_cycle", outdoor.ctrl_duty_cycle)?;
-        check_unit("outdoor.ctrl_load_fraction", outdoor.ctrl_load_fraction)?;
+        check_unit(owner, "outdoor.ctrl_duty_cycle", outdoor.ctrl_duty_cycle)?;
+        check_unit(
+            owner,
+            "outdoor.ctrl_load_fraction",
+            outdoor.ctrl_load_fraction,
+        )?;
         if let Some(limit) = outdoor.ctrl_power_limit_w {
-            check_finite_non_negative("outdoor.ctrl_power_limit_w", limit)?;
+            check_finite_non_negative(owner, "outdoor.ctrl_power_limit_w", limit)?;
         }
-        check_unit("outdoor.dr_load_fraction", outdoor.dr_load_fraction)?;
-        check_unit("outdoor.dr_duty_cycle", outdoor.dr_duty_cycle)?;
+        check_unit(owner, "outdoor.dr_load_fraction", outdoor.dr_load_fraction)?;
+        check_unit(owner, "outdoor.dr_duty_cycle", outdoor.dr_duty_cycle)?;
         if let Some(remaining) = outdoor.dr_duration_remaining_s {
-            check_finite_non_negative("outdoor.dr_duration_remaining_s", remaining)?;
+            check_finite_non_negative(owner, "outdoor.dr_duration_remaining_s", remaining)?;
         }
         check_unit(
+            owner,
             "outdoor.max_capacity_fraction",
             outdoor.max_capacity_fraction,
         )?;
         let tracker = &outdoor.defrost_tracker;
-        check_finite_non_negative("defrost.accumulated_frost_s", tracker.accumulated_frost_s)?;
-        check_finite_non_negative("defrost.defrost_elapsed_s", tracker.defrost_elapsed_s)?;
+        check_finite_non_negative(
+            owner,
+            "defrost.accumulated_frost_s",
+            tracker.accumulated_frost_s,
+        )?;
+        check_finite_non_negative(
+            owner,
+            "defrost.defrost_elapsed_s",
+            tracker.defrost_elapsed_s,
+        )?;
         if !tracker.cycle_duration_s.is_finite() || tracker.cycle_duration_s <= 0.0 {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint: defrost.cycle_duration_s must be finite and positive, got {}",
+                "Multi Head Mini Split '{owner}' checkpoint: defrost.cycle_duration_s must be finite and positive, got {}",
                 tracker.cycle_duration_s
             )));
         }
         if !tracker.max_defrost_duration_s.is_finite() || tracker.max_defrost_duration_s <= 0.0 {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint: defrost.max_defrost_duration_s must be finite and positive, got {}",
+                "Multi Head Mini Split '{owner}' checkpoint: defrost.max_defrost_duration_s must be finite and positive, got {}",
                 tracker.max_defrost_duration_s
             )));
         }
-        check_unit("defrost.ewma_time_fraction", tracker.ewma_time_fraction)?;
+        check_unit(
+            owner,
+            "defrost.ewma_time_fraction",
+            tracker.ewma_time_fraction,
+        )?;
 
         for (index, head) in self.heads.iter().enumerate() {
-            let label = format!("heads[{index}]");
-            check_finite(&format!("{label}.last_adp_c"), head.last_adp_c)?;
+            let label = format!("heads[{index}] ('{}')", expected_topology[index].1);
+            check_finite(owner, &format!("{label}.last_adp_c"), head.last_adp_c)?;
             check_unit(
+                owner,
                 &format!("{label}.last_bypass_factor"),
                 head.last_bypass_factor,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_delivery_q_w"),
                 head.last_delivery_q_w,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_thermal_output_w"),
                 head.last_thermal_output_w.abs(),
             )?;
             check_finite_non_positive(
+                owner,
                 &format!("{label}.last_sensible_cooling_w"),
                 head.last_sensible_cooling_w,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_coil_sensible_cooling_w"),
                 head.last_coil_sensible_cooling_w,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_latent_cooling_w"),
                 head.last_latent_cooling_w,
             )?;
-            check_finite_non_negative(&format!("{label}.last_electric_w"), head.last_electric_w)?;
+            check_finite_non_negative(
+                owner,
+                &format!("{label}.last_electric_w"),
+                head.last_electric_w,
+            )?;
             check_finite(
+                owner,
                 &format!("{label}.last_reactive_var"),
                 head.last_reactive_var,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_unmet_heating_w"),
                 head.last_unmet_heating_w,
             )?;
             check_finite_non_negative(
+                owner,
                 &format!("{label}.last_unmet_cooling_w"),
                 head.last_unmet_cooling_w,
             )?;
-            check_finite_non_negative(&format!("{label}.last_fan_w"), head.last_fan_w)?;
+            check_finite_non_negative(owner, &format!("{label}.last_fan_w"), head.last_fan_w)?;
             if let Some(shr) = head.last_shr {
-                check_unit(&format!("{label}.last_shr"), shr)?;
+                check_unit(owner, &format!("{label}.last_shr"), shr)?;
             }
             if let Some(runtime) = head.runtime_setpoints {
                 for (name, value) in [
@@ -221,60 +292,74 @@ impl MultiHeadCheckpointState {
                     ("deadband_c", runtime.deadband_c),
                 ] {
                     if let Some(v) = value {
-                        check_finite(&format!("{label}.runtime_setpoints.{name}"), v)?;
+                        check_finite(owner, &format!("{label}.runtime_setpoints.{name}"), v)?;
                     }
                 }
             }
             check_finite(
+                owner,
                 &format!("{label}.thermostat_hysteresis_c"),
                 head.thermostat_hysteresis_c,
+            )?;
+            check_finite(
+                owner,
+                &format!("{label}.configured_hysteresis_c"),
+                head.configured_hysteresis_c,
             )?;
         }
 
         let head_electric_w: f64 = self.heads.iter().map(|head| head.last_electric_w).sum();
         if head_electric_w != self.last_electric_w {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint: per-head electric contributions {head_electric_w} W do not sum to the meter {} W",
+                "Multi Head Mini Split '{owner}' checkpoint: per-head electric contributions {head_electric_w} W do not sum to the meter {} W",
                 self.last_electric_w
             )));
         }
         let head_reactive_var: f64 = self.heads.iter().map(|head| head.last_reactive_var).sum();
         if head_reactive_var != self.last_reactive_var {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint: per-head reactive contributions {head_reactive_var} var do not sum to the meter {} var",
+                "Multi Head Mini Split '{owner}' checkpoint: per-head reactive contributions {head_reactive_var} var do not sum to the meter {} var",
                 self.last_reactive_var
             )));
         }
-        check_finite_non_negative("last_electric_w", self.last_electric_w)?;
-        check_finite("last_reactive_var", self.last_reactive_var)?;
+        check_finite_non_negative(owner, "last_electric_w", self.last_electric_w)?;
+        check_finite(owner, "last_reactive_var", self.last_reactive_var)?;
         if let Some(value) = self.last_thermal_output_w {
-            check_finite("last_thermal_output_w", value)?;
+            check_finite(owner, "last_thermal_output_w", value)?;
         }
         if let Some(value) = self.last_sensible_cooling_w {
-            check_finite_non_positive("last_sensible_cooling_w", value)?;
+            check_finite_non_positive(owner, "last_sensible_cooling_w", value)?;
         }
         if let Some(value) = self.last_latent_cooling_w {
-            check_finite_non_positive("last_latent_cooling_w", value)?;
+            check_finite_non_positive(owner, "last_latent_cooling_w", value)?;
         }
         if let Some(value) = self.last_cop {
-            check_finite_non_negative("last_cop", value)?;
+            check_finite_non_negative(owner, "last_cop", value)?;
         }
         if let Some(value) = self.last_main_power_w {
-            check_finite_non_negative("last_main_power_w", value)?;
+            check_finite_non_negative(owner, "last_main_power_w", value)?;
         }
-        check_finite_non_negative("last_electric_heating_w", self.last_electric_heating_w)?;
-        check_finite_non_negative("last_electric_cooling_w", self.last_electric_cooling_w)?;
+        check_finite_non_negative(
+            owner,
+            "last_electric_heating_w",
+            self.last_electric_heating_w,
+        )?;
+        check_finite_non_negative(
+            owner,
+            "last_electric_cooling_w",
+            self.last_electric_cooling_w,
+        )?;
         if let Some(value) = self.last_nominal_draw_w {
-            check_finite_non_negative("last_nominal_draw_w", value)?;
+            check_finite_non_negative(owner, "last_nominal_draw_w", value)?;
         }
-        check_finite_non_negative("last_plr", self.last_plr)?;
-        check_unit("last_plf", self.last_plf)?;
-        check_unit("last_rtf", self.last_rtf)?;
-        check_finite_non_negative("last_crankcase_w", self.last_crankcase_w)?;
-        check_finite_non_negative("last_pan_heater_w", self.last_pan_heater_w)?;
+        check_finite_non_negative(owner, "last_plr", self.last_plr)?;
+        check_unit(owner, "last_plf", self.last_plf)?;
+        check_unit(owner, "last_rtf", self.last_rtf)?;
+        check_finite_non_negative(owner, "last_crankcase_w", self.last_crankcase_w)?;
+        check_finite_non_negative(owner, "last_pan_heater_w", self.last_pan_heater_w)?;
         if self.last_electric_heating_w + self.last_electric_cooling_w != self.last_electric_w {
             return Err(HaresError::Equipment(format!(
-                "Multi Head Mini Split checkpoint: end-use electric channels {} W + {} W do not sum to the meter {} W",
+                "Multi Head Mini Split '{owner}' checkpoint: end-use electric channels {} W + {} W do not sum to the meter {} W",
                 self.last_electric_heating_w, self.last_electric_cooling_w, self.last_electric_w
             )));
         }

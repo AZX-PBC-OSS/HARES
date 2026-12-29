@@ -10,7 +10,7 @@ use std::sync::Arc;
 use hares_control::PriorityTier;
 use hares_control::{DispatchRequest, DispatchTarget, PRIORITY_TIER_COUNT};
 use hares_equipment::{ControlGateOutcome, Equipment, PreparedControlSignal};
-use hares_types::{ControlSignal, EndUse, HaresError, ThermostatAxis};
+use hares_types::{ControlSignal, EndUse, HaresError, ThermostatAxis, ZoneId};
 
 use super::warnings::WarningLog;
 use crate::health::RejectionGate;
@@ -72,15 +72,17 @@ pub(super) const ACTOR_DISPATCH_BOUND: usize = 16;
 /// signals). `begin_step()` resets the cross-dispatch conflict ledger so that
 /// priority ordering holds across passes: a lower-priority signal arriving
 /// in a later pass is SKIPPED when a higher-priority signal has already been
-/// applied to the same target in an earlier pass.
+/// applied to the same target in an earlier pass. Zone-scoped requests are
+/// tracked by equipment and head zone, so an override on one head does not
+/// suppress another head's control.
 pub(super) struct ControlDispatcher {
     by_tier: [VecDeque<DispatchRequest>; PRIORITY_TIER_COUNT],
-    /// Scratch buffer for conflict detection -- tracks (target, tier_index).
+    /// Scratch buffer for conflict detection -- tracks (target, zone, tier_index).
     /// Pre-allocated, cleared at the start of each step via `begin_step()`.
     /// Preserved across multiple dispatch passes within a single step so that
-    /// priority inversion cannot occur: once a tier has been seen for a target,
-    /// strictly lower tiers are rejected even if they are queued later.
-    seen_targets: Vec<(DispatchTarget, usize)>,
+    /// priority inversion cannot occur: once a tier has been seen for a target
+    /// and head zone, strictly lower tiers are rejected even if queued later.
+    seen_targets: Vec<(DispatchTarget, Option<ZoneId>, usize)>,
     /// The observing conflict scan's own per-pass throwaway: the passes
     /// whose conflicts the merged capture does not keep (the
     /// post-decide pass's and the derived passes', by the merge's own
@@ -119,13 +121,17 @@ fn targets_conflict(
     equipment: &[Box<dyn Equipment>],
 ) -> bool {
     match (&a.target, &b.target) {
-        (DispatchTarget::ByName(an), DispatchTarget::ByName(bn)) => an == bn,
-        (DispatchTarget::ByEndUse(ae), DispatchTarget::ByEndUse(be)) => ae == be,
+        (DispatchTarget::ByName(an), DispatchTarget::ByName(bn)) => {
+            an == bn && zone_scoped_signals_conflict(&a.signal, &b.signal)
+        }
+        (DispatchTarget::ByEndUse(ae), DispatchTarget::ByEndUse(be)) => {
+            ae == be && zone_scoped_signals_conflict(&a.signal, &b.signal)
+        }
         (DispatchTarget::ByName(name), DispatchTarget::ByEndUse(end_use)) => {
-            named_unit_addressed_by_end_use(equipment, name, end_use, &b.signal)
+            named_unit_addressed_by_end_use(equipment, name, end_use, &b.signal, &a.signal)
         }
         (DispatchTarget::ByEndUse(end_use), DispatchTarget::ByName(name)) => {
-            named_unit_addressed_by_end_use(equipment, name, end_use, &a.signal)
+            named_unit_addressed_by_end_use(equipment, name, end_use, &a.signal, &b.signal)
         }
     }
 }
@@ -136,10 +142,16 @@ fn named_unit_addressed_by_end_use(
     name: &str,
     end_use: &EndUse,
     end_use_signal: &ControlSignal,
+    named_signal: &ControlSignal,
 ) -> bool {
+    if !zone_scoped_signals_conflict(named_signal, end_use_signal) {
+        return false;
+    }
     let reach = EndUseReach::of(end_use_signal);
     equipment.iter().any(|eq| {
-        eq.descriptor().name.as_str() == name && addressed_by_end_use(&**eq, end_use, reach)
+        eq.descriptor().name.as_str() == name
+            && addressed_by_end_use(&**eq, end_use, reach)
+            && zone_scoped_signal_matches(&**eq, end_use_signal)
     })
 }
 
@@ -240,7 +252,11 @@ impl ControlDispatcher {
         // the conflict scans this pass would never reject on.
         for (tier_idx, tier_que) in self.by_tier.iter_mut().enumerate() {
             for request in tier_que.drain(..) {
-                self.seen_targets.push((request.target.clone(), tier_idx));
+                self.seen_targets.push((
+                    request.target.clone(),
+                    zone_scoped_signal_zone(&request.signal),
+                    tier_idx,
+                ));
                 route_request(&request, equipment, warnings, rejected_control_signals)?;
             }
         }
@@ -436,10 +452,16 @@ impl ControlDispatcher {
             for request in tier_que.drain(..) {
                 match &request.target {
                     DispatchTarget::ByName(_) => {
+                        let request_zone = zone_scoped_signal_zone(&request.signal);
                         let prior_higher = enforce_cross_pass_priority
-                            && self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                                t.conflicts_with(&request.target) && tier_idx < prev_tier
-                            });
+                            && self
+                                .seen_targets
+                                .iter()
+                                .any(|&(ref t, seen_zone, prev_tier)| {
+                                    t.conflicts_with(&request.target)
+                                        && scoped_zones_conflict(seen_zone, request_zone)
+                                        && tier_idx < prev_tier
+                                });
                         if prior_higher {
                             tracing::debug!(
                                 target_equipment = ?request.target,
@@ -450,9 +472,14 @@ impl ControlDispatcher {
                             continue;
                         }
 
-                        let overwrote = self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                            t.conflicts_with(&request.target) && tier_idx > prev_tier
-                        });
+                        let overwrote =
+                            self.seen_targets
+                                .iter()
+                                .any(|&(ref t, seen_zone, prev_tier)| {
+                                    t.conflicts_with(&request.target)
+                                        && scoped_zones_conflict(seen_zone, request_zone)
+                                        && tier_idx > prev_tier
+                                });
                         if overwrote {
                             tracing::debug!(
                                 target_equipment = ?request.target,
@@ -460,7 +487,8 @@ impl ControlDispatcher {
                                 "higher priority signal overwriting earlier signal for same equipment"
                             );
                         }
-                        self.seen_targets.push((request.target.clone(), tier_idx));
+                        self.seen_targets
+                            .push((request.target.clone(), request_zone, tier_idx));
 
                         let delivered =
                             route_request(&request, equipment, warnings, rejected_control_signals)?;
@@ -478,9 +506,12 @@ impl ControlDispatcher {
                         let mut any_non_addressable = 0u64;
                         let prepared_signal = PreparedControlSignal::new(&request.signal);
                         let reach = EndUseReach::of(&request.signal);
+                        let request_zone = zone_scoped_signal_zone(&request.signal);
 
                         for eq in equipment.iter_mut() {
-                            if !addressed_by_end_use(&**eq, end_use, reach) {
+                            if !addressed_by_end_use(&**eq, end_use, reach)
+                                || !zone_scoped_signal_matches(&**eq, &request.signal)
+                            {
                                 continue;
                             }
                             // Matched: the signal was routed at a real target.
@@ -493,12 +524,15 @@ impl ControlDispatcher {
                             let eq_name = eq.descriptor().name.as_str();
 
                             let prior_higher = enforce_cross_pass_priority
-                                && self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                                    matches!(
-                                        t,
-                                        DispatchTarget::ByName(name) if name.as_ref() == eq_name
-                                    ) && tier_idx < prev_tier
-                                });
+                                && self.seen_targets.iter().any(
+                                    |&(ref t, seen_zone, prev_tier)| {
+                                        matches!(
+                                            t,
+                                            DispatchTarget::ByName(name) if name.as_ref() == eq_name
+                                        ) && scoped_zones_conflict(seen_zone, request_zone)
+                                            && tier_idx < prev_tier
+                                    },
+                                );
                             if prior_higher {
                                 tracing::debug!(
                                     target_equipment = eq_name,
@@ -529,12 +563,16 @@ impl ControlDispatcher {
                                 ControlGateOutcome::Rejected(err) => Err(err),
                             };
 
-                            let overwrote = self.seen_targets.iter().any(|&(ref t, prev_tier)| {
-                                matches!(
-                                    t,
-                                    DispatchTarget::ByName(name) if name.as_ref() == eq_name
-                                ) && tier_idx > prev_tier
-                            });
+                            let overwrote =
+                                self.seen_targets
+                                    .iter()
+                                    .any(|&(ref t, seen_zone, prev_tier)| {
+                                        matches!(
+                                            t,
+                                            DispatchTarget::ByName(name) if name.as_ref() == eq_name
+                                        ) && scoped_zones_conflict(seen_zone, request_zone)
+                                            && tier_idx > prev_tier
+                                    });
                             if overwrote {
                                 any_overwrote = true;
                                 tracing::debug!(
@@ -545,8 +583,11 @@ impl ControlDispatcher {
                             }
 
                             let by_name: Arc<str> = Arc::from(eq_name);
-                            self.seen_targets
-                                .push((DispatchTarget::ByName(Arc::clone(&by_name)), tier_idx));
+                            self.seen_targets.push((
+                                DispatchTarget::ByName(Arc::clone(&by_name)),
+                                request_zone,
+                                tier_idx,
+                            ));
 
                             let apply_result =
                                 gate_result.and_then(|()| eq.apply_signal(&request.signal));
@@ -595,7 +636,7 @@ impl ControlDispatcher {
         debug_assert!(
             self.seen_targets
                 .iter()
-                .all(|(t, _)| matches!(t, DispatchTarget::ByName(_))),
+                .all(|(t, _, _)| matches!(t, DispatchTarget::ByName(_))),
             "seen_targets must contain only ByName entries — ByEndUse targets must be expanded before recording"
         );
         Ok(total_non_addressable)
@@ -648,7 +689,10 @@ fn route_request(
                 &request.signal,
                 warnings,
                 rejected_control_signals,
-                |eq| addressed_by_end_use(eq, end_use, EndUseReach::of(&request.signal)),
+                |eq| {
+                    addressed_by_end_use(eq, end_use, EndUseReach::of(&request.signal))
+                        && zone_scoped_signal_matches(eq, &request.signal)
+                },
             )?;
             if !delivered {
                 rejected_control_signals.record(&format!("{end_use:?}"));
@@ -733,6 +777,39 @@ pub(super) fn addressed_by_end_use(
             && ThermostatAxis::of_end_use(end_use)
                 .zip(eq.thermostat_axes())
                 .is_some_and(|(axis, axes)| axes.serves(axis)))
+}
+
+/// Whether a zone-scoped signal addresses a zone this equipment serves.
+/// End-use broadcasts fan out by equipment class and mode, but a head zone is
+/// the more specific address: composites serving other zones are not targets
+/// and must not reject the signal as an unknown-zone application.
+fn zone_scoped_signal_zone(signal: &ControlSignal) -> Option<ZoneId> {
+    match signal {
+        ControlSignal::IdealCapacityForZone(ideal) => Some(ideal.zone),
+        ControlSignal::ZoneThermalSetpoint { zone, .. }
+        | ControlSignal::ZoneThermalSetpointDelta { zone, .. }
+        | ControlSignal::ZoneModeOverride { zone, .. } => Some(*zone),
+        _ => None,
+    }
+}
+
+fn zone_scoped_signal_matches(eq: &dyn Equipment, signal: &ControlSignal) -> bool {
+    zone_scoped_signal_zone(signal).is_none_or(|zone| eq.serves_hvac_zone(zone))
+}
+
+fn scoped_zones_conflict(a: Option<ZoneId>, b: Option<ZoneId>) -> bool {
+    match (a, b) {
+        (Some(zone_a), Some(zone_b)) => zone_a == zone_b,
+        _ => true,
+    }
+}
+
+/// Whether two signals can overwrite the same zone-scoped control state.
+/// Unscoped signals share their equipment target; two scoped signals share
+/// state only when they name the same head zone.
+#[cfg(feature = "observe")]
+fn zone_scoped_signals_conflict(a: &ControlSignal, b: &ControlSignal) -> bool {
+    scoped_zones_conflict(zone_scoped_signal_zone(a), zone_scoped_signal_zone(b))
 }
 
 /// Whether a change of the equipment from `before` to `after` takes away
@@ -1491,6 +1568,117 @@ mod tests {
             warnings[0]
                 .message
                 .contains("not remote demand-response addressable")
+        );
+    }
+
+    #[test]
+    fn zone_scoped_priority_is_tracked_per_head_across_dispatch_passes() {
+        const ZONES: [hares_types::ZoneId; 2] = [hares_types::ZoneId(1), hares_types::ZoneId(2)];
+        for target in [
+            DispatchTarget::ByName(Arc::from("Composite")),
+            DispatchTarget::ByEndUse(EndUse::HVAC_HEATING),
+        ] {
+            let mut composite = hvac_stub(
+                "Composite",
+                None,
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::THERMAL_SETPOINT,
+            );
+            composite.served_hvac_zones = Some(&ZONES);
+            let mut equipment: Vec<Box<dyn Equipment>> = vec![Box::new(composite)];
+            let mut dispatcher = ControlDispatcher::default();
+            let mut warnings = WarningLog::new();
+            let mut gate = RejectionGate::new(0, None);
+            let request = |zone, setpoint_c, priority| DispatchRequest {
+                target: target.clone(),
+                signal: ControlSignal::ZoneThermalSetpoint {
+                    zone,
+                    heating_setpoint_c: Some(setpoint_c),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                },
+                priority,
+            };
+
+            dispatcher.begin_step();
+            dispatcher.queue(request(ZONES[0], 22.0, PriorityTier::UserOverride));
+            dispatcher
+                .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+                .expect("the first dispatch pass succeeds");
+            dispatcher.queue(request(ZONES[1], 18.0, PriorityTier::Schedule));
+            dispatcher
+                .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+                .expect("the second dispatch pass succeeds");
+            dispatcher.queue(request(ZONES[0], 16.0, PriorityTier::Schedule));
+            dispatcher
+                .dispatch_into(&mut equipment, &mut warnings, &mut gate)
+                .expect("the third dispatch pass succeeds");
+
+            assert_eq!(
+                equipment[0].telemetry().get("zone_1_heating_setpoint_c"),
+                Some(22.0),
+                "a later schedule must not overwrite the same head's override"
+            );
+            assert_eq!(
+                equipment[0].telemetry().get("zone_2_heating_setpoint_c"),
+                Some(18.0),
+                "an override on one head must not suppress another head's schedule"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "observe")]
+    fn zone_scoped_conflicts_require_the_same_zone_for_every_target_form() {
+        let request = |target, zone| DispatchRequest {
+            target,
+            signal: ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            priority: PriorityTier::UserOverride,
+        };
+        let bedroom = hares_types::ZoneId(1);
+        let living = hares_types::ZoneId(2);
+        let end_use = DispatchTarget::ByEndUse(EndUse::HVAC_HEATING);
+        let named = DispatchTarget::ByName(Arc::from("Composite"));
+        let end_use_bedroom = request(end_use.clone(), bedroom);
+        let end_use_living = request(end_use.clone(), living);
+        let end_use_bedroom_again = request(end_use, bedroom);
+        assert!(
+            !targets_conflict(&end_use_bedroom, &end_use_living, &[]),
+            "end-use controls for different head zones do not conflict"
+        );
+        assert!(
+            targets_conflict(&end_use_bedroom, &end_use_bedroom_again, &[]),
+            "end-use controls for the same head zone conflict"
+        );
+
+        let named_bedroom = request(named.clone(), bedroom);
+        let named_living = request(named.clone(), living);
+        let named_bedroom_again = request(named, bedroom);
+        assert!(
+            !targets_conflict(&named_bedroom, &named_living, &[]),
+            "named controls for different head zones do not conflict"
+        );
+        assert!(
+            targets_conflict(&named_bedroom, &named_bedroom_again, &[]),
+            "named controls for the same head zone conflict"
+        );
+
+        const COMPOSITE_ZONES: [hares_types::ZoneId; 2] =
+            [hares_types::ZoneId(1), hares_types::ZoneId(2)];
+        let mut composite = hvac_stub("Composite", None, ControlCapabilities::empty());
+        composite.served_hvac_zones = Some(&COMPOSITE_ZONES);
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(composite)];
+        assert!(
+            !targets_conflict(&named_bedroom, &end_use_living, &equipment),
+            "named and end-use controls for different head zones do not conflict"
+        );
+        assert!(
+            targets_conflict(&named_bedroom, &end_use_bedroom, &equipment),
+            "named and end-use controls for the same head zone conflict"
         );
     }
 

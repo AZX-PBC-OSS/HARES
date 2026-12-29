@@ -39,18 +39,17 @@ use hares_types::{
     BusAvailability, ControlCapabilities, ControlSignal, CoreCapabilities, CoreFlows, CoreOutput,
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
-    IdealZoneCapacity, OperatingMode, PortContribution, PortDeclaration, PortSlots,
-    ScheduleSourceState, Telemetry, ThermalCategory, ThermostatAxes, ThermostatAxis,
-    ThermostatBandClass, Warning, ZoneId, demand_response_command,
+    HvacControllerMetadata, HvacControllerUpdate, IdealZoneCapacity, OperatingMode,
+    PortContribution, PortDeclaration, PortSlots, ResolvedHvacController, ScheduleSourceState,
+    Telemetry, ThermalCategory, ThermostatAxes, ThermostatAxis, ThermostatBandClass, Warning,
+    ZoneId, demand_response_command,
 };
 
 use self::allocation::allocate_in_place;
 use self::checkpoint::{HeadCheckpointState, MultiHeadCheckpointState, OutdoorCheckpointState};
 use self::config::{DEFAULT_MIN_PLR, MULTI_HEAD_MINI_SPLIT_TYPE_NAME};
 pub use self::config::{HeadConfig, MULTI_HEAD_MSHP_CHECKPOINT_VERSION, MultiHeadMiniSplitConfig};
-use self::controls::{
-    ModeArbitrationInput, OutdoorMode, apply_reversal_lock, arbitrate_mode, arbitrate_mode_with,
-};
+use self::controls::{ModeDecision, OutdoorMode, apply_reversal_lock, arbitrate_mode_with};
 use self::physics::{
     EffectiveDefrost, OutdoorEval, OutdoorEvalInput, ResolvedOutdoorAxis,
     attribute_shared_component, compose_effective_defrost, cooling_coil_capacity_w,
@@ -58,8 +57,8 @@ use self::physics::{
     pan_heater_power_w, resolve_outdoor_axis,
 };
 use self::telemetry::{
-    HeadTelemetryKeys, MultiHeadTelemetryCaches, all_telemetry_fields, build_head_telemetry_keys,
-    system_telemetry_fields,
+    HeadTelemetryKeys, MultiHeadTelemetryCaches, all_telemetry_fields_for_stage_count,
+    build_head_telemetry_keys, system_telemetry_fields,
 };
 
 pub use config::{
@@ -220,6 +219,7 @@ pub struct MultiHeadMiniSplit {
     cooling_axis: ResolvedOutdoorAxis,
     heating_axis: ResolvedOutdoorAxis,
     master_head_index: Option<usize>,
+    controller: HvacControllerMetadata,
     zip: hares_physics::zip::ResolvedZip,
     fan_zip: hares_physics::zip::ZipLoad,
     zip_pf_cache: PowerFactorCache,
@@ -402,6 +402,7 @@ impl MultiHeadMiniSplit {
                 piping_correction_factor: 1.0,
             },
             master_head_index: None,
+            controller: HvacControllerMetadata::default(),
             zip: hares_physics::zip::ResolvedZip::governing(
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
@@ -471,6 +472,202 @@ impl MultiHeadMiniSplit {
             .find(|decl| decl.port_type == hares_types::PortType::Electrical)
             .and_then(|decl| decl.electrical_bus_id)
             .unwrap_or(hares_types::BusId::MAIN)
+    }
+
+    fn supports_remote_dr(&self) -> bool {
+        self.descriptor
+            .control_capabilities
+            .contains(ControlCapabilities::DEMAND_RESPONSE)
+    }
+
+    fn resolved_controller(&self) -> ResolvedHvacController {
+        ResolvedHvacController::new(
+            self.controller,
+            self.heads
+                .first()
+                .map_or(1.0, |head| head.thermostat.configured_hysteresis_c()),
+        )
+    }
+
+    /// Whether a validated controller update changes the composite's metadata
+    /// or any head's configured switching band.
+    fn controller_update_changes(
+        &self,
+        update: HvacControllerUpdate,
+        candidate: ResolvedHvacController,
+    ) -> bool {
+        candidate.metadata() != self.controller
+            || (update.deadband_precision_c.is_some()
+                && self.heads.iter().any(|head| {
+                    head.thermostat.configured_hysteresis_c() != candidate.deadband_precision_c()
+                }))
+    }
+
+    fn wrap_head_error(&self, head_context: &str, err: HaresError) -> HaresError {
+        let owner = format!("Multi Head Mini Split '{}'", self.descriptor.name);
+        match err {
+            HaresError::Control(message) => {
+                HaresError::Control(format!("{owner}: {head_context}: {message}"))
+            }
+            HaresError::Equipment(message) => {
+                HaresError::Equipment(format!("{owner}: {head_context}: {message}"))
+            }
+            HaresError::ThermostatBand {
+                field,
+                value_c,
+                class,
+            } => HaresError::ThermostatBand {
+                field: format!("{owner}: {head_context}: {field}"),
+                value_c,
+                class,
+            },
+            other => other,
+        }
+    }
+
+    /// Re-label the composite for end-use routing (`ByEndUse` dispatch) by its
+    /// outdoor mode; `Off` keeps the previous label.
+    fn route_end_use_by_outdoor_mode(&mut self, mode: OutdoorMode) {
+        match mode {
+            OutdoorMode::Heating => self.descriptor.end_use = EndUse::HVAC_HEATING,
+            OutdoorMode::Cooling => self.descriptor.end_use = EndUse::HVAC_COOLING,
+            OutdoorMode::Off => {}
+        }
+    }
+
+    /// Label the composite for end-use routing from the gathered active
+    /// targets. `exact_pending` commits from the exact `pending_ideal`
+    /// magnitudes the step's Stage 3 uses when every active target has one;
+    /// otherwise (and always for the pre-dispatch preview) the unambiguous
+    /// indicator rule applies and a simultaneous mixed-axis `LoadPriority`
+    /// call preserves the previous label until commit or Stage 9.
+    fn route_control_end_use(
+        &mut self,
+        env: &EnvironmentState,
+        targets: &[Option<crate::IdealTarget>],
+        exact_pending: bool,
+    ) {
+        let mut heat_calls = false;
+        let mut cool_calls = false;
+        for target in targets.iter().flatten() {
+            match target.axis {
+                ThermostatAxis::Heating => heat_calls = true,
+                ThermostatAxis::Cooling => cool_calls = true,
+            }
+        }
+        let ambiguous_load_priority = self.config.mode_priority == ModePriority::LoadPriority
+            && self.ctrl_mode_override.is_none()
+            && heat_calls
+            && cool_calls;
+        if exact_pending
+            && targets.iter().enumerate().all(|(idx, target)| {
+                target.is_none()
+                    || self.heads[idx]
+                        .pending_ideal
+                        .is_some_and(|(capacity_w, _)| capacity_w.is_finite())
+            })
+        {
+            let decision = self.resolve_outdoor_mode_decision_with(
+                env,
+                |idx| match targets[idx] {
+                    Some(_) => self.heads[idx]
+                        .pending_ideal
+                        .map_or(0.0, |(capacity_w, _)| capacity_w.max(0.0)),
+                    None => 0.0,
+                },
+                |idx| match targets[idx] {
+                    Some(_) => self.heads[idx]
+                        .pending_ideal
+                        .map_or(0.0, |(capacity_w, _)| (-capacity_w).max(0.0)),
+                    None => 0.0,
+                },
+            );
+            self.route_end_use_by_outdoor_mode(decision.mode);
+            return;
+        }
+        if ambiguous_load_priority {
+            return;
+        }
+        let decision = self.resolve_outdoor_mode_decision_with(
+            env,
+            |idx| {
+                targets[idx].map_or(0.0, |target| match target.axis {
+                    ThermostatAxis::Heating => 1.0,
+                    ThermostatAxis::Cooling => 0.0,
+                })
+            },
+            |idx| {
+                targets[idx].map_or(0.0, |target| match target.axis {
+                    ThermostatAxis::Cooling => 1.0,
+                    ThermostatAxis::Heating => 0.0,
+                })
+            },
+        );
+        self.route_end_use_by_outdoor_mode(decision.mode);
+    }
+
+    /// Resolve the outdoor mode for one step from per-head heating/cooling
+    /// demand sources: arbitration, global override, every forced-Off gate,
+    /// unavailable periods, and the reversal lock. Shared by preview/commit
+    /// control and the step's mode selection so they can never diverge.
+    fn resolve_outdoor_mode_decision_with<H, C>(
+        &self,
+        env: &EnvironmentState,
+        heating_at: H,
+        cooling_at: C,
+    ) -> ModeDecision
+    where
+        H: Fn(usize) -> f64,
+        C: Fn(usize) -> f64,
+    {
+        let n = self.heads.len();
+        let bus_ok = env.grid.bus_energized(self.electrical_bus_id());
+        let effective_load = (self.ctrl_duty_cycle
+            * self.ctrl_load_fraction
+            * self.dr_duty_cycle
+            * self.dr_load_fraction)
+            .clamp(0.0, 1.0);
+        let f_max = self.max_capacity_fraction.clamp(0.0, 1.0);
+        let power_limit_active = self.ctrl_power_limit_w.is_some_and(|limit| limit <= 0.0);
+        let override_mode = self.ctrl_mode_override.map(OutdoorMode::from_override);
+        let desired_from_arbitration = arbitrate_mode_with(
+            &self.config.mode_priority,
+            self.master_head_index,
+            n,
+            |index| (heating_at(index), cooling_at(index)),
+        );
+        let mut desired = override_mode.unwrap_or(desired_from_arbitration);
+        if override_mode == Some(OutdoorMode::Off)
+            || !bus_ok
+            || effective_load <= 0.0
+            || f_max <= 0.0
+            || power_limit_active
+            || self
+                .heads
+                .iter()
+                .all(|head| head.mode_override == Some(OperatingMode::Off))
+        {
+            desired = OutdoorMode::Off;
+        }
+        if desired == OutdoorMode::Heating && env.unavailable_periods.zeroes_space_heating() {
+            desired = OutdoorMode::Off;
+        }
+        if desired == OutdoorMode::Cooling && env.unavailable_periods.zeroes_space_cooling() {
+            desired = OutdoorMode::Off;
+        }
+        let last_mode_has_demand = match self.last_non_off_mode {
+            Some(OutdoorMode::Heating) => (0..n).any(|index| heating_at(index) > 0.0),
+            Some(OutdoorMode::Cooling) => (0..n).any(|index| cooling_at(index) > 0.0),
+            _ => false,
+        };
+        apply_reversal_lock(
+            desired,
+            self.active_mode,
+            self.last_non_off_mode,
+            self.elapsed_since_reversal_s,
+            self.config.min_mode_switch_time_s,
+            last_mode_has_demand,
+        )
     }
 
     fn apply_dr_level(&mut self, level: DRLevel) {
@@ -679,6 +876,9 @@ impl MultiHeadMiniSplit {
             };
             *target_slot = self.head_call_target(env, idx, preview);
         }
+        if self.control_error.is_none() {
+            self.route_control_end_use(env, &targets, false);
+        }
         self.scratch.active_targets = targets;
     }
 
@@ -739,6 +939,9 @@ impl MultiHeadMiniSplit {
                 }
             }
             *target_slot = target;
+        }
+        if self.control_error.is_none() {
+            self.route_control_end_use(env, &targets, true);
         }
         self.scratch.active_targets = targets;
         overall
@@ -811,6 +1014,10 @@ impl Equipment for MultiHeadMiniSplit {
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.warnings.clear();
+        config
+            .hvac_controller
+            .validate_remote_dr_support(self.supports_remote_dr())?;
+        self.controller = config.hvac_controller;
         let typed =
             config.require_typed::<MultiHeadMiniSplitConfig>(MULTI_HEAD_MINI_SPLIT_TYPE_NAME)?;
         typed.validate()?;
@@ -996,6 +1203,19 @@ impl Equipment for MultiHeadMiniSplit {
         self.heating_axis = heating_axis;
         self.heads = heads;
         let mut scratch = CondenserStepScratch::for_heads(n);
+        let max_stage_count = [
+            match &self.cooling_axis.model {
+                physics::ResolvedOutdoorModel::Stages(stages) => stages.stage_capacities_w.len(),
+                physics::ResolvedOutdoorModel::Vrf(_) => 1,
+            },
+            match &self.heating_axis.model {
+                physics::ResolvedOutdoorModel::Stages(stages) => stages.stage_capacities_w.len(),
+                physics::ResolvedOutdoorModel::Vrf(_) => 1,
+            },
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1);
         let stage_scratch_len = [
             scratch.fractions.len(),
             match &self.cooling_axis.model {
@@ -1034,7 +1254,8 @@ impl Equipment for MultiHeadMiniSplit {
         self.max_capacity_fraction = 1.0;
         self.descriptor.zone = None;
         self.descriptor.end_use = EndUse::HVAC_HEATING;
-        self.descriptor.telemetry_fields = all_telemetry_fields(&self.head_ids);
+        self.descriptor.telemetry_fields =
+            all_telemetry_fields_for_stage_count(&self.head_ids, max_stage_count);
         let fields = self.descriptor.telemetry_fields.clone();
         self.telemetry = Telemetry::from_fields(&fields);
         self.telemetry_caches = MultiHeadTelemetryCaches::default();
@@ -1088,6 +1309,51 @@ impl Equipment for MultiHeadMiniSplit {
 
     fn core_output(&self) -> &CoreOutput {
         &self.core_output
+    }
+
+    fn hvac_controller(&self) -> Option<ResolvedHvacController> {
+        Some(self.resolved_controller())
+    }
+
+    fn prepare_hvac_controller_update(
+        &self,
+        update: HvacControllerUpdate,
+    ) -> crate::Result<ResolvedHvacController> {
+        let current = self.resolved_controller();
+        let candidate = current.try_update(update, self.supports_remote_dr())?;
+        if update.deadband_precision_c.is_some() {
+            for head in &self.heads {
+                head.thermostat
+                    .validate_configured_hysteresis_candidate(candidate.deadband_precision_c())
+                    .map_err(|err| {
+                        self.wrap_head_error(&format!("head '{}'", head.config.head_id), err)
+                    })?;
+            }
+        }
+        Ok(candidate)
+    }
+
+    fn hvac_controller_update_changes(
+        &self,
+        update: HvacControllerUpdate,
+        candidate: ResolvedHvacController,
+    ) -> bool {
+        self.controller_update_changes(update, candidate)
+    }
+
+    fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
+        let candidate = self.prepare_hvac_controller_update(update)?;
+        if !self.controller_update_changes(update, candidate) {
+            return Ok(false);
+        }
+        self.controller = candidate.metadata();
+        if update.deadband_precision_c.is_some() {
+            for head in &mut self.heads {
+                head.thermostat
+                    .apply_configured_hysteresis_c(candidate.deadband_precision_c());
+            }
+        }
+        Ok(true)
     }
 
     fn thermostat_axes(&self) -> Option<ThermostatAxes> {
@@ -1274,7 +1540,6 @@ impl Equipment for MultiHeadMiniSplit {
         // handed to this preview, while the other heads use their current
         // zone-scoped ideal signals. The closure keeps the preview allocation
         // free.
-        let n = self.heads.len();
         let head_capacity = |head_idx: usize| -> f64 {
             if self.scratch.active_targets[head_idx].is_none() {
                 return 0.0;
@@ -1288,56 +1553,14 @@ impl Equipment for MultiHeadMiniSplit {
                 }
             }
         };
-        let desired_header = if self
-            .heads
-            .iter()
-            .all(|head| head.mode_override == Some(OperatingMode::Off))
-        {
-            OutdoorMode::Off
-        } else if let Some(override_mode) = self.ctrl_mode_override {
-            OutdoorMode::from_override(override_mode)
-        } else {
-            arbitrate_mode_with(
-                &self.config.mode_priority,
-                self.master_head_index,
-                n,
-                |head_idx| {
-                    let capacity_w = head_capacity(head_idx);
-                    (capacity_w.max(0.0), (-capacity_w).max(0.0))
-                },
-            )
-        };
-        if desired_header == OutdoorMode::Off {
-            return false;
-        }
-        // Header-level axis gates matching the step gates.
-        if desired_header == OutdoorMode::Heating && env.unavailable_periods.zeroes_space_heating()
-        {
-            return false;
-        }
-        if desired_header == OutdoorMode::Cooling && env.unavailable_periods.zeroes_space_cooling()
-        {
-            return false;
-        }
         let desired = match direction {
             ThermostatAxis::Heating => OutdoorMode::Heating,
             ThermostatAxis::Cooling => OutdoorMode::Cooling,
         };
-        if desired_header != desired {
-            return false;
-        }
-        let last_mode_has_demand = match self.last_non_off_mode {
-            Some(OutdoorMode::Heating) => (0..n).any(|head_idx| head_capacity(head_idx) > 0.0),
-            Some(OutdoorMode::Cooling) => (0..n).any(|head_idx| head_capacity(head_idx) < 0.0),
-            _ => false,
-        };
-        let decision = apply_reversal_lock(
-            desired,
-            self.active_mode,
-            self.last_non_off_mode,
-            self.elapsed_since_reversal_s,
-            self.config.min_mode_switch_time_s,
-            last_mode_has_demand,
+        let decision = self.resolve_outdoor_mode_decision_with(
+            env,
+            |head_idx| head_capacity(head_idx).max(0.0),
+            |head_idx| (-head_capacity(head_idx)).max(0.0),
         );
         if decision.mode != desired {
             return false;
@@ -1526,6 +1749,7 @@ impl Equipment for MultiHeadMiniSplit {
                 dr_duty_cycle: self.dr_duty_cycle,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
                 max_capacity_fraction: self.max_capacity_fraction,
+                controller: self.controller,
             },
             heads: self
                 .heads
@@ -1536,6 +1760,7 @@ impl Equipment for MultiHeadMiniSplit {
                     last_mode_switch_at: head.thermostat.last_mode_switch_at,
                     mode_start_at: head.thermostat.mode_start_at,
                     thermostat_hysteresis_c: head.thermostat.thermostat.hysteresis_c,
+                    configured_hysteresis_c: head.thermostat.configured_hysteresis_c(),
                     mode_override: head.mode_override,
                     last_shr: head.last_shr,
                     last_adp_c: head.last_adp_c,
@@ -1628,7 +1853,11 @@ impl Equipment for MultiHeadMiniSplit {
             .zip(&self.head_ids)
             .map(|(zone, id)| (zone.0, id.clone()))
             .collect();
-        decoded.validate(&topology)?;
+        decoded.validate(&self.descriptor.name, &topology)?;
+        decoded
+            .outdoor
+            .controller
+            .validate_remote_dr_support(self.supports_remote_dr())?;
         let speed_mode = match decoded.last_operating_mode {
             OperatingMode::Cooling => OutdoorMode::Cooling,
             OperatingMode::Off | OperatingMode::Standby => decoded
@@ -1655,16 +1884,18 @@ impl Equipment for MultiHeadMiniSplit {
         // committed state mutates.
         let mut candidate_fsms: Vec<ThermostatFsm> = Vec::with_capacity(self.heads.len());
         for (idx, saved) in decoded.heads.iter().enumerate() {
+            let head_context = format!("heads[{idx}] ('{}')", decoded.topology[idx].1);
             let mut fsm = self.heads[idx].thermostat.clone();
             fsm.restore_band_state(
-                fsm.configured_hysteresis_c(),
+                saved.configured_hysteresis_c,
                 saved.thermostat_hysteresis_c,
                 saved.runtime_setpoints,
             )
             .map_err(|err| {
-                HaresError::Equipment(format!(
-                    "Multi Head Mini Split checkpoint thermostat restore failed: {err}"
-                ))
+                self.wrap_head_error(
+                    &head_context,
+                    HaresError::Equipment(format!("checkpoint thermostat restore failed: {err}")),
+                )
             })?;
             fsm.mode = saved.mode;
             fsm.last_mode_switch_at = saved.last_mode_switch_at;
@@ -1676,15 +1907,21 @@ impl Equipment for MultiHeadMiniSplit {
                 &saved.heating_source_state,
             ) {
                 (Some(source), state) => source.restore_state(state).map_err(|err| {
-                    HaresError::Equipment(format!(
-                        "Multi Head Mini Split checkpoint heating schedule restore: {err}"
-                    ))
+                    self.wrap_head_error(
+                        &head_context,
+                        HaresError::Equipment(format!(
+                            "checkpoint heating schedule restore failed: {err}"
+                        )),
+                    )
                 })?,
                 (None, ScheduleSourceState::Stateless) => {}
                 (None, _) => {
-                    return Err(HaresError::Equipment(
-                        "Multi Head Mini Split checkpoint carries a heating schedule state with no source"
-                            .to_string(),
+                    return Err(self.wrap_head_error(
+                        &head_context,
+                        HaresError::Equipment(
+                            "checkpoint carries a heating schedule state with no source"
+                                .to_string(),
+                        ),
                     ));
                 }
             }
@@ -1693,15 +1930,21 @@ impl Equipment for MultiHeadMiniSplit {
                 &saved.cooling_source_state,
             ) {
                 (Some(source), state) => source.restore_state(state).map_err(|err| {
-                    HaresError::Equipment(format!(
-                        "Multi Head Mini Split checkpoint cooling schedule restore: {err}"
-                    ))
+                    self.wrap_head_error(
+                        &head_context,
+                        HaresError::Equipment(format!(
+                            "checkpoint cooling schedule restore failed: {err}"
+                        )),
+                    )
                 })?,
                 (None, ScheduleSourceState::Stateless) => {}
                 (None, _) => {
-                    return Err(HaresError::Equipment(
-                        "Multi Head Mini Split checkpoint carries a cooling schedule state with no source"
-                            .to_string(),
+                    return Err(self.wrap_head_error(
+                        &head_context,
+                        HaresError::Equipment(
+                            "checkpoint carries a cooling schedule state with no source"
+                                .to_string(),
+                        ),
                     ));
                 }
             }
@@ -1722,6 +1965,15 @@ impl Equipment for MultiHeadMiniSplit {
         self.dr_duty_cycle = decoded.outdoor.dr_duty_cycle;
         self.dr_duration_remaining_s = decoded.outdoor.dr_duration_remaining_s;
         self.max_capacity_fraction = decoded.outdoor.max_capacity_fraction;
+        self.controller = decoded.outdoor.controller;
+        let restored_label_mode = match decoded.outdoor.active_mode {
+            OutdoorMode::Off => decoded
+                .outdoor
+                .last_non_off_mode
+                .unwrap_or(OutdoorMode::Heating),
+            mode => mode,
+        };
+        self.route_end_use_by_outdoor_mode(restored_label_mode);
         for (idx, saved) in decoded.heads.iter().enumerate() {
             let head = &mut self.heads[idx];
             head.thermostat = candidate_fsms[idx].clone();

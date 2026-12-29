@@ -594,7 +594,7 @@ fn invalid_recorded_weather_ticks_are_rejected_without_mutation() {
         .expect("save run start");
     run_start_with_tick.last_external_weather = Some(external_tick(start_ts, 0));
     let mut stale_version = valid.clone();
-    stale_version.format_version = 41;
+    stale_version.format_version = 42;
 
     for (label, bad, expected, resume_only) in [
         (

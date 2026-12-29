@@ -285,7 +285,13 @@ use serde::{Deserialize, Serialize};
 /// resume with identical doorway exchange, per-zone ventilation flows,
 /// per-zone metrics, and first post-restore ideal capacities. Checkpoints
 /// written by v41 and older builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 42;
+///
+/// v43: the metrics section's per-zone inputs carry the `multi_head` flag and
+/// the three multi-head column slots, and its per-zone accumulators carry
+/// `hvac_electric_j`, `unmet_heating_j`, and `unmet_cooling_j` for the
+/// multi-head zone metrics. Checkpoints written by v42 and older builds are
+/// rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 43;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -644,7 +650,7 @@ pub struct ElectricalIslandCheckpoint {
 /// The standalone runtime-sidecar postcard codec version used by process-level
 /// bindings. Bump it when [`FleetDwellingRuntimeState`] or any nested serde
 /// schema changes; the fleet snapshot's schema tripwire pins this version too.
-pub const RUNTIME_STATE_VERSION: u32 = 1;
+pub const RUNTIME_STATE_VERSION: u32 = 2;
 
 /// The snapshot-time runtime sidecar state of one dwelling, outside
 /// [`DwellingCheckpoint`]: the fields a restore must bring back for a
@@ -2248,7 +2254,7 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 42;
+    const PINNED_VERSION: u32 = 43;
     const PINNED_SCHEMA_SHA256: &str =
         "5feb7b02dd5f09a60e31774c5890d37d47d06c63e2a64ffb5ee0477a6f879e08";
 

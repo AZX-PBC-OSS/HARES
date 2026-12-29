@@ -132,17 +132,66 @@ pub(crate) fn building_head_setpoint(
     setpoint_config_from_params(&building_head_control_params(building, zone_key)?)
 }
 
-/// Controller and reconciliation metadata from one head zone's building
-/// control profile, used when a manifest materializes a composite.
-pub(crate) fn building_head_control_metadata(
+/// Controller and reconciliation metadata aggregated across the composite's
+/// canonical head zones.
+///
+/// With one building-level control profile the global declaration is read
+/// once (never duplicated per head). With per-zone profiles every head zone's
+/// reconciliation records are concatenated in canonical order and every
+/// head's controller declaration must agree, failing closed on a conflict.
+pub(crate) fn building_composite_control_metadata(
     building: &Building,
-    zone_key: &ZoneKey,
+    ordered_zone_keys: &[ZoneKey],
 ) -> Result<(Option<Value>, Option<Value>), HpxmlError> {
-    let params = building_head_control_params(building, zone_key)?;
-    Ok((
-        params.get("hvac_controller").cloned(),
-        params.get("setpoints_reconciled").cloned(),
-    ))
+    if collect_zone_hvac_controls(building, &building.details_xml)?.is_none() {
+        let params = global_control_params_for_building(building)?;
+        return Ok((
+            params.get("hvac_controller").cloned(),
+            params.get("setpoints_reconciled").cloned(),
+        ));
+    }
+    let mut controller: Option<(ZoneKey, hares_types::HvacControllerMetadata)> = None;
+    let mut reconciled: Vec<Value> = Vec::new();
+    for zone_key in ordered_zone_keys {
+        let params = building_head_control_params(building, zone_key)?;
+        let head_controller: hares_types::HvacControllerMetadata = match params
+            .get("hvac_controller")
+        {
+            Some(value) => serde_json::from_value(value.clone()).map_err(|err| {
+                HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "head zone '{zone_key}' has an invalid hvac_controller declaration: {err}"
+                    ),
+                ))
+            })?,
+            None => hares_types::HvacControllerMetadata::default(),
+        };
+        match &controller {
+            Some((first_zone, first)) if *first != head_controller => {
+                return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "head zones '{first_zone}' and '{zone_key}' declare conflicting hvac_controller metadata; a composite exposes one controller"
+                    ),
+                )));
+            }
+            Some(_) => {}
+            None => controller = Some((zone_key.clone(), head_controller)),
+        }
+        if let Some(Value::Array(records)) = params.get("setpoints_reconciled") {
+            reconciled.extend(records.iter().cloned());
+        }
+    }
+    let controller_value = controller
+        .map(|(_, metadata)| {
+            serde_json::to_value(metadata).map_err(|err| {
+                HpxmlError::Parse(format!("hvac_controller serialization failed: {err}").into())
+            })
+        })
+        .transpose()?;
+    let reconciled_value = (!reconciled.is_empty()).then_some(Value::Array(reconciled));
+    Ok((controller_value, reconciled_value))
 }
 
 /// The setpoint configuration one head receives from a zone control profile.
@@ -205,6 +254,37 @@ pub(crate) fn resolve_multi_head_heat_pump(
         return Err(HpxmlError::Parse(
             format!(
                 "HeatPump '{system_id}': a MultiHeadMiniSplit extension declares head zones; a parent AttachedToZone conflicts with the head bindings"
+            )
+            .into(),
+        ));
+    }
+    for (axis, fraction, path) in [
+        (
+            "heating",
+            system.fraction_heat_load_served,
+            "HeatPump/FractionHeatLoadServed",
+        ),
+        (
+            "cooling",
+            system.fraction_cool_load_served,
+            "HeatPump/FractionCoolLoadServed",
+        ),
+    ] {
+        if let Some(fraction) = fraction
+            && (!fraction.is_finite() || (fraction - 1.0).abs() > 1e-9)
+        {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "HeatPump '{system_id}': a MultiHeadMiniSplit is a full-service composite and does not support parent {axis} load fraction {path} {fraction}; declare per-head fractions instead"
+                )
+                .into(),
+            ));
+        }
+    }
+    if heat_pump.child(&MINIMUM_CAPACITY).is_some() {
+        return Err(HpxmlError::Parse(
+            format!(
+                "HeatPump '{system_id}': parent MinimumCapacity is not supported with a MultiHeadMiniSplit extension"
             )
             .into(),
         ));
@@ -527,11 +607,12 @@ pub(crate) fn resolve_multi_head_heat_pump(
     }
     parsed_heads.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.head_id.cmp(&b.1.head_id)));
     let ordered_heads: Vec<RawHead> = parsed_heads.into_iter().map(|(_, head)| head).collect();
-    let first_head = ordered_heads
-        .first()
-        .expect("at least two heads were parsed");
-    let (first_head_controller, first_head_reconciled) =
-        building_head_control_metadata(building, &first_head.zone_key)?;
+    let ordered_zone_keys: Vec<ZoneKey> = ordered_heads
+        .iter()
+        .map(|head| head.zone_key.clone())
+        .collect();
+    let (composite_controller, composite_reconciled) =
+        building_composite_control_metadata(building, &ordered_zone_keys)?;
     let head_ids: std::collections::BTreeSet<&str> = ordered_heads
         .iter()
         .map(|head| head.head_id.as_str())
@@ -651,10 +732,10 @@ pub(crate) fn resolve_multi_head_heat_pump(
     );
     params.insert("integrated_electric_backup".to_string(), json!(false));
     params.insert("continuous_fan".to_string(), json!(false));
-    if let Some(controller) = first_head_controller {
+    if let Some(controller) = composite_controller {
         params.insert("hvac_controller".to_string(), controller);
     }
-    if let Some(reconciled) = first_head_reconciled {
+    if let Some(reconciled) = composite_reconciled {
         params.insert("setpoints_reconciled".to_string(), reconciled);
     }
     insert_autosizing_params(&mut params, heat_pump, true, true, false)?;
@@ -787,7 +868,6 @@ pub(crate) fn raw_axis_value(
         stage_capacities_w: Some(config.stage_capacities_w),
         stage_capacity_ratios: None,
         stage_eirs: config.stage_eirs,
-        stage_shrs: config.stage_shrs,
         speed_control_mode: config.speed_control_mode,
         plf_cd: config.plf_cd,
         min_plr: config.min_plr,

@@ -166,7 +166,7 @@ impl PyControlSignal {
         degraded: bool,
     ) -> PyResult<Self> {
         let zone = zone_scoped_id(zone, "IdealCapacityForZone: zone")?;
-        validate_non_negative(capacity_w, "capacity_w")?;
+        validate_finite(capacity_w, "capacity_w")?;
         Ok(Self {
             signal: ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
                 zone,
@@ -699,7 +699,7 @@ impl PyControlSignal {
             "IdealCapacityForZone" => {
                 let zone = dict_zone_id(d)?;
                 let capacity_w: f64 = dict_required(d, "capacity_w")?;
-                validate_non_negative(capacity_w, "capacity_w")?;
+                validate_finite(capacity_w, "capacity_w")?;
                 let degraded: bool = dict_optional(d, "degraded")?.unwrap_or(false);
                 ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
                     zone,

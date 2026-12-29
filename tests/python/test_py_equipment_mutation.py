@@ -2219,7 +2219,7 @@ STORAGE_WATER_HEATER_LABELS = frozenset(
 
 def _autosizable_spec_cases(
     autosized: bool,
-) -> list[tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]]:
+) -> list[tuple[str, Callable[[str], hares.EquipmentInput]]]:
     """Every autosizable typed spec wrapper in fixed or autosized mode."""
 
     def capacity(value: float) -> float | None:
@@ -2390,7 +2390,7 @@ def _autosizable_spec_cases(
 
 
 def _appliance_cases() -> list[
-    tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]
+    tuple[str, Callable[[str], hares.EquipmentInput]]
 ]:
     return [
         (
@@ -2617,11 +2617,23 @@ def _assert_blueprint_accepts(bp, label, maker) -> str:
 
 
 def test_blueprint_add_equipment_accepts_every_blueprint_input_class():
+    import types
     import typing
 
+    def _flatten(alias: object) -> set[object]:
+        value = getattr(alias, "__value__", alias)
+        if typing.get_origin(value) is typing.Union or isinstance(
+            value, types.UnionType
+        ):
+            members: set[object] = set()
+            for member in typing.get_args(value):
+                members |= _flatten(member)
+            return members
+        return {value}
+
     expected = {
-        cls.__name__
-        for cls in typing.get_args(hares.BlueprintEquipmentInput.__value__)
+        str(getattr(cls, "__name__", cls))
+        for cls in _flatten(hares.BlueprintEquipmentInput)
     }
     config = hares.SimulationConfig(
         start_time="2019-01-01T00:00:00",

@@ -6678,35 +6678,39 @@ impl Dwelling {
     /// The per-zone setpoint the telemetry snapshot reports: the zone
     /// temperature as the base, overridden by the LAST equipment in
     /// dwelling order whose zone matches, that holds a setpoint and runs
-    /// the matching operating mode.
+    /// the matching operating mode or reports an explicit per-zone setpoint.
     fn zone_setpoint_c(&self, id: ZoneId, side: SetpointSide) -> Result<f64> {
         let mut value = self.zone_temperature_c(id)?;
         for eq in &self.equipment {
-            if eq.descriptor().zone != Some(id) {
-                continue;
+            if eq.descriptor().zone == Some(id) {
+                let co = eq.core_output();
+                if let Some(sp) = co.state.setpoint_c {
+                    let heating = matches!(
+                        co.state.operating_mode,
+                        Some(
+                            hares_types::OperatingMode::Heating
+                                | hares_types::OperatingMode::HeatingHP
+                                | hares_types::OperatingMode::HeatingER
+                                | hares_types::OperatingMode::HeatingHPAndER
+                        )
+                    );
+                    let cooling = matches!(
+                        co.state.operating_mode,
+                        Some(hares_types::OperatingMode::Cooling)
+                    );
+                    if matches!(side, SetpointSide::Heat) && heating {
+                        value = sp;
+                    }
+                    if matches!(side, SetpointSide::Cool) && cooling {
+                        value = sp;
+                    }
+                }
             }
-            let co = eq.core_output();
-            let Some(sp) = co.state.setpoint_c else {
-                continue;
-            };
-            let heating = matches!(
-                co.state.operating_mode,
-                Some(
-                    hares_types::OperatingMode::Heating
-                        | hares_types::OperatingMode::HeatingHP
-                        | hares_types::OperatingMode::HeatingER
-                        | hares_types::OperatingMode::HeatingHPAndER
-                )
-            );
-            let cooling = matches!(
-                co.state.operating_mode,
-                Some(hares_types::OperatingMode::Cooling)
-            );
-            if matches!(side, SetpointSide::Heat) && heating {
-                value = sp;
-            }
-            if matches!(side, SetpointSide::Cool) && cooling {
-                value = sp;
+            if let Some((heating_c, cooling_c)) = eq.per_zone_setpoints_c(id) {
+                value = match side {
+                    SetpointSide::Heat => heating_c,
+                    SetpointSide::Cool => cooling_c,
+                };
             }
         }
         Ok(value)

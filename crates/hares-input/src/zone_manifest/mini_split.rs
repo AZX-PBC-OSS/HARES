@@ -7,8 +7,8 @@ use serde_json::{Map, Value, json};
 use super::ZoneManifest;
 use crate::defaults::DefaultsStore;
 use crate::hpxml::multi_head::{
-    MULTI_HEAD_MINI_SPLIT_NAME, RawHead, building_head_control_metadata, building_head_setpoint,
-    raw_axis_value, raw_head_value,
+    MULTI_HEAD_MINI_SPLIT_NAME, RawHead, building_composite_control_metadata,
+    building_head_setpoint, raw_axis_value, raw_head_value,
 };
 
 fn identity_matches(spec: &crate::EquipmentSpec, identity: &str) -> bool {
@@ -144,12 +144,14 @@ pub fn apply_manifest_mini_split_systems(
             .map(|head| head.zone_key.clone())
             .collect();
         let outdoor = &system.outdoor;
-        let first_head_zone = &ordered_heads
-            .first()
-            .expect("manifest validation requires at least two heads")
-            .zone_key;
-        let (controller, reconciled) = building_head_control_metadata(building, first_head_zone)
-            .map_err(|err| {
+        if ordered_heads.len() < 2 {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': a Multi Head Mini Split requires at least two indoor heads; got {}",
+                ordered_heads.len()
+            )));
+        }
+        let (controller, reconciled) =
+            building_composite_control_metadata(building, &head_zone_keys).map_err(|err| {
                 HaresError::Dwelling(format!("mini_split_systems entry '{identity}': {err}"))
             })?;
         let mut params = Map::new();

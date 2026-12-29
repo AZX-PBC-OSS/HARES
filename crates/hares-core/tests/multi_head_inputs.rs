@@ -732,8 +732,7 @@ fn blueprint_builder_add_equipment_spec_accepts_a_programmatic_composite() {
         "cooling": {
             "model": "multispeed_stages",
             "stage_capacities_w": [1500.0, 2500.0, 3500.0, 6000.0],
-            "stage_eirs": [0.4, 0.36, 0.32, 0.3],
-            "stage_shrs": [0.85, 0.8, 0.75, 0.7]
+            "stage_eirs": [0.4, 0.36, 0.32, 0.3]
         },
         "heating": {
             "model": "multispeed_stages",
@@ -890,7 +889,7 @@ share = 0.4
         mini = r#"[[mini_split_systems]]
 equipment = "MSHP-Synthetic"
 [mini_split_systems.outdoor.cooling]
-multispeed_stages = { stage_capacities_w = [2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.4, 0.35, 0.3], stage_shrs = [0.85, 0.8, 0.75, 0.7] }
+multispeed_stages = { stage_capacities_w = [2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.4, 0.35, 0.3] }
 [mini_split_systems.outdoor.heating]
 multispeed_stages = { stage_capacities_w = [2200.0, 3200.0, 4200.0, 5200.0], stage_eirs = [0.6, 0.5, 0.45, 0.4] }
 
@@ -925,4 +924,39 @@ fan_power_w = 25.0
     assert_eq!(table.heads.len(), 2);
     assert_eq!(table.heads[0].head_id, "h_bed");
     assert_eq!(table.heads[1].head_id, "h_liv");
+}
+
+#[test]
+fn live_removal_of_multi_head_succeeds_after_recording_with_metrics_enabled() {
+    let mut config = valid_config();
+    config.settings.sim_config.metrics = true;
+    let mut dwelling = Dwelling::from_config(config).expect("metrics-enabled dwelling builds");
+    dwelling.step().expect("first recorded step succeeds");
+    dwelling
+        .remove_equipment("Multi Head Mini Split")
+        .expect("removing an installed composite remains supported after recording starts");
+    dwelling
+        .step()
+        .expect("stepping continues cleanly after live removal");
+    let result = dwelling.finish().expect("finish produces final metrics");
+    let metrics = result
+        .metrics
+        .as_ref()
+        .expect("metrics remain available after removal");
+    for key in ["living", "bedroom"] {
+        let zone = &metrics.zone_metrics[key];
+        assert!(zone.hvac_electric_kwh.is_some(), "{key} electric history");
+        assert!(
+            zone.hvac_heating_delivered_kwh.is_some(),
+            "{key} delivered history"
+        );
+        assert!(zone.unmet_heating_kwh.is_some(), "{key} unmet history");
+    }
+    assert!(
+        metrics
+            .zone_metrics
+            .values()
+            .any(|zone| zone.hvac_electric_kwh.is_some_and(|kwh| kwh > 0.0)),
+        "pre-removal multi-head electric energy is preserved, not reset to zero"
+    );
 }

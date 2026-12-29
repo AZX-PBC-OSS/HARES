@@ -136,6 +136,15 @@ macro_rules! delegate_equipment_body {
             self.$inner.apply_hvac_controller(update)
         }
 
+        fn hvac_controller_update_changes(
+            &self,
+            update: hares_types::HvacControllerUpdate,
+            candidate: hares_types::ResolvedHvacController,
+        ) -> bool {
+            self.$inner
+                .hvac_controller_update_changes(update, candidate)
+        }
+
         fn supports_duct_sealing(&self) -> bool {
             self.$inner.supports_duct_sealing()
         }

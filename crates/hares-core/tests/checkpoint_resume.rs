@@ -1200,7 +1200,7 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
         let checkpoint = continuous
             .save_checkpoint()
             .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
-        assert_eq!(checkpoint.format_version, 42, "{kind}: checkpoint version");
+        assert_eq!(checkpoint.format_version, 43, "{kind}: checkpoint version");
         assert_eq!(
             checkpoint.thermal.schema_version, 11,
             "{kind}: snapshot schema"
@@ -1299,26 +1299,26 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
     }
 }
 
-/// A v41 checkpoint carrying a v10 Kiva snapshot payload is rejected by the
+/// A v42 checkpoint carrying a v10 Kiva snapshot payload is rejected by the
 /// version gate naming both versions, before any state mutation, both when
 /// restored into a live dwelling and when decoded from JSON.
 #[test]
-fn kiva_full_year_rejects_a_v41_checkpoint_at_the_version_gate() {
+fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     let mut dwelling = kiva_full_year_dwelling("conditioned_basement");
     for _ in 0..4 {
         dwelling.step().expect("pre-save step");
     }
     let mut stale = dwelling.save_checkpoint().expect("checkpoint saves");
-    stale.format_version = 41;
+    stale.format_version = 42;
     let before = checkpoint_digest(&dwelling);
     let err = dwelling
         .load_checkpoint(stale.clone())
-        .expect_err("a v41 checkpoint must be rejected");
+        .expect_err("a v42 checkpoint must be rejected");
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=41")
-            && message.contains("expected=42"),
+            && message.contains("file=42")
+            && message.contains("expected=43"),
         "the refusal names both versions: {message}"
     );
     assert_eq!(
@@ -1329,15 +1329,15 @@ fn kiva_full_year_rejects_a_v41_checkpoint_at_the_version_gate() {
 
     let mut body: serde_json::Value =
         serde_json::to_value(&stale).expect("the stale checkpoint serializes");
-    body["format_version"] = serde_json::json!(41);
+    body["format_version"] = serde_json::json!(42);
     let json_bytes = serde_json::to_vec(&body).expect("stale JSON serializes");
     let err = hares_core::DwellingCheckpoint::deserialize_gated(&json_bytes)
-        .expect_err("the gated JSON decode rejects v41");
+        .expect_err("the gated JSON decode rejects v42");
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=41")
-            && message.contains("expected=42"),
+            && message.contains("file=42")
+            && message.contains("expected=43"),
         "the JSON gate names both versions: {message}"
     );
 }

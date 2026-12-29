@@ -1082,16 +1082,30 @@ fn multi_head_checkpoint_rejects_mismatched_blob_version_and_malformed_zone_metr
         .expect("the composite blob rides the checkpoint")
         .blob
         .as_mut_slice();
-    blob[..4].copy_from_slice(&2u32.to_le_bytes());
+    blob[..4].copy_from_slice(&3u32.to_le_bytes());
     let err = target
         .load_checkpoint(wrong_version)
         .expect_err("a mismatched equipment-local blob version fails closed");
     let message = err.to_string();
+    let composite_id = target
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Multi Head Mini Split")
+        .expect("the restored roster still contains the composite")
+        .descriptor()
+        .id
+        .0;
     assert!(
         message.contains("Multi Head Mini Split checkpoint version mismatch")
-            && message.contains("blob=2")
-            && message.contains("expected=1"),
+            && message.contains("blob=3")
+            && message.contains("expected=2"),
         "got: {message}"
+    );
+    assert!(
+        message.contains(&format!(
+            "equipment 'Multi Head Mini Split' (id {composite_id})"
+        )),
+        "the dwelling load error names the equipment instance and id: {message}"
     );
     assert!(
         matches!(err, HaresError::Equipment(_)),
@@ -1254,11 +1268,9 @@ equipment = "{equipment}"
 [mini_split_systems.outdoor]
 pan_heater_w = 120.0
 [mini_split_systems.outdoor.cooling]
-rating = {{ kind = "SEER2", value = 18.0 }}
-rated_capacity_w = 8000.0
+multispeed_stages = {{ stage_capacities_w = [2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.4, 0.35, 0.3] }}
 [mini_split_systems.outdoor.heating]
-rating = {{ kind = "HSPF2", value = 9.0 }}
-rated_capacity_w = 8000.0
+multispeed_stages = {{ stage_capacities_w = [2200.0, 3200.0, 4200.0, 5200.0], stage_eirs = [0.6, 0.5, 0.45, 0.4] }}
 
 {heads}"#
     )
@@ -1597,4 +1609,791 @@ fn multi_head_autosized_assembly_uses_terminal_sum_outdoor_capacity_end_to_end()
         heating_delivered |= result.hvac_heating_w > 1.0;
     }
     assert!(heating_delivered, "the autosized heating run delivers heat");
+}
+
+#[test]
+fn live_observations_match_snapshot_for_multi_head_setpoints_and_cooling_end_use() {
+    let manifest = manifest_with_setpoints(5.0, 10.0, 6.0, 11.0);
+    let xml = fixture_xml_with_setpoints(41.0, 50.0, 42.8, 51.8);
+    let mut config = multi_head_config(&xml, &manifest, 16, 8);
+    config.settings.sim_config.start_time =
+        chrono::DateTime::parse_from_rfc3339("2023-07-01T12:00:00-07:00")
+            .expect("start time parses")
+            .fixed_offset();
+    config.settings.sim_config.duration = chrono::Duration::seconds(16 * STEP_SECS);
+    let mut dwelling = Dwelling::from_config(config).expect("cooling dwelling builds");
+    let living = zone_id(&dwelling, "living");
+    let bedroom = zone_id(&dwelling, "bedroom");
+    let initial_telemetry = dwelling.telemetry().expect("initial telemetry builds");
+    let zone_name = |target: ZoneId| -> String {
+        let idx = initial_telemetry
+            .zone_ids
+            .iter()
+            .position(|&id| id == target)
+            .expect("zone id present in telemetry");
+        initial_telemetry.zone_names[idx].clone()
+    };
+    let living_name = zone_name(living);
+    let bedroom_name = zone_name(bedroom);
+
+    let field_strings = vec![
+        format!("setpoint_heat[{living_name}]"),
+        format!("setpoint_cool[{living_name}]"),
+        format!("setpoint_heat[{bedroom_name}]"),
+        format!("setpoint_cool[{bedroom_name}]"),
+        "end_use_electric_w[hvac_heating]".to_string(),
+        "end_use_electric_w[hvac_cooling]".to_string(),
+    ];
+    let fields: Vec<&str> = field_strings.iter().map(String::as_str).collect();
+    let plan = dwelling
+        .observation_plan(&field_strings)
+        .expect("observation plan resolves");
+
+    let mut observed_active_cooling = false;
+    let mut live = vec![0.0_f64; fields.len()];
+    for _ in 0..16 {
+        let step = dwelling.step().expect("step succeeds");
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("live observation succeeds");
+        let snapshot = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&fields)
+            .expect("snapshot observation succeeds");
+
+        for idx in 0..4 {
+            assert_eq!(
+                live[idx], snapshot[idx],
+                "live {} ({}) must equal snapshot ({})",
+                fields[idx], live[idx], snapshot[idx]
+            );
+        }
+        assert!((live[0] - 5.0).abs() < 1e-9, "living heating setpoint");
+        assert!((live[1] - 10.0).abs() < 1e-9, "living cooling setpoint");
+        assert!((live[2] - 6.0).abs() < 1e-9, "bedroom heating setpoint");
+        assert!((live[3] - 11.0).abs() < 1e-9, "bedroom cooling setpoint");
+
+        if step.hvac_cooling_w.abs() > 1.0 {
+            observed_active_cooling = true;
+            assert_eq!(
+                live[4], 0.0,
+                "live hvac_heating electric draw must be 0.0 during active cooling"
+            );
+            assert!(
+                live[5] > 0.0,
+                "live hvac_cooling electric draw must be positive during active cooling"
+            );
+            assert_eq!(
+                snapshot[4], 0.0,
+                "snapshot hvac_heating electric draw must be 0.0 during active cooling"
+            );
+            assert!(
+                snapshot[5] > 0.0,
+                "snapshot hvac_cooling electric draw must be positive during active cooling"
+            );
+            break;
+        }
+    }
+    assert!(
+        observed_active_cooling,
+        "summer cooling fixture must deliver cooling within 16 steps"
+    );
+}
+
+fn xml_with_non_addressable_controllers(xml: &str) -> String {
+    let connected = "<ConnectedDevice><IsConnected>false</IsConnected></ConnectedDevice>";
+    xml.replace(
+        "<SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>",
+        &format!(
+            "<SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            {connected}"
+        ),
+    )
+    .replace(
+        "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>",
+        &format!(
+            "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>\n            {connected}"
+        ),
+    )
+}
+
+#[test]
+fn non_addressable_composite_rejects_named_and_broadcast_remote_dr() {
+    let manifest = manifest_with_setpoints(20.0, 25.0, 20.0, 25.0);
+    let xml =
+        xml_with_non_addressable_controllers(&fixture_xml_with_setpoints(68.0, 77.0, 68.0, 77.0));
+    let dr = ControlSignal::DemandResponse {
+        level: hares_types::DRLevel::Moderate,
+        duration_s: Some(3600.0),
+    };
+
+    let mut named = Dwelling::from_config(multi_head_config(&xml, &manifest, 4, 8))
+        .expect("non-addressable dwelling builds");
+    let controller = named
+        .hvac_controller("Multi Head Mini Split")
+        .expect("controller lookup succeeds")
+        .expect("composite exposes controller metadata");
+    assert!(
+        !controller.accepts_remote_dr(),
+        "the declared non-addressable controller metadata reaches the dwelling"
+    );
+    let err = named
+        .apply_control_validated("Multi Head Mini Split", dr.clone(), None)
+        .expect_err("validated active DR is rejected before dispatch");
+    assert!(matches!(err, HaresError::Control(_)), "{err:?}");
+    named.take_warnings();
+    named.apply_control("Multi Head Mini Split", dr.clone());
+    named.step().expect("the dispatch step runs");
+    assert_eq!(
+        named.health().rejected_control_signals,
+        1,
+        "named active DR against a non-addressable composite is rejected"
+    );
+    let warnings = named.take_warnings();
+    assert!(
+        warnings.iter().any(|warning| {
+            warning.message.contains("Multi Head Mini Split")
+                && warning
+                    .message
+                    .contains("not remote demand-response addressable")
+        }),
+        "the rejection warning names the composite: {warnings:?}"
+    );
+
+    let mut broadcast = Dwelling::from_config(multi_head_config(&xml, &manifest, 4, 8))
+        .expect("broadcast dwelling builds");
+    broadcast.step().expect("warm-up step");
+    let living = zone_id(&broadcast, "living");
+    let before = composite_equipment(&broadcast)
+        .per_zone_setpoints_c(living)
+        .expect("composite reports per-zone setpoints");
+    assert_eq!(before, (20.0, 25.0));
+    broadcast.take_warnings();
+    broadcast.queue_end_use_control(EndUse::HVAC_HEATING, dr);
+    broadcast.step().expect("the broadcast dispatch step runs");
+    let after = composite_equipment(&broadcast)
+        .per_zone_setpoints_c(living)
+        .expect("composite reports per-zone setpoints");
+    assert_eq!(
+        after, before,
+        "broadcast active DR is skipped for the non-addressable composite instead of applying its setpoint offset"
+    );
+}
+
+#[test]
+fn heterogeneous_per_head_band_update_through_dwelling_is_not_swallowed() {
+    let manifest = manifest_mini_split("Multi Head Mini Split", false)
+        .replace(
+            "fan_power_w = 30.0\n",
+            "fan_power_w = 30.0\ndeadband_c = 1.0\n",
+        )
+        .replace(
+            "fan_power_w = 25.0\n",
+            "fan_power_w = 25.0\ndeadband_c = 2.0\n",
+        );
+    let xml = xml_without_heat_pump();
+    let mut dwelling = Dwelling::from_config(multi_head_config(&xml, &manifest, 4, 8))
+        .expect("heterogeneous-band dwelling builds");
+    let first_band = dwelling
+        .hvac_controller("Multi Head Mini Split")
+        .expect("lookup succeeds")
+        .expect("composite controller present")
+        .deadband_precision_c();
+    assert!(
+        (first_band - 1.0).abs() < 1e-12 || (first_band - 2.0).abs() < 1e-12,
+        "the resolved band reports the first canonical head: {first_band}"
+    );
+
+    // Metadata-only update: no band change, but it is effective.
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                "Multi Head Mini Split",
+                hares_types::HvacControllerUpdate {
+                    smart_thermostat: Some(true),
+                    ..Default::default()
+                },
+            )
+            .expect("metadata update applies")
+    );
+
+    // A band update named after head 0's existing band must still apply
+    // because head 1 differs.
+    let band_update = hares_types::HvacControllerUpdate {
+        deadband_precision_c: Some(first_band),
+        ..Default::default()
+    };
+    assert!(
+        dwelling
+            .update_hvac_controller("Multi Head Mini Split", band_update)
+            .expect("the per-head band update applies"),
+        "a band matching head 0 but differing on head 1 is not swallowed as a no-op"
+    );
+    assert!(
+        !dwelling
+            .update_hvac_controller("Multi Head Mini Split", band_update)
+            .expect("the repeated update is a no-op"),
+        "every head now holds the candidate band"
+    );
+    assert!(
+        dwelling
+            .update_hvac_controller(
+                "Multi Head Mini Split",
+                hares_types::HvacControllerUpdate {
+                    deadband_precision_c: Some(1.5),
+                    ..Default::default()
+                },
+            )
+            .expect("a new band applies")
+    );
+    assert_eq!(
+        dwelling
+            .hvac_controller("Multi Head Mini Split")
+            .expect("lookup succeeds")
+            .expect("composite controller present")
+            .deadband_precision_c(),
+        1.5
+    );
+}
+
+#[test]
+fn broadcast_end_use_controls_reach_the_composite_only_in_its_active_mode() {
+    let heating_manifest = manifest_with_setpoints(20.0, 25.0, 20.0, 25.0);
+    let heating_xml = fixture_xml_with_setpoints(68.0, 77.0, 68.0, 77.0);
+    let mut heating =
+        Dwelling::from_config(multi_head_config(&heating_xml, &heating_manifest, 4, 8))
+            .expect("heating dwelling builds");
+    heating.step().expect("heating step establishes the label");
+    assert_eq!(
+        composite_equipment(&heating).descriptor().end_use,
+        EndUse::HVAC_HEATING
+    );
+    heating.queue_end_use_control(
+        EndUse::HVAC_COOLING,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    heating
+        .step()
+        .expect("heating step with cooling-targeted override");
+    assert_eq!(
+        heating
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Multi Head Mini Split")
+            .expect("composite present")
+            .core_output()
+            .state
+            .operating_mode,
+        Some(OperatingMode::Heating),
+        "a cooling-targeted broadcast does not reach the heating composite"
+    );
+    heating.queue_end_use_control(
+        EndUse::HVAC_HEATING,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    heating
+        .step()
+        .expect("heating step with heating-targeted override");
+    assert!(
+        matches!(
+            heating
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == "Multi Head Mini Split")
+                .expect("composite present")
+                .core_output()
+                .state
+                .operating_mode,
+            Some(OperatingMode::Off | OperatingMode::Standby)
+        ),
+        "a heating-targeted broadcast reaches the heating composite"
+    );
+
+    let cooling_manifest = manifest_with_setpoints(5.0, 10.0, 6.0, 11.0);
+    let cooling_xml = fixture_xml_with_setpoints(41.0, 50.0, 42.8, 51.8);
+    let mut cooling = multi_head_config(&cooling_xml, &cooling_manifest, 16, 8);
+    cooling.settings.sim_config.start_time =
+        chrono::DateTime::parse_from_rfc3339("2023-07-01T12:00:00-07:00")
+            .expect("start time parses")
+            .fixed_offset();
+    cooling.settings.sim_config.duration = chrono::Duration::seconds(16 * STEP_SECS);
+    let mut cooling = Dwelling::from_config(cooling).expect("cooling dwelling builds");
+    cooling
+        .step()
+        .expect("warm-up step establishes the cooling transition");
+    cooling.step().expect("cooling step establishes the label");
+    assert_eq!(
+        composite_equipment(&cooling).descriptor().end_use,
+        EndUse::HVAC_COOLING
+    );
+    cooling.queue_end_use_control(
+        EndUse::HVAC_HEATING,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    cooling
+        .step()
+        .expect("cooling step with heating-targeted override");
+    assert_eq!(
+        cooling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Multi Head Mini Split")
+            .expect("composite present")
+            .core_output()
+            .state
+            .operating_mode,
+        Some(OperatingMode::Cooling),
+        "a heating-targeted broadcast does not reach the cooling composite"
+    );
+    cooling.queue_end_use_control(
+        EndUse::HVAC_COOLING,
+        ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        },
+    );
+    cooling
+        .step()
+        .expect("cooling step with cooling-targeted override");
+    assert!(
+        matches!(
+            cooling
+                .equipment()
+                .iter()
+                .find(|eq| eq.descriptor().name == "Multi Head Mini Split")
+                .expect("composite present")
+                .core_output()
+                .state
+                .operating_mode,
+            Some(OperatingMode::Off | OperatingMode::Standby)
+        ),
+        "a cooling-targeted broadcast reaches the cooling composite"
+    );
+}
+
+#[test]
+fn end_use_zone_controls_reach_only_the_composite_serving_the_zone() {
+    let base = common::synthetic_dwelling_toml(4243, 2 * STEP_SECS as u32, None)
+        .replace("floor_area_m2 = 48.0", "floor_area_m2 = 64.0")
+        .replace("[simulation]", "[simulation]\nwarmup = \"disabled\"")
+        .replace(
+            "[schedule]",
+            "[setpoints]\nheating_c = 20.0\ncooling_c = 24.0\n\n[schedule]",
+        );
+    let zone = |key: &str| {
+        format!(
+            "[[zones]]\nkey = \"{key}\"\nkind = \"indoor\"\nconditioning = \"conditioned\"\n\
+             floor_area_m2 = 16.0\nvolume_m3 = 43.2\nheating_setpoint_c = 20.0\ncooling_setpoint_c = 24.0\n"
+        )
+    };
+    let occupancy = |key: &str| format!("[[occupancy]]\nzone_key = \"{key}\"\nshare = 0.25\n");
+    let system = |equipment: &str,
+                  heads: &[(&str, &str)],
+                  cooling_stages: &str,
+                  heating_stages: &str| {
+        let heads = heads
+            .iter()
+            .map(|(head_id, zone_key)| {
+                format!(
+                    "[[mini_split_systems.heads]]\nhead_id = \"{head_id}\"\nzone_key = \"{zone_key}\"\n\
+                     cooling_capacity_w = 2500.0\nheating_capacity_w = 2600.0\nrated_shr = 0.8\nfan_power_w = 25.0\n"
+                )
+            })
+            .collect::<String>();
+        format!(
+            "[[mini_split_systems]]\nequipment = \"{equipment}\"\n[mini_split_systems.outdoor]\npan_heater_w = 0.0\n\
+             [mini_split_systems.outdoor.cooling]\nmultispeed_stages = {{ {cooling_stages} }}\n\
+             [mini_split_systems.outdoor.heating]\nmultispeed_stages = {{ {heating_stages} }}\n{heads}"
+        )
+    };
+    let toml = [
+        base,
+        zone("conditioned"),
+        zone("living"),
+        zone("bedroom"),
+        zone("sunroom"),
+        occupancy("conditioned"),
+        occupancy("living"),
+        occupancy("bedroom"),
+        occupancy("sunroom"),
+        system(
+            "MSHP A",
+            &[("a_conditioned", "conditioned"), ("a_living", "living")],
+            "stage_capacities_w = [2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.4, 0.35, 0.3]",
+            "stage_capacities_w = [2200.0, 3200.0, 4200.0, 5200.0], stage_eirs = [0.6, 0.5, 0.45, 0.4]",
+        ),
+        system(
+            "MSHP B",
+            &[("b_bedroom", "bedroom"), ("b_sunroom", "sunroom")],
+            "stage_capacities_w = [1000.0, 2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.45, 0.4, 0.35, 0.3]",
+            "stage_capacities_w = [1200.0, 2200.0, 3200.0, 4200.0, 5200.0], stage_eirs = [0.6, 0.55, 0.5, 0.45, 0.4]",
+        ),
+    ]
+    .join("\n");
+    let path = std::env::temp_dir().join(format!(
+        "hares_zone_control_two_composites_{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, &toml).expect("writes the two-composite TOML");
+    let built = Dwelling::from_toml_config(&path);
+    let _ = std::fs::remove_file(&path);
+    let mut dwelling = built.expect("the two-composite dwelling builds");
+    let names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "Multi Head Mini Split #1".to_string(),
+            "Multi Head Mini Split #2".to_string(),
+        ]
+    );
+    let bedroom = zone_id(&dwelling, "bedroom");
+    let sunroom = zone_id(&dwelling, "sunroom");
+    let before = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Multi Head Mini Split #2")
+        .unwrap_or_else(|| panic!("second composite present in {names:?}"))
+        .per_zone_setpoints_c(sunroom)
+        .expect("sunroom setpoints present");
+
+    dwelling.queue_end_use_control(
+        EndUse::HVAC_HEATING,
+        ControlSignal::ZoneThermalSetpoint {
+            zone: bedroom,
+            heating_setpoint_c: Some(19.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+    );
+    dwelling.step().expect("the zone control dispatches");
+
+    let second = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Multi Head Mini Split #2")
+        .expect("second composite present");
+    assert_eq!(
+        second
+            .per_zone_setpoints_c(bedroom)
+            .expect("bedroom setpoints present")
+            .0,
+        19.0,
+        "the addressed head receives the broadcast"
+    );
+    assert_eq!(
+        second
+            .per_zone_setpoints_c(sunroom)
+            .expect("sunroom setpoints present"),
+        before,
+        "the other head on the same composite is unchanged"
+    );
+    assert_eq!(
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Multi Head Mini Split #1")
+            .expect("first composite present")
+            .per_zone_setpoints_c(zone_id(&dwelling, "living"))
+            .expect("living setpoints present")
+            .0,
+        20.0,
+        "the composite that does not serve the addressed zone is not called"
+    );
+    assert_eq!(
+        dwelling.health().rejected_control_signals,
+        0,
+        "a non-serving composite is not a rejected control target"
+    );
+}
+
+#[test]
+fn mixed_roster_combines_composite_legacy_hvac_and_an_event_load() {
+    let base = common::synthetic_dwelling_toml(4242, 2 * STEP_SECS as u32, None)
+        .replace(
+            "equipment_name = \"none\"",
+            "equipment_name = \"Ideal HVAC\"\nheating_capacity_kbtu_h = 30.0\ndeadband_c = 0.0",
+        )
+        .replace(
+            "[simulation]",
+            "[simulation]\nwarmup = \"disabled\"\nmetrics = true",
+        )
+        .replace(
+            "[schedule]",
+            "[setpoints]\nheating_c = 20.0\ncooling_c = 20.2\n\n[schedule]",
+        );
+    let toml = format!(
+        r#"{base}
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 20.2
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 20.2
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 20.2
+
+[[occupancy]]
+zone_key = "living"
+share = 0.4
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.3
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.3
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "sunroom"
+
+[[zone_loads]]
+load = "Cooking Range"
+zone_key = "living"
+
+[event_load]
+active_power_w = 1200.0
+active_duration_s = 3600.0
+cooldown_duration_s = 0.0
+event_probability = 1.0
+
+[[mini_split_systems]]
+equipment = "Multi Head Mini Split"
+[mini_split_systems.outdoor]
+pan_heater_w = 120.0
+[mini_split_systems.outdoor.cooling]
+multispeed_stages = {{ stage_capacities_w = [2000.0, 3000.0, 4000.0, 5000.0], stage_eirs = [0.5, 0.4, 0.35, 0.3] }}
+[mini_split_systems.outdoor.heating]
+multispeed_stages = {{ stage_capacities_w = [2200.0, 3200.0, 4200.0, 5200.0], stage_eirs = [0.6, 0.5, 0.45, 0.4] }}
+
+[[mini_split_systems.heads]]
+head_id = "h_liv"
+zone_key = "living"
+cooling_capacity_w = 3500.0
+heating_capacity_w = 3600.0
+rated_shr = 0.8
+fan_power_w = 30.0
+deadband_c = 0.1
+
+[[mini_split_systems.heads]]
+head_id = "h_bed"
+zone_key = "bedroom"
+cooling_capacity_w = 2500.0
+heating_capacity_w = 2600.0
+rated_shr = 0.8
+fan_power_w = 25.0
+deadband_c = 0.1
+
+[[simulation.reports]]
+name = "frame"
+selection = {{ pattern = "*Multi-Head*" }}
+destination = "memory"
+
+[[simulation.reports]]
+name = "agg"
+selection = {{ named = ["HVAC Heating End Use Electric Power (kW)", "HVAC Cooling End Use Electric Power (kW)"] }}
+destination = "memory"
+"#
+    );
+    let path = std::env::temp_dir().join(format!(
+        "hares_mixed_multi_head_roster_{}.toml",
+        std::process::id()
+    ));
+    std::fs::write(&path, &toml).expect("writes the mixed-roster TOML");
+    let built = Dwelling::from_toml_config(&path);
+    let _ = std::fs::remove_file(&path);
+    let mut dwelling = built.expect("the mixed-roster dwelling builds");
+
+    let names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert!(
+        names.contains(&"Multi Head Mini Split".to_string()),
+        "{names:?}"
+    );
+    assert!(names.contains(&"Ideal HVAC".to_string()), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.contains("Cooking")),
+        "the event load joins the roster: {names:?}"
+    );
+
+    let catalogue = dwelling.catalogue();
+    let declared = catalogue.equipment_declared_end_uses();
+    assert!(declared.contains(&("Multi Head Mini Split".to_string(), EndUse::HVAC_HEATING)));
+    assert!(declared.contains(&("Multi Head Mini Split".to_string(), EndUse::HVAC_COOLING)));
+    assert!(declared.contains(&("Ideal HVAC".to_string(), EndUse::HVAC_HEATING)));
+    assert_eq!(
+        catalogue
+            .equipment_end_uses()
+            .iter()
+            .find(|(name, _)| name == "Ideal HVAC")
+            .map(|(_, end_use)| end_use.clone()),
+        Some(EndUse::HVAC_HEATING),
+        "the legacy unit binds its single aggregate slot"
+    );
+
+    let sunroom = zone_id(&dwelling, "sunroom");
+    let specs = catalogue.zone_metric_specs();
+    let sunroom_spec = specs
+        .iter()
+        .find(|spec| spec.zone_key == "sunroom")
+        .expect("sunroom spec present");
+    assert!(sunroom_spec.served_by_hvac);
+    assert!(!sunroom_spec.multi_head);
+    let living_spec = specs
+        .iter()
+        .find(|spec| spec.zone_key == "living")
+        .expect("living spec present");
+    assert!(living_spec.multi_head);
+
+    let sunroom_label = zone_label(&dwelling, sunroom);
+    for _ in 0..4 {
+        dwelling.step().expect("the mixed-roster step succeeds");
+    }
+    let result = dwelling.finish().expect("the mixed-roster run finishes");
+    let columns = report_columns(&result);
+    let agg_report = result
+        .reports
+        .iter()
+        .find(|report| report.name == "agg")
+        .expect("aggregate report present");
+    let aggregate_columns = batch_f64_columns(agg_report.batches());
+    let aggregate_heating = aggregate_columns
+        .get("HVAC Heating End Use Electric Power (kW)")
+        .expect("heating aggregate column present");
+
+    assert_eq!(aggregate_heating.len(), 4, "one aggregate row per step");
+    let aggregate_total: f64 = aggregate_columns
+        .values()
+        .flat_map(|column| column.iter().filter_map(|value| *value))
+        .sum();
+    assert!(
+        aggregate_total > 0.0,
+        "the dual-mode and single aggregate slots book the roster's draw"
+    );
+    let sunroom_column = columns
+        .get(&format!(
+            "Multi-Head HVAC Electric Power - {sunroom_label} (W)"
+        ))
+        .expect("the multi-head zone column exists for every zone");
+    assert!(
+        sunroom_column.iter().all(Option::is_none),
+        "the non-head zone leaves its multi-head column null: {sunroom_column:?}"
+    );
+    let living_label = zone_label(&dwelling, zone_id(&dwelling, "living"));
+    let living_column = columns
+        .get(&format!(
+            "Multi-Head HVAC Electric Power - {living_label} (W)"
+        ))
+        .expect("living multi-head zone column present");
+    assert!(
+        living_column
+            .iter()
+            .any(|value| value.is_some_and(|v| v >= 0.0)),
+        "a head zone populates its multi-head column"
+    );
+    let metrics = result.metrics.as_ref().expect("metrics requested");
+    for key in ["living", "bedroom"] {
+        let zone = &metrics.zone_metrics[key];
+        assert!(zone.hvac_electric_kwh.is_some(), "{key} electric populated");
+        assert!(
+            zone.hvac_heating_delivered_kwh.is_some(),
+            "{key} delivered populated"
+        );
+        assert!(zone.unmet_heating_kwh.is_some(), "{key} unmet populated");
+    }
+    let legacy = &metrics.zone_metrics["sunroom"];
+    assert_eq!(legacy.hvac_electric_kwh, None);
+    assert_eq!(legacy.hvac_heating_delivered_kwh, None);
+    assert_eq!(legacy.hvac_cooling_delivered_kwh, None);
+    assert_eq!(legacy.unmet_heating_kwh, None);
+    assert_eq!(legacy.unmet_cooling_kwh, None);
+}
+
+#[test]
+fn live_observations_book_heating_electric_to_heating_end_use() {
+    let manifest = manifest_with_setpoints(20.0, 25.0, 20.0, 25.0);
+    let xml = fixture_xml_with_setpoints(68.0, 77.0, 68.0, 77.0);
+    let mut dwelling = Dwelling::from_config(multi_head_config(&xml, &manifest, 6, 8))
+        .expect("heating dwelling builds");
+    let living = zone_id(&dwelling, "living");
+    let initial = dwelling.telemetry().expect("initial telemetry builds");
+    let living_idx = initial
+        .zone_ids
+        .iter()
+        .position(|&id| id == living)
+        .expect("living zone present in telemetry");
+    let living_name = initial.zone_names[living_idx].clone();
+    let field_strings = vec![
+        "end_use_electric_w[hvac_heating]".to_string(),
+        "end_use_electric_w[hvac_cooling]".to_string(),
+        format!("setpoint_heat[{living_name}]"),
+    ];
+    let fields: Vec<&str> = field_strings.iter().map(String::as_str).collect();
+    let plan = dwelling
+        .observation_plan(&field_strings)
+        .expect("observation plan resolves");
+    let mut observed_active_heating = false;
+    let mut live = vec![0.0_f64; 3];
+    for _ in 0..6 {
+        let step = dwelling.step().expect("step succeeds");
+        dwelling
+            .observe_into(&plan, &mut live)
+            .expect("live observation succeeds");
+        let snapshot = dwelling
+            .telemetry()
+            .expect("telemetry builds")
+            .to_observation_vec(&fields)
+            .expect("snapshot observation succeeds");
+        assert_eq!(live[0], snapshot[0], "heating end use matches snapshot");
+        assert_eq!(live[1], snapshot[1], "cooling end use matches snapshot");
+        assert!((live[2] - 20.0).abs() < 1e-9, "living heating setpoint");
+        if step.hvac_heating_w.abs() > 1.0 {
+            observed_active_heating = true;
+            assert!(
+                live[0] > 0.0,
+                "live hvac_heating electric draw is positive during active heating"
+            );
+            assert_eq!(
+                live[1], 0.0,
+                "live hvac_cooling electric draw is 0.0 during active heating"
+            );
+            break;
+        }
+    }
+    assert!(
+        observed_active_heating,
+        "winter heating fixture must deliver heat within 6 steps"
+    );
 }
