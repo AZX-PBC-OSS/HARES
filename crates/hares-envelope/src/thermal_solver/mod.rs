@@ -1404,9 +1404,10 @@ pub struct ThermalSolver {
     /// The live duct airflow context the most recent prepare build produced
     /// for the indoor zone: fan-off infiltration plus the directional
     /// mechanical supply/exhaust baseline. Read by the dwelling pipeline
-    /// after every prepare and re-prepare, then pushed to ducted HVAC
-    /// equipment. The lightweight preview computes a separate copy of the
-    /// same context without a full prepare. Never checkpointed.
+    /// after every prepare and re-prepare, including idle steps, then pushed
+    /// to ducted HVAC equipment. The lightweight preview computes a separate
+    /// copy of the same context without a full prepare and delivers it before
+    /// the HVAC call decision. Never checkpointed.
     last_prepared_duct_step_context: hares_physics::duct_model::DuctStepContext,
     /// Non-air RC thermal mass nodes with positive capacitance, sorted
     /// ascending by stable [`crate::NodeId`], paired with their immutable
@@ -5627,7 +5628,9 @@ impl ThermalSolver {
     /// Computes the indoor zone's live duct airflow context without running a
     /// full prepare. The pipeline's open-window HVAC call preview reads only
     /// this context; every other piece of solver state belongs to the single
-    /// committing prepare that follows.
+    /// committing prepare that follows. The returned context depends on the
+    /// ports-derived indoor HVAC fan activity, not on the pipeline's airflow
+    /// control flags.
     ///
     /// Validation follows the full airflow solve's order: the optional
     /// equipment ventilation flow first
@@ -5646,7 +5649,6 @@ impl ThermalSolver {
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
-        control: AirflowControl,
         duct_flow_m3_s: Option<f64>,
     ) -> std::result::Result<hares_physics::duct_model::DuctStepContext, HaresError> {
         Self::validate_duct_flow_preview(duct_flow_m3_s)?;
@@ -5657,7 +5659,7 @@ impl ThermalSolver {
         hares_physics::air_properties::check_air_density_plausible(rho, "infiltration mass flow")?;
         let scheduled_flow_m3_s = selected_scheduled_flow_m3_s(&self.config, env)?;
         selected_zone_scheduled_flows_m3_s(&self.config, env, &mut self.zone_scheduled_flows_buf)?;
-        let airflow_state = self.airflow_build_state(ports, control);
+        let hvac_active = self.indoor_hvac_active(ports);
         let indoor_zone = self.config.indoor_zone_id;
         let (raw_infiltration_m3_s, forced_flow_m3_s) =
             match env.zones.iter().find(|zone| zone.id == indoor_zone) {
@@ -5667,7 +5669,7 @@ impl ThermalSolver {
                         zone,
                         t_out,
                         env.weather.wind_speed_m_s,
-                        airflow_state.hvac_active,
+                        hvac_active,
                     ),
                     forced_ventilation_flow_m3_s(
                         &self.config,
@@ -5714,15 +5716,13 @@ impl ThermalSolver {
         Ok(())
     }
 
-    /// The port- and control-derived airflow state shared by the full prepare
-    /// build and the lightweight duct-context preview: whether an indoor HVAC
-    /// coil is running the duct fan, whether a standalone dehumidifier is
-    /// conditioning the zone, and the natural-ventilation interlock bit.
-    fn airflow_build_state(&self, ports: &PortSlots, control: AirflowControl) -> AirflowBuildState {
+    /// Whether an indoor HVAC coil is running the duct fan: any non-zero
+    /// heating or cooling contribution on the indoor zone's thermal port
+    /// indicates the fan is running and duct leakage is active. Shared by the
+    /// full prepare build and the lightweight duct-context preview.
+    fn indoor_hvac_active(&self, ports: &PortSlots) -> bool {
         let indoor_zone = self.config.indoor_zone_id;
-        // Detect HVAC fan activity from ports: any non-zero heating or cooling
-        // contribution indicates the fan is running and duct leakage is active.
-        let hvac_active = ports
+        ports
             .thermal
             .iter()
             .find(|t| t.zone == indoor_zone)
@@ -5730,7 +5730,16 @@ impl ThermalSolver {
                 a.sensible_for_category(ThermalCategory::HvacHeating).abs() > 1.0
                     || a.sensible_for_category(ThermalCategory::HvacCooling).abs() > 1.0
             })
-            .unwrap_or(false);
+            .unwrap_or(false)
+    }
+
+    /// The port- and control-derived airflow state shared by the full prepare
+    /// build: whether an indoor HVAC coil is running the duct fan, whether a
+    /// standalone dehumidifier is conditioning the zone, and the
+    /// natural-ventilation interlock bit.
+    fn airflow_build_state(&self, ports: &PortSlots, control: AirflowControl) -> AirflowBuildState {
+        let indoor_zone = self.config.indoor_zone_id;
+        let hvac_active = self.indoor_hvac_active(ports);
 
         // A standalone dehumidifier is indoor space-conditioning equipment
         // (it conditions the zone air) but is not an ASHRAE 152 duct fan, so
@@ -5843,11 +5852,12 @@ impl ThermalSolver {
 
     /// The live duct airflow context the most recent prepare build produced
     /// for the indoor zone: fan-off infiltration plus the directional
-    /// mechanical supply/exhaust baseline. The dwelling pipeline reads it
-    /// after a committing prepare or re-prepare. Calling steps resync it after
-    /// the preview; an idle lightweight preview skips the identical resync.
-    /// The open-window call preview reads the lightweight
-    /// [`Self::preview_duct_step_context`] copy instead.
+    /// mechanical supply/exhaust baseline. The dwelling pipeline delivers it
+    /// to ducted HVAC equipment after every committing prepare or re-prepare,
+    /// including idle steps. On the StarMesh lightweight path the pipeline
+    /// also reads [`Self::preview_duct_step_context`] before the HVAC call
+    /// decision; ScriptF and other non-StarMesh configurations keep the full
+    /// open preview prepare and read this accessor for that preview.
     #[must_use]
     pub fn last_prepared_duct_step_context(&self) -> hares_physics::duct_model::DuctStepContext {
         self.last_prepared_duct_step_context
@@ -11767,7 +11777,7 @@ mod tests {
                 .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, duct_flow_m3_s)
                 .unwrap();
             let preview = previewed
-                .preview_duct_step_context(&ports, &env, open, duct_flow_m3_s)
+                .preview_duct_step_context(&ports, &env, duct_flow_m3_s)
                 .unwrap();
             assert_duct_context_bits_eq(
                 preview,
@@ -11797,7 +11807,7 @@ mod tests {
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, Some(0.0))
             .unwrap();
         let preview = previewed
-            .preview_duct_step_context(&ports, &env, open, Some(0.0))
+            .preview_duct_step_context(&ports, &env, Some(0.0))
             .unwrap();
         let prepared_context = prepared.last_prepared_duct_step_context();
         assert_eq!(prepared_context.mechanical_supply_m3_s, scheduled_flow_m3_s);
@@ -11818,7 +11828,7 @@ mod tests {
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, None)
             .unwrap();
         let preview = previewed
-            .preview_duct_step_context(&ports, &env, open, None)
+            .preview_duct_step_context(&ports, &env, None)
             .unwrap();
         let prepared_context = prepared.last_prepared_duct_step_context();
         assert_eq!(prepared_context.mechanical_supply_m3_s, scheduled_flow_m3_s);
@@ -11860,7 +11870,7 @@ mod tests {
         assert_eq!(two_prepare.last_prepared_natural_vent_flow_m3_s(), 0.0);
 
         let preview_context = one_prepare
-            .preview_duct_step_context(&ports, &env, open, None)
+            .preview_duct_step_context(&ports, &env, None)
             .unwrap();
         assert_duct_context_bits_eq(preview_context, open_context, "preview vs open prepare");
         assert_eq!(one_prepare.preview_duct_context_calls(), 1);
@@ -11955,7 +11965,7 @@ mod tests {
             .unwrap();
 
         let preview_context = one_prepare
-            .preview_duct_step_context(&ports, &env, preview_control, None)
+            .preview_duct_step_context(&ports, &env, None)
             .unwrap();
         assert_duct_context_bits_eq(preview_context, open_context, "preview vs open prepare");
         one_prepare
@@ -12002,9 +12012,11 @@ mod tests {
         );
     }
 
-    /// A lightweight preview reads a changed environment without touching any
-    /// committed state: snapshot, caches, counters, and the last prepared
-    /// context stay exactly as the previous prepare left them.
+    /// A lightweight preview reads a changed environment without touching
+    /// committed state: snapshot, caches, and the last prepared context stay
+    /// as the previous prepare left them, and the preview call counter is the
+    /// only counter that advances. A following identical prepare still reuses
+    /// the environment and airflow captures.
     #[test]
     fn preview_duct_context_does_not_mutate_committed_state() {
         let env = env_for_temp(24.0, 5.0);
@@ -12012,7 +12024,6 @@ mod tests {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             ..Default::default()
         };
-        let open = AirflowControl::default();
         let closed = AirflowControl {
             close_windows_for_hvac: true,
             hvac_delivery_call: true,
@@ -12041,7 +12052,7 @@ mod tests {
         let mut changed_env = env.clone();
         changed_env.zones[0].volume_m3 = 400.0;
         let preview = solver
-            .preview_duct_step_context(&ports, &changed_env, open, Some(0.03))
+            .preview_duct_step_context(&ports, &changed_env, Some(0.03))
             .unwrap();
         assert_ne!(
             preview.raw_infiltration_m3_s.to_bits(),
@@ -12061,6 +12072,21 @@ mod tests {
         assert_eq!(solver.environment_evaluations(), environment_before);
         assert_eq!(solver.airflow_computations(), airflow_before);
         assert_eq!(solver.full_prepare_calls(), prepares_before);
+
+        solver
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
+            .unwrap();
+        assert_eq!(
+            solver.environment_evaluations(),
+            environment_before,
+            "the preview must not poison the committed environment capture"
+        );
+        assert_eq!(
+            solver.airflow_computations(),
+            airflow_before,
+            "the preview must not clear or poison the airflow cache"
+        );
+        assert_eq!(solver.full_prepare_calls(), prepares_before + 1);
     }
 
     /// The lightweight preview returns the full prepare's typed validation
@@ -12080,7 +12106,7 @@ mod tests {
                 .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, Some(bad_flow))
                 .expect_err("invalid duct flow must fail the full prepare");
             let preview_err = previewed
-                .preview_duct_step_context(&ports, &env, open, Some(bad_flow))
+                .preview_duct_step_context(&ports, &env, Some(bad_flow))
                 .expect_err("invalid duct flow must fail the preview");
             assert_eq!(preview_err.to_string(), prepared_err.to_string());
             assert_eq!(previewed.full_prepare_calls(), 0);
@@ -12106,7 +12132,7 @@ mod tests {
             .prepare_inputs_with_control(&ports, &bad_pressure, open)
             .expect_err("implausible density must fail the full prepare");
         let preview_err = previewed
-            .preview_duct_step_context(&ports, &bad_pressure, open, None)
+            .preview_duct_step_context(&ports, &bad_pressure, None)
             .expect_err("implausible density must fail the preview");
         assert_eq!(preview_err.to_string(), prepared_err.to_string());
 
@@ -12117,7 +12143,7 @@ mod tests {
             .prepare_inputs_with_control(&ports, &env, open)
             .expect_err("missing schedule payload must fail the full prepare");
         let preview_err = previewed
-            .preview_duct_step_context(&ports, &env, open, None)
+            .preview_duct_step_context(&ports, &env, None)
             .expect_err("missing schedule payload must fail the preview");
         assert_eq!(preview_err.to_string(), prepared_err.to_string());
         assert_eq!(previewed.preview_duct_context_calls(), 0);

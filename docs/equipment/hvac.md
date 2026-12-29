@@ -905,13 +905,20 @@ The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
 directional mechanical supply and exhaust flows, and the config-only
 mechanical direction). On the production StarMesh path, a lightweight
 state-neutral preview computes the same context before a natural-ventilation
-HVAC call preview without duplicating the full prepare. The step pipeline
-pushes each required prepared, re-prepared, or preview context to every
-equipment model before ideal evaluation, skipping the identical committing
-resync after an idle lightweight preview. A dynamic unit without a received
-context fails closed; a restored unit clears its context until the next
-prepared or lightweight preview context. The internal `duct_infiltration_w`
-telemetry channel reports the served-zone duct-driven infiltration load, and
+HVAC call preview without duplicating the full prepare. When a calling step's
+final committing prepare ends with the windows closed, the lightweight
+preview skips the open-window airflow-network solve and the closed commit
+returns before `model.solve_step`; input validation still runs in the same
+typed-error order through the preview and the committing prepare; whenever
+the AFN solve runs, non-convergence still fails closed with a typed error.
+ScriptF and other non-StarMesh configurations keep the legacy open-preview
+prepare followed by the closed committing prepare. The step pipeline pushes
+each required prepared, re-prepared, or preview context to every equipment
+model before ideal evaluation, including the committing context on idle
+steps. A dynamic unit without a received context fails closed; a restored
+unit clears its context until the next prepared or lightweight preview
+context. The internal `duct_infiltration_w` telemetry channel reports the
+served-zone duct-driven infiltration load, and
 `duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
 (including duct-induced infiltration and interzone mixing) when that exchange
 is a loss in the active delivery direction. It clamps a net gain to zero, so a

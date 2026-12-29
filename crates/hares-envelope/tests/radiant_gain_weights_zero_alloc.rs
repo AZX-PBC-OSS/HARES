@@ -922,7 +922,6 @@ fn preview_duct_context_single_prepare_allocation_free_after_warmup() {
         ..Default::default()
     };
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
-    let open = AirflowControl::default();
     let closed = AirflowControl {
         close_windows_for_hvac: true,
         hvac_delivery_call: true,
@@ -931,7 +930,7 @@ fn preview_duct_context_single_prepare_allocation_free_after_warmup() {
 
     for _ in 0..3 {
         solver
-            .preview_duct_step_context(&ports, &env, open, Some(0.05))
+            .preview_duct_step_context(&ports, &env, Some(0.05))
             .unwrap();
         solver
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, Some(0.05))
@@ -943,7 +942,7 @@ fn preview_duct_context_single_prepare_allocation_free_after_warmup() {
     let before = thread_allocations().expect("the test installs the counting allocator");
     for _ in 0..100 {
         solver
-            .preview_duct_step_context(&ports, &env, open, Some(0.05))
+            .preview_duct_step_context(&ports, &env, Some(0.05))
             .unwrap();
         solver
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, Some(0.05))

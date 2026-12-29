@@ -552,69 +552,14 @@ fn synthetic_ventilation_dwelling(
     common::synthetic_natural_ventilation_dwelling(heating_c, cooling_c, deadband_c, nv_section)
 }
 
-/// Returns deterministic synthetic TOML with warm-up disabled so every build
-/// starts from the same initial zone temperature with empty solver caches.
-fn synthetic_no_warmup_ventilation_toml(
-    heating_c: f64,
-    cooling_c: f64,
-    deadband_c: f64,
-    nv_section: &str,
-) -> String {
-    format!(
-        r#"
-building_id = 1
-
-[simulation]
-start_time = "2024-01-01T00:00:00Z"
-time_res = 3600
-duration = 172800
-warmup = "disabled"
-
-[geometry]
-number_of_bedrooms = 3.0
-floor_area_m2 = 48.0
-zone_volume_m3 = 120.0
-
-[materials]
-wall_r_value_m2_k_w = 2.0
-
-[hvac]
-equipment_name = "IdealHVAC"
-fuel = "electricity"
-heating_capacity_kbtu_h = 30.0
-deadband_c = {deadband_c}
-
-[setpoints]
-heating_c = {heating_c}
-cooling_c = {cooling_c}
-
-[weather]
-outdoor_temp_c = 10.0
-dew_point_c = 5.0
-rel_humidity_pct = 50.0
-pressure_kpa = 101.325
-
-[infiltration]
-ach = 0.5
-
-[schedule]
-occupancy = 0.0
-occupants_present = false
-
-[[windows]]
-id = "win-1"
-area_m2 = 6.0
-azimuth_deg = 180.0
-u_factor_w_m2_k = 3.0
-shgc = 0.7
-attached_to_wall_id = "wall-south"
-fraction_operable = 0.67
-
-[natural_ventilation]
-{nv_section}
-"#
-    )
-}
+/// The synthetic fixture options with warm-up disabled and explicit weather so
+/// every build starts from the same initial zone temperature with empty solver
+/// caches.
+const NO_WARMUP_NATURAL_VENTILATION_OPTIONS: common::SyntheticNaturalVentilationOptions =
+    common::SyntheticNaturalVentilationOptions {
+        warmup_disabled: true,
+        explicit_weather: true,
+    };
 
 /// Builds a deterministic synthetic dwelling with warm-up disabled so every
 /// build starts from the same initial zone temperature with empty solver
@@ -626,11 +571,13 @@ fn synthetic_no_warmup_ventilation_dwelling(
     deadband_c: f64,
     nv_section: &str,
 ) -> Dwelling {
-    let toml = synthetic_no_warmup_ventilation_toml(heating_c, cooling_c, deadband_c, nv_section);
-    let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("no-warmup-nv.toml");
-    std::fs::write(&path, toml).expect("write the synthetic no-warmup TOML");
-    Dwelling::from_toml_config(&path).expect("the synthetic no-warmup dwelling builds")
+    common::synthetic_natural_ventilation_dwelling_with_options(
+        heating_c,
+        cooling_c,
+        deadband_c,
+        nv_section,
+        NO_WARMUP_NATURAL_VENTILATION_OPTIONS,
+    )
 }
 
 /// Builds a deterministic synthetic dwelling for override comparisons:
@@ -1070,11 +1017,12 @@ fn calling_interlock_step_runs_one_lightweight_preview_and_one_prepare() {
 #[cfg(feature = "experimental-scriptf")]
 #[test]
 fn scriptf_calling_step_keeps_open_preview_and_closed_commit_prepares() {
-    let toml = synthetic_no_warmup_ventilation_toml(
+    let toml = common::synthetic_natural_ventilation_toml(
         38.0,
         39.0,
         0.0,
         "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+        NO_WARMUP_NATURAL_VENTILATION_OPTIONS,
     );
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("scriptf-interlock.toml");

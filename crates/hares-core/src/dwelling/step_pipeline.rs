@@ -917,21 +917,20 @@ impl StepPipeline {
         // ScriptF advances its checkpointed interior longwave warm starts on
         // every prepare, so it keeps the full open prepare as the exact
         // fallback below.
-        let lightweight_preview =
+        let lightweight_preview_duct_flow =
             if preview_calls && d.thermal_solver.can_drop_open_preview_prepare() {
                 let duct_flow_m3_s = preview_ventilation_flow(&d.equipment, &d.latest_env)?;
                 let context = d.thermal_solver.preview_duct_step_context(
                     &d.ports,
                     &d.latest_env,
-                    preview_control,
                     duct_flow_m3_s,
                 )?;
                 deliver_duct_step_context(&mut d.equipment, context);
-                Some((duct_flow_m3_s, context))
+                Some(duct_flow_m3_s)
             } else {
                 None
             };
-        if preview_calls && lightweight_preview.is_none() {
+        if preview_calls && lightweight_preview_duct_flow.is_none() {
             // Dynamic-duct previews need this step's open-window airflow, not
             // the previous step's context. Prepare before the call decision;
             // a calling unit is re-prepared below with its windows closed.
@@ -978,32 +977,21 @@ impl StepPipeline {
             hvac_delivery_call: direct_call_1c,
             actual_dehumidifier_active: None,
         };
-        if let Some((duct_flow_m3_s, preview_context)) = lightweight_preview {
+        if let Some(duct_flow_m3_s) = lightweight_preview_duct_flow {
             // The single committing prepare owns every piece of solver state
             // for this step; the lightweight preview only delivered the
-            // context the call decision read.
+            // context the call decision read. Both calling and idle steps
+            // deliver the committing prepare's final context.
             d.thermal_solver.prepare_inputs_with_control_and_duct_flow(
                 &d.ports,
                 &d.latest_env,
                 commit_control,
                 duct_flow_m3_s,
             )?;
-            if direct_call_1c {
-                // A calling step resyncs the final context so equipment
-                // receives both the preview and committing contexts.
-                deliver_duct_step_context(
-                    &mut d.equipment,
-                    d.thermal_solver.last_prepared_duct_step_context(),
-                );
-            } else {
-                // An idle preview step delivers one context: the lightweight
-                // context must equal this committing prepare's context.
-                debug_assert_eq!(
-                    d.thermal_solver.last_prepared_duct_step_context(),
-                    preview_context,
-                    "the lightweight preview context must match the committing prepare context"
-                );
-            }
+            deliver_duct_step_context(
+                &mut d.equipment,
+                d.thermal_solver.last_prepared_duct_step_context(),
+            );
         } else if !preview_calls || direct_call_1c {
             prepare_thermal_inputs_and_sync_ducts(
                 &mut d.thermal_solver,

@@ -690,13 +690,13 @@ pub trait Equipment: Send + Sync {
     /// Receive the thermal solver's live per-step duct airflow context.
     ///
     /// Called by the dwelling pipeline with each required prepared or
-    /// re-prepared context before ideal-capacity evaluation, and with the
-    /// lightweight preview context before a natural-ventilation call preview.
-    /// An idle lightweight preview skips the identical committing-context
-    /// resync. Ducted HVAC equipment stores the `Copy` context on its shared
-    /// HVAC state; the default is a no-op for equipment that does not model
-    /// ducts. The context is transient: it is not checkpointed and is
-    /// recomputed by the next prepared or lightweight preview context.
+    /// re-prepared context before ideal-capacity evaluation, including idle
+    /// steps, and with the lightweight preview context before a
+    /// natural-ventilation call preview. Ducted HVAC equipment stores the
+    /// `Copy` context on its shared HVAC state; the default is a no-op for
+    /// equipment that does not model ducts. The context is transient: it is
+    /// not checkpointed and is recomputed by the next prepared or lightweight
+    /// preview context.
     fn set_duct_step_context(&mut self, _ctx: hares_physics::duct_model::DuctStepContext) {}
 
     /// Read-only pre-flight for a candidate electrical service, run before the
