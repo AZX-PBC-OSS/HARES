@@ -2724,9 +2724,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   advances from `10` to `11` to persist sorted step-start doorway mixing
   records, per-zone mechanical ventilation flows, and the live ventilation
   roster's shared balance and direction, and `CHECKPOINT_VERSION`
-  from `41` to `42` to persist the per-zone metrics plan and accumulators,
-  with the pinned schema digest re-pinned and the fuzz checkpoint seeds
-  refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
+  from `41` to `43` to persist the per-zone metrics plan and accumulators
+  and the multi-head per-zone metric inputs and accumulators, with the pinned
+  schema digest re-pinned and the fuzz checkpoint seeds refreshed;
+  `HARESFS\0 ENVELOPE_VERSION` advances from `3` to `4`
   and no additional per-equipment checkpoint version changes for multi-zone
   state. Python step dictionaries drop the dead `zone_id.0 == 0` branch in both
   the dwelling and fleet paths and share one `ZoneLabelCache` with the output

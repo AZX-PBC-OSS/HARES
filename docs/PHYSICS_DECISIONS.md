@@ -6728,15 +6728,16 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-11 and `CHECKPOINT_VERSION` is 42 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
+11 and `CHECKPOINT_VERSION` is 43 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
 rejected at load with a version-mismatch error and no migration path. The
-global versions advanced to 11 and 42 to persist sorted step-start doorway
+global versions advanced to 11 and 43 to persist sorted step-start doorway
 mixing records, per-zone metrics plan/accumulators, per-zone mechanical
-ventilation flows, and the live ventilation roster's shared balance and
-direction, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
+ventilation flows, the live ventilation roster's shared balance and direction,
+and the multi-head per-zone metric inputs and accumulators, with the operator
+factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
@@ -7122,7 +7123,7 @@ Pinning tests: `crates/hares-core/src/dwelling/autosize.rs`,
 `crates/hares-core/tests/autosize_from_config.rs`, and
 `crates/hares-core/tests/multizone_end_to_end.rs`.
 
-## Multi-zone persistence and the Python zone-label fix are versioned at thermal snapshot 11 and checkpoint 42
+## Multi-zone persistence and the Python zone-label fix are versioned at thermal snapshot 11 and checkpoint 43
 
 `ThermalSnapshot` schema version `11` persists the sorted step-start doorway
 mixing records (connection identity, endpoints, frozen sensible conductance,
@@ -7133,14 +7134,15 @@ coupling and input-phase state. Restore validates
 the records and flows before mutating state and rebuilds the doorway operator
 factorization deterministically, so the first post-restore simultaneous
 ideal-HVAC solve reproduces the continuous run bit for bit.
-`DwellingCheckpoint` version `42` carries that snapshot together with the
-roster-frozen per-zone metrics plan and accumulators, with the pinned
+`DwellingCheckpoint` version `43` carries that snapshot together with the
+roster-frozen per-zone metrics plan and accumulators, including the multi-head
+per-zone metric inputs and accumulators, with the pinned
 checkpoint schema digest re-pinned and the fuzz checkpoint seeds refreshed;
-`THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 42`, while
-`HARESFS\0 ENVELOPE_VERSION` stays `3` and no per-equipment checkpoint version
-changes for multi-zone state. Checkpoints written at thermal schema 10 or
-earlier or checkpoint version 41 or earlier are rejected with a
-version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
+`THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 43`, while
+`HARESFS\0 ENVELOPE_VERSION` advances from `3` to `4` and no existing
+per-equipment checkpoint version changes for multi-zone state. Checkpoints
+written at thermal schema 10 or earlier or checkpoint version 42 or earlier
+are rejected with a version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
 floating unconditioned indoor zones out of comfort and unmet accounting, score
 unserved conditioned zones with zero available capacity, and report
 `worst_zone_unmet_load_hours` as the maximum eligible conditioned zone's
