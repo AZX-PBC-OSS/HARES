@@ -168,6 +168,56 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   preflight rejection without latching `terminal_error`, no added steady-state
   allocations over the existing step paths, and a fail-closed refused
   external-weather `Fleet::simulate`.
+- Changed: the thermal envelope now closes its exterior and interior surface
+  balances with the corrected exterior longwave balance, exact-T^4 StarMesh
+  interior longwave radiation, unified two-sided TARP interior convection on
+  every conditioned RC surface, and dynamic ISO 15099 interior window
+  convection at the unified 0.84 emissivity. The live window skin solve keeps
+  its exact output with the cheaper shared safeguarded-Newton kernel, and the
+  lightweight BESTEST timber floors carry the standard 650 kg/m3 and
+  1200 J/(kg K) properties. All twelve golden manifests re-captured cleanly
+  with `git_dirty=false` and compare bitwise identical in the default and
+  `-F dst` lanes; the numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
+- Changed: the ten active BESTEST fixtures now declare the ASHRAE 140
+  Section 7 conformance contract: a raised `Outdoor` floor with zero underside
+  solar and wind, `0/0` underfloor insulation, `Rough` exterior textures, the
+  Table A1-1 site metadata, and a non-leap 2023 typical year of 8760 hourly
+  steps. Re-measured on that contract, Case 195, 600, 650, 900, 920, and 950
+  annual loads, the Case 600FF and 900FF temperatures, and all 15 evaluated
+  Annex A3 rows are inside their unchanged bands; Case 600 and Case 900 heating
+  and the Case 900FF minimum moved inside their Annex B8 bands, while Case 640
+  heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
+  (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
+  fixture U-factor or SHGC, timestep, or schema version changed
+  (`CHECKPOINT_VERSION` 41, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 10,
+  `ENVELOPE_VERSION` 3).
+
+- Added: the opt-in additive combination for unbalanced scheduled ventilation.
+  A synthetic `[ventilation]` table accepts `combination = "quadrature"` (the
+  default, unchanged OCHRE Pythagorean combination) or `combination =
+  "additive"`, exposed as `ScheduledVentilationCombination` and forwarded to
+  `MechanicalVentilationParams::scheduled_combination`; the additive form sums
+  the fan flow with infiltration and natural ventilation as ASHRAE 140 Section
+  7.2.2.1.5 specifies, leaves the component conductances unscaled, and leaves
+  balanced ERV/HRV recovery untouched. Cases 650 and 950 declare it.
+
+- Added: optional exterior-face overrides on a `hares_input::Boundary` through
+  `BoundaryExteriorOverride` (separate solar absorptance and emittance,
+  convective roughness, and local wind factor), with fail-closed validation
+  and the synthetic boundary keys `exterior_solar_absorptance`,
+  `exterior_emittance`, `exterior_roughness`, and `exterior_wind_factor`.
+  Absent fields keep the boundary's shared optics and the material and terrain
+  defaults. The raised-floor BESTEST boundaries declare the override.
+
+- Added: `ThermalSolver::restore_state_with_environment` stages a checkpoint's
+  site pressure and solved zone humidity before restoring thermal state, so an
+  immediate post-restore ideal-capacity solve stays bitwise identical; plain
+  `restore_state` keeps the construction-time dynamic-window environment.
+  Snapshot version 10 legacy payloads saved before the dedicated window-glass
+  input columns migrate on restore by zero-filling the new slots and shifting
+  later coupling indices, with fail-closed validation unchanged.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default

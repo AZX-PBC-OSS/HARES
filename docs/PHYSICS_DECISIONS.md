@@ -5029,14 +5029,15 @@ For uncoupled solves, the `N_surf x N_surf` port interaction response
 the base model and each scheduled-flow variant, adding zero Woodbury columns
 (so Cases 195 and 395 remain zero-column-coupling controls). When column
 couplings are active, the same response matrix is assembled from the active
-Woodbury transfer responses. The coupled multi-surface system uses a bounded
-Gauss-Seidel solve with an explicit flux residual check and fails closed with
-a typed error on invalid resistance, Thevenin violation, or non-convergence.
-The ideal-capacity solve folds the transfer into its target zone input with a
-single-surface closed form where valid and a bounded secant fixed point
-otherwise; design-day sizing uses the same fold. The inside-face boundary
-diagnostic reconstructs the same Schur surface and evaluates the same
-prepared TARP coefficient.
+Woodbury transfer responses. A deterministic damped Newton solve converges
+the coupled multi-surface system against an explicit flux residual, with the
+bounded Gauss-Seidel solve retained as a fallback. Both paths fail closed with a typed error on invalid
+resistance, Thevenin violation, or non-convergence. The ideal-capacity solve
+folds the nonlinear transfer into its target zone input with a fused
+block-ordered Newton solve and the nested safeguarded capacity root as a
+fail-closed fallback; design-day sizing uses the same fold. The inside-face
+boundary diagnostic reconstructs the same Schur surface and evaluates the
+same prepared TARP coefficient.
 
 The dead explicit `PerStepTarp` runtime path is retired: `FilmCoefficientModel`,
 `InteriorConvectionInjection`, diagonal convection coupling entries, and the

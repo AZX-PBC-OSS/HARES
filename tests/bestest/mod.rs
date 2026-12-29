@@ -753,7 +753,7 @@ fn case_920_carries_no_occupancy_gain_above_its_declared_internal_gains() {
 // reports zero), and the annual cooling load, with the fan's outdoor air
 // purging the day's stored heat every night, is the metric:
 // [4186, 4945] kWh (ASHRAE 140-2023 Annex B8 Table B8-2); the additive
-// night-ventilation combination puts cooling at 4875.75 kWh inside the band.
+// night-ventilation combination puts cooling at 4858.87 kWh inside the band.
 #[test]
 fn bestest_case_650() {
     let case = core_cases().into_iter().find(|c| c.id == "650").unwrap();

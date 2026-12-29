@@ -72,8 +72,17 @@ pub struct Boundary {
     pub solar_absorptance: Option<f64>,
     pub emittance: Option<f64>,
     pub tilt_deg: Option<f64>,
+    pub exterior_override: Option<BoundaryExteriorOverride>,
 }
 ```
+
+`BoundaryExteriorOverride` carries optional exterior-face overrides for solar
+absorptance, emittance, `Outdoor` convective roughness (`VeryRough`, `Rough`,
+`MediumRough`, `MediumSmooth`, `Smooth`, or `VerySmooth`), and local wind
+factor; absent fields keep the shared boundary optics, the material-derived
+roughness, and the terrain/height-corrected wind factor. Synthetic boundary
+TOML tables expose the same four fields as `exterior_solar_absorptance`,
+`exterior_emittance`, `exterior_roughness`, and `exterior_wind_factor`.
 
 ### Material Layer Struct
 

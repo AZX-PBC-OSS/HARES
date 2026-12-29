@@ -2792,6 +2792,62 @@ Maturin builds against the Python in the active virtualenv. Verify with
   feeding cooling autosizing; Python step dictionaries adopt the canonical
   single-zone keys described above.
 
+- 2026-12-28: The envelope now closes its exterior and interior surface balances
+  with the corrected exterior longwave balance, exact-T^4 StarMesh interior
+  longwave radiation, unified two-sided TARP interior convection on every
+  conditioned RC surface, and dynamic ISO 15099 interior window convection at
+  the unified 0.84 emissivity, with the standard lightweight timber floor
+  properties on the BESTEST fixtures. All twelve committed golden manifests
+  were re-captured cleanly from the clean committed tree at `f078a27f5`
+  (`git_dirty=false`) and compare bitwise identical under the default and
+  `-F dst` `compare-all` lanes (`consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`). The defaults digest,
+  resolved equipment parameters, and feature sets are unchanged. Every
+  manifest's changed product is listed below, and each listed movement is
+  rounded to three decimals from the committed golden value: `consumer_shape_900s` moves gross consumption
+  13813.583 => 13736.449 kWh, envelope heating 1994.590 => 1663.889 kWh,
+  envelope cooling 7619.384 => 7422.088 kWh, duct loss -1360.961 => -1432.719
+  kWh, opaque conduction 4014.673 => 3511.017 kWh, comfort 8658.0 => 8679.25 h,
+  and unmet 102.0 => 80.75 h (frame columns); `der_pv_battery_900s` moves gross
+  159.487 => 161.626 kWh, envelope cooling 2.932 => 8.285 kWh, duct loss
+  -0.644 => -1.819 kWh, comfort 161.5 => 159.75 h, and unmet 6.5 => 8.25 h
+  (frame columns); `der_pv_battery_ev_900s` moves gross 245.974 => 233.930 kWh,
+  envelope heating 0.0 => 0.944 kWh, envelope cooling 68.057 => 34.301 kWh,
+  duct loss -8.439 => -4.108 kWh, comfort 161.25 => 159.25 h, and unmet
+  6.75 => 8.75 h (frame columns); `economizer_shoulder_season` moves gross
+  345.298 => 343.773 kWh, envelope heating 246.440 => 217.842 kWh, envelope
+  cooling 17.485 => 16.211 kWh, and duct loss 46.511 => 40.977 kWh (frame
+  columns); `fleet_mixed_offset` moves home 0 envelope heating
+  1026.397 => 991.259 kWh, home 1 envelope heating 63.194 => 51.388 kWh, home 2
+  envelope heating 107.440 => 89.390 kWh and duct loss 41.422 => 34.888 kWh
+  (aggregate and homes columns); `fleet_same_offset_300s` moves home 0
+  envelope heating 44.835 => 36.257 kWh and cooling 8.106 => 6.938 kWh, home 1
+  heating 40.428 => 33.176 kWh and cooling 25.099 => 21.886 kWh, home 2 heating
+  34.971 => 27.392 kWh and cooling 13.814 => 11.723 kWh (aggregate and homes
+  columns); `full_year_900s_dst` moves gross 10978.961 => 10653.165 kWh,
+  envelope heating 9122.575 => 8567.423 kWh, envelope cooling
+  1218.354 => 1029.888 kWh, duct loss 1249.161 => 1187.319 kWh, comfort
+  8631.75 => 8624.5 h, and unmet 128.25 => 135.5 h (frame columns);
+  `full_year_hourly` moves gross 9576.751 => 9483.660 kWh, envelope heating
+  7959.967 => 7402.450 kWh, envelope cooling 1600.060 => 1417.434 kWh, duct
+  loss 1314.927 => 1235.599 kWh, comfort 8576.0 => 8579.0 h, and unmet
+  184.0 => 181.0 h (frame columns); `leap_year_february_900s` moves gross
+  170.618 => 165.030 kWh, envelope heating 210.339 => 198.205 kWh, duct loss
+  32.285 => 30.423 kWh, comfort 96.0 => 95.75 h, and unmet 0.0 => 0.25 h
+  (frame columns); `month_boundary_billing_3600s` moves gross
+  362.542 => 360.791 kWh, envelope heating 774.565 => 736.659 kWh, and duct
+  loss 156.132 => 148.491 kWh (billing and frame columns);
+  `resstock_2025_fleet` carries no metrics rows and moves its aggregate product
+  columns; and `weather_wrap_900s` moves gross 246.173 => 239.492 kWh,
+  envelope heating 317.667 => 304.803 kWh, and duct loss 48.759 => 46.785 kWh
+  (frame columns). `CHECKPOINT_VERSION` (`41`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
+  the ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and
+  `ACCEPTED_RATIOS` are unchanged.
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
   committed golden manifests were re-captured cleanly from the clean committed
   tree at `89a644188` (`git_dirty=false`) under the default and `-F dst`

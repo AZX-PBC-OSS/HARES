@@ -32,7 +32,9 @@
   │ Radiant barrier (attic)             │ Yes                            │ Yes (ε=0.05)                          │
   └─────────────────────────────────────┴────────────────────────────────┴───────────────────────────────────────┘
 
-  Status: Well matched.
+  Status: Well matched. The linearised MRT entry is the baked StarMesh
+  baseline; HARES now corrects it each step to the exact T^4
+  area/emissivity-weighted enclosure flux.
 
   Infiltration & Ventilation
 
@@ -108,7 +110,8 @@
   │ Perez anisotropic diffuse model     │ Yes   │ Yes (8 clearness bins)          │
   └─────────────────────────────────────┴───────┴─────────────────────────────────┘
 
-  Status: Well matched.
+  Status: Well matched. The current HARES default opaque solar absorptance
+  is 0.70; the BESTEST fixtures explicitly declare 0.60.
 
   Water Heater Losses
 

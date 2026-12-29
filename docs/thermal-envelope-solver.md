@@ -197,8 +197,9 @@ surface-air response of each surface to each unit surface-to-zone transfer)
 and the unit transfer vectors are precomputed at construction for the base
 model and every scheduled-flow variant. When column couplings are active, the
 same matrix is assembled from the active Woodbury transfer responses. A
-bounded Gauss-Seidel solve converges the coupled multi-surface system against
-an explicit flux residual and fails closed with a typed error on invalid
+deterministic damped Newton solve converges the coupled multi-surface system
+against an explicit flux residual, with the bounded Gauss-Seidel solve
+retained as a fallback. Both paths fail closed with a typed error on invalid
 resistance, Thevenin violation, or non-convergence. The projection adds zero
 Woodbury columns; Cases 195 and 395 remain zero-column-coupling controls.
 
@@ -206,9 +207,32 @@ The pre-projection input vector travels in
 `ThermalSnapshot::floor_buoyancy_pre_u` (field name retained for schema
 compatibility) so checkpoint restore matches the continuous run bitwise. The
 ideal-capacity solve folds the nonlinear transfer into its target zone input
-(single-surface closed form where valid, bounded secant fixed point
-otherwise), and the inside-face boundary diagnostic reconstructs the same
-Schur surface and evaluates the same prepared TARP coefficient.
+with a fused block-ordered Newton solve and the nested safeguarded capacity
+root as a fail-closed fallback. The inside-face boundary diagnostic
+reconstructs the same Schur surface and evaluates the same prepared TARP
+coefficient.
+
+### Exact Interior Longwave and Window Convection
+
+`InteriorExchangeConfig` groups each conditioned zone's opaque StarMesh
+surfaces and exterior window glass into radiation enclosures. The solver
+reconstructs their temperatures from the same Schur maps and injects the
+difference between the exact area/emissivity-weighted T^4 radiosity flux and
+the baked 293.15 K linearised flux. Each conditioned outdoor window has a
+dedicated glass-node input column and evaluates ISO 15099 interior natural
+convection at the solved glass and zone-air temperatures, site pressure, and
+solved zone humidity, applying the difference from the static film as an
+equal-and-opposite glass-to-zone transfer. Glazing uses this ISO correlation
+rather than the opaque TARP correlation.
+
+The combined correction uses a bounded fixed-point solve with guarded
+Anderson(1) acceleration. Ideal-capacity results replay only on an exact
+input/operator/environment key match; a miss solves cold. Restore
+resets those runtime caches, failed prepare/integrate rolls back the captured
+window environment, and `restore_state_with_environment` supplies the
+checkpoint pressure and humidity for an immediate post-restore capacity
+solve. All scratch is construction-sized, so the runtime projection remains
+allocation-free.
 
 The explicit `PerStepTarp` diagonal runtime path is retired: there is no
 `FilmCoefficientModel`, no diagonal convection injection, and no legacy
