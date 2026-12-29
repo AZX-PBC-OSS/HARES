@@ -11,7 +11,15 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
-from conftest import HARES_DEFAULTS, ROOT, SCHEDULE, WEATHER, as_float
+from conftest import (
+    HARES_DEFAULTS,
+    MULTI_HEAD_HPXML,
+    ROOT,
+    SCHEDULE,
+    WEATHER,
+    as_float,
+    multi_head_manifest,
+)
 
 import hares
 from hares import (
@@ -35,7 +43,6 @@ from hares import (
 from hares._hares import HaresEquipmentError
 from hares._hares_types import SpaceKindName, ZoneManifestDict
 
-MULTI_HEAD_HPXML = ROOT / "tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"
 BASE_HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
 NAME = "Multi Head Mini Split"
 EQUIPMENT = "Programmatic-MSH"
@@ -44,38 +51,6 @@ EQUIPMENT = "Programmatic-MSH"
 BAD_ALLOCATION: Any = "bogus"
 BAD_DEFROST_CONTROL: Any = "bogus"
 BAD_SPEED_CONTROL_MODE: Any = "single_speed"
-
-
-def _manifest(heating_c: float = 20.0, cooling_c: float = 25.0) -> ZoneManifestDict:
-    return {
-        "schema_version": 1,
-        "zones": [
-            {
-                "key": "living",
-                "kind": "indoor",
-                "conditioning": "conditioned",
-                "display_name": "Living",
-                "floor_area_m2": 40.0,
-                "volume_m3": 100.0,
-                "heating_setpoint_c": heating_c,
-                "cooling_setpoint_c": cooling_c,
-            },
-            {
-                "key": "bedroom",
-                "kind": "indoor",
-                "conditioning": "conditioned",
-                "display_name": "Bedroom",
-                "floor_area_m2": 30.0,
-                "volume_m3": 75.0,
-                "heating_setpoint_c": heating_c,
-                "cooling_setpoint_c": cooling_c,
-            },
-        ],
-        "occupancy": [
-            {"zone_key": "living", "share": 0.6},
-            {"zone_key": "bedroom", "share": 0.4},
-        ],
-    }
 
 
 def _hpxml_without_composite() -> ParsedHpxml:
@@ -130,7 +105,7 @@ def _blueprint(
         WEATHER,
         config or _config("2023-01-01T00:00:00"),
         defaults=str(HARES_DEFAULTS),
-        zone_manifest=manifest or _manifest(),
+        zone_manifest=manifest or multi_head_manifest(),
     )
 
 
@@ -700,7 +675,7 @@ class TestMultiHeadApiConstruction:
 
     @pytest.mark.parametrize("kind", ["indoor", "attic"], ids=["unconditioned", "non-indoor"])
     def test_head_zone_must_be_conditioned_and_indoor(self, kind: SpaceKindName) -> None:
-        manifest = _manifest()
+        manifest = multi_head_manifest()
         zones = manifest.get("zones")
         assert zones is not None
         zones[0]["floor_area_m2"] = 35.0
@@ -988,7 +963,7 @@ class TestMultiHeadSimulation:
     def test_cooling_run_populates_cooling_metrics_and_power_split(self) -> None:
         dwelling = _built_dwelling(
             start_time="2023-07-01T12:00:00",
-            manifest=_manifest(heating_c=10.0, cooling_c=18.0),
+            manifest=multi_head_manifest(heating_c=10.0, cooling_c=18.0),
             heads=_heads_with_setpoints(10.0, 15.0),
         )
         results = [dwelling.step() for _ in range(8)]
@@ -1021,7 +996,7 @@ class TestMultiHeadSimulation:
             WEATHER,
             config=_config("2023-01-01T00:00:00", duration_s=4 * 900),
             defaults=str(HARES_DEFAULTS),
-            zone_manifest=_manifest(),
+            zone_manifest=multi_head_manifest(),
         )
         pre = bp.multi_head_stage_table(NAME)
         assert pre is not None

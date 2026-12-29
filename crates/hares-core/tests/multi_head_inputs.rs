@@ -220,6 +220,25 @@ fn multi_head_stage_table_preserves_autosize_provenance_under_overrides() {
 }
 
 #[test]
+fn multi_head_stage_table_ignores_overrides_that_claim_autosizing() {
+    let mut config = valid_config();
+    config.settings.overrides = Some(json!({
+        "Multi Head Mini Split": {
+            "autosize_cooling": true,
+            "autosize_heating": true
+        }
+    }));
+    let dwelling = Dwelling::from_config(config).expect("the concrete dwelling builds");
+    let table = dwelling
+        .multi_head_stage_table("Multi Head Mini Split")
+        .expect("post-build summary exists");
+    assert!(
+        !table.cooling.autosize && !table.heating.autosize,
+        "overrides cannot claim the build autosized an axis given concrete capacities"
+    );
+}
+
+#[test]
 fn multi_head_autosized_outdoor_capacity_is_terminal_sum_without_piping_division() {
     let mut xml = fixture_xml();
     xml = xml.replace(

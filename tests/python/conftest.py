@@ -178,6 +178,42 @@ def reports_for(verbosity: int = 0, csv_path: str | None = None) -> list[ReportS
 
 
 MULTIZONE_HPXML = ROOT / "data" / "examples" / "BEopt_example.xml"
+MULTI_HEAD_HPXML = ROOT / "tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"
+
+
+def multi_head_manifest(
+    heating_c: float = 20.0, cooling_c: float = 25.0
+) -> ZoneManifestDict:
+    """A valid two-zone manifest for the multi-head mini-split fixture."""
+    return {
+        "schema_version": 1,
+        "zones": [
+            {
+                "key": "living",
+                "kind": "indoor",
+                "conditioning": "conditioned",
+                "display_name": "Living",
+                "floor_area_m2": 40.0,
+                "volume_m3": 100.0,
+                "heating_setpoint_c": heating_c,
+                "cooling_setpoint_c": cooling_c,
+            },
+            {
+                "key": "bedroom",
+                "kind": "indoor",
+                "conditioning": "conditioned",
+                "display_name": "Bedroom",
+                "floor_area_m2": 30.0,
+                "volume_m3": 75.0,
+                "heating_setpoint_c": heating_c,
+                "cooling_setpoint_c": cooling_c,
+            },
+        ],
+        "occupancy": [
+            {"zone_key": "living", "share": 0.6},
+            {"zone_key": "bedroom", "share": 0.4},
+        ],
+    }
 
 
 def multizone_hpxml() -> ParsedHpxml:

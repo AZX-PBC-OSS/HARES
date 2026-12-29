@@ -1234,21 +1234,23 @@ fn validate_mini_split_systems(manifest: &ZoneManifest) -> Result<(), HaresError
                     )));
                 }
             }
-            for (field, flat, nested) in [
+            for (field, flat, nested, nested_source) in [
                 (
                     "heating_setpoint_c",
                     head.heating_setpoint_c,
                     head.setpoint.heating_setpoint_c,
+                    head.setpoint.heating_setpoint_source.is_some(),
                 ),
                 (
                     "cooling_setpoint_c",
                     head.cooling_setpoint_c,
                     head.setpoint.cooling_setpoint_c,
+                    head.setpoint.cooling_setpoint_source.is_some(),
                 ),
             ] {
-                if flat.is_some() && nested.is_some() {
+                if flat.is_some() && (nested.is_some() || nested_source) {
                     return Err(HaresError::Dwelling(format!(
-                        "mini_split_systems entry '{identity}': head '{}': declare either {field} or setpoint.{field}, not both",
+                        "mini_split_systems entry '{identity}': head '{}': declare either {field} or a nested setpoint value/source, not both",
                         head.head_id
                     )));
                 }

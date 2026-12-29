@@ -169,7 +169,7 @@ pub const UNIT_INTERVAL_DOMAIN: NumericDomain = NumericDomain::Inclusive { min: 
 pub struct IdealZoneCapacity {
     /// The zone the capacity request targets.
     pub zone: ZoneId,
-    /// Required ideal capacity [W].
+    /// Required ideal capacity `[W]`.
     pub capacity_w: f64,
     /// True when the ideal capacity value is a degraded fallback
     /// (last-good capacity used after consecutive solver failures).

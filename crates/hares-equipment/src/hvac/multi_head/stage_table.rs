@@ -30,7 +30,7 @@ pub struct MultiHeadVrfCurveSummary {
     pub cap_ft_high: Option<[f64; 6]>,
     /// Optional high-outdoor-temperature EIR curve.
     pub eir_ft_high: Option<[f64; 6]>,
-    /// Outdoor boundary temperature separating low/high curves [C].
+    /// Outdoor boundary temperature separating low/high curves `[C]`.
     pub outdoor_temp_boundary_c: Option<f64>,
     /// Cubic EIR-FPLR curve below PLR 1.0.
     pub eir_fplr_low: [f64; 4],
@@ -47,15 +47,15 @@ pub struct MultiHeadVrfCurveSummary {
 pub struct MultiHeadOutdoorAxisSummary {
     /// Which outdoor model produced the summary.
     pub model: MultiHeadOutdoorModelKind,
-    /// Rated capacity [W].
+    /// Rated capacity `[W]`.
     pub rated_capacity_w: f64,
-    /// Rated EIR [W/W] for a VRF curve axis.
+    /// Rated EIR `[W/W]` for a VRF curve axis.
     pub rated_eir: Option<f64>,
-    /// Stage capacities [W] (one entry for a VRF curve axis).
+    /// Stage capacities `[W]` (one entry for a VRF curve axis).
     pub stage_capacities_w: Vec<f64>,
     /// Stage capacities relative to the top stage.
     pub capacity_ratios: Vec<f64>,
-    /// Stage energy input ratios [W/W].
+    /// Stage energy input ratios `[W/W]`.
     pub stage_eirs: Vec<f64>,
     /// Optional per-stage sensible heat ratios.
     pub stage_shrs: Vec<f64>,
@@ -74,13 +74,13 @@ pub struct MultiHeadHeadSummary {
     pub head_id: String,
     /// Canonical zone key served by the head.
     pub zone_key: ZoneKey,
-    /// Rated heating capacity [W].
+    /// Rated heating capacity `[W]`.
     pub heating_capacity_w: f64,
-    /// Rated cooling capacity [W].
+    /// Rated cooling capacity `[W]`.
     pub cooling_capacity_w: f64,
     /// Rated cooling sensible heat ratio.
     pub rated_shr: f64,
-    /// Rated indoor fan electric power [W].
+    /// Rated indoor fan electric power `[W]`.
     pub fan_power_w: f64,
     /// Optional allocation order.
     pub priority: Option<u32>,

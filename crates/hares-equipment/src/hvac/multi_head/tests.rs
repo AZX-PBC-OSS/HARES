@@ -255,6 +255,25 @@ fn cold_idle_step_publishes_standby_with_parasitic_draw_and_passes_core_contract
 }
 
 #[test]
+fn cold_idle_compressor_telemetry_excludes_standby_parasitics() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    run_step(&mut eq, &env, Duration::from_secs(60), &[]);
+
+    let electric = eq.telemetry().get(tk::ELECTRIC_KW).unwrap();
+    let compressor = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap();
+    let fan = eq.telemetry().get(tk::FAN_KW).unwrap();
+    let crankcase = eq.telemetry().get(tk::CRANKCASE_KW).unwrap();
+    let pan = eq.telemetry().get(tk::PAN_HEATER_KW).unwrap();
+    assert_eq!(electric, 165.0);
+    assert_eq!(compressor, 0.0, "an idle compressor draws no power");
+    assert_eq!(fan, 0.0);
+    assert_eq!(crankcase, 15.0);
+    assert_eq!(pan, 150.0);
+    assert_eq!(compressor + fan + crankcase + pan, electric);
+}
+
+#[test]
 fn registration_descriptor_and_schema_surface_are_wired() {
     use hares_types::DescribeFields;
 
@@ -663,13 +682,85 @@ fn cooling_step_attributes_channels_and_closes_meter_and_reactive_residuals() {
     assert_eq!(cool, p_meter);
     assert_eq!((heat + cool).to_bits(), p_meter.to_bits());
     // Thermal ports: net sensible plus latent sum equals per-zone thermal.
+    let mut net_sensible_w = 0.0;
     for (index, zone) in [ZoneId(1), ZoneId(2)].iter().enumerate() {
         let accum = &ports.thermal[index];
+        net_sensible_w += accum.sensible_gain_w;
         assert_eq!(
             accum.sensible_gain_w + accum.latent_gain_w,
             eq.per_zone_thermal_output_w(*zone).unwrap()
         );
     }
+    assert_eq!(core.flows.sensible_cooling_w, Some(net_sensible_w));
+    let fan_heat_w = eq.telemetry().get(tk::FAN_KW).unwrap();
+    let delivered_sensible_w = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap();
+    let coil_sensible_w = eq.telemetry().get(tk::COIL_SENSIBLE_COOLING_W).unwrap();
+    assert_eq!(delivered_sensible_w, -net_sensible_w);
+    assert_eq!(coil_sensible_w, delivered_sensible_w + fan_heat_w);
+}
+
+#[test]
+fn fan_heat_and_electric_use_the_same_voltage_response() {
+    let mut env = env_with_zones(&[(1, 30.0), (2, 30.0)], 35.0, 0.008);
+    env.grid.voltage_pu = 0.5;
+    let mut eq = initialize(base_config(), &env);
+    let ports = run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), -1600.0), (ZoneId(2), -1600.0)],
+    );
+
+    let cooling_port_sensible = ports.thermal[0].sensible_gain_w;
+    assert!(
+        (cooling_port_sensible + 1600.0).abs() < 1e-5,
+        "the cooling solve must meet the requested sensible load at 0.5 pu, got {cooling_port_sensible}"
+    );
+    let delivered = eq.telemetry().get(tk::SENSIBLE_COOLING_W).unwrap();
+    let coil = eq.telemetry().get(tk::COIL_SENSIBLE_COOLING_W).unwrap();
+    let fan = eq.telemetry().get(tk::FAN_KW).unwrap();
+    assert!(fan > 0.0, "the case must exercise fan heat");
+    assert!(
+        (coil - (delivered + fan)).abs() < 1e-9,
+        "coil sensible {coil} must equal delivered sensible {delivered} plus served fan heat {fan}"
+    );
+    let port_sensible: f64 = ports
+        .thermal
+        .iter()
+        .map(|entry| entry.sensible_gain_w)
+        .sum();
+    assert_eq!(
+        eq.core_output().flows.sensible_cooling_w,
+        Some(port_sensible)
+    );
+
+    let mut heating_env = env_with_zones(&[(1, 18.0), (2, 18.0)], 10.0, 0.005);
+    heating_env.grid.voltage_pu = 0.5;
+    let mut heating_eq = initialize(base_config(), &heating_env);
+    let _ = run_step(
+        &mut heating_eq,
+        &heating_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 1600.0), (ZoneId(2), 1600.0)],
+    );
+    for zone in [ZoneId(1), ZoneId(2)] {
+        let delivered = heating_eq.per_zone_thermal_output_w(zone).unwrap();
+        assert!(
+            (delivered - 1600.0).abs() < 1e-6,
+            "the heating solve must meet the requested load at 0.5 pu in {zone:?}, got {delivered}"
+        );
+    }
+    let coil_delivery: f64 = heating_eq
+        .heads
+        .iter()
+        .map(|head| head.last_delivery_q_w)
+        .sum();
+    let heating_thermal = heating_eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+    let heating_fan = heating_eq.telemetry().get(tk::FAN_KW).unwrap();
+    assert!(
+        (heating_thermal - (coil_delivery + heating_fan)).abs() < 1e-9,
+        "heating thermal {heating_thermal} must include the same served fan heat {heating_fan} as the meter"
+    );
 }
 
 #[test]
@@ -1367,6 +1458,43 @@ fn post_allocation_latent_degradation_reduces_latent_delivery() {
 }
 
 #[test]
+fn power_limit_latent_degradation_uses_the_limited_runtime_fraction() {
+    let mut plain_config = base_config();
+    if let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut plain_config.cooling {
+        axis.min_plr = 0.8;
+    }
+    plain_config.heads[0].airflow_m3_s = Some(0.04);
+    plain_config.heads[1].airflow_m3_s = Some(0.04);
+    let mut degraded_config = plain_config.clone();
+    degraded_config.heads[0].latent_degradation_gamma = 0.5;
+    degraded_config.heads[1].latent_degradation_gamma = 0.5;
+    let mut env = env_with_zones(&[(1, 26.0), (2, 26.0)], 35.0, 0.008);
+    for zone in &mut env.zones {
+        zone.humidity_ratio = 0.018;
+    }
+    let capacities = [(ZoneId(1), -300.0), (ZoneId(2), -300.0)];
+    let limit = ControlSignal::PowerLimit {
+        max_power_w: 100.0,
+        ramp_rate_w_per_s: None,
+    };
+    let mut plain = initialize(plain_config, &env);
+    plain.apply_control(&limit).unwrap();
+    let _ = run_step(&mut plain, &env, Duration::from_secs(60), &capacities);
+    let mut degraded = initialize(degraded_config, &env);
+    degraded.apply_control(&limit).unwrap();
+    let _ = run_step(&mut degraded, &env, Duration::from_secs(60), &capacities);
+
+    let base_shr = plain.heads[0].last_shr.unwrap();
+    let expected = physics::apply_latent_degradation(base_shr, degraded.last_rtf, 0.5);
+    let actual = degraded.heads[0].last_shr.unwrap();
+    assert!(
+        (actual - expected).abs() < 1e-12,
+        "limited SHR {actual} does not use the limited RTF {}: expected {expected} from base SHR {base_shr}",
+        degraded.last_rtf
+    );
+}
+
+#[test]
 fn checkpoint_round_trip_restores_mid_reversal_and_mid_defrost_bit_identically() {
     // Mid-reversal restore.
     let cfg = base_config();
@@ -1573,6 +1701,173 @@ fn checkpoint_rejects_version_topology_trailing_and_corruption_atomically() {
         "checkpoint validation errors are Equipment, got {err:?}"
     );
     assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+}
+
+#[test]
+fn checkpoint_rejects_inconsistent_end_use_split_atomically() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+        &state_before,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+        EquipmentId(0),
+    )
+    .unwrap();
+    decoded.last_electric_heating_w += 1.0;
+    let bytes = crate::try_save_versioned(
+        &decoded,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+    )
+    .unwrap();
+
+    let err = eq.load_state(&bytes).unwrap_err();
+    assert!(err.to_string().contains("end-use"), "{err}");
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+}
+
+#[test]
+fn checkpoint_rejects_inconsistent_head_meter_split_atomically() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    for (electric_delta, reactive_delta) in [(1.0, 0.0), (0.0, 1.0)] {
+        let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+            &state_before,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            EquipmentId(0),
+        )
+        .unwrap();
+        decoded.heads[0].last_electric_w += electric_delta;
+        decoded.heads[0].last_reactive_var += reactive_delta;
+        let bytes = crate::try_save_versioned(
+            &decoded,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+        )
+        .unwrap();
+
+        let err = eq.load_state(&bytes).unwrap_err();
+        assert!(err.to_string().contains("per-head"), "{err}");
+        assert_eq!(eq.save_state().unwrap(), state_before);
+        assert_eq!(eq.core_output(), &core_before);
+    }
+}
+
+#[test]
+fn checkpoint_rejects_invalid_delivery_signs_atomically() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    for case in 0..4 {
+        let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+            &state_before,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            EquipmentId(0),
+        )
+        .unwrap();
+        match case {
+            0 => decoded.heads[0].last_sensible_cooling_w = 1.0,
+            1 => decoded.heads[0].last_latent_cooling_w = -1.0,
+            2 => decoded.last_sensible_cooling_w = Some(1.0),
+            _ => decoded.last_latent_cooling_w = Some(1.0),
+        }
+        let bytes = crate::try_save_versioned(
+            &decoded,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+        )
+        .unwrap();
+
+        let err = eq.load_state(&bytes).unwrap_err();
+        assert!(
+            err.to_string().contains("sign") || err.to_string().contains("non-negative"),
+            "case {case}: {err}"
+        );
+        assert_eq!(eq.save_state().unwrap(), state_before);
+        assert_eq!(eq.core_output(), &core_before);
+    }
+}
+
+#[test]
+fn checkpoint_rejects_out_of_range_speed_index_atomically() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+        &state_before,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+        EquipmentId(0),
+    )
+    .unwrap();
+    decoded.last_speed_index = 1;
+    let bytes = crate::try_save_versioned(
+        &decoded,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+    )
+    .unwrap();
+
+    let err = eq.load_state(&bytes).unwrap_err();
+    assert!(err.to_string().contains("speed index"), "{err}");
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+}
+
+#[test]
+fn checkpoint_restore_accepts_valid_multispeed_speed_index() {
+    let mut cfg = base_config();
+    let stages = |capacities: Vec<f64>, eirs: Vec<f64>| {
+        OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
+            stage_capacities_w: capacities,
+            stage_eirs: eirs,
+            stage_shrs: Vec::new(),
+            speed_control_mode:
+                crate::hvac::speed_control::SpeedControlMode::MultiSpeedInterpolated,
+            plf_cd: 0.25,
+            min_plr: None,
+            curves: None,
+        })
+    };
+    cfg.cooling = stages(
+        vec![2000.0, 3000.0, 4000.0, 5000.0],
+        vec![0.4, 0.35, 0.3, 0.28],
+    );
+    cfg.heating = stages(
+        vec![2000.0, 3000.0, 4000.0, 5000.0],
+        vec![0.5, 0.42, 0.36, 0.3],
+    );
+    for head in &mut cfg.heads {
+        head.cooling_capacity_w = 2500.0;
+        head.heating_capacity_w = 2500.0;
+    }
+    let env = env_with_zones(&[(1, 30.0), (2, 30.0)], 35.0, 0.008);
+    let mut eq = initialize(cfg, &env);
+    let _ = run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), -1600.0), (ZoneId(2), -1600.0)],
+    );
+    let speed_index = eq.last_speed_index;
+    assert!(speed_index > 0, "the step selects a modulated stage");
+    let bytes = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+
+    eq.load_state(&bytes)
+        .expect("a valid multi-speed checkpoint restores");
+    assert_eq!(eq.last_speed_index, speed_index);
     assert_eq!(eq.core_output(), &core_before);
 }
 
@@ -1864,18 +2159,16 @@ fn late_electrical_rejection_leaves_state_output_and_ports_unchanged() {
 fn power_limit_caps_low_load_compressor_plus_fan_at_the_meter() {
     let cfg = base_config();
     let env = env_with_zones(&[(1, 18.0), (2, 18.0)], 10.0, 0.005);
+    let capacities = [(ZoneId(1), 100.0), (ZoneId(2), 100.0)];
+    let mut unlimited = initialize(cfg.clone(), &env);
+    let _ = run_step(&mut unlimited, &env, Duration::from_secs(60), &capacities);
     let mut eq = initialize(cfg, &env);
     eq.apply_control(&ControlSignal::PowerLimit {
         max_power_w: 100.0,
         ramp_rate_w_per_s: None,
     })
     .unwrap();
-    let ports = run_step(
-        &mut eq,
-        &env,
-        Duration::from_secs(60),
-        &[(ZoneId(1), 100.0), (ZoneId(2), 100.0)],
-    );
+    let ports = run_step(&mut eq, &env, Duration::from_secs(60), &capacities);
     let meter = metered_electric_w(&eq);
     assert!(
         meter <= 100.0,
@@ -1890,6 +2183,13 @@ fn power_limit_caps_low_load_compressor_plus_fan_at_the_meter() {
     assert!(
         fan_total > 0.0,
         "the regression must exercise nonzero fan draw"
+    );
+    let expected_ratio = 100.0 / unlimited.last_electric_w;
+    assert!(
+        eq.last_rtf > 0.0 && eq.last_rtf <= unlimited.last_rtf * expected_ratio * (1.0 + 1e-12),
+        "PowerLimit must scale the shared runtime fraction by at least the pre-allocation ratio: limited {} vs unlimited {} with ratio {expected_ratio}",
+        eq.last_rtf,
+        unlimited.last_rtf
     );
 }
 

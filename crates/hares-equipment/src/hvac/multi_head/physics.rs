@@ -73,7 +73,7 @@ pub struct ResolvedOutdoorAxis {
 }
 
 impl ResolvedOutdoorAxis {
-    /// Rated outdoor capacity on this axis [W].
+    /// Rated outdoor capacity on this axis `[W]`.
     #[must_use]
     pub fn rated_capacity_w(&self) -> f64 {
         match &self.model {
@@ -950,7 +950,7 @@ pub fn attribute_shared_component(
     };
 }
 
-/// Crankcase heater power [W] under the shared card (single compressor).
+/// Crankcase heater power `[W]` under the shared card (single compressor).
 #[must_use]
 pub fn crankcase_power_w(
     rated_w: f64,
@@ -976,7 +976,7 @@ pub fn crankcase_power_w(
     rated_w * curve_factor * (1.0 - rtf.clamp(0.0, 1.0))
 }
 
-/// Condensate pan heater power [W] before resistive voltage scaling.
+/// Condensate pan heater power `[W]` before resistive voltage scaling.
 #[must_use]
 pub fn pan_heater_power_w(rated_w: f64, threshold_c: f64, outdoor_temp_c: f64) -> f64 {
     if !rated_w.is_finite()

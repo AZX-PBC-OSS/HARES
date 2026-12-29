@@ -269,6 +269,20 @@ fn mini_split_systems_rejects_conflicting_flat_and_nested_head_setpoints() {
 }
 
 #[test]
+fn mini_split_systems_rejects_flat_setpoint_with_nested_schedule_source() {
+    let mut manifest = parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest")
+        .expect("the base manifest parses");
+    manifest.mini_split_systems[0].heads[0]
+        .setpoint
+        .heating_setpoint_source = Some(hares_types::ScheduleSourceConfig::Constant(21.0));
+
+    let err = manifest
+        .validate()
+        .expect_err("a flat setpoint and nested schedule source are ambiguous");
+    assert!(err.to_string().contains("declare either"), "got {err}");
+}
+
+#[test]
 fn mini_split_systems_materialize_canonically_and_canonicalize_ductless_ratings() {
     let manifest =
         parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest").expect("parses");

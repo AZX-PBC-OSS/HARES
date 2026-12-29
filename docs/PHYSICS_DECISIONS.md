@@ -7207,7 +7207,9 @@ fan-aware coil capacity: heating in closed form `Q + F(Q) = D` with `F(Q) =
 P_fan * Q / Q_max`, and cooling by at most 40 bounded bisection iterations on
 `Q * SHR(Q) - F(Q) = D` with tolerance `max(1e-6 W, 1e-9 * D)` and a `1e-5 W`
 jitter allowance around the coil SHR solve; endpoint saturation leaves the
-remainder as unmet demand. Stage 3 arbitrates the outdoor mode from the
+remainder as unmet demand. At off-nominal voltage, the fan-heat term uses the
+same voltage-scaled served fan power as the fan meter. Stage 3 arbitrates the
+outdoor mode from the
 original sensible heating and cooling demands before SHR inflation: summed
 sensible demand for `LoadPriority`, calling-head counts for
 `ZoneCountPriority`, and the named master head for `MasterZone` (zero master
@@ -7232,8 +7234,11 @@ with no `f_cr` factor in rated compressor power, and defrost power is its base
 draw times `RTF`. `f_cr` scales available outdoor capacity only. Non-finite
 available capacity fails closed; zero effective capacity reports full unmet
 demand and zero compressor power rather than manufacturing a finite PLR.
-After allocation, entering temperatures and outdoor power are never reweighted
-or recomputed.
+Entering temperatures are not recomputed after allocation. A positive external
+`PowerLimit` first scales available capacity, active draw and `RTF` before
+allocation; its post-allocation active-plus-fan closure then scales allocated
+delivery, active draw and `RTF` once more if needed, before final head SHR and
+unmet residuals are evaluated.
 
 Stage 6 allocates the deliverable head capacity through a closed
 `CapacityAllocationPolicy`: `WaterFilling` is the default and reproduces

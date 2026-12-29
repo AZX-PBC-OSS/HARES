@@ -1,7 +1,7 @@
 //! Pre-registered telemetry channels and slot caches for the composite model.
 //!
 //! Every channel is registered at initialization so the steady-state step
-//! writes through dense [`TelemetrySlotCache`] slots without hashing or
+//! writes through dense [`hares_types::TelemetrySlotCache`] slots without hashing or
 //! allocating.
 
 use std::borrow::Cow;

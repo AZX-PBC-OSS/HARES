@@ -43,6 +43,7 @@ pub struct HeadCheckpointState {
     pub last_delivery_q_w: f64,
     pub last_thermal_output_w: f64,
     pub last_sensible_cooling_w: f64,
+    pub last_coil_sensible_cooling_w: f64,
     pub last_latent_cooling_w: f64,
     pub last_electric_w: f64,
     pub last_reactive_var: f64,
@@ -94,6 +95,15 @@ fn check_finite(name: &str, value: f64) -> crate::Result<()> {
     if !value.is_finite() {
         return Err(HaresError::Equipment(format!(
             "Multi Head Mini Split checkpoint: {name} must be finite, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn check_finite_non_positive(name: &str, value: f64) -> crate::Result<()> {
+    if !value.is_finite() || value > 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "Multi Head Mini Split checkpoint: {name} has an invalid delivery sign; expected a finite non-positive value, got {value}"
         )));
     }
     Ok(())
@@ -175,13 +185,17 @@ impl MultiHeadCheckpointState {
                 &format!("{label}.last_thermal_output_w"),
                 head.last_thermal_output_w.abs(),
             )?;
-            check_finite_non_negative(
+            check_finite_non_positive(
                 &format!("{label}.last_sensible_cooling_w"),
-                head.last_sensible_cooling_w.abs(),
+                head.last_sensible_cooling_w,
+            )?;
+            check_finite_non_negative(
+                &format!("{label}.last_coil_sensible_cooling_w"),
+                head.last_coil_sensible_cooling_w,
             )?;
             check_finite_non_negative(
                 &format!("{label}.last_latent_cooling_w"),
-                head.last_latent_cooling_w.abs(),
+                head.last_latent_cooling_w,
             )?;
             check_finite_non_negative(&format!("{label}.last_electric_w"), head.last_electric_w)?;
             check_finite(
@@ -217,16 +231,30 @@ impl MultiHeadCheckpointState {
             )?;
         }
 
+        let head_electric_w: f64 = self.heads.iter().map(|head| head.last_electric_w).sum();
+        if head_electric_w != self.last_electric_w {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split checkpoint: per-head electric contributions {head_electric_w} W do not sum to the meter {} W",
+                self.last_electric_w
+            )));
+        }
+        let head_reactive_var: f64 = self.heads.iter().map(|head| head.last_reactive_var).sum();
+        if head_reactive_var != self.last_reactive_var {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split checkpoint: per-head reactive contributions {head_reactive_var} var do not sum to the meter {} var",
+                self.last_reactive_var
+            )));
+        }
         check_finite_non_negative("last_electric_w", self.last_electric_w)?;
         check_finite("last_reactive_var", self.last_reactive_var)?;
         if let Some(value) = self.last_thermal_output_w {
             check_finite("last_thermal_output_w", value)?;
         }
         if let Some(value) = self.last_sensible_cooling_w {
-            check_finite("last_sensible_cooling_w", value)?;
+            check_finite_non_positive("last_sensible_cooling_w", value)?;
         }
         if let Some(value) = self.last_latent_cooling_w {
-            check_finite("last_latent_cooling_w", value)?;
+            check_finite_non_positive("last_latent_cooling_w", value)?;
         }
         if let Some(value) = self.last_cop {
             check_finite_non_negative("last_cop", value)?;
@@ -244,6 +272,12 @@ impl MultiHeadCheckpointState {
         check_unit("last_rtf", self.last_rtf)?;
         check_finite_non_negative("last_crankcase_w", self.last_crankcase_w)?;
         check_finite_non_negative("last_pan_heater_w", self.last_pan_heater_w)?;
+        if self.last_electric_heating_w + self.last_electric_cooling_w != self.last_electric_w {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split checkpoint: end-use electric channels {} W + {} W do not sum to the meter {} W",
+                self.last_electric_heating_w, self.last_electric_cooling_w, self.last_electric_w
+            )));
+        }
         Ok(())
     }
 }

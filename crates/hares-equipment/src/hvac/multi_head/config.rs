@@ -16,15 +16,15 @@ pub const MULTI_HEAD_MINI_SPLIT_TYPE_NAME: &str = "Multi Head Mini Split";
 /// Version of the equipment-local composite checkpoint blob.
 pub const MULTI_HEAD_MSHP_CHECKPOINT_VERSION: u32 = 1;
 
-/// Default minimum interval between an active heating/cooling reversal [s].
+/// Default minimum interval between an active heating/cooling reversal `[s]`.
 pub const DEFAULT_MIN_MODE_SWITCH_TIME_S: f64 = 300.0;
-/// Default condensate pan heater rating [W].
+/// Default condensate pan heater rating `[W]`.
 pub const DEFAULT_PAN_HEATER_W: f64 = 150.0;
-/// Default outdoor temperature below which the condensate pan heater runs [C].
+/// Default outdoor temperature below which the condensate pan heater runs `[C]`.
 pub const DEFAULT_PAN_HEATER_TEMP_C: f64 = 0.0;
-/// Default single-compressor crankcase heater rating [W].
+/// Default single-compressor crankcase heater rating `[W]`.
 pub const DEFAULT_CRANKCASE_HEATER_W: f64 = 15.0;
-/// Default crankcase heater activation threshold [C].
+/// Default crankcase heater activation threshold `[C]`.
 pub const DEFAULT_CRANKCASE_MAX_TEMP_C: f64 = 0.0;
 /// Default minimum part-load ratio before cycling applies.
 pub const DEFAULT_MIN_PLR: f64 = 0.25;
@@ -37,7 +37,7 @@ pub const COMBINATION_RATIO_MIN: f64 = 0.50;
 pub const COMBINATION_RATIO_MAX: f64 = 1.50;
 /// Upper warning threshold for a combination ratio above unity.
 pub const COMBINATION_RATIO_WARN_HIGH: f64 = 1.30;
-/// Upper limit for the reversal lock timer [s].
+/// Upper limit for the reversal lock timer `[s]`.
 pub const MAX_MODE_SWITCH_TIME_S: f64 = 3600.0;
 /// Inclusive rounding envelope accepted for a full-service head fraction.
 pub const HEAD_FRACTION_MIN: f64 = 1.0;
@@ -155,9 +155,9 @@ pub enum CondenserType {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VrfSysCurveAxisConfig {
-    /// Rated cooling or heating capacity [W].
+    /// Rated cooling or heating capacity `[W]`.
     pub rated_capacity_w: f64,
-    /// Rated energy input ratio [W/W].
+    /// Rated energy input ratio `[W/W]`.
     pub rated_eir: f64,
     /// Capacity modifier biquadratic `[a, b, c, d, e, f]` over `(T_in, OAT)`.
     #[serde(default = "identity_biquadratic")]
@@ -165,7 +165,7 @@ pub struct VrfSysCurveAxisConfig {
     /// EIR modifier biquadratic `[a, b, c, d, e, f]` over `(T_in, OAT)`.
     #[serde(default = "identity_biquadratic")]
     pub eir_ft: [f64; 6],
-    /// Outdoor temperature [C] separating the low- and high-temperature curves.
+    /// Outdoor temperature `[C]` separating the low- and high-temperature curves.
     #[serde(default)]
     pub outdoor_temp_boundary_c: Option<f64>,
     /// Optional high-outdoor-temperature capacity modifier curve.
@@ -192,9 +192,9 @@ pub struct VrfSysCurveAxisConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MultispeedOutdoorAxisConfig {
-    /// Stage capacities [W], ascending, at least three stages.
+    /// Stage capacities `[W]`, ascending, at least three stages.
     pub stage_capacities_w: Vec<f64>,
-    /// Stage energy input ratios [W/W].
+    /// Stage energy input ratios `[W/W]`.
     pub stage_eirs: Vec<f64>,
     /// Optional per-stage sensible heat ratios (cooling axes).
     #[serde(default)]
@@ -277,15 +277,15 @@ pub struct HeadConfig {
     pub head_id: String,
     /// Canonical conditioned indoor zone key served by this head.
     pub zone_key: ZoneKey,
-    /// Rated heating capacity [W].
+    /// Rated heating capacity `[W]`.
     pub heating_capacity_w: f64,
-    /// Rated cooling capacity [W].
+    /// Rated cooling capacity `[W]`.
     pub cooling_capacity_w: f64,
     /// Rated cooling sensible heat ratio in (0, 1].
     pub rated_shr: f64,
-    /// Rated indoor fan electric power [W].
+    /// Rated indoor fan electric power `[W]`.
     pub fan_power_w: f64,
-    /// Optional rated indoor volumetric airflow [m^3/s].
+    /// Optional rated indoor volumetric airflow `[m^3/s]`.
     #[serde(default)]
     pub airflow_m3_s: Option<f64>,
     /// Fraction of the zone heating load served by this head (must be full).
@@ -297,7 +297,7 @@ pub struct HeadConfig {
     /// Per-head thermostat setpoint configuration.
     #[serde(default)]
     pub setpoint: HvacSetpointConfig,
-    /// Optional thermostat band [C]; defaults to 1.0 C.
+    /// Optional thermostat band `[C]`; defaults to 1.0 C.
     #[serde(default)]
     pub deadband_c: Option<f64>,
     /// Optional allocation order; lower values receive capacity first.
@@ -330,7 +330,7 @@ pub struct MultiHeadMiniSplitConfig {
     /// Heating/cooling conflict arbitration rule.
     #[serde(default)]
     pub mode_priority: ModePriority,
-    /// Reversal lock duration [s]; `0.0` disables it.
+    /// Reversal lock duration `[s]`; `0.0` disables it.
     #[serde(default = "default_min_mode_switch_time_s")]
     pub min_mode_switch_time_s: f64,
     /// Outdoor capacity allocation policy.
@@ -339,19 +339,19 @@ pub struct MultiHeadMiniSplitConfig {
     /// Shared outdoor defrost configuration.
     #[serde(default = "defrost_default_vrf")]
     pub defrost: DefrostConfig,
-    /// Single outdoor crankcase heater rated power [W].
+    /// Single outdoor crankcase heater rated power `[W]`.
     #[serde(default = "default_crankcase_heater_w")]
     pub crankcase_heater_w: f64,
-    /// Outdoor temperature below which the crankcase heater runs [C].
+    /// Outdoor temperature below which the crankcase heater runs `[C]`.
     #[serde(default = "default_crankcase_max_temp_c")]
     pub crankcase_max_temp_c: f64,
     /// Optional quadratic crankcase capacity curve over outdoor temperature.
     #[serde(default)]
     pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
-    /// Single outdoor condensate pan heater rated power [W].
+    /// Single outdoor condensate pan heater rated power `[W]`.
     #[serde(default = "default_pan_heater_w")]
     pub pan_heater_w: f64,
-    /// Outdoor temperature below which the pan heater runs [C].
+    /// Outdoor temperature below which the pan heater runs `[C]`.
     #[serde(default = "default_pan_heater_temp_c")]
     pub pan_heater_temp_c: f64,
     /// Design combination ratio used by autosizing (never divided by piping).
@@ -363,10 +363,10 @@ pub struct MultiHeadMiniSplitConfig {
     /// Heating combination-ratio correction curve.
     #[serde(default)]
     pub cr_curve_heating: Option<CombinationRatioCurveConfig>,
-    /// Minimum outdoor temperature for compressor cooling [C].
+    /// Minimum outdoor temperature for compressor cooling `[C]`.
     #[serde(default)]
     pub min_oat_compressor_cooling_c: Option<f64>,
-    /// Maximum outdoor temperature for compressor heating [C].
+    /// Maximum outdoor temperature for compressor heating `[C]`.
     #[serde(default)]
     pub max_oat_heating_c: Option<f64>,
     /// Number of outdoor compressors; v1 requires exactly one.
@@ -565,7 +565,7 @@ impl MultispeedOutdoorAxisConfig {
         Ok(())
     }
 
-    /// Outdoor rated capacity represented by the top stage [W].
+    /// Outdoor rated capacity represented by the top stage `[W]`.
     #[must_use]
     pub fn rated_capacity_w(&self) -> f64 {
         self.stage_capacities_w.last().copied().unwrap_or(0.0)
@@ -581,7 +581,7 @@ impl OutdoorPerformanceModel {
         }
     }
 
-    /// Rated capacity of the model on its axis [W].
+    /// Rated capacity of the model on its axis `[W]`.
     #[must_use]
     pub fn rated_capacity_w(&self) -> f64 {
         match self {
@@ -1193,14 +1193,14 @@ impl hares_types::DescribeFields for MultiHeadMiniSplitConfig {
             (
                 "autosize_heating",
                 FieldMeta {
-                    description: Some("whether heating outdoor capacity was autosized"),
+                    description: Some("whether any heating head or outdoor capacity was autosized"),
                     ..Default::default()
                 },
             ),
             (
                 "autosize_cooling",
                 FieldMeta {
-                    description: Some("whether cooling outdoor capacity was autosized"),
+                    description: Some("whether any cooling head or outdoor capacity was autosized"),
                     ..Default::default()
                 },
             ),

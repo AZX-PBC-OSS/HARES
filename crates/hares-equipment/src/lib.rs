@@ -67,11 +67,11 @@ use hares_types::{
 pub struct PackPreconditioning {
     /// Pack-heater nameplate power \[W\]. Zero when the vehicle has no heater.
     pub heater_power_w: f64,
-    /// Pack thermal mass [J/K]: the energy to raise the pack one kelvin.
+    /// Pack thermal mass `[J/K]`: the energy to raise the pack one kelvin.
     pub pack_thermal_mass_j_per_k: f64,
-    /// Pack-to-ambient loss coefficient [W/K].
+    /// Pack-to-ambient loss coefficient `[W/K]`.
     pub pack_ua_w_per_k: f64,
-    /// Temperature [°C] the heater holds the pack at (the chargeable
+    /// Temperature `[°C]` the heater holds the pack at (the chargeable
     /// threshold the preconditioning estimate warms to).
     pub heater_threshold_c: f64,
     /// Charge derate factor at `heater_threshold_c`, from the equipment's
@@ -638,7 +638,7 @@ fn validate_equipment_signal<E: Equipment + ?Sized>(
 /// airflow across a live roster without a retained equipment spec.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SharedAirflowInfo {
-    /// The unit's own maximum primary-stage airflow [m^3/s], before any
+    /// The unit's own maximum primary-stage airflow `[m^3/s]`, before any
     /// shared-pair override.
     pub own_max_airflow_m3_s: Option<f64>,
     /// The explicit `design_airflow_m3_s` the unit was configured with,
@@ -655,7 +655,7 @@ pub struct SharedAirflowInfo {
 pub struct IdealTarget {
     /// Zone the target applies to.
     pub zone: hares_types::ZoneId,
-    /// Target temperature [C] the solver solves toward.
+    /// Target temperature `[C]` the solver solves toward.
     pub target_c: f64,
     /// Thermostat axis the target belongs to.
     pub axis: hares_types::ThermostatAxis,
@@ -1129,7 +1129,7 @@ pub trait Equipment: Send + Sync {
         descriptor.zone == Some(zone) && descriptor.end_use.is_hvac()
     }
 
-    /// The equipment's net thermal output delivered to `zone` [W], when it
+    /// The equipment's net thermal output delivered to `zone` `[W]`, when it
     /// serves that zone.
     ///
     /// The default reads the unit's [`CoreOutput::flows`] thermal output when
@@ -1143,7 +1143,7 @@ pub trait Equipment: Send + Sync {
         }
     }
 
-    /// The equipment's metered electric draw attributed to `zone` [W], when
+    /// The equipment's metered electric draw attributed to `zone` `[W]`, when
     /// it serves that zone.
     ///
     /// The default reports the unit's net electrical consumption when its
@@ -1162,7 +1162,7 @@ pub trait Equipment: Send + Sync {
         }
     }
 
-    /// Unmet sensible heating and cooling demand [W] for `zone`, when the
+    /// Unmet sensible heating and cooling demand `[W]` for `zone`, when the
     /// equipment reports per-zone residuals.
     ///
     /// The default reports `None`: single-zone equipment keeps its existing
@@ -1171,7 +1171,7 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// Effective heating and cooling setpoints `(heating_c, cooling_c)` [C]
+    /// Effective heating and cooling setpoints `(heating_c, cooling_c)` `[C]`
     /// for `zone`, when the equipment reports per-zone setpoints.
     ///
     /// The default reports `None`: single-zone telemetry keeps reading
@@ -1195,7 +1195,7 @@ pub trait Equipment: Send + Sync {
     }
 
     /// The equipment's metered active electric power attributable to
-    /// `end_use` [W].
+    /// `end_use` `[W]`.
     ///
     /// The default reports the unit's net electrical consumption only when
     /// `end_use` matches its descriptor's end use; dual-mode equipment splits
@@ -1314,7 +1314,7 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// The shared indoor-blower design airflow [m^3/s] this unit currently
+    /// The shared indoor-blower design airflow `[m^3/s]` this unit currently
     /// uses, or `None` when the equipment has no shared forced-air blower.
     /// A live roster change reads it to detect when re-pairing changes the
     /// blower's cubic fan-power reference.
@@ -1322,7 +1322,7 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// Updates the shared indoor-blower design airflow [m^3/s] in place after
+    /// Updates the shared indoor-blower design airflow `[m^3/s]` in place after
     /// a live roster change re-paired this unit, preserving its dynamic
     /// simulation state. The airflow has already been validated as finite,
     /// positive, and at or above the unit's own maximum primary-stage airflow;

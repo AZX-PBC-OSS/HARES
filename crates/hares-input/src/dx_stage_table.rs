@@ -446,16 +446,7 @@ pub fn multi_head_stage_table_from_spec(
     if let Some(config) = spec.typed_config.as_ref() {
         return multi_head_stage_table_from_effective_config(spec, config);
     }
-    let autosize_cooling = spec
-        .parameters
-        .get("autosize_cooling")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let autosize_heating = spec
-        .parameters
-        .get("autosize_heating")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let (autosize_heating, autosize_cooling) = composed_multi_head_autosize(spec);
     let raw_heads = raw_heads_from_params(&spec.parameters).map_err(|err| {
         HaresError::Equipment(format!(
             "equipment '{}': invalid Multi Head Mini Split heads: {err}",
@@ -582,23 +573,40 @@ pub fn multi_head_stage_table_from_effective_config(
             ))
         })?;
     let mut table = hares_equipment::MultiHeadStageTable::from_config(&config);
-    // Autosize provenance belongs to the composition that ran before the
-    // dwelling-level override merge, not to an overridable typed field.
-    if let Some(autosize) = spec
-        .parameters
-        .get("autosize_cooling")
-        .and_then(Value::as_bool)
-    {
-        table.cooling.autosize = autosize;
-    }
-    if let Some(autosize) = spec
-        .parameters
-        .get("autosize_heating")
-        .and_then(Value::as_bool)
-    {
-        table.heating.autosize = autosize;
-    }
+    let (autosize_heating, autosize_cooling) = composed_multi_head_autosize(spec);
+    table.heating.autosize = autosize_heating;
+    table.cooling.autosize = autosize_cooling;
     Ok(Some(table))
+}
+
+/// The multi-head autosize provenance the composition recorded, as
+/// `(autosize_heating, autosize_cooling)`.
+///
+/// Autosize provenance belongs to the composition that ran before the
+/// dwelling-level override merge: the pre-override typed payload is the
+/// source when the composition built one, and the pending raw parameter
+/// flags otherwise. Dwelling-level overrides merge only into the separate
+/// effective config, so they cannot rewrite it.
+fn composed_multi_head_autosize(spec: &crate::EquipmentSpec) -> (bool, bool) {
+    let typed = spec
+        .typed_config
+        .as_ref()
+        .and_then(|config| match &config.payload {
+            ConfigPayload::Typed {
+                type_name,
+                data: Value::Object(map),
+                ..
+            } if type_name == crate::hpxml::multi_head::MULTI_HEAD_MINI_SPLIT_NAME => Some(map),
+            _ => None,
+        });
+    let flag = |key: &str| match typed {
+        Some(map) => map.get(key).and_then(Value::as_bool),
+        None => spec.parameters.get(key).and_then(Value::as_bool),
+    };
+    (
+        flag("autosize_heating").unwrap_or(false),
+        flag("autosize_cooling").unwrap_or(false),
+    )
 }
 
 #[cfg(test)]

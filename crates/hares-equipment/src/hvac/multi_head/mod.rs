@@ -99,6 +99,7 @@ struct HeadRuntime {
     last_delivery_q_w: f64,
     last_thermal_output_w: f64,
     last_sensible_cooling_w: f64,
+    last_coil_sensible_cooling_w: f64,
     last_latent_cooling_w: f64,
     last_electric_w: f64,
     last_reactive_var: f64,
@@ -920,6 +921,7 @@ impl Equipment for MultiHeadMiniSplit {
                 last_delivery_q_w: 0.0,
                 last_thermal_output_w: 0.0,
                 last_sensible_cooling_w: 0.0,
+                last_coil_sensible_cooling_w: 0.0,
                 last_latent_cooling_w: 0.0,
                 last_electric_w: 0.0,
                 last_reactive_var: 0.0,
@@ -1541,6 +1543,7 @@ impl Equipment for MultiHeadMiniSplit {
                     last_delivery_q_w: head.last_delivery_q_w,
                     last_thermal_output_w: head.last_thermal_output_w,
                     last_sensible_cooling_w: head.last_sensible_cooling_w,
+                    last_coil_sensible_cooling_w: head.last_coil_sensible_cooling_w,
                     last_latent_cooling_w: head.last_latent_cooling_w,
                     last_electric_w: head.last_electric_w,
                     last_reactive_var: head.last_reactive_var,
@@ -1626,6 +1629,28 @@ impl Equipment for MultiHeadMiniSplit {
             .map(|(zone, id)| (zone.0, id.clone()))
             .collect();
         decoded.validate(&topology)?;
+        let speed_mode = match decoded.last_operating_mode {
+            OperatingMode::Cooling => OutdoorMode::Cooling,
+            OperatingMode::Off | OperatingMode::Standby => decoded
+                .outdoor
+                .last_non_off_mode
+                .unwrap_or(OutdoorMode::Heating),
+            _ => OutdoorMode::Heating,
+        };
+        let speed_axis = match speed_mode {
+            OutdoorMode::Cooling => &self.cooling_axis,
+            OutdoorMode::Heating | OutdoorMode::Off => &self.heating_axis,
+        };
+        let speed_stage_count = match &speed_axis.model {
+            physics::ResolvedOutdoorModel::Vrf(_) => 1,
+            physics::ResolvedOutdoorModel::Stages(stages) => stages.stage_capacities_w.len(),
+        };
+        if usize::from(decoded.last_speed_index) >= speed_stage_count {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split checkpoint: speed index {} is outside the {speed_mode:?} axis's {speed_stage_count} stages",
+                decoded.last_speed_index
+            )));
+        }
         // Pre-validate every fallible per-head restore on a clone before any
         // committed state mutates.
         let mut candidate_fsms: Vec<ThermostatFsm> = Vec::with_capacity(self.heads.len());
@@ -1707,6 +1732,7 @@ impl Equipment for MultiHeadMiniSplit {
             head.last_delivery_q_w = saved.last_delivery_q_w;
             head.last_thermal_output_w = saved.last_thermal_output_w;
             head.last_sensible_cooling_w = saved.last_sensible_cooling_w;
+            head.last_coil_sensible_cooling_w = saved.last_coil_sensible_cooling_w;
             head.last_latent_cooling_w = saved.last_latent_cooling_w;
             head.last_electric_w = saved.last_electric_w;
             head.last_reactive_var = saved.last_reactive_var;

@@ -63,7 +63,12 @@ impl MultiHeadMiniSplit {
         let sensible_total: f64 = self
             .heads
             .iter()
-            .map(|head| head.last_sensible_cooling_w)
+            .map(|head| (-head.last_sensible_cooling_w).max(0.0))
+            .sum();
+        let coil_sensible_total: f64 = self
+            .heads
+            .iter()
+            .map(|head| head.last_coil_sensible_cooling_w)
             .sum();
         let latent_total: f64 = self
             .heads
@@ -83,7 +88,7 @@ impl MultiHeadMiniSplit {
         self.telemetry.set_existing_cached(
             &mut caches.coil_sensible_cooling_w,
             hares_types::telemetry_keys::COIL_SENSIBLE_COOLING_W,
-            sensible_total,
+            coil_sensible_total,
         );
         self.telemetry.set_existing_cached(
             &mut caches.coil_latent_cooling_w,
@@ -130,7 +135,9 @@ impl MultiHeadMiniSplit {
             hares_types::telemetry_keys::MAX_CAPACITY_FRACTION,
             self.max_capacity_fraction,
         );
-        let compressor_kw = self.last_main_power_w.unwrap_or(0.0);
+        let main_power_kw = self.last_main_power_w.unwrap_or(0.0);
+        let compressor_kw =
+            (main_power_kw - self.last_crankcase_w - self.last_pan_heater_w).max(0.0);
         self.telemetry.set_existing_cached(
             &mut caches.compressor_kw,
             hares_types::telemetry_keys::COMPRESSOR_KW,
@@ -139,7 +146,7 @@ impl MultiHeadMiniSplit {
         self.telemetry.set_existing_cached(
             &mut caches.main_power_kw,
             hares_types::telemetry_keys::MAIN_POWER_KW,
-            compressor_kw,
+            main_power_kw,
         );
         let fan_total: f64 = self.heads.iter().map(|head| head.last_fan_w).sum();
         self.telemetry.set_existing_cached(
@@ -256,7 +263,10 @@ impl MultiHeadMiniSplit {
         result
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the nine atomic physics stages share one scratch lifetime and commit boundary"
+    )]
     fn step_inner_with_scratch(
         &mut self,
         env: &EnvironmentState,
@@ -289,6 +299,11 @@ impl MultiHeadMiniSplit {
         let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
         let availability_fraction = availability.fraction();
         let bus_ok = env.grid.bus_energized(self.electrical_bus_id());
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let compressor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        let fan_multiplier = secondary_motor_real_multiplier(&FAN_MOTOR_ZIP, bus_voltage_pu);
+        // The coil request and final zone heat both use the served fan power;
+        // the raw value remains the reference-voltage draw for nominal accounting.
         let effective_load = (self.ctrl_duty_cycle
             * self.ctrl_load_fraction
             * self.dr_duty_cycle
@@ -312,7 +327,11 @@ impl MultiHeadMiniSplit {
             if d_heat > 0.0 {
                 let max_cap = head.config.heating_capacity_w;
                 scratch.q_max[idx] = max_cap;
-                let q = heating_coil_capacity_w(d_heat, max_cap, head.config.fan_power_w);
+                let q = heating_coil_capacity_w(
+                    d_heat,
+                    max_cap,
+                    head.config.fan_power_w * fan_multiplier,
+                );
                 scratch.q_caps[idx] = q * effective_load;
             } else if d_cool > 0.0 {
                 let max_cap = head.config.cooling_capacity_w;
@@ -325,7 +344,7 @@ impl MultiHeadMiniSplit {
                 let q = cooling_coil_capacity_w(
                     d_cool,
                     max_cap,
-                    head.config.fan_power_w,
+                    head.config.fan_power_w * fan_multiplier,
                     |q_w| {
                         let shr = crate::hvac::coil_physics::calculate_shr(
                             zone_temp, w_in, p_kpa, q_w, flow, ao,
@@ -551,6 +570,7 @@ impl MultiHeadMiniSplit {
                 available *= ratio;
                 outdoor_eval.p_compressor_w *= ratio;
                 outdoor_eval.p_defrost_w *= ratio;
+                outdoor_eval.rtf *= ratio;
             }
         }
 
@@ -564,6 +584,44 @@ impl MultiHeadMiniSplit {
             &mut scratch.q_del,
             &mut scratch.sorted_order,
         );
+
+        // Close the positive PowerLimit on the allocated active draw before
+        // final delivery, so the shared RTF, latent degradation, and unmet
+        // residuals all use the same limited operating point. The
+        // pre-allocation scaling above preserves allocation policy ordering;
+        // this closure covers the fan power that only materializes after
+        // allocation.
+        if let Some(limit) = self.ctrl_power_limit_w
+            && limit > 0.0
+        {
+            let fan_raw_sum: f64 = (0..n)
+                .map(|idx| {
+                    let q = scratch.q_del[idx];
+                    if q > 0.0 {
+                        linear_fan_power_w(
+                            self.heads[idx].config.fan_power_w,
+                            q,
+                            scratch.q_max[idx],
+                        )
+                    } else {
+                        0.0
+                    }
+                })
+                .sum();
+            let active_raw_total = outdoor_eval.p_compressor_w + outdoor_eval.p_defrost_w;
+            let active_meter = active_raw_total * compressor_multiplier * availability_fraction;
+            let fan_meter = fan_raw_sum * fan_multiplier * availability_fraction;
+            let total_active_fan = active_meter + fan_meter;
+            if total_active_fan.is_finite() && total_active_fan > limit {
+                let ratio = (limit / total_active_fan).clamp(0.0, 1.0) * (1.0 - 1e-12);
+                outdoor_eval.p_compressor_w *= ratio;
+                outdoor_eval.p_defrost_w *= ratio;
+                outdoor_eval.rtf *= ratio;
+                for delivered in &mut scratch.q_del {
+                    *delivered *= ratio;
+                }
+            }
+        }
 
         // Stage 7: final head delivery and unmet residuals.
         let shared_rtf = outdoor_eval.rtf;
@@ -586,7 +644,8 @@ impl MultiHeadMiniSplit {
             match active_mode {
                 OutdoorMode::Heating if scratch.heating_demands[idx] > 0.0 => {
                     let fan = linear_fan_power_w(head.config.fan_power_w, q_del, q_max);
-                    let h_del = q_del + fan;
+                    let fan_heat = fan * fan_multiplier;
+                    let h_del = q_del + fan_heat;
                     let served_h = h_del * availability_fraction;
                     result.delivery_q_w = q_del * availability_fraction;
                     result.fan_w_raw = fan;
@@ -618,10 +677,11 @@ impl MultiHeadMiniSplit {
                         head.config.latent_degradation_gamma,
                     );
                     let fan = linear_fan_power_w(head.config.fan_power_w, q_del, q_max);
+                    let fan_heat = fan * fan_multiplier;
                     let sensible_mag = q_del * shr_final;
                     let latent_mag = q_del * (1.0 - shr_final);
-                    let c_del = (sensible_mag - fan).max(0.0);
-                    let port_sensible = (-sensible_mag + fan) * availability_fraction;
+                    let c_del = (sensible_mag - fan_heat).max(0.0);
+                    let port_sensible = (-sensible_mag + fan_heat) * availability_fraction;
                     let port_latent = -latent_mag * availability_fraction;
                     result.shr = Some(shr_final);
                     result.adp_c = coil.adp_temp_c;
@@ -643,54 +703,6 @@ impl MultiHeadMiniSplit {
                         (scratch.cooling_demands[idx] - c_del * availability_fraction).max(0.0);
                 }
                 _ => {}
-            }
-        }
-
-        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
-        let compressor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let fan_multiplier = secondary_motor_real_multiplier(&FAN_MOTOR_ZIP, bus_voltage_pu);
-
-        // Close the positive PowerLimit on the final allocated active draw
-        // (compressor + defrost + fans). The pre-allocation scaling above
-        // preserves allocation policy ordering; this closure covers the fan
-        // power that only materializes after allocation.
-        if let Some(limit) = self.ctrl_power_limit_w
-            && limit > 0.0
-        {
-            let fan_raw_sum: f64 = scratch.results.iter().map(|r| r.fan_w_raw).sum();
-            let active_raw_total = outdoor_eval.p_compressor_w + outdoor_eval.p_defrost_w;
-            let active_meter = active_raw_total * compressor_multiplier * availability_fraction;
-            let fan_meter = fan_raw_sum * fan_multiplier * availability_fraction;
-            let total_active_fan = active_meter + fan_meter;
-            if total_active_fan.is_finite() && total_active_fan > limit {
-                let ratio = (limit / total_active_fan).clamp(0.0, 1.0) * (1.0 - 1e-12);
-                outdoor_eval.p_compressor_w *= ratio;
-                outdoor_eval.p_defrost_w *= ratio;
-                outdoor_eval.rtf *= ratio;
-                for result in &mut scratch.results {
-                    result.fan_w_raw *= ratio;
-                    result.delivery_q_w *= ratio;
-                    result.thermal_output_w *= ratio;
-                    result.sensible_cooling_mag_w *= ratio;
-                    result.latent_cooling_mag_w *= ratio;
-                    result.port_sensible_gain_w *= ratio;
-                    result.port_latent_gain_w *= ratio;
-                    result.moisture_mass_flow_kg_s *= ratio;
-                }
-                for idx in 0..n {
-                    let result = &mut scratch.results[idx];
-                    let h_demand = scratch.heating_demands[idx];
-                    let c_demand = scratch.cooling_demands[idx];
-                    if h_demand > 0.0 && active_mode == OutdoorMode::Heating {
-                        result.unmet_heating_w = (h_demand - result.thermal_output_w).max(0.0);
-                    }
-                    if c_demand > 0.0 && active_mode == OutdoorMode::Cooling {
-                        let served_c = (result.sensible_cooling_mag_w
-                            - result.fan_w_raw * availability_fraction)
-                            .max(0.0);
-                        result.unmet_cooling_w = (c_demand - served_c).max(0.0);
-                    }
-                }
             }
         }
 
@@ -853,7 +865,7 @@ impl MultiHeadMiniSplit {
         let sensible_total: f64 = scratch
             .results
             .iter()
-            .map(|r| r.sensible_cooling_mag_w)
+            .map(|r| r.port_sensible_gain_w.min(0.0))
             .sum();
         let latent_total: f64 = scratch.results.iter().map(|r| r.latent_cooling_mag_w).sum();
         let cop = if p_meter > 0.0 && thermal_total.abs() > 0.0 {
@@ -990,7 +1002,12 @@ impl MultiHeadMiniSplit {
             head.last_bypass_factor = result.bypass_factor;
             head.last_delivery_q_w = result.delivery_q_w;
             head.last_thermal_output_w = result.thermal_output_w;
-            head.last_sensible_cooling_w = result.sensible_cooling_mag_w;
+            head.last_sensible_cooling_w = if result.cooling_deposit {
+                result.port_sensible_gain_w.min(0.0)
+            } else {
+                0.0
+            };
+            head.last_coil_sensible_cooling_w = result.sensible_cooling_mag_w;
             head.last_latent_cooling_w = result.latent_cooling_mag_w;
             head.last_electric_w = scratch.head_p[idx];
             head.last_reactive_var = scratch.head_q[idx];
@@ -1002,7 +1019,7 @@ impl MultiHeadMiniSplit {
         self.last_electric_w = p_meter;
         self.last_reactive_var = q_meter;
         self.last_thermal_output_w = Some(thermal_total);
-        self.last_sensible_cooling_w = Some(-sensible_total);
+        self.last_sensible_cooling_w = Some(sensible_total);
         self.last_latent_cooling_w = Some(-latent_total);
         self.last_cop = cop;
         self.last_main_power_w = main_power_w;
