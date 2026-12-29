@@ -7767,7 +7767,10 @@ nonlinear delta per step in two ordered projections:
   checkpoint site pressure and solved zone humidity before any
   post-restore ideal-capacity solve, so dynamic window-film continuation
   stays bitwise identical; a snapshot-only `restore_state` leaves those
-  environment inputs at construction-time values.
+  environment inputs at construction-time values. Window heat-gain
+  diagnostics include both dynamic interior corrections at the committed
+  glass and zone temperatures, and massless Kiva ground drivers include the
+  corrected window-glass source in their implicit interface solve.
 - **Performance constraints:** all response columns, sensitivities,
   geometry, enclosure coefficients, and scratch buffers are preallocated
   at construction; the per-step path performs no heap allocation, no

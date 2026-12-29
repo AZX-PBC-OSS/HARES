@@ -420,9 +420,11 @@ longwave). The conductance residual `(U_live - U_base) * A` enters the
 full-column Woodbury coupling on the window zone column against the
 site-average baseline, the sky correction scales by `U_live / h_out_live`, and
 window exterior conduction diagnostics carry the owning window's
-`surface_id` and add only that surface's residual, so `window_heat_gain_w`
-reports `U_live * A * (T_out - T_zone)` without folding a sibling window's
-residual into a partial diagnostic. An inter-zone window's steady-state
+`surface_id` and add only that surface's residual, without folding a sibling
+window's residual into a partial diagnostic. The full `window_heat_gain_w`
+also includes the dynamic ISO 15099 interior convection and exact-T^4
+interior longwave corrections at the committed glass and zone temperatures.
+An inter-zone window's steady-state
 diagnostic instead uses the adjacent zone's solved air temperature, not
 outdoor weather. Design-day sizing
 uses the site-average baseline `u_base` because the sizing API takes no

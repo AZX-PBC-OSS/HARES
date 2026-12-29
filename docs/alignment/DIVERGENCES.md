@@ -1350,9 +1350,11 @@ the references' differing scopes.
   conventional exterior coefficient (34 W/(m^2*K)) with a warning, and the
   same fallback baseline feeds `u_base` and the design-day sky scaling.
   Window exterior conduction diagnostics carry the owning window's
-  `surface_id` and add only that surface's live residual, so
-  `window_heat_gain_w` reports `U_live * A * (T_out - T_zone)` without
-  attributing a sibling window's residual to the wrong boundary.
+  `surface_id` and add only that surface's live residual, without
+  attributing a sibling window's residual to the wrong boundary. The full
+  `window_heat_gain_w` also includes the dynamic ISO 15099 interior
+  convection and exact-T^4 interior longwave corrections at the committed
+  glass and zone temperatures.
 - **Justification:** class (a). EnergyPlus computes the full exterior
   convection and long-wave balance for windows by iterating on the window's
   exterior surface temperature inside the surface heat balance loop; the

@@ -1119,10 +1119,10 @@ pub struct ThermalSolver {
     /// - EnergyPlus `HeatBalanceSurfaceManager.cc:9575-9592` (combined film)
     /// - ASHRAE HoF 2021 Ch.4 §4.2 (linearised radiation coefficient)
     lwr_coupling_buf: Vec<(usize, usize, f64, f64)>,
-    /// Per-step live-window conductance deltas
+    /// Per-step live-window exterior conductance deltas
     /// `(surface_id, state_idx, delta_ua_w_k)` parallel to the live window
-    /// coupling entries, consumed by the boundary diagnostics to report
-    /// `U_live * A * (T_out - T_zone)`.
+    /// coupling entries, consumed by the boundary diagnostics together with
+    /// the dynamic interior convection and exact-T^4 longwave corrections.
     window_live_delta_ua_buf: Vec<(u32, usize, f64)>,
     /// Construction-time association from outdoor-window `surface_id` to its
     /// steady-state boundary diagnostic index, so each live residual lands

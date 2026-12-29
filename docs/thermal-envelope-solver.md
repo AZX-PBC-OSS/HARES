@@ -529,7 +529,9 @@ warns once at construction. The site-average combined film is the RC baseline;
 the conductance residual `(U_live - U_base) * A` enters the same full-column
 Woodbury coupling on the window's zone column (inert zero-transfer columns are
 validated and omitted from the active system), and the sky correction scales
-by `U_live / h_out_live`.
+by `U_live / h_out_live`. Window heat-gain diagnostics additionally include
+the dynamic ISO 15099 interior convection and exact-T^4 interior longwave
+corrections at the committed glass and zone temperatures.
 The interior longwave split stays on the rated Step-1 `1 / U` decomposition,
 and design-day sizing uses the site-average baseline `u_base` because the
 sizing API carries no design-day wind speed. The Step-1

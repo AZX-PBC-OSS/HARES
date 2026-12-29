@@ -143,7 +143,9 @@ exact linearised longwave conductance as the opaque skin. The site-average combi
 residual `(U_live - U_base) * A` enters the full-column Woodbury coupling on
 the window zone column, the sky correction scales by `U_live / h_out_live`,
 and the per-step diagnostic adds only the residual owned by its configured
-`surface_id` so `window_heat_gain_w` reports `U_live * A * (T_out - T_zone)`.
+`surface_id`. The full `window_heat_gain_w` also includes the dynamic ISO
+15099 interior convection and exact-T^4 interior longwave corrections at the
+committed glass and zone temperatures.
 Design-day sizing keeps the site-average
 baseline `u_base` because the sizing API takes no design-day wind speed.
 
