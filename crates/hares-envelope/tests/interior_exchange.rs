@@ -508,6 +508,81 @@ fn environment_restore_rejects_invalid_window_film_inputs_without_mutation() {
 }
 
 #[test]
+fn construction_rejects_negative_initial_window_humidity() {
+    let err = common::interior_exchange_solver_with_initial_humidity(DT_S, 25.0, 0.0, -0.001)
+        .expect_err("negative initial window-zone humidity must fail construction");
+    assert!(
+        err.to_string().contains("humidity ratio"),
+        "unexpected construction error: {err}"
+    );
+}
+
+#[test]
+fn construction_rejects_invalid_initial_window_pressure() {
+    for pressure_pa in [0.0, -1.0, f64::NAN] {
+        let err =
+            common::interior_exchange_solver_with_initial_pressure(DT_S, 25.0, 0.0, pressure_pa)
+                .expect_err("invalid initial window-film pressure must fail construction");
+        assert!(
+            err.to_string().contains("site pressure"),
+            "unexpected construction error for pressure {pressure_pa}: {err}"
+        );
+    }
+}
+
+#[test]
+fn negative_window_zone_humidity_is_rejected_at_every_environment_entry_point() {
+    let (mut solver, env, _) = common::interior_exchange_solver(DT_S, 25.0, 0.0, true, true);
+    let ports = gain_ports(300.0);
+    solver
+        .prepare_inputs(&ports, &env)
+        .expect("baseline prepare succeeds");
+    let committed_snapshot = solver.snapshot_state();
+    let mut negative_humidity = env.clone();
+    negative_humidity.zones[0].humidity_ratio = -0.001;
+
+    let err = solver
+        .prepare_inputs(&ports, &negative_humidity)
+        .expect_err("negative zone humidity must fail preparation");
+    assert!(
+        err.to_string().contains("humidity ratio"),
+        "unexpected prepare error: {err}"
+    );
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a rejected negative-humidity prepare must preserve the committed state"
+    );
+
+    let mut out = DomainUpdate::empty(THERMAL);
+    let err = solver
+        .integrate(&ports, &negative_humidity, &mut out)
+        .expect_err("negative zone humidity must fail integration");
+    assert!(
+        err.to_string().contains("humidity ratio"),
+        "unexpected integrate error: {err}"
+    );
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a rejected negative-humidity integrate must preserve the committed state"
+    );
+
+    let err = solver
+        .restore_state_with_environment(&committed_snapshot, &negative_humidity)
+        .expect_err("negative zone humidity must fail environment restore");
+    assert!(
+        err.to_string().contains("window interior convection"),
+        "unexpected restore error: {err}"
+    );
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a rejected negative-humidity restore must preserve the committed state"
+    );
+}
+
+#[test]
 fn legacy_window_column_layout_restores_raw_capacity_and_couplings() {
     let (mut source, env, _) =
         common::interior_exchange_solver_with_ach(DT_S, 25.0, 0.0, true, true, Some(0.5));

@@ -999,8 +999,8 @@ impl ThermalSolver {
     /// construction-time values. A restore followed immediately by an
     /// ideal-capacity solve before the next prepare must use this method to
     /// reproduce the checkpoint's window film bit-identically. The environment
-    /// and its finite pressure and window-zone humidity values are validated
-    /// before any solver mutation, preserving restore atomicity.
+    /// and its positive pressure and non-negative window-zone humidity ratios
+    /// are validated before any solver mutation, preserving restore atomicity.
     pub fn restore_state_with_environment(
         &mut self,
         snap: &ThermalSnapshot,

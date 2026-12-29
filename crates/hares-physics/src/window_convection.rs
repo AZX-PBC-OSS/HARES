@@ -97,14 +97,14 @@ impl WindowInteriorConvectionPrepared {
             || !(180.0..=450.0).contains(&surface_k)
             || !(self.height_m.is_finite() && self.height_m > 0.0)
             || !(pressure_pa.is_finite() && pressure_pa > MIN_WINDOW_PRESSURE_PA)
-            || !humidity_ratio.is_finite()
+            || !(humidity_ratio.is_finite() && humidity_ratio >= 0.0)
         {
             return (low, 0.0, 0.0);
         }
         let delta_t = surface_temp_c - air_temp_c;
         let film_k = air_k + 0.25 * delta_t;
         let film_c = film_k - CELSIUS_TO_KELVIN;
-        let humidity = humidity_ratio.max(0.0);
+        let humidity = humidity_ratio;
         let density = moist_air_density_kg_m3(pressure_pa, film_c, humidity);
         let conductivity = 2.873e-3 + 7.76e-5 * film_k;
         let viscosity = 3.723e-6 + 4.94e-8 * film_k;
@@ -244,8 +244,9 @@ impl TiltBranch {
 /// shared ASHRAE dry-air-basis helper, the moist-air specific heat is the
 /// dry-air and water-vapour mixture, and the Rayleigh number uses the window
 /// height as its characteristic length. A temperature outside the correlation
-/// domain, non-physical geometry, or non-finite pressure or humidity returns
-/// the low limit rather than a non-finite or negative coefficient.
+/// domain, non-physical geometry, non-positive pressure, or a negative or
+/// non-finite humidity ratio returns the low limit rather than a non-finite or
+/// negative coefficient.
 #[must_use]
 pub fn iso15099_window_interior_convection_w_m2_k(
     surface_temp_c: f64,
@@ -388,13 +389,13 @@ mod tests {
         let cold =
             iso15099_window_interior_convection_w_m2_k(-144.0, 20.0, 1.2, 90.0, 101_325.0, 0.008);
         assert_eq!(cold, ISO15099_LOW_H_CONV_LIMIT_W_M2_K);
-        for humidity in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for humidity in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.001] {
             assert_eq!(
                 iso15099_window_interior_convection_w_m2_k(
                     30.0, 20.0, 1.2, 90.0, 101_325.0, humidity
                 ),
                 ISO15099_LOW_H_CONV_LIMIT_W_M2_K,
-                "non-finite humidity {humidity} must not be reinterpreted as dry air"
+                "invalid humidity {humidity} must not be reinterpreted as dry air"
             );
         }
     }

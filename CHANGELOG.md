@@ -180,6 +180,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   state, and zero-emissivity interior radiation enclosures validate and disable
   radiative exchange instead of being rejected.
 
+- Fixed: negative window-zone humidity is rejected at solver construction and
+  solver environment entry points, and inter-zone exterior overrides no longer
+  change convective roughness or local wind on the adjacent-zone face.
+
 - Changed: the thermal envelope now closes its exterior and interior surface
   balances with the corrected exterior longwave balance, exact-T^4 StarMesh
   interior longwave radiation, unified two-sided TARP interior convection on

@@ -80,7 +80,9 @@ pub struct Boundary {
 absorptance, emittance, `Outdoor` convective roughness (`VeryRough`, `Rough`,
 `MediumRough`, `MediumSmooth`, `Smooth`, or `VerySmooth`), and local wind
 factor; absent fields keep the shared boundary optics, the material-derived
-roughness, and the terrain/height-corrected wind factor. Synthetic boundary
+roughness, and the terrain/height-corrected wind factor. The convective
+roughness and local wind factor apply only to `Outdoor` exterior films; the
+optics also apply to inter-zone faces. Synthetic boundary
 TOML tables expose the same four fields as `exterior_solar_absorptance`,
 `exterior_emittance`, `exterior_roughness`, and `exterior_wind_factor`.
 

@@ -189,7 +189,7 @@ pub struct InteriorConvectionSurface {
     pub diagnostic_index: Option<usize>,
     /// Surface area (`m^2`).
     pub area_m2: f64,
-    /// Outward-normal surface tilt from horizontal [degrees]: 0 roof,
+    /// Outward-normal surface tilt from horizontal \[degrees\]: 0 roof,
     /// 90 wall, 180 floor in the HPXML convention. Selects the TARP branch.
     pub tilt_deg: f64,
     /// Frozen static interior film coefficient (`W/(m^2*K)`) the A-matrix
@@ -267,7 +267,7 @@ pub struct WindowInteriorConvectionSurface {
     pub diagnostic_index: Option<usize>,
     /// Window area (`m^2`).
     pub area_m2: f64,
-    /// Interior-face tilt from horizontal [degrees], HPXML convention.
+    /// Interior-face tilt from horizontal \[degrees\], HPXML convention.
     pub tilt_deg: f64,
     /// Window height (`m`) driving the ISO 15099 Rayleigh number.
     pub height_m: f64,

@@ -7760,10 +7760,12 @@ nonlinear delta per step in two ordered projections:
   invalidates those result and warm caches before adopting the checkpoint's
   thermal state, and a failed prepare or integrate restores the committed
   pressure and humidity capture with the other rolled-back inputs. The
+  construction validates the initial window-film environment, and the
   environment-aware restore seam
   (`ThermalSolver::restore_state_with_environment`, used
   by both dwelling checkpoint restore paths) rejects missing zones and
-  non-finite film inputs before mutation, then captures the staged
+  invalid (non-finite or non-positive pressure, or non-finite or negative
+  humidity) film inputs before mutation, then captures the staged
   checkpoint site pressure and solved zone humidity before any
   post-restore ideal-capacity solve, so dynamic window-film continuation
   stays bitwise identical; a snapshot-only `restore_state` leaves those
@@ -7830,9 +7832,10 @@ HVAC actual 44.226860682 -> 43.435736805 kWh (raw divergence 12.25 %), peak
 HARES heating 22.8180 -> 22.4908 kWh, worst-6 h 2.2069 -> 2.2277 C, 48 h
 mean 0.4503 -> 0.4542 C, overnight worst 1.1569 -> 1.1581 C, and overnight
 mean 0.4523 -> 0.4572 C. The two-stage HVAC curve test's cooling stage
-capacities move from [1200, 2000] W to [800, 1400] W so the high stage is
-still exercised at 60/900/3600 s under the lower design loads; the heating
-capacities and every stage-control assertion are unchanged. The
+capacities move from [1300, 2100] W to [800, 1400] W and its heating stage
+capacities move from [6000, 10000] W to [5500, 9000] W so the high stage is
+still exercised at 60/900/3600 s under the lower design loads; every
+stage-control assertion is unchanged. The
 `alignment_oracles_regressions` cold-start activity centres move from step
 6 to step 20 (ASHP) and step 8 to step 22 (mini-split) under the same
 physics, and the warm-up non-finite regression now matches the live

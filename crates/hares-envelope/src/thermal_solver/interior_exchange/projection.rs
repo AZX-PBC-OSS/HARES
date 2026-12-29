@@ -1,7 +1,7 @@
 use super::response_basis::*;
 use super::*;
 
-fn validate_window_pressure(pressure_pa: f64) -> Result<(), HaresError> {
+pub(super) fn validate_window_pressure(pressure_pa: f64) -> Result<(), HaresError> {
     if !(pressure_pa.is_finite() && pressure_pa > 0.0) {
         return Err(HaresError::Envelope(format!(
             "window interior convection site pressure {pressure_pa} Pa must be finite and positive"
@@ -10,18 +10,22 @@ fn validate_window_pressure(pressure_pa: f64) -> Result<(), HaresError> {
     Ok(())
 }
 
-fn validate_window_humidity(zone_id: ZoneId, humidity_ratio: f64) -> Result<(), HaresError> {
-    if !humidity_ratio.is_finite() {
+pub(super) fn validate_window_humidity(
+    zone_id: ZoneId,
+    humidity_ratio: f64,
+) -> Result<(), HaresError> {
+    if !(humidity_ratio.is_finite() && humidity_ratio >= 0.0) {
         return Err(HaresError::Envelope(format!(
-            "window interior convection zone {zone_id:?} humidity ratio {humidity_ratio} must be finite"
+            "window interior convection zone {zone_id:?} humidity ratio {humidity_ratio} \
+             must be finite and non-negative"
         )));
     }
     Ok(())
 }
 
 impl ThermalSolver {
-    /// Checks that `env` carries every configured window zone and finite
-    /// pressure and humidity values so
+    /// Checks that `env` carries every configured window zone, a positive
+    /// site pressure, and non-negative humidity ratios so
     /// [`Self::capture_interior_exchange_environment`] cannot fail after a
     /// restore has already mutated the solver.
     pub(in crate::thermal_solver) fn validate_interior_exchange_environment(

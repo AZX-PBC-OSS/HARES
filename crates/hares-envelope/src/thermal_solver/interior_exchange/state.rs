@@ -11,6 +11,10 @@ impl InteriorExchangeState {
     ) -> Result<Self, ThermalSolverError> {
         let initial_pressure_pa = env.weather.pressure_pa();
         let exchange = &config.interior_exchange;
+        if !exchange.window_surfaces.is_empty() {
+            super::projection::validate_window_pressure(initial_pressure_pa)
+                .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+        }
         let mut needed_rows = Vec::new();
         let mut row_local = vec![usize::MAX; n_states];
         let mut add_row = |row: usize| {
@@ -261,6 +265,11 @@ impl InteriorExchangeState {
                             "window interior convection zone {:?} is missing from the environment",
                             window.zone_id
                         ))
+                    })
+                    .and_then(|humidity_ratio| {
+                        super::projection::validate_window_humidity(window.zone_id, humidity_ratio)
+                            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+                        Ok(humidity_ratio)
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;

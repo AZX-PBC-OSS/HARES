@@ -28,6 +28,7 @@ fn load(case_id: &str) -> Dwelling {
         .unwrap_or_else(|err| panic!("case {case_id} builds: {err}"))
 }
 
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
 fn floor_index(dwelling: &Dwelling) -> usize {
     dwelling
         .resolved_model()
@@ -37,6 +38,7 @@ fn floor_index(dwelling: &Dwelling) -> usize {
         .unwrap_or_else(|| panic!("the BESTEST fixture has a floor boundary"))
 }
 
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
 fn floor_emittance(case_id: &str) -> f64 {
     if case_id == "195" { 0.1 } else { 0.9 }
 }
@@ -71,6 +73,7 @@ fn active_fixtures_run_the_full_8760_step_non_leap_year() {
 /// wind-sheltered zero local wind factor, and Table 5-6 Rough texture. The
 /// interior face keeps its separate interior optics.
 #[test]
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
 fn active_fixtures_assemble_the_conformant_raised_floor_boundary() {
     for case_id in ACTIVE_CASES {
         let dwelling = load(case_id);

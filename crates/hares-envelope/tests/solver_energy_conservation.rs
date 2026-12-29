@@ -18,7 +18,6 @@ use hares_envelope::{
     NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel,
     StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
-#[cfg(debug_assertions)]
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,

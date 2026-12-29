@@ -288,19 +288,29 @@ pub(crate) fn convert_building_boundaries_with_site(
         };
         let interior_label = zone_type_to_label(&bd.id, &interior_zone_type)?;
         let exterior_label = zone_type_to_label(&bd.id, &exterior_zone_type)?;
+        let is_outdoor = exterior_label == hares_physics::film_coefficients::ZoneLabel::Outdoor;
         let (material_roughness, _) = boundary_outside_roughness(bd, exterior_label)?;
-        let roughness = bd
-            .exterior_override
-            .as_ref()
-            .and_then(|over| over.roughness)
-            .unwrap_or(material_roughness);
+        // `BoundaryExteriorOverride` scopes convective roughness and wind to
+        // `Outdoor` exterior films; inter-zone faces keep their material
+        // roughness and terrain/height wind factor.
+        let roughness = if is_outdoor {
+            bd.exterior_override
+                .as_ref()
+                .and_then(|over| over.roughness)
+                .unwrap_or(material_roughness)
+        } else {
+            material_roughness
+        };
         let centroid_height_m =
             surface_geometry::exterior_surface_centroid_height_m(building, bd, &heights);
-        let local_wind_factor = bd
-            .exterior_override
-            .as_ref()
-            .and_then(|over| over.wind_factor)
-            .unwrap_or_else(|| surface_geometry::local_wind_factor(terrain, centroid_height_m));
+        let local_wind_factor = if is_outdoor {
+            bd.exterior_override
+                .as_ref()
+                .and_then(|over| over.wind_factor)
+                .unwrap_or_else(|| surface_geometry::local_wind_factor(terrain, centroid_height_m))
+        } else {
+            surface_geometry::local_wind_factor(terrain, centroid_height_m)
+        };
         let local_wind_speed_m_s = avg_wind_m_s * local_wind_factor;
         // Outdoor boundaries evaluate live DOE-2 exterior convection using
         // `interior_face_tilt(bd)` in `solver_builder::build_solver_boundaries`,
@@ -309,63 +319,62 @@ pub(crate) fn convert_building_boundaries_with_site(
         // `film_resistances` once at `live_tilt_deg` avoids double-counting
         // exterior clamp census events while preserving `interior_tilt_deg` for
         // the interior film.
-        let (r_film_int, r_film_ext) =
-            if exterior_label == hares_physics::film_coefficients::ZoneLabel::Outdoor {
-                let live_tilt_deg = interior_face_tilt(bd);
-                let (live_r_int, live_r_ext) = film_resistances(
-                    live_tilt_deg,
-                    interior_label,
-                    exterior_label,
-                    local_wind_speed_m_s,
-                    avg_ground_c,
-                    avg_ambient_c,
-                    roughness,
-                );
-                let r_int = if live_tilt_deg.to_bits() == interior_tilt_deg.to_bits() {
-                    live_r_int
-                } else {
-                    1.0 / hares_physics::film_coefficients::ashrae_simple_interior_h_conv(
-                        interior_tilt_deg,
-                    )
-                };
-                (r_int, live_r_ext)
-            } else if is_indoor_interzone {
-                // Each face of an indoor-to-indoor partition resolves an
-                // interior still-air film from its own orientation: the zone A
-                // face at the boundary's declared tilt and the zone B face at
-                // the flipped tilt, with zero wind.
-                let (r_int, _) = film_resistances(
-                    interior_tilt_deg,
-                    interior_label,
-                    exterior_label,
-                    local_wind_speed_m_s,
-                    avg_ground_c,
-                    avg_ambient_c,
-                    roughness,
-                );
-                let (flipped_tilt_deg, _) =
-                    opposite_face_normal(interior_tilt_deg, bd.azimuth_deg.unwrap_or(180.0));
-                let (r_flipped, _) = film_resistances(
-                    flipped_tilt_deg,
-                    exterior_label,
-                    interior_label,
-                    0.0,
-                    avg_ground_c,
-                    avg_ambient_c,
-                    roughness,
-                );
-                (r_int, r_flipped)
+        let (r_film_int, r_film_ext) = if is_outdoor {
+            let live_tilt_deg = interior_face_tilt(bd);
+            let (live_r_int, live_r_ext) = film_resistances(
+                live_tilt_deg,
+                interior_label,
+                exterior_label,
+                local_wind_speed_m_s,
+                avg_ground_c,
+                avg_ambient_c,
+                roughness,
+            );
+            let r_int = if live_tilt_deg.to_bits() == interior_tilt_deg.to_bits() {
+                live_r_int
             } else {
-                film_resistances(
+                1.0 / hares_physics::film_coefficients::ashrae_simple_interior_h_conv(
                     interior_tilt_deg,
-                    interior_label,
-                    exterior_label,
-                    local_wind_speed_m_s,
-                    avg_ground_c,
-                    avg_ambient_c,
-                    roughness,
                 )
             };
+            (r_int, live_r_ext)
+        } else if is_indoor_interzone {
+            // Each face of an indoor-to-indoor partition resolves an
+            // interior still-air film from its own orientation: the zone A
+            // face at the boundary's declared tilt and the zone B face at
+            // the flipped tilt, with zero wind.
+            let (r_int, _) = film_resistances(
+                interior_tilt_deg,
+                interior_label,
+                exterior_label,
+                local_wind_speed_m_s,
+                avg_ground_c,
+                avg_ambient_c,
+                roughness,
+            );
+            let (flipped_tilt_deg, _) =
+                opposite_face_normal(interior_tilt_deg, bd.azimuth_deg.unwrap_or(180.0));
+            let (r_flipped, _) = film_resistances(
+                flipped_tilt_deg,
+                exterior_label,
+                interior_label,
+                0.0,
+                avg_ground_c,
+                avg_ambient_c,
+                roughness,
+            );
+            (r_int, r_flipped)
+        } else {
+            film_resistances(
+                interior_tilt_deg,
+                interior_label,
+                exterior_label,
+                local_wind_speed_m_s,
+                avg_ground_c,
+                avg_ambient_c,
+                roughness,
+            )
+        };
         exterior_conditions.push(BoundaryExteriorConditions {
             terrain,
             centroid_height_m,
@@ -588,16 +597,15 @@ pub(crate) fn convert_building_boundaries_with_site(
                 // the static baseline; the runtime solver tracks the live film
                 // per step. Step-1 Ro,w stays the rating decomposition and the
                 // inter-zone exterior face film, where no outdoor film applies.
-                let r_ext =
-                    if exterior_label == hares_physics::film_coefficients::ZoneLabel::Outdoor {
-                        let h_rad_site = linearised_h_rad(
-                            EMISSIVITY_WINDOW,
-                            (avg_ambient_c + CELSIUS_TO_KELVIN).max(1.0),
-                        );
-                        1.0 / (1.0 / r_film_ext + h_rad_site)
-                    } else {
-                        r_ext
-                    };
+                let r_ext = if is_outdoor {
+                    let h_rad_site = linearised_h_rad(
+                        EMISSIVITY_WINDOW,
+                        (avg_ambient_c + CELSIUS_TO_KELVIN).max(1.0),
+                    );
+                    1.0 / (1.0 / r_film_ext + h_rad_site)
+                } else {
+                    r_ext
+                };
                 (r_glass, r_int, r_ext)
             } else {
                 return Err(HaresError::Dwelling(format!(
@@ -2606,6 +2614,93 @@ mod tests {
             conversion.inputs[0].r_film_exterior_m2_k_w.to_bits(),
             expected_r_ext.to_bits(),
             "the static exterior baseline film must evaluate at zero wind"
+        );
+    }
+
+    /// `BoundaryExteriorOverride` scopes convective roughness and wind to
+    /// `Outdoor` exterior films: an inter-zone boundary carrying those fields
+    /// keeps its material roughness, terrain wind factor, and exterior film,
+    /// while the optics override still reaches its inter-zone exterior face.
+    #[test]
+    fn inter_zone_exterior_override_leaves_convection_film_unchanged() {
+        use hares_input::hpxml::BoundaryExteriorOverride;
+        use hares_input::hpxml::building::FloorOrCeiling;
+
+        let store = load_defaults_store();
+        let avg_wind = 4.0;
+        let avg_ambient = 10.0;
+        let avg_ground = 10.0;
+
+        let mut attic = conditioned_zone();
+        attic.zone_type = ZoneType::Attic;
+        let mut base = lut_wall("inter-zone-attic-floor", None);
+        base.boundary_type = BoundaryType::Floor;
+        base.exterior_zone = Some(ZoneType::Attic);
+        base.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
+        base.tilt_deg = Some(0.0);
+        base.emittance = Some(0.9);
+
+        let baseline_building =
+            minimal_building(vec![conditioned_zone(), attic.clone()], vec![base.clone()]);
+        let baseline = convert_building_boundaries(
+            &baseline_building,
+            2,
+            &store,
+            avg_wind,
+            avg_ambient,
+            avg_ground,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("baseline inter-zone attic floor converts");
+
+        let mut overridden = base;
+        overridden.exterior_override = Some(BoundaryExteriorOverride {
+            solar_absorptance: Some(0.0),
+            emittance: Some(0.5),
+            roughness: Some(SurfaceRoughness::VerySmooth),
+            wind_factor: Some(0.0),
+        });
+        let overridden_building =
+            minimal_building(vec![conditioned_zone(), attic], vec![overridden]);
+        let conversion = convert_building_boundaries(
+            &overridden_building,
+            2,
+            &store,
+            avg_wind,
+            avg_ambient,
+            avg_ground,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("overridden inter-zone attic floor converts");
+
+        let baseline_cond = &baseline.exterior_conditions[0];
+        assert_eq!(baseline_cond.roughness, SurfaceRoughness::Rough);
+        assert!(
+            baseline_cond.local_wind_factor > 0.0,
+            "baseline must carry a non-zero terrain wind factor"
+        );
+        let cond = &conversion.exterior_conditions[0];
+        assert_eq!(
+            cond.roughness, baseline_cond.roughness,
+            "inter-zone roughness override must not change the exterior film"
+        );
+        assert_eq!(
+            cond.local_wind_factor.to_bits(),
+            baseline_cond.local_wind_factor.to_bits(),
+            "inter-zone wind override must not change the exterior film"
+        );
+        assert_eq!(
+            conversion.inputs[0].r_film_exterior_m2_k_w.to_bits(),
+            baseline.inputs[0].r_film_exterior_m2_k_w.to_bits(),
+            "inter-zone exterior film resistance must be unchanged"
+        );
+        assert_eq!(
+            conversion.inputs[0].exterior_emissivity, 0.5,
+            "the optics override must still reach the inter-zone exterior face"
+        );
+        assert_eq!(
+            conversion.inputs[0].interior_emissivity, 0.9,
+            "the exterior override must not leak into the interior face optics"
         );
     }
 

@@ -1834,7 +1834,7 @@ impl ThermalSolver {
             .copied()
     }
 
-    /// Returns zone temperatures [C] derived from `state` using the
+    /// Returns zone temperatures \[C\] derived from `state` using the
     /// `zone_state_indices` wiring (zone air is a state node), with an
     /// out-of-range index reported as `NaN`.
     pub fn zone_temperatures_from_state(&self, state: &[f64]) -> Vec<(ZoneId, f64)> {
@@ -1852,7 +1852,7 @@ impl ThermalSolver {
             .collect()
     }
 
-    /// Returns current zone temperatures [C] derived from the state vector,
+    /// Returns current zone temperatures \[C\] derived from the state vector,
     /// using the `zone_state_indices` wiring (zone air is a state node).
     pub fn zone_temperatures_c(&self) -> Vec<(ZoneId, f64)> {
         self.zone_temperatures_from_state(self.x.as_slice())

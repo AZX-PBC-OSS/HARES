@@ -696,9 +696,12 @@ pub fn interior_exchange_solver_with_ach(
         outdoor_temp_c,
         enable_exchange,
         enable_tarp,
-        ach,
-        false,
+        InteriorExchangeFixtureOptions {
+            ach,
+            ..Default::default()
+        },
     )
+    .expect("solver init")
 }
 
 /// The enclosure fixture with a ground domain whose grade wind overflows only
@@ -714,9 +717,64 @@ pub fn interior_exchange_solver_with_failing_ground(
         outdoor_temp_c,
         true,
         true,
-        None,
-        true,
+        InteriorExchangeFixtureOptions {
+            failing_ground: true,
+            ..Default::default()
+        },
     )
+    .expect("solver init")
+}
+
+/// Constructs the same production-shaped fixture with a caller-supplied
+/// initial window-zone humidity, for construction-time environment validation.
+pub fn interior_exchange_solver_with_initial_humidity(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    humidity_ratio: f64,
+) -> Result<ThermalSolver, hares_envelope::ThermalSolverError> {
+    let (solver, _, _) = interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        InteriorExchangeFixtureOptions {
+            initial_humidity: Some(humidity_ratio),
+            ..Default::default()
+        },
+    )?;
+    Ok(solver)
+}
+
+/// Constructs the same fixture with a caller-supplied initial site pressure,
+/// for construction-time window-film environment validation.
+pub fn interior_exchange_solver_with_initial_pressure(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    pressure_pa: f64,
+) -> Result<ThermalSolver, hares_envelope::ThermalSolverError> {
+    let (solver, _, _) = interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        InteriorExchangeFixtureOptions {
+            initial_pressure_pa: Some(pressure_pa),
+            ..Default::default()
+        },
+    )?;
+    Ok(solver)
+}
+
+#[derive(Default)]
+struct InteriorExchangeFixtureOptions {
+    ach: Option<f64>,
+    failing_ground: bool,
+    initial_humidity: Option<f64>,
+    initial_pressure_pa: Option<f64>,
 }
 
 fn interior_exchange_solver_with_ach_and_failing_ground(
@@ -725,9 +783,17 @@ fn interior_exchange_solver_with_ach_and_failing_ground(
     outdoor_temp_c: f64,
     enable_exchange: bool,
     enable_tarp: bool,
-    ach: Option<f64>,
-    failing_ground: bool,
-) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    options: InteriorExchangeFixtureOptions,
+) -> Result<
+    (ThermalSolver, EnvironmentState, InteriorExchangeFixture),
+    hares_envelope::ThermalSolverError,
+> {
+    let InteriorExchangeFixtureOptions {
+        ach,
+        failing_ground,
+        initial_humidity,
+        initial_pressure_pa,
+    } = options;
     let zone_caps = derive_zone_capacitances(
         &[ZoneInput {
             floor_area_m2: Some(24.0),
@@ -987,9 +1053,14 @@ fn interior_exchange_solver_with_ach_and_failing_ground(
     env.weather.sky_temp_c = outdoor_temp_c - 5.0;
     env.weather.ground_temp_c = 10.0;
     env.time_res = chrono::Duration::milliseconds((dt_s * 1000.0) as i64);
-    let solver =
-        ThermalSolver::new(model, wiring, config, dt_s, &env, zone_init_c).expect("solver init");
-    (
+    if let Some(humidity_ratio) = initial_humidity {
+        env.zones[0].humidity_ratio = humidity_ratio;
+    }
+    if let Some(pressure_pa) = initial_pressure_pa {
+        env.weather.pressure_kpa = pressure_pa / 1000.0;
+    }
+    let solver = ThermalSolver::new(model, wiring, config, dt_s, &env, zone_init_c)?;
+    Ok((
         solver,
         env,
         InteriorExchangeFixture {
@@ -997,5 +1068,5 @@ fn interior_exchange_solver_with_ach_and_failing_ground(
             zone_col,
             zone_row,
         },
-    )
+    ))
 }
