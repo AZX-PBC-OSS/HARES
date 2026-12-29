@@ -4099,3 +4099,112 @@ the references' differing scopes.
   `crates/hares-core/tests/blueprint_validate.rs`,
   `tests/python/test_kiva_soil_override.py`, and `frame_golden compare-all`
   in the default and `-F dst` lanes.
+
+---
+
+## D-070: Multi-head mini-split systems are a HARES composite with explicit residential extensions where EnergyPlus VRF and OCHRE have no equivalent
+
+- **Quantity:** how a shared variable-speed outdoor condenser serving multiple
+  independent indoor heads is represented, metered and controlled, and which
+  parts of the multi-head physics follow EnergyPlus VRF versus HARES's own
+  residential conventions.
+- **Reference behavior:** OCHRE has no multi-head mini-split or VRF equipment
+  class: every HPXML mini-split is modeled as an independent single-head
+  `MSHP Cooler`/`MSHP Heater` pair, with no shared outdoor capacity, mode
+  arbitration, piping correction, or per-head allocation. EnergyPlus models
+  VRF systems through `HVACVariableRefrigerantFlow` with one outdoor condenser
+  and multiple terminals, system VRF curves and `SizeVRF` terminal-sum
+  autosizing, but its VRF condenser returns early with zero compressor and
+  parasitic draw when terminal load is zero. Its Engineering Reference
+  specifies a combination-ratio correction floor of `max(1.0, cubic(CR))` for
+  `CR >= 1.0`, while the vendored `SizeVRF` implementation evaluates the raw
+  curve without that inline floor and relies on optional curve output limits.
+- **HARES behavior:** the canonical `"Multi Head Mini Split"` class is one
+  composite equipment instance with `N >= 2` canonically ordered indoor heads,
+  dual declared end uses (`HVAC_HEATING` and `HVAC_COOLING`), the
+  `VrfSysCurve` and `MultispeedStages` outdoor models, `WaterFilling`
+  (default), `PriorityOrder` and `ProRata` allocation, load- or zone-count- or
+  master-zone mode arbitration, a `300 s` reversal lock, and an atomic
+  equipment-local checkpoint blob. For `VrfSysCurve` HARES applies the
+  EnergyPlus `CalcVRFCondenser` ordering (pre-cap raw PLR, multiplicative
+  heating defrost load, `eir_fplr_high` selected strictly above raw PLR 1.0,
+  `PLF` and `RTF` from `min_plr`, compressor power without an `f_cr` factor,
+  and defrost power scaled once by `RTF`).
+  The deliberate differences and input boundaries are:
+  - **Combination-ratio envelope:** HARES validates the actual post-capacity
+    `CR = sum(head rated) / outdoor_rated` fail-closed in the residential
+    envelope `[0.50, 1.50]` and warns in `(1.30, 1.50]`. This envelope is a
+    HARES engineering bound, not a universal EnergyPlus limit. With a
+    supplied correction curve and `CR >= 1.0`, HARES requires the declared
+    input domain to contain `CR`, applies the curve's optional declared
+    output limits (no universal `1.2` cap), then applies the Raustad /
+    Engineering Reference `max(1.0, value)` floor and emits one bounded
+    diagnostic on lower clamping or a unity-point deviation larger than
+    `0.05`. The named cooling and heating presets carry their own source
+    limits and reproduce the reference witnesses `1.1145835` and `1.011898`.
+    `SizeVRF` outdoor autosizing uses `sum(head rated) / CR_design` with
+    `CR_design` default `1.0` in `[0.50, 1.50]`, never divides by piping, and
+    validates actual `CR` only after final capacities.
+  - **Cold-standby parasitics:** HARES keeps one `15 W` outdoor crankcase
+    heater (below `0 C`, scaled by `(1 - RTF)` and optional temperature curve)
+    and one `150 W` condensate pan heater (below `0 C`, configurable to `0 W`
+    for EnergyPlus parity, not `RTF`- or head-count-scaled) running when the
+    bus is energized, even at zero active terminal load. This is a HARES/OCHRE
+    extension where EnergyPlus VRF returns early with zero draw. The composite
+    publishes `Standby`, not `Off`, when parasitics are its only draw.
+  - **`space_fraction` residual attribution:** HARES preserves its
+    `space_fraction` metering convention and attributes shared components to
+    heads with component-specific weights (delivered coil share for active
+    power, rated share over all heads including mode-suppressed heads for
+    standby power, direct ownership for per-head fans). In each shared group
+    the last canonical positive-weight head receives the residual so inactive
+    heads are exactly `0.0 W`, the real residual never goes negative, the
+    electrical port and `CoreOutput` carry identical meter bits, and the
+    sum of per-head electric powers closes on the system meter within
+    `1e-12 W`.
+  - **`MultispeedStages` single-split proxy:** the rating/HPXML path resolves
+    the residential multi-speed mini-split stage ladder, and HARES treats
+    those single-split curves as a multi-head inverter proxy rather than
+    manufacturer VRF system curves (emitting one consolidated warning per
+    outdoor axis). The stage model requires at least three stages and a
+    continuous speed mode, clamps the operating request at the top-stage
+    capacity, bounds `min_plr` (explicit, else the lowest/top stage ratio when
+    below `1.0`, else `0.25` as a documented HARES MSHP policy default), and
+    cycles Stage 0 below the minimum. The continuous `VrfEnergyPlus` defrost
+    multipliers follow EnergyPlus VRF; HARES's optional discrete defrost
+    tracker advances on the coarse simulation step as an explicitly named
+    extension rather than event-level EnergyPlus parity, as is the `300 s`
+    reversal lock with its `Off`-step hold semantics.
+  - **Legacy and input boundaries:** single-head mini-split classes remain
+    bitwise unchanged. The v1 composite requires `N >= 2` unique conditioned
+    indoor head zones, exclusive head zones, full `1.0` service fractions on
+    both axes, one air-cooled compressor, no heat recovery, no integrated
+    electric backup, no continuous-fan contract, and fails closed on unscoped
+    controls, ambiguous or missing zone signals, live add/replace, and all
+    invalid HPXML/manifest combinations. Only the composite's own classes and
+    output surfaces change.
+- **Justification:** class (c) with a class (a) component. OCHRE has no
+  multi-head system to align with, and EnergyPlus's VRF implementation targets
+  commercial equipment and performance curves unavailable in residential
+  HPXML. HARES keeps the EnergyPlus VRF evaluation ordering where the physics
+  applies, while its residential combination-ratio envelope, cold-standby
+  parasitics, single-split stage proxy, discrete defrost option, reversal
+  lock, and residual-based metering are explicit, documented extensions needed
+  for residential mini-split behavior and internal meter closure.
+- **Measured impact:** no committed golden manifest or OCHRE parity fixture
+  declares a multi-head composite, so all twelve golden payloads and the
+  legacy single-head paths remain bitwise unchanged. The composite's plant,
+  conservation, permutation, checkpoint and zero-allocation behavior are
+  pinned by the multi-head equipment and integration suites; the full-dwelling
+  verification runs mid-reversal and mid-defrost restores bitwise and a
+  three-head steady-state step allocates nothing after step 1 in debug and
+  release builds.
+- **Pinning tests:** `crates/hares-equipment/src/hvac/multi_head/tests.rs`,
+  `crates/hares-equipment/src/hvac/multi_head/physics.rs`,
+  `crates/hares-equipment/src/hvac/multi_head/allocation.rs`,
+  `crates/hares-equipment/src/hvac/multi_head/controls.rs`,
+  `crates/hares-equipment/src/hvac/multi_head/checkpoint.rs`,
+  `crates/hares-core/tests/multi_head_inputs.rs`,
+  `crates/hares-core/tests/multi_head_runtime.rs`,
+  `crates/hares-core/tests/whole_step_allocation.rs`, and
+  `crates/hares-core/src/dwelling/autosize.rs`.

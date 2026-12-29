@@ -1,7 +1,7 @@
 //! Multi-head mini-split runtime wiring: the composite in the live dwelling
 //! stepping pipeline, per-zone telemetry and metrics, dual end-use recording,
-//! the natural-ventilation interlock, and the per-zone thermal consistency
-//! checks.
+//! the natural-ventilation interlock, per-zone thermal consistency checks,
+//! checkpoint resume, and end-to-end assembly and conservation verification.
 
 mod common;
 
@@ -13,10 +13,10 @@ use std::sync::Arc;
 
 use arrow::array::{Array, Float64Array};
 use arrow::record_batch::RecordBatch;
-use common::{cz2a_config, project_root};
-use hares_core::{Dwelling, DwellingConfig, RunResult};
+use common::{assert_step_bitwise, cz2a_config, project_root};
+use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingConfig, RunResult, StepResult};
 use hares_input::{Destination, Frequency, InputSource, ReportSpec, Selection};
-use hares_types::{ControlSignal, OperatingMode, ZoneId};
+use hares_types::{ControlSignal, EndUse, HaresError, OperatingMode, ZoneId, telemetry_keys as tk};
 use serde_json::json;
 
 const STEP_SECS: i64 = 900;
@@ -149,7 +149,17 @@ fn multi_head_config(
     steps: usize,
     report_verbosity: u8,
 ) -> DwellingConfig {
-    let mut config = cz2a_config(((steps as i64) * STEP_SECS).max(STEP_SECS), STEP_SECS, None);
+    multi_head_config_at(xml, manifest, steps, report_verbosity, STEP_SECS)
+}
+
+fn multi_head_config_at(
+    xml: &str,
+    manifest: &str,
+    steps: usize,
+    report_verbosity: u8,
+    step_secs: i64,
+) -> DwellingConfig {
+    let mut config = cz2a_config(((steps as i64) * step_secs).max(step_secs), step_secs, None);
     config.hpxml = InputSource::Text(Arc::from(xml));
     config.zone_manifest = Some(InputSource::Text(Arc::from(manifest)));
     config.settings.sim_config.metrics = true;
@@ -686,4 +696,905 @@ fn multi_head_legacy_single_head_declared_end_uses_stay_single_aggregate() {
         catalogue.equipment_end_uses(),
         "the legacy declared-end-use view matches the primary one-per-equipment view"
     );
+}
+
+fn composite_equipment(dwelling: &Dwelling) -> &dyn hares_equipment::Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split")
+        .map(|eq| eq.as_ref())
+        .expect("the multi-head composite is on the roster")
+}
+
+fn composite_zones(dwelling: &Dwelling) -> Vec<ZoneId> {
+    let hares_equipment::EquipmentZoneBindings::Many(zones) =
+        composite_equipment(dwelling).zone_bindings()
+    else {
+        panic!("the composite binds multiple head zones");
+    };
+    zones.to_vec()
+}
+
+fn assert_composite_state_bitwise(left: &Dwelling, right: &Dwelling, label: &str) {
+    let left_eq = composite_equipment(left);
+    let right_eq = composite_equipment(right);
+    for (key, value) in left_eq.telemetry().iter_all() {
+        let other = right_eq.telemetry().get(key).unwrap_or_else(|| {
+            panic!("{label}: telemetry key '{key}' missing on the restored composite")
+        });
+        assert_eq!(
+            value.to_bits(),
+            other.to_bits(),
+            "{label}: composite telemetry '{key}' differs on bits"
+        );
+    }
+    assert_eq!(
+        postcard::to_allocvec(left_eq.core_output()).expect("left core output serializes"),
+        postcard::to_allocvec(right_eq.core_output()).expect("right core output serializes"),
+        "{label}: composite core outputs differ on bits"
+    );
+    for zone in composite_zones(left) {
+        assert_eq!(
+            left_eq.per_zone_thermal_output_w(zone).map(f64::to_bits),
+            right_eq.per_zone_thermal_output_w(zone).map(f64::to_bits),
+            "{label}: per-zone thermal output for zone {} differs",
+            zone.0
+        );
+        assert_eq!(
+            left_eq.per_zone_hvac_electric_w(zone).map(f64::to_bits),
+            right_eq.per_zone_hvac_electric_w(zone).map(f64::to_bits),
+            "{label}: per-zone electric attribution for zone {} differs",
+            zone.0
+        );
+        assert_eq!(
+            left_eq
+                .per_zone_unmet_sensible_w(zone)
+                .map(|(heating, cooling)| (heating.to_bits(), cooling.to_bits())),
+            right_eq
+                .per_zone_unmet_sensible_w(zone)
+                .map(|(heating, cooling)| (heating.to_bits(), cooling.to_bits())),
+            "{label}: per-zone unmet demand for zone {} differs on bits",
+            zone.0
+        );
+    }
+}
+
+fn assert_first_post_restore_ideal_capacities_match(
+    continuous: &Dwelling,
+    restored: &Dwelling,
+    label: &str,
+) {
+    let expected = continuous
+        .thermal_solver()
+        .snapshot_state()
+        .last_good_capacity_w;
+    let actual = restored
+        .thermal_solver()
+        .snapshot_state()
+        .last_good_capacity_w;
+    assert!(
+        !expected.is_empty(),
+        "{label}: the first post-restore step must solve ideal capacity"
+    );
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{label}: first post-restore ideal-capacity zone count differs"
+    );
+    for ((actual_zone, actual_capacity), (expected_zone, expected_capacity)) in
+        actual.iter().zip(&expected)
+    {
+        assert_eq!(
+            actual_zone, expected_zone,
+            "{label}: first post-restore ideal-capacity zone differs"
+        );
+        assert_eq!(
+            actual_capacity.to_bits(),
+            expected_capacity.to_bits(),
+            "{label}: first post-restore ideal capacity for zone {actual_zone:?} differs on bits"
+        );
+    }
+}
+
+fn assert_runs_match_bitwise(
+    continuous: &mut Dwelling,
+    restored: &mut Dwelling,
+    remaining_steps: usize,
+    label: &str,
+) {
+    for step in 0..remaining_steps {
+        let expected = continuous
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: continuous step {step} fails: {err}"));
+        let actual = restored
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: restored step {step} fails: {err}"));
+        assert_step_bitwise(
+            &actual,
+            &expected,
+            &format!("{label}: post-restore step {step}"),
+        );
+        assert_composite_state_bitwise(restored, continuous, &format!("{label}: step {step}"));
+    }
+}
+
+fn assert_reports_and_metrics_match(
+    continuous: &mut Dwelling,
+    restored: &mut Dwelling,
+    label: &str,
+) {
+    let expected = continuous.finish().expect("continuous run finishes");
+    let actual = restored.finish().expect("restored run finishes");
+    assert_eq!(
+        actual.reports.len(),
+        expected.reports.len(),
+        "{label}: report count differs"
+    );
+    for (actual_report, expected_report) in actual.reports.iter().zip(&expected.reports) {
+        assert_eq!(
+            actual_report.name, expected_report.name,
+            "{label}: report name"
+        );
+        assert_eq!(
+            actual_report.rows, expected_report.rows,
+            "{label}: row count"
+        );
+        assert_eq!(
+            actual_report.batches(),
+            expected_report.batches(),
+            "{label}: report '{}' frames differ",
+            actual_report.name
+        );
+        let actual_columns = batch_f64_columns(actual_report.batches());
+        let expected_columns = batch_f64_columns(expected_report.batches());
+        assert_eq!(
+            actual_columns.len(),
+            expected_columns.len(),
+            "{label}: report '{}' float-column count differs",
+            actual_report.name
+        );
+        for (name, actual_values) in actual_columns {
+            let expected_values = expected_columns.get(&name).unwrap_or_else(|| {
+                panic!(
+                    "{label}: report '{}' is missing float column '{name}'",
+                    actual_report.name
+                )
+            });
+            assert_eq!(
+                actual_values.len(),
+                expected_values.len(),
+                "{label}: report '{name}' row count differs"
+            );
+            for (row, (actual, expected)) in actual_values.iter().zip(expected_values).enumerate() {
+                assert_eq!(
+                    actual.map(f64::to_bits),
+                    expected.map(f64::to_bits),
+                    "{label}: report column '{name}' row {row} differs on bits"
+                );
+            }
+        }
+    }
+    let actual_metrics = actual.metrics.as_ref().expect("restored metrics present");
+    let expected_metrics = expected
+        .metrics
+        .as_ref()
+        .expect("continuous metrics present");
+    let actual_metrics_json =
+        serde_json::to_value(actual_metrics).expect("restored metrics serialize");
+    let expected_metrics_json =
+        serde_json::to_value(expected_metrics).expect("continuous metrics serialize");
+    assert_eq!(
+        serde_json::to_vec(&actual_metrics_json).expect("restored metrics canonicalize"),
+        serde_json::to_vec(&expected_metrics_json).expect("continuous metrics canonicalize"),
+        "{label}: per-zone metrics differ on bits"
+    );
+    for key in ["living", "bedroom"] {
+        let zone = actual_metrics
+            .zone_metrics
+            .get(key)
+            .unwrap_or_else(|| panic!("{label}: zone metrics for '{key}'"));
+        assert!(
+            zone.hvac_electric_kwh.is_some()
+                && zone.hvac_heating_delivered_kwh.is_some()
+                && zone.hvac_cooling_delivered_kwh.is_some()
+                && zone.unmet_heating_kwh.is_some()
+                && zone.unmet_cooling_kwh.is_some(),
+            "{label}: multi-head zone metrics for '{key}' are populated"
+        );
+    }
+}
+
+#[test]
+fn multi_head_checkpoint_restore_mid_defrost_is_bitwise_continuous() {
+    let manifest = manifest_with_setpoints(30.0, 35.0, 30.0, 35.0);
+    let xml = fixture_xml_with_setpoints(86.0, 95.0, 86.0, 95.0);
+    let steps = 12;
+    let config = multi_head_config_at(&xml, &manifest, steps, 8, 60);
+    let mut continuous = Dwelling::from_config(config.clone()).expect("continuous builds");
+    let mut checkpoint_step = None;
+    for step in 0..6 {
+        let result = continuous.step().expect("defrost warm-in step runs");
+        let telemetry = composite_equipment(&continuous).telemetry();
+        let defrost_active = telemetry.get(tk::DEFROST_ACTIVE).unwrap_or(0.0) > 0.5;
+        if defrost_active && result.hvac_heating_w > 1.0 {
+            checkpoint_step = Some(step);
+            break;
+        }
+    }
+    let checkpoint_step =
+        checkpoint_step.expect("the cold heating run reaches an active defrost step");
+    let checkpoint = continuous
+        .save_checkpoint()
+        .expect("mid-defrost checkpoint saves");
+    let mut restored = Dwelling::from_config(config).expect("restored target builds");
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("mid-defrost checkpoint restores");
+
+    let expected_first = continuous
+        .step()
+        .expect("continuous first post-restore step");
+    let actual_first = restored.step().expect("restored first post-restore step");
+    assert_step_bitwise(
+        &actual_first,
+        &expected_first,
+        &format!("mid-defrost first post-restore step after checkpoint step {checkpoint_step}"),
+    );
+    assert_composite_state_bitwise(
+        &restored,
+        &continuous,
+        "mid-defrost first post-restore step",
+    );
+    assert_first_post_restore_ideal_capacities_match(&continuous, &restored, "mid-defrost");
+    let delivered_keys: Vec<String> = composite_equipment(&restored)
+        .telemetry()
+        .keys()
+        .filter(|key| key.ends_with("_delivered_coil_w"))
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        delivered_keys.len(),
+        2,
+        "both heads publish coil delivery telemetry"
+    );
+    for key in delivered_keys {
+        let delivered = composite_equipment(&restored)
+            .telemetry()
+            .get(&key)
+            .unwrap_or_else(|| panic!("missing coil delivery telemetry '{key}'"));
+        assert!(
+            delivered > 0.0,
+            "the first post-restore defrost step drives ideal capacity ({key} = {delivered} W)"
+        );
+    }
+    assert_runs_match_bitwise(
+        &mut continuous,
+        &mut restored,
+        steps - checkpoint_step - 2,
+        "mid-defrost",
+    );
+    assert_reports_and_metrics_match(&mut continuous, &mut restored, "mid-defrost");
+}
+
+#[test]
+fn multi_head_checkpoint_restore_mid_reversal_lock_is_bitwise_continuous() {
+    let manifest = manifest_with_setpoints(30.0, 35.0, 30.0, 35.0);
+    let xml = fixture_xml_with_setpoints(86.0, 95.0, 86.0, 95.0);
+    let steps = 16;
+    let config = multi_head_config_at(&xml, &manifest, steps, 8, 60);
+    let mut continuous = Dwelling::from_config(config.clone()).expect("continuous builds");
+    let mut heated = false;
+    for _ in 0..6 {
+        let result = continuous.step().expect("heating warm-in step runs");
+        if result.hvac_heating_w > 1.0 {
+            heated = true;
+            break;
+        }
+    }
+    assert!(
+        heated,
+        "the cold fixture must deliver heating before the reversal"
+    );
+    let living = zone_id(&continuous, "living");
+    let bedroom = zone_id(&continuous, "bedroom");
+    for zone in [living, bedroom] {
+        continuous.apply_control(
+            "Multi Head Mini Split",
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(10.0),
+                cooling_setpoint_c: Some(15.5),
+                deadband_c: None,
+            },
+        );
+    }
+    let held = continuous
+        .step()
+        .expect("the reversal-locked step succeeds");
+    assert_eq!(
+        held.hvac_cooling_w, 0.0,
+        "the 300 s reversal lock holds the opposite mode off mid-lock"
+    );
+    let checkpoint = continuous
+        .save_checkpoint()
+        .expect("mid-reversal checkpoint saves");
+    let mut restored = Dwelling::from_config(config).expect("restored target builds");
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("mid-reversal checkpoint restores");
+
+    let mut cooling_committed = false;
+    for step in 0..6 {
+        let expected = continuous.step().expect("continuous post-restore step");
+        let actual = restored.step().expect("restored post-restore step");
+        assert_step_bitwise(
+            &actual,
+            &expected,
+            &format!("mid-reversal post-restore step {step}"),
+        );
+        assert_composite_state_bitwise(
+            &restored,
+            &continuous,
+            &format!("mid-reversal step {step}"),
+        );
+        if step == 0 {
+            assert_eq!(
+                actual.hvac_cooling_w, 0.0,
+                "the first post-restore step remains inside the reversal lock"
+            );
+            assert_first_post_restore_ideal_capacities_match(
+                &continuous,
+                &restored,
+                "mid-reversal",
+            );
+        }
+        cooling_committed |= actual.hvac_cooling_w > 1.0;
+    }
+    assert!(
+        cooling_committed,
+        "the reversal lock expires and cooling begins within the post-restore window"
+    );
+    assert_reports_and_metrics_match(&mut continuous, &mut restored, "mid-reversal");
+}
+
+#[test]
+fn multi_head_checkpoint_rejects_mismatched_blob_version_and_malformed_zone_metrics() {
+    let manifest = manifest_with_setpoints(30.0, 35.0, 30.0, 35.0);
+    let xml = fixture_xml_with_setpoints(86.0, 95.0, 86.0, 95.0);
+    let config = multi_head_config_at(&xml, &manifest, 4, 8, 60);
+    let mut source = Dwelling::from_config(config.clone()).expect("source builds");
+    source.step().expect("source warm-in step");
+    source.step().expect("source step");
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+    let mut target = Dwelling::from_config(config.clone()).expect("target builds");
+    target.step().expect("target step");
+    let before = target
+        .save_checkpoint()
+        .expect("target pre-restore checkpoint");
+
+    let mut wrong_version = checkpoint.clone();
+    let blob = wrong_version
+        .equipment_states
+        .iter_mut()
+        .find(|state| state.name == "Multi Head Mini Split")
+        .expect("the composite blob rides the checkpoint")
+        .blob
+        .as_mut_slice();
+    blob[..4].copy_from_slice(&2u32.to_le_bytes());
+    let err = target
+        .load_checkpoint(wrong_version)
+        .expect_err("a mismatched equipment-local blob version fails closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("Multi Head Mini Split checkpoint version mismatch")
+            && message.contains("blob=2")
+            && message.contains("expected=1"),
+        "got: {message}"
+    );
+    assert!(
+        matches!(err, HaresError::Equipment(_)),
+        "equipment blob version mismatch is a typed Equipment error, got {err:?}"
+    );
+    assert_eq!(
+        target
+            .save_checkpoint()
+            .expect("target checkpoint after refusal"),
+        before,
+        "the rejected blob version leaves the dwelling unchanged"
+    );
+
+    let mut malformed = checkpoint.clone();
+    let zone_accumulators = &mut malformed
+        .metrics
+        .as_mut()
+        .expect("the metrics snapshot rides the checkpoint")
+        .accumulators
+        .zone_accumulators;
+    assert!(
+        !zone_accumulators.is_empty(),
+        "a multi-head metrics run carries per-zone accumulators"
+    );
+    zone_accumulators[0].hvac_electric_j = -1.0;
+    let err = target
+        .load_checkpoint(malformed)
+        .expect_err("a negative zone electric accumulator fails closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("zone_accumulators[0].hvac_electric_j is negative"),
+        "got: {message}"
+    );
+    assert!(
+        matches!(err, HaresError::InvalidState(_)),
+        "malformed metrics accumulator is a typed InvalidState error, got {err:?}"
+    );
+    assert_eq!(
+        target
+            .save_checkpoint()
+            .expect("target checkpoint after refusal"),
+        before,
+        "the rejected zone accumulator leaves the dwelling unchanged"
+    );
+
+    let mut malformed = checkpoint.clone();
+    malformed
+        .metrics
+        .as_mut()
+        .expect("the metrics snapshot rides the checkpoint")
+        .accumulators
+        .zone_accumulators[0]
+        .unmet_heating_j = f64::NAN;
+    let err = target
+        .load_checkpoint(malformed)
+        .expect_err("a non-finite zone unmet accumulator fails closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("zone_accumulators[0].unmet_heating_j is not finite"),
+        "got: {message}"
+    );
+    assert_eq!(
+        target
+            .save_checkpoint()
+            .expect("target checkpoint after refusal"),
+        before,
+        "the rejected non-finite zone accumulator leaves the dwelling unchanged"
+    );
+}
+
+fn xml_without_heat_pump() -> String {
+    let xml = fixture_xml();
+    let start = xml.find("<HeatPump>").expect("heat pump opens");
+    let end = xml.find("</HeatPump>").expect("heat pump closes") + "</HeatPump>".len();
+    format!("{}{}", &xml[..start], &xml[end..])
+}
+
+fn reverse_indoor_head_order(xml: &str) -> String {
+    let first_start = xml.find("<IndoorHead>").expect("first IndoorHead opens");
+    let first_end = xml[first_start..]
+        .find("</IndoorHead>")
+        .expect("first IndoorHead closes")
+        + first_start
+        + "</IndoorHead>".len();
+    let second_start = xml[first_end..]
+        .find("<IndoorHead>")
+        .expect("second IndoorHead opens")
+        + first_end;
+    let second_end = xml[second_start..]
+        .find("</IndoorHead>")
+        .expect("second IndoorHead closes")
+        + second_start
+        + "</IndoorHead>".len();
+    let first = &xml[first_start..first_end];
+    let second = &xml[second_start..second_end];
+    let separator = &xml[first_end..second_start];
+    format!(
+        "{}{}{}{}{}",
+        &xml[..first_start],
+        second,
+        separator,
+        first,
+        &xml[second_end..]
+    )
+}
+
+fn manifest_mini_split(equipment: &str, reverse_heads: bool) -> String {
+    let living_head = r#"[[mini_split_systems.heads]]
+head_id = "h_liv"
+zone_key = "living"
+cooling_capacity_w = 3500.0
+heating_capacity_w = 3600.0
+rated_shr = 0.8
+fan_power_w = 30.0
+"#;
+    let bedroom_head = r#"[[mini_split_systems.heads]]
+head_id = "h_bed"
+zone_key = "bedroom"
+cooling_capacity_w = 2500.0
+heating_capacity_w = 2600.0
+rated_shr = 0.8
+fan_power_w = 25.0
+"#;
+    let heads = if reverse_heads {
+        format!("{bedroom_head}\n{living_head}")
+    } else {
+        format!("{living_head}\n{bedroom_head}")
+    };
+    format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+heating_setpoint_c = 30.0
+cooling_setpoint_c = 35.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 30.0
+volume_m3 = 75.0
+heating_setpoint_c = 30.0
+cooling_setpoint_c = 35.0
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+
+[[mini_split_systems]]
+equipment = "{equipment}"
+[mini_split_systems.outdoor]
+pan_heater_w = 120.0
+[mini_split_systems.outdoor.cooling]
+rating = {{ kind = "SEER2", value = 18.0 }}
+rated_capacity_w = 8000.0
+[mini_split_systems.outdoor.heating]
+rating = {{ kind = "HSPF2", value = 9.0 }}
+rated_capacity_w = 8000.0
+
+{heads}"#
+    )
+}
+
+fn assert_multi_head_step_conservation(dwelling: &Dwelling, result: &StepResult, label: &str) {
+    let composite = composite_equipment(dwelling);
+    let core = composite.core_output();
+    let meter = core
+        .flows
+        .electric_w
+        .expect("the composite publishes its meter")
+        .net_consumption_w();
+    let zones = composite_zones(dwelling);
+    let sum_electric: f64 = zones
+        .iter()
+        .map(|zone| {
+            composite
+                .per_zone_hvac_electric_w(*zone)
+                .unwrap_or_else(|| panic!("{label}: zone {} has no electric attribution", zone.0))
+        })
+        .sum();
+    assert!(
+        (sum_electric - meter).abs() <= 1e-12,
+        "{label}: per-head electric sum {sum_electric} W must close on meter {meter} W within 1e-12 W"
+    );
+    let heating_channel = composite.electric_power_for_end_use(&EndUse::HVAC_HEATING);
+    let cooling_channel = composite.electric_power_for_end_use(&EndUse::HVAC_COOLING);
+    assert!(
+        (heating_channel + cooling_channel - meter).abs() <= 1e-12,
+        "{label}: dual end-use channels {} + {} W must close on the meter {meter} W",
+        heating_channel,
+        cooling_channel
+    );
+    assert_eq!(
+        (heating_channel + cooling_channel).to_bits(),
+        meter.to_bits(),
+        "{label}: dual end-use channel sum must carry the identical meter bits"
+    );
+    assert_eq!(
+        result.net_electric_power_w.to_bits(),
+        meter.to_bits(),
+        "{label}: the dwelling's electrical port total must carry the identical composite meter bits"
+    );
+    let core_thermal = core
+        .flows
+        .thermal_output_w
+        .expect("the composite publishes its thermal output");
+    let per_zone_thermal: f64 = zones
+        .iter()
+        .map(|zone| {
+            composite
+                .per_zone_thermal_output_w(*zone)
+                .unwrap_or_else(|| panic!("{label}: zone {} has no thermal delivery", zone.0))
+        })
+        .sum();
+    assert!(
+        (per_zone_thermal - core_thermal).abs() <= 1e-12,
+        "{label}: per-zone thermal sum {per_zone_thermal} W must equal core output {core_thermal} W"
+    );
+    let gains = dwelling.thermal_solver().component_gains();
+    for zone in &zones {
+        let zone_gains = gains
+            .by_zone
+            .iter()
+            .find(|(candidate, _)| candidate == zone)
+            .map(|(_, gains)| gains)
+            .unwrap_or_else(|| panic!("{label}: zone {} gains are published", zone.0));
+        let signed_gain = zone_gains.hvac_heating_w + zone_gains.hvac_cooling_w;
+        let delivered = composite
+            .per_zone_thermal_output_w(*zone)
+            .expect("zone thermal output");
+        // Production's per-zone consistency check validates the full HVAC
+        // port delta against per_zone_thermal_output_w every step. The
+        // envelope component-gain column carries the zone sensible column
+        // without the humidity-port latent share, so compare it directly on
+        // heating steps where latent delivery is zero.
+        if delivered >= 0.0 {
+            assert!(
+                (signed_gain - delivered).abs() <= 1e-12,
+                "{label}: zone {} thermal consistency: gains {signed_gain} W vs composite {delivered} W",
+                zone.0
+            );
+        }
+        let (unmet_heating, unmet_cooling) = composite
+            .per_zone_unmet_sensible_w(*zone)
+            .expect("zone unmet demand");
+        assert!(unmet_heating.is_finite() && unmet_heating >= 0.0);
+        assert!(unmet_cooling.is_finite() && unmet_cooling >= 0.0);
+    }
+    assert_eq!(
+        dwelling.health().port_rollbacks,
+        0,
+        "{label}: a consistent multi-head step must not roll back"
+    );
+}
+
+fn assert_checkpoint_bitwise(
+    left: &hares_core::DwellingCheckpoint,
+    right: &hares_core::DwellingCheckpoint,
+    label: &str,
+) {
+    // JSON `Value`'s ordered maps remove iteration noise while preserving
+    // numeric distinctions such as signed zero.
+    let left = serde_json::to_value(left).expect("left checkpoint serializes");
+    let right = serde_json::to_value(right).expect("right checkpoint serializes");
+    assert_eq!(
+        serde_json::to_vec(&left).expect("left canonical checkpoint serializes"),
+        serde_json::to_vec(&right).expect("right canonical checkpoint serializes"),
+        "{label}: end-of-run checkpoint state must be bitwise identical"
+    );
+}
+
+fn run_multi_head_pair(left: &mut Dwelling, right: &mut Dwelling, steps: usize, label: &str) {
+    for step in 0..steps {
+        let expected = left
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: left step {step} fails: {err}"));
+        let actual = right
+            .step()
+            .unwrap_or_else(|err| panic!("{label}: right step {step} fails: {err}"));
+        assert_multi_head_step_conservation(left, &expected, &format!("{label}: left step {step}"));
+        assert_multi_head_step_conservation(right, &actual, &format!("{label}: right step {step}"));
+        assert_step_bitwise(&actual, &expected, &format!("{label}: step {step}"));
+        assert_composite_state_bitwise(right, left, &format!("{label}: step {step}"));
+    }
+    let right_checkpoint = right.save_checkpoint().expect("right checkpoint");
+    let left_checkpoint = left.save_checkpoint().expect("left checkpoint");
+    assert_checkpoint_bitwise(&left_checkpoint, &right_checkpoint, label);
+    assert_reports_and_metrics_match(left, right, label);
+}
+
+#[test]
+fn multi_head_hpxml_declaration_order_permutation_is_bit_identical_end_to_end() {
+    let manifest = manifest_with_setpoints(30.0, 35.0, 30.0, 35.0);
+    let xml = fixture_xml_with_setpoints(86.0, 95.0, 86.0, 95.0);
+    let reversed_xml = reverse_indoor_head_order(&xml);
+    assert_ne!(xml, reversed_xml, "the head declaration order is reversed");
+    let steps = 24;
+    let mut forward = Dwelling::from_config(multi_head_config(&xml, &manifest, steps, 8))
+        .expect("forward-declared dwelling builds");
+    let mut reversed = Dwelling::from_config(multi_head_config(&reversed_xml, &manifest, steps, 8))
+        .expect("reversed-declared dwelling builds");
+    assert_eq!(
+        forward.equipment().len(),
+        1,
+        "the HPXML fixture carries the composite alone"
+    );
+    run_multi_head_pair(&mut forward, &mut reversed, steps, "hpxml head permutation");
+}
+
+#[test]
+fn multi_head_cooling_assembly_conserves_energy_ports_and_meters() {
+    let manifest = manifest_with_setpoints(5.0, 10.0, 5.0, 10.0);
+    let xml = fixture_xml_with_setpoints(41.0, 50.0, 41.0, 50.0);
+    let steps = 24;
+    let with_july_start = || {
+        let mut config = multi_head_config(&xml, &manifest, steps, 8);
+        config.settings.sim_config.start_time =
+            chrono::DateTime::parse_from_rfc3339("2023-07-01T00:00:00-07:00")
+                .expect("July start parses")
+                .fixed_offset();
+        config
+    };
+    let mut dwelling =
+        Dwelling::from_config(with_july_start()).expect("the cooling dwelling builds");
+    let mut cooling_delivered = false;
+    for step in 0..steps {
+        let result = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("cooling step {step} fails: {err}"));
+        assert_multi_head_step_conservation(&dwelling, &result, &format!("cooling step {step}"));
+        cooling_delivered |= result.hvac_cooling_w > 1.0;
+    }
+    assert!(cooling_delivered, "the July window delivers cooling");
+}
+
+#[test]
+fn multi_head_manifest_builder_and_permuted_assembly_conserve_end_to_end() {
+    let xml = xml_without_heat_pump();
+    let manifest = manifest_mini_split("MSHP-Manifest", false);
+    let reversed_manifest = manifest_mini_split("MSHP-Manifest", true);
+    assert_ne!(
+        manifest, reversed_manifest,
+        "the manifest head order is reversed"
+    );
+    let steps = 24;
+    let config = multi_head_config(&xml, &manifest, steps, 8);
+    let reversed_config = multi_head_config(&xml, &reversed_manifest, steps, 8);
+    let mut direct = Dwelling::from_config(config.clone()).expect("manifest dwelling builds");
+    let mut reversed =
+        Dwelling::from_config(reversed_config).expect("reversed manifest dwelling builds");
+    assert_eq!(
+        direct.equipment().len(),
+        1,
+        "the manifest fixture carries the composite alone"
+    );
+    run_multi_head_pair(
+        &mut direct,
+        &mut reversed,
+        steps,
+        "manifest head permutation",
+    );
+
+    let builder = DwellingBlueprintBuilder::from_config(config).expect("blueprint builder builds");
+    let blueprint = builder.freeze().expect("the multi-head blueprint freezes");
+    let mut built = blueprint.build().expect("the multi-head blueprint builds");
+    let mut direct_again = Dwelling::from_config(multi_head_config(&xml, &manifest, steps, 8))
+        .expect("direct manifest dwelling builds");
+    run_multi_head_pair(
+        &mut built,
+        &mut direct_again,
+        steps,
+        "blueprint builder assembly",
+    );
+}
+
+#[test]
+fn multi_head_zone_scoped_controls_reach_only_their_head_end_to_end() {
+    let manifest = manifest_with_setpoints(25.0, 30.0, 25.0, 30.0);
+    let xml = fixture_xml_with_setpoints(77.0, 86.0, 77.0, 86.0);
+    let mut dwelling = Dwelling::from_config(multi_head_config(&xml, &manifest, 6, 8))
+        .expect("the multi-head dwelling builds");
+    let living = zone_id(&dwelling, "living");
+    let bedroom = zone_id(&dwelling, "bedroom");
+    dwelling.apply_control(
+        "Multi Head Mini Split",
+        ControlSignal::ZoneThermalSetpoint {
+            zone: bedroom,
+            heating_setpoint_c: Some(18.0),
+            cooling_setpoint_c: Some(24.0),
+            deadband_c: Some(1.5),
+        },
+    );
+    dwelling
+        .step()
+        .expect("the zone-scoped setpoint step succeeds");
+    let composite = composite_equipment(&dwelling);
+    let living_setpoints = composite
+        .per_zone_setpoints_c(living)
+        .expect("living setpoints");
+    let bedroom_setpoints = composite
+        .per_zone_setpoints_c(bedroom)
+        .expect("bedroom setpoints");
+    assert_eq!(
+        living_setpoints,
+        (25.0, 30.0),
+        "living head keeps its setpoints"
+    );
+    assert_eq!(
+        bedroom_setpoints,
+        (18.0, 24.0),
+        "bedroom head takes the scoped setpoints"
+    );
+
+    dwelling.apply_control(
+        "Multi Head Mini Split",
+        ControlSignal::ZoneThermalSetpointDelta {
+            zone: bedroom,
+            heating_delta_c: Some(-1.0),
+            cooling_delta_c: Some(-1.0),
+        },
+    );
+    dwelling
+        .step()
+        .expect("the zone-scoped setpoint delta step succeeds");
+    let composite = composite_equipment(&dwelling);
+    assert_eq!(
+        composite.per_zone_setpoints_c(living),
+        Some((25.0, 30.0)),
+        "the delta does not move the living head"
+    );
+    assert_eq!(
+        composite.per_zone_setpoints_c(bedroom),
+        Some((24.0, 29.0)),
+        "the delta resolves against the scheduled pair for the bedroom head only"
+    );
+    let telemetry = dwelling.telemetry().expect("telemetry");
+    for (zone, expected_heating, expected_cooling) in [(living, 25.0, 30.0), (bedroom, 24.0, 29.0)]
+    {
+        let index = telemetry
+            .zone_ids
+            .iter()
+            .position(|candidate| *candidate == zone)
+            .expect("zone present in telemetry");
+        assert_eq!(telemetry.setpoint_heat_c[index], expected_heating);
+        assert_eq!(telemetry.setpoint_cool_c[index], expected_cooling);
+    }
+}
+
+fn autosized_multi_head_xml() -> String {
+    let mut xml = fixture_xml();
+    for block in [
+        "<CoolingCapacity units=\"Btu/hr\">24000</CoolingCapacity>\n",
+        "<HeatingCapacity units=\"Btu/hr\">24000</HeatingCapacity>\n",
+        "                    <CoolingCapacity units=\"Btu/hr\">12000</CoolingCapacity>\n",
+        "                    <HeatingCapacity units=\"Btu/hr\">12000</HeatingCapacity>\n",
+        "                    <CoolingCapacity units=\"Btu/hr\">10000</CoolingCapacity>\n",
+        "                    <HeatingCapacity units=\"Btu/hr\">10000</HeatingCapacity>\n",
+    ] {
+        assert!(xml.contains(block), "fixture carries {block:?}");
+        xml = xml.replace(block, "");
+    }
+    xml
+}
+
+#[test]
+fn multi_head_autosized_assembly_uses_terminal_sum_outdoor_capacity_end_to_end() {
+    let manifest = manifest_with_setpoints(30.0, 35.0, 30.0, 35.0);
+    let xml = autosized_multi_head_xml();
+    let steps = 8;
+    let config = multi_head_config_at(&xml, &manifest, steps, 8, 900);
+    let mut dwelling = Dwelling::from_config(config).expect("autosized multi-head dwelling builds");
+    let table = dwelling
+        .multi_head_stage_table("Multi Head Mini Split")
+        .expect("the post-autosize stage summary is exposed");
+    assert!(table.cooling.autosize && table.heating.autosize);
+    let cooling_heads: f64 = table.heads.iter().map(|head| head.cooling_capacity_w).sum();
+    let heating_heads: f64 = table.heads.iter().map(|head| head.heating_capacity_w).sum();
+    for (axis, head_sum, stage_capacities) in [
+        ("cooling", cooling_heads, &table.cooling.stage_capacities_w),
+        ("heating", heating_heads, &table.heating.stage_capacities_w),
+    ] {
+        let top = *stage_capacities.last().expect("autosized top stage");
+        assert!(
+            (top - head_sum).abs() <= 1e-6,
+            "{axis}: terminal-sum outdoor top stage {top} must equal the head rated sum {head_sum}"
+        );
+    }
+    let mut heating_delivered = false;
+    for step in 0..steps {
+        let result = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("autosized step {step} fails: {err}"));
+        assert_multi_head_step_conservation(&dwelling, &result, &format!("autosized step {step}"));
+        heating_delivered |= result.hvac_heating_w > 1.0;
+    }
+    assert!(heating_delivered, "the autosized heating run delivers heat");
 }

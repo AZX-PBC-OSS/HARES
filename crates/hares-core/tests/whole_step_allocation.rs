@@ -75,6 +75,11 @@
 //!   inside a single pre-sized chunk) pins zero steady-state allocations
 //!   across `record_step`, cached column reads, `ReportProjection`,
 //!   `RowWriter`, and `StreamingRecorder::push_row*`.
+//! - the three-head multi-head mini-split window (the multi-head HPXML
+//!   fixture extended with a third conditioned zone and indoor head, a
+//!   memory report selecting the multi-head columns, and metrics) steps
+//!   one warm-in step, then asserts zero allocations on every subsequent
+//!   step across the thermostat transition and active three-head heating.
 //!
 //! The census (the profiling instrument, three runs per fixture,
 //! identical per run): consumer_shape_900s carries 112 allocations over
@@ -1912,6 +1917,275 @@ fn the_multizone_open_doorway_step_allocates_nothing_in_steady_state() {
         active_doorway_steps, 31,
         "the asserted window must carry live open-doorway mixing on every step"
     );
+}
+
+/// The multi-head HPXML fixture extended with a third conditioned zone and
+/// third indoor head, so the three-head allocation gate exercises a real
+/// production HPXML assembly with three active heads.
+fn three_head_fixture_xml() -> String {
+    let xml = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"),
+    )
+    .expect("the multi-head fixture reads");
+    let xml = xml
+        .replace(
+            "<ConditionedFloorArea units=\"m2\">70</ConditionedFloorArea>",
+            "<ConditionedFloorArea units=\"m2\">90</ConditionedFloorArea>",
+        )
+        .replace(
+            "<ConditionedBuildingVolume units=\"m3\">175</ConditionedBuildingVolume>",
+            "<ConditionedBuildingVolume units=\"m3\">225</ConditionedBuildingVolume>",
+        );
+    let zone_anchor = "        </Zone>\n      </Zones>";
+    assert!(
+        xml.contains(zone_anchor),
+        "the fixture carries its zone list"
+    );
+    let study_zone = r#"        </Zone>
+        <Zone>
+          <SystemIdentifier id="study"/>
+          <ZoneName>Study</ZoneName>
+          <ZoneType>conditioned</ZoneType>
+          <Spaces>
+            <Space>
+              <SystemIdentifier id="SpaceStudy"/>
+              <SpaceName>Study</SpaceName>
+              <FloorArea units="m2">20</FloorArea>
+              <CeilingHeight units="m">2.5</CeilingHeight>
+            </Space>
+          </Spaces>
+        </Zone>
+      </Zones>"#;
+    let xml = xml.replacen(zone_anchor, study_zone, 1);
+    let wall_anchor = "          </Wall>\n        </Walls>";
+    assert!(
+        xml.contains(wall_anchor),
+        "the fixture carries its wall list"
+    );
+    let study_wall = r#"          </Wall>
+          <Wall>
+            <SystemIdentifier id="WallStudy"/>
+            <AttachedToSpace idref="SpaceStudy"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+            <Azimuth>180</Azimuth>
+          </Wall>
+        </Walls>"#;
+    let xml = xml.replacen(wall_anchor, study_wall, 1);
+    let roof_anchor = "          </Roof>\n        </Roofs>";
+    assert!(
+        xml.contains(roof_anchor),
+        "the fixture carries its roof list"
+    );
+    let study_roof = r#"          </Roof>
+          <Roof>
+            <SystemIdentifier id="RoofStudy"/>
+            <AttachedToSpace idref="SpaceStudy"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+            <Azimuth>180</Azimuth>
+            <Pitch>4</Pitch>
+          </Roof>
+        </Roofs>"#;
+    let xml = xml.replacen(roof_anchor, study_roof, 1);
+    let floor_anchor = "          </Floor>\n        </Floors>";
+    assert!(
+        xml.contains(floor_anchor),
+        "the fixture carries its floor list"
+    );
+    let study_floor = r#"          </Floor>
+          <Floor>
+            <SystemIdentifier id="FloorStudy"/>
+            <AttachedToSpace idref="SpaceStudy"/>
+            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+          </Floor>
+        </Floors>"#;
+    let xml = xml.replacen(floor_anchor, study_floor, 1);
+    let head_anchor = "                </IndoorHeads>";
+    assert!(
+        xml.contains(head_anchor),
+        "the fixture carries its indoor heads"
+    );
+    let study_head = r#"                  <IndoorHead>
+                    <SystemIdentifier id="HeadStudy"/>
+                    <AttachedToZone idref="study"/>
+                    <CoolingCapacity units="Btu/hr">8000</CoolingCapacity>
+                    <HeatingCapacity units="Btu/hr">8000</HeatingCapacity>
+                    <RatedSHR>0.8</RatedSHR>
+                    <FanPowerWatts>20</FanPowerWatts>
+                    <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+                    <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
+                    <Priority>3</Priority>
+                  </IndoorHead>
+                </IndoorHeads>"#;
+    let xml = xml.replacen(head_anchor, study_head, 1);
+    let control_anchor = "          </HVACControl>\n        </HVAC>";
+    assert!(
+        xml.contains(control_anchor),
+        "the fixture carries its controls"
+    );
+    let study_control = r#"          </HVACControl>
+          <HVACControl>
+            <SystemIdentifier id="ControlStudy"/>
+            <AttachedToZone idref="study"/>
+            <SetpointTempHeatingSeason>86</SetpointTempHeatingSeason>
+            <SetpointTempCoolingSeason>95</SetpointTempCoolingSeason>
+          </HVACControl>
+        </HVAC>"#;
+    xml.replacen(control_anchor, study_control, 1)
+        .replace(
+            "<SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>",
+            "<SetpointTempHeatingSeason>86</SetpointTempHeatingSeason>",
+        )
+        .replace(
+            "<SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>",
+            "<SetpointTempCoolingSeason>95</SetpointTempCoolingSeason>",
+        )
+}
+
+fn three_head_manifest() -> String {
+    r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+heating_setpoint_c = 30.0
+cooling_setpoint_c = 35.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 30.0
+volume_m3 = 75.0
+heating_setpoint_c = 30.0
+cooling_setpoint_c = 35.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 20.0
+volume_m3 = 50.0
+heating_setpoint_c = 30.0
+cooling_setpoint_c = 35.0
+
+[[occupancy]]
+zone_key = "living"
+share = 0.5
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.3
+
+[[occupancy]]
+zone_key = "study"
+share = 0.2
+"#
+    .to_string()
+}
+
+fn three_head_multi_head_dwelling() -> Dwelling {
+    let mut config = common::cz2a_config(16 * 60, 60, None);
+    config.hpxml = InputSource::Text(std::sync::Arc::from(three_head_fixture_xml()));
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        three_head_manifest(),
+    )));
+    config.settings.sim_config.metrics = true;
+    config.settings.sim_config.reports = vec![ReportSpec {
+        name: "frame".to_string(),
+        selection: Selection::Pattern("Multi*".to_string()),
+        frequency: Frequency::default(),
+        destination: Destination::Memory,
+    }];
+    Dwelling::from_config(config).expect("three-head multi-head dwelling builds")
+}
+
+/// The three-head multi-head mini-split steady state: the first step pays
+/// the one-time setup (telemetry schema registration, recorder first-row
+/// capacity, and metric plan allocation), then every subsequent full dwelling
+/// step - including all three heads' control, ideal-capacity dispatch,
+/// composite physics, per-zone recording columns, and metrics accumulation -
+/// allocates nothing in both debug and release profiles.
+#[test]
+fn the_three_head_multi_head_step_allocates_nothing_after_step_one() {
+    let mut dwelling = three_head_multi_head_dwelling();
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 1, "three-head first step");
+
+    let mut active_heating_steps = 0usize;
+    let mut all_heads_active = false;
+    for step in 1..16 {
+        let before = thread_allocations().expect("the counting allocator is installed");
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("three-head asserted step {step} must succeed: {err:?}"));
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "three-head multi-head steady-state step {step} allocated {} times after step 1; \
+             control, ideal-capacity dispatch, composite physics, per-zone recording, and \
+             metrics must stay allocation-free",
+            after - before,
+        );
+        let composite = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split")
+            .expect("the composite is on the roster");
+        let hares_equipment::EquipmentZoneBindings::Many(zones) = composite.zone_bindings() else {
+            panic!("the composite binds multiple zones");
+        };
+        let heated_heads = zones
+            .iter()
+            .filter(|zone| composite.per_zone_thermal_output_w(**zone).unwrap_or(0.0) > 1.0)
+            .count();
+        active_heating_steps += usize::from(heated_heads > 0);
+        all_heads_active |= heated_heads == zones.len();
+    }
+    assert!(
+        active_heating_steps > 0,
+        "at least one asserted step must exercise active multi-head delivery"
+    );
+    assert!(
+        all_heads_active,
+        "at least one asserted step must drive all three heads at once"
+    );
+    let result = dwelling.finish().expect("the three-head run finishes");
+    assert_eq!(result.reports.len(), 1, "the memory report finishes");
+    assert_eq!(
+        result.reports[0].rows, 16,
+        "the report records all 16 steps"
+    );
+    let schema = result.reports[0].batches()[0].schema();
+    let per_zone_electric_columns = schema
+        .fields()
+        .iter()
+        .filter(|field| {
+            field
+                .name()
+                .starts_with("Multi-Head HVAC Electric Power - ")
+        })
+        .count();
+    assert_eq!(
+        per_zone_electric_columns, 3,
+        "the report records the three heads' per-zone electric columns"
+    );
+    let metrics = result.metrics.as_ref().expect("metrics were requested");
+    assert_eq!(
+        metrics.zone_metrics.len(),
+        3,
+        "three per-zone metric entries"
+    );
+    for zone in metrics.zone_metrics.values() {
+        assert!(zone.hvac_electric_kwh.unwrap() > 0.0);
+    }
 }
 
 /// Exact allocation counts for a live ventilation roster mutation: the
