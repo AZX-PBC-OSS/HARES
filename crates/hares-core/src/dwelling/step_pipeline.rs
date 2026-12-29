@@ -79,13 +79,40 @@ enum InterlockDispatchCapture {
     Standalone,
 }
 
+/// Reads the first ventilation fan's read-only preview flow for this step.
+/// The exposed duct baseline follows the first ventilation fan's preview; the
+/// solver applies each fan's declared zone flow independently.
+fn preview_ventilation_flow(
+    equipment_models: &[Box<dyn hares_equipment::Equipment>],
+    env: &hares_types::EnvironmentState,
+) -> Result<Option<f64>> {
+    for equipment in equipment_models {
+        if let Some(flow) = equipment.preview_effective_ventilation_flow_m3_s(env) {
+            return Ok(Some(flow?));
+        }
+    }
+    Ok(None)
+}
+
+/// Pushes a live duct airflow context to every equipment model before
+/// ideal-capacity evaluation. The equipment hook is a no-op for equipment
+/// that does not model ducts. Zero allocation: the context is `Copy` and the
+/// loop reuses the equipment slice.
+fn deliver_duct_step_context(
+    equipment_models: &mut [Box<dyn hares_equipment::Equipment>],
+    context: hares_physics::duct_model::DuctStepContext,
+) {
+    for equipment in equipment_models {
+        equipment.set_duct_step_context(context);
+    }
+}
+
 /// Prepares the thermal solver's inputs and pushes the freshly prepared live
 /// duct airflow context to every equipment model before ideal-capacity
 /// evaluation. A ventilation fan's read-only preview aligns only the exposed
 /// duct baseline with this step's control and environment, leaving the legacy
 /// envelope inputs unchanged; the solver captures the indoor zone's fan-off
 /// infiltration and directional mechanical baseline.
-/// The equipment hook is a no-op for equipment that does not model ducts.
 /// Zero allocation: the context is `Copy` and the loops reuse the equipment
 /// slice.
 fn prepare_thermal_inputs_and_sync_ducts(
@@ -95,26 +122,17 @@ fn prepare_thermal_inputs_and_sync_ducts(
     equipment_models: &mut [Box<dyn hares_equipment::Equipment>],
     control: AirflowControl,
 ) -> Result<()> {
-    let mut duct_flow_m3_s = None;
-    for equipment in equipment_models.iter() {
-        if let Some(flow) = equipment.preview_effective_ventilation_flow_m3_s(env) {
-            duct_flow_m3_s = Some(flow?);
-            // The exposed duct baseline follows the first ventilation fan's
-            // preview; the solver applies each fan's declared zone flow
-            // independently.
-            break;
-        }
-    }
+    let duct_flow_m3_s = preview_ventilation_flow(equipment_models, env)?;
     thermal_solver.prepare_inputs_with_control_and_duct_flow(
         ports,
         env,
         control,
         duct_flow_m3_s,
     )?;
-    let context = thermal_solver.last_prepared_duct_step_context();
-    for equipment in equipment_models {
-        equipment.set_duct_step_context(context);
-    }
+    deliver_duct_step_context(
+        equipment_models,
+        thermal_solver.last_prepared_duct_step_context(),
+    );
     Ok(())
 }
 
@@ -889,7 +907,31 @@ impl StepPipeline {
         // only when no natural-ventilation policy exists at all.
         let nv_configured = !d.thermal_solver.config().natural_ventilation.is_empty();
         let preview_calls = nv_closes || (cfg!(feature = "observe") && nv_configured);
-        if preview_calls {
+        let preview_control = AirflowControl {
+            close_windows_for_hvac: false,
+            hvac_delivery_call: false,
+            actual_dehumidifier_active: None,
+        };
+        // On StarMesh the call preview only needs this step's open-window duct
+        // context, so the solver computes it without running a full prepare.
+        // ScriptF advances its checkpointed interior longwave warm starts on
+        // every prepare, so it keeps the full open prepare as the exact
+        // fallback below.
+        let lightweight_preview =
+            if preview_calls && d.thermal_solver.can_drop_open_preview_prepare() {
+                let duct_flow_m3_s = preview_ventilation_flow(&d.equipment, &d.latest_env)?;
+                let context = d.thermal_solver.preview_duct_step_context(
+                    &d.ports,
+                    &d.latest_env,
+                    preview_control,
+                    duct_flow_m3_s,
+                )?;
+                deliver_duct_step_context(&mut d.equipment, context);
+                Some((duct_flow_m3_s, context))
+            } else {
+                None
+            };
+        if preview_calls && lightweight_preview.is_none() {
             // Dynamic-duct previews need this step's open-window airflow, not
             // the previous step's context. Prepare before the call decision;
             // a calling unit is re-prepared below with its windows closed.
@@ -898,11 +940,7 @@ impl StepPipeline {
                 &d.ports,
                 &d.latest_env,
                 &mut d.equipment,
-                AirflowControl {
-                    close_windows_for_hvac: false,
-                    hvac_delivery_call: false,
-                    actual_dehumidifier_active: None,
-                },
+                preview_control,
             )?;
         }
         let mut direct_call_1c = false;
@@ -935,17 +973,44 @@ impl StepPipeline {
         let close_windows = nv_closes && direct_call_1c;
         d.step_close_windows_for_hvac = close_windows;
         d.step_hvac_delivery_call = direct_call_1c;
-        if !preview_calls || direct_call_1c {
+        let commit_control = AirflowControl {
+            close_windows_for_hvac: close_windows,
+            hvac_delivery_call: direct_call_1c,
+            actual_dehumidifier_active: None,
+        };
+        if let Some((duct_flow_m3_s, preview_context)) = lightweight_preview {
+            // The single committing prepare owns every piece of solver state
+            // for this step; the lightweight preview only delivered the
+            // context the call decision read.
+            d.thermal_solver.prepare_inputs_with_control_and_duct_flow(
+                &d.ports,
+                &d.latest_env,
+                commit_control,
+                duct_flow_m3_s,
+            )?;
+            if direct_call_1c {
+                // A calling step resyncs the final context so equipment
+                // receives both the preview and committing contexts.
+                deliver_duct_step_context(
+                    &mut d.equipment,
+                    d.thermal_solver.last_prepared_duct_step_context(),
+                );
+            } else {
+                // An idle preview step delivers one context: the lightweight
+                // context must equal this committing prepare's context.
+                debug_assert_eq!(
+                    d.thermal_solver.last_prepared_duct_step_context(),
+                    preview_context,
+                    "the lightweight preview context must match the committing prepare context"
+                );
+            }
+        } else if !preview_calls || direct_call_1c {
             prepare_thermal_inputs_and_sync_ducts(
                 &mut d.thermal_solver,
                 &d.ports,
                 &d.latest_env,
                 &mut d.equipment,
-                AirflowControl {
-                    close_windows_for_hvac: close_windows,
-                    hvac_delivery_call: direct_call_1c,
-                    actual_dehumidifier_active: None,
-                },
+                commit_control,
             )?;
         }
 

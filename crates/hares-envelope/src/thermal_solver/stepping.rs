@@ -2385,6 +2385,8 @@ impl ThermalSolver {
         let result = self.prepare_inputs_inner_commit(ports, env, control);
         if result.is_err() {
             self.restore_failed_prepare(previous_active_flow_model);
+        } else {
+            self.full_prepare_calls += 1;
         }
         result
     }

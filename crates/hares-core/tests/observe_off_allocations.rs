@@ -25,6 +25,8 @@ use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use std::path::PathBuf;
 
+mod common;
+
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
@@ -136,6 +138,42 @@ fn one_never_observing_step_between_the_reads_allocates_exactly_zero() {
         "one never-observing step allocated {} times: the step must pay \
          nothing for the observe feature",
         after - before,
+    );
+}
+
+/// The observe-only natural-ventilation call preview reuses the same scratch
+/// as the default build and allocates nothing while the observer is disabled.
+#[test]
+fn natural_ventilation_preview_never_observing_allocates_nothing() {
+    let mut dwelling = common::synthetic_natural_ventilation_dwelling(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = false",
+    );
+    let mut result = StepResult::default();
+    step_n(&mut dwelling, &mut result, 4, "natural-ventilation warm-in");
+    let previews = dwelling.thermal_solver().preview_duct_context_calls();
+    let prepares = dwelling.thermal_solver().full_prepare_calls();
+    let before = thread_allocations().expect("the counting allocator is installed");
+
+    step_n(
+        &mut dwelling,
+        &mut result,
+        24,
+        "natural-ventilation asserted",
+    );
+
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(after - before, 0);
+    assert_eq!(
+        dwelling.thermal_solver().preview_duct_context_calls() - previews,
+        24,
+        "the observe-only call preview must run throughout the asserted window"
+    );
+    assert_eq!(
+        dwelling.thermal_solver().full_prepare_calls() - prepares,
+        24
     );
 }
 

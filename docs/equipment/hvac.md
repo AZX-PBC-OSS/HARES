@@ -903,11 +903,15 @@ they reject sealing updates.
 
 The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
 directional mechanical supply and exhaust flows, and the config-only
-mechanical direction) and the step pipeline pushes it to every equipment
-model at each prepare or re-prepare site before ideal evaluation. A dynamic
-unit without a prepared context fails closed; a restored unit clears its
-context until the next prepare. The internal `duct_infiltration_w` telemetry
-channel reports the served-zone duct-driven infiltration load, and
+mechanical direction). On the production StarMesh path, a lightweight
+state-neutral preview computes the same context before a natural-ventilation
+HVAC call preview without duplicating the full prepare. The step pipeline
+pushes each required prepared, re-prepared, or preview context to every
+equipment model before ideal evaluation, skipping the identical committing
+resync after an idle lightweight preview. A dynamic unit without a received
+context fails closed; a restored unit clears its context until the next
+prepared or lightweight preview context. The internal `duct_infiltration_w`
+telemetry channel reports the served-zone duct-driven infiltration load, and
 `duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
 (including duct-induced infiltration and interzone mixing) when that exchange
 is a loss in the active delivery direction. It clamps a net gain to zero, so a

@@ -90,8 +90,8 @@ use crate::state_space::{
 use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
 use infiltration::{
     InfiltrationCoupling, apply_infiltration_and_ventilation,
-    apply_infiltration_and_ventilation_with_zone_flows, selected_scheduled_flow_m3_s,
-    selected_zone_scheduled_flows_m3_s,
+    apply_infiltration_and_ventilation_with_zone_flows, forced_ventilation_flow_m3_s,
+    raw_infiltration_m3_s, selected_scheduled_flow_m3_s, selected_zone_scheduled_flows_m3_s,
 };
 use initialization::initialize_steady_state;
 use input_cache::{
@@ -109,6 +109,21 @@ const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 /// switch that leaves `x` unchanged still invalidates the reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveModelToken(Option<usize>);
+
+/// Port- and control-derived airflow state shared by the full prepare build
+/// and the lightweight duct-context preview.
+#[derive(Clone, Copy)]
+struct AirflowBuildState {
+    /// Whether an indoor HVAC coil is delivering enough sensible heat to
+    /// count as a running duct fan.
+    hvac_active: bool,
+    /// Whether the natural-ventilation interlock closes the operable windows
+    /// for this build.
+    close_windows: bool,
+    /// Whether the observe-only delivery telemetry bit is set.
+    #[cfg(feature = "observe")]
+    hvac_delivery_call: bool,
+}
 
 /// Checks the divisor of the combined legacy diagonal operator used by the
 /// experimental PerStepTarp path, sharing one fail-closed contract between
@@ -632,12 +647,11 @@ pub struct ThermalSolver {
     /// only the RHS.
     #[cfg(test)]
     woodbury_factorizations: usize,
-    /// Test-visible instrumentation: number of times the infiltration/
-    /// ventilation solve actually computed (an `AirflowCache` miss). Read by
-    /// the cache hit-rate witnesses; the count stays flat while the cache
-    /// hits.
-    #[cfg(test)]
-    airflow_computations: usize,
+    /// Instrumentation: number of times the infiltration/ventilation solve
+    /// actually computed (an `AirflowCache` miss). Read by the cache
+    /// hit-rate witnesses and the pipeline preview counts; the count stays
+    /// flat while the cache hits.
+    airflow_computations: u64,
     /// Maximum raw column couplings the solver can emit per step and the
     /// capacity the coupling buffers are preallocated to.
     max_column_couplings: usize,
@@ -1370,6 +1384,17 @@ pub struct ThermalSolver {
     /// deduplication. Read through
     /// [`ThermalSolver::environment_evaluations`].
     environment_evaluations: u64,
+    /// The instrument for the lightweight duct-context preview: the number of
+    /// successful full prepares (`prepare_inputs_inner` commits) since
+    /// construction, counting the dwelling pipeline's committing prepare and
+    /// every reconciliation re-prepare. Read through
+    /// [`ThermalSolver::full_prepare_calls`].
+    full_prepare_calls: u64,
+    /// The instrument for the lightweight duct-context preview: the number of
+    /// successful [`ThermalSolver::preview_duct_step_context`] calls since
+    /// construction. Read through
+    /// [`ThermalSolver::preview_duct_context_calls`].
+    preview_duct_context_calls: u64,
     /// The natural-ventilation flow [m3/s] the most recent prepare build
     /// solved for the indoor zone, after gating and cap. The dwelling
     /// pipeline reads it after its open-window prepare to decide whether that
@@ -1380,7 +1405,8 @@ pub struct ThermalSolver {
     /// for the indoor zone: fan-off infiltration plus the directional
     /// mechanical supply/exhaust baseline. Read by the dwelling pipeline
     /// after every prepare and re-prepare, then pushed to ducted HVAC
-    /// equipment. Recomputed on every prepare and never checkpointed.
+    /// equipment. The lightweight preview computes a separate copy of the
+    /// same context without a full prepare. Never checkpointed.
     last_prepared_duct_step_context: hares_physics::duct_model::DuctStepContext,
     /// Non-air RC thermal mass nodes with positive capacitance, sorted
     /// ascending by stable [`crate::NodeId`], paired with their immutable
@@ -3808,7 +3834,6 @@ impl ThermalSolver {
             solve_tail_calls: 0,
             #[cfg(test)]
             woodbury_factorizations: 0,
-            #[cfg(test)]
             airflow_computations: 0,
             max_column_couplings,
             max_diag_couplings,
@@ -3925,6 +3950,8 @@ impl ThermalSolver {
             },
             env_cache_valid: false,
             environment_evaluations: 0,
+            full_prepare_calls: 0,
+            preview_duct_context_calls: 0,
             last_prepared_natural_vent_flow_m3_s: 0.0,
             last_prepared_duct_step_context: hares_physics::duct_model::DuctStepContext::default(),
             mass_nodes,
@@ -4115,6 +4142,31 @@ impl ThermalSolver {
     #[must_use]
     pub fn environment_evaluations(&self) -> u64 {
         self.environment_evaluations
+    }
+
+    /// The number of successful full prepares since construction. The
+    /// production StarMesh pipeline commits each step's solver inputs with
+    /// one full prepare; preview fallbacks and latch or reconciliation
+    /// re-prepares add to the count.
+    #[must_use]
+    pub fn full_prepare_calls(&self) -> u64 {
+        self.full_prepare_calls
+    }
+
+    /// The number of successful lightweight duct-context previews since
+    /// construction. A preview validates its duct-flow inputs and computes
+    /// the context without committing any solver state.
+    #[must_use]
+    pub fn preview_duct_context_calls(&self) -> u64 {
+        self.preview_duct_context_calls
+    }
+
+    /// The number of airflow solves that actually computed instead of
+    /// restoring an `AirflowCache` hit. The instrument for asserting the
+    /// lightweight preview does not add an airflow solve to a step.
+    #[must_use]
+    pub fn airflow_computations(&self) -> u64 {
+        self.airflow_computations
     }
 
     /// Stages the reuse capture's validity inputs before the environment
@@ -4790,6 +4842,7 @@ impl ThermalSolver {
 
         let indoor_zone = self.config.indoor_zone_id;
         let multi_zone = self.is_multi_zone();
+        let airflow_state = self.airflow_build_state(ports, control);
         let indoor_heat = if multi_zone {
             ports.thermal.iter().fold(
                 hares_types::ZoneHeat::default(),
@@ -4817,51 +4870,15 @@ impl ThermalSolver {
         let mut latent_by_zone = std::mem::take(&mut self.latent_buf);
         latent_by_zone.clear();
 
-        // Detect HVAC fan activity from ports: any non-zero heating or cooling
-        // contribution indicates the fan is running and duct leakage is active.
-        let hvac_active = ports
-            .thermal
-            .iter()
-            .find(|t| t.zone == indoor_zone)
-            .map(|a| {
-                a.sensible_for_category(ThermalCategory::HvacHeating).abs() > 1.0
-                    || a.sensible_for_category(ThermalCategory::HvacCooling).abs() > 1.0
-            })
-            .unwrap_or(false);
-
-        // A standalone dehumidifier is indoor space-conditioning equipment
-        // (it conditions the zone air) but is not an ASHRAE 152 duct fan, so
-        // it closes the windows without activating duct leakage.
-        let dehumidification_w = ports
-            .thermal
-            .iter()
-            .find(|t| t.zone == indoor_zone)
-            .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
-            .unwrap_or(0.0);
-        let dehumidifier_active =
-            dehumidification_w.abs() > 1.0 && control.actual_dehumidifier_active.unwrap_or(true);
-        let actual_space_cond_active = hvac_active || dehumidifier_active;
-
-        // The natural-ventilation interlock: the caller's predictive decision
-        // plus the actual-port fail-safe. The prepare build runs before any
-        // equipment steps (the ports are zeroed at the prior step's end), so
-        // the fail-safe is a no-op there and the pipeline's predictive bit
-        // alone closes the windows for the ideal-capacity solve. The
-        // integrate build runs after the equipment steps, so a fan that
-        // actually delivered closes the windows even when the predictive bit
-        // missed it. The legacy `prepare_inputs` / `integrate` entry points
-        // pass the default control (no predictive closure and no dwelling
-        // equipment scope); their actual-port fail-safe still applies.
-        let close_windows = control.close_windows_for_hvac
-            || (self.natural_ventilation_closes_on_hvac() && actual_space_cond_active);
-        #[cfg(feature = "observe")]
-        let hvac_delivery_call = control.hvac_delivery_call || actual_space_cond_active;
-
         // The airflow solve, or its cached result when every runtime-mutable
         // input is bitwise unchanged. `rho` is the validated air density the solve
         // already computed, so the diagnostic below never recomputes it.
-        let (rho, airflow_reused) =
-            self.apply_airflow(env, hvac_active, close_windows, &mut latent_by_zone)?;
+        let (rho, airflow_reused) = self.apply_airflow(
+            env,
+            airflow_state.hvac_active,
+            airflow_state.close_windows,
+            &mut latent_by_zone,
+        )?;
         self.coupling_inputs_reusable = reuse && airflow_reused;
         if capture_env {
             // The prepare build's natural-ventilation flow, read by the
@@ -4876,14 +4893,8 @@ impl ThermalSolver {
             // the step's own solved values.
             let raw_infiltration_m3_s = indoor_coupling.map(|c| c.raw_inf_m3_s).unwrap_or(0.0);
             let forced_flow_m3_s = indoor_coupling.map(|c| c.forced_flow_m3_s).unwrap_or(0.0);
-            let mechanical_direction = self.config.ventilation.mechanical_direction;
-            self.last_prepared_duct_step_context = hares_physics::duct_model::DuctStepContext {
-                raw_infiltration_m3_s,
-                mechanical_supply_m3_s: 0.0,
-                mechanical_exhaust_m3_s: 0.0,
-                mechanical_direction,
-            };
-            self.set_last_prepared_duct_mechanical_flow(forced_flow_m3_s);
+            self.last_prepared_duct_step_context =
+                self.duct_context_from_flows(raw_infiltration_m3_s, forced_flow_m3_s);
         }
 
         // The step's model variant: the scheduled flow's read selects the
@@ -5206,7 +5217,7 @@ impl ThermalSolver {
                 .map(|c| c.nv_hvac_interlocked)
                 .unwrap_or(false),
             #[cfg(feature = "observe")]
-            natural_ventilation_hvac_delivery_call: hvac_delivery_call,
+            natural_ventilation_hvac_delivery_call: airflow_state.hvac_delivery_call,
             #[cfg(feature = "observe")]
             skin_solver_iterations: self.skin_solver_iterations,
             #[cfg(feature = "observe")]
@@ -5525,10 +5536,7 @@ impl ThermalSolver {
             )?
         };
         self.last_prepared_air_density_kg_m3 = Some(rho);
-        #[cfg(test)]
-        {
-            self.airflow_computations += 1;
-        }
+        self.airflow_computations += 1;
         if let (Ok(flow), true, Ok(nv_fraction)) = (
             scheduled_flow,
             zone_scheduled_flows_ok,
@@ -5604,6 +5612,98 @@ impl ThermalSolver {
         control: AirflowControl,
         duct_flow_m3_s: Option<f64>,
     ) -> std::result::Result<(), HaresError> {
+        Self::validate_duct_flow_preview(duct_flow_m3_s)?;
+        self.prepare_inputs_with_control(ports, env, control)?;
+        if self.config.ventilation.flow_schedule_col.is_none()
+            && let Some(flow) = duct_flow_m3_s
+        {
+            let raw_infiltration_m3_s = self.last_prepared_duct_step_context.raw_infiltration_m3_s;
+            self.last_prepared_duct_step_context =
+                self.duct_context_from_flows(raw_infiltration_m3_s, flow);
+        }
+        Ok(())
+    }
+
+    /// Computes the indoor zone's live duct airflow context without running a
+    /// full prepare. The pipeline's open-window HVAC call preview reads only
+    /// this context; every other piece of solver state belongs to the single
+    /// committing prepare that follows.
+    ///
+    /// Validation follows the full airflow solve's order: the optional
+    /// equipment ventilation flow first
+    /// ([`ThermalSolverError::InvalidVentilationFlow`]), then the air-density
+    /// screen, then the scheduled ventilation reads. Per-zone schedule scratch
+    /// is refreshed in place. On success the returned context and preview
+    /// counter are the only observable outputs; committed state, the
+    /// environment capture, airflow cache, infiltration buffer, warm starts,
+    /// couplings, and `last_u` stay untouched.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] from an invalid duct flow, an implausible air density,
+    /// or a ventilation schedule read.
+    pub fn preview_duct_step_context(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+        duct_flow_m3_s: Option<f64>,
+    ) -> std::result::Result<hares_physics::duct_model::DuctStepContext, HaresError> {
+        Self::validate_duct_flow_preview(duct_flow_m3_s)?;
+        let p_pa = env.weather.pressure_pa();
+        let t_out = env.weather.outdoor_temp_c;
+        let w_out = env.weather.outdoor_humidity_ratio;
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(p_pa, t_out, w_out);
+        hares_physics::air_properties::check_air_density_plausible(rho, "infiltration mass flow")?;
+        let scheduled_flow_m3_s = selected_scheduled_flow_m3_s(&self.config, env)?;
+        selected_zone_scheduled_flows_m3_s(&self.config, env, &mut self.zone_scheduled_flows_buf)?;
+        let airflow_state = self.airflow_build_state(ports, control);
+        let indoor_zone = self.config.indoor_zone_id;
+        let (raw_infiltration_m3_s, forced_flow_m3_s) =
+            match env.zones.iter().find(|zone| zone.id == indoor_zone) {
+                Some(zone) => (
+                    raw_infiltration_m3_s(
+                        &self.config,
+                        zone,
+                        t_out,
+                        env.weather.wind_speed_m_s,
+                        airflow_state.hvac_active,
+                    ),
+                    forced_ventilation_flow_m3_s(
+                        &self.config,
+                        zone.id,
+                        scheduled_flow_m3_s,
+                        &self.zone_scheduled_flows_buf,
+                    ),
+                ),
+                None => (0.0, 0.0),
+            };
+        let mechanical_baseline_m3_s = if self.config.ventilation.flow_schedule_col.is_none()
+            && let Some(flow) = duct_flow_m3_s
+        {
+            flow
+        } else {
+            forced_flow_m3_s
+        };
+        self.preview_duct_context_calls += 1;
+        Ok(self.duct_context_from_flows(raw_infiltration_m3_s, mechanical_baseline_m3_s))
+    }
+
+    /// Reports whether the pipeline can replace its open preview full prepare
+    /// with [`Self::preview_duct_step_context`] and keep one committing
+    /// prepare. StarMesh bakes interior longwave into the state matrix, so the
+    /// open prepare leaves no state the committing prepare does not rebuild.
+    /// ScriptF advances its checkpointed interior longwave warm starts on
+    /// every prepare, so the pipeline keeps the exact two-prepare sequence
+    /// there.
+    #[must_use]
+    pub fn can_drop_open_preview_prepare(&self) -> bool {
+        self.config.interior_lwr_method == crate::boundary_rc::InteriorLwrMethod::StarMesh
+    }
+
+    fn validate_duct_flow_preview(
+        duct_flow_m3_s: Option<f64>,
+    ) -> std::result::Result<(), HaresError> {
         if let Some(flow) = duct_flow_m3_s
             && (!flow.is_finite() || flow < 0.0)
         {
@@ -5611,13 +5711,57 @@ impl ThermalSolver {
                 ThermalSolverError::InvalidVentilationFlow { value: flow }.to_string(),
             ));
         }
-        self.prepare_inputs_with_control(ports, env, control)?;
-        if self.config.ventilation.flow_schedule_col.is_none()
-            && let Some(flow) = duct_flow_m3_s
-        {
-            self.set_last_prepared_duct_mechanical_flow(flow);
-        }
         Ok(())
+    }
+
+    /// The port- and control-derived airflow state shared by the full prepare
+    /// build and the lightweight duct-context preview: whether an indoor HVAC
+    /// coil is running the duct fan, whether a standalone dehumidifier is
+    /// conditioning the zone, and the natural-ventilation interlock bit.
+    fn airflow_build_state(&self, ports: &PortSlots, control: AirflowControl) -> AirflowBuildState {
+        let indoor_zone = self.config.indoor_zone_id;
+        // Detect HVAC fan activity from ports: any non-zero heating or cooling
+        // contribution indicates the fan is running and duct leakage is active.
+        let hvac_active = ports
+            .thermal
+            .iter()
+            .find(|t| t.zone == indoor_zone)
+            .map(|a| {
+                a.sensible_for_category(ThermalCategory::HvacHeating).abs() > 1.0
+                    || a.sensible_for_category(ThermalCategory::HvacCooling).abs() > 1.0
+            })
+            .unwrap_or(false);
+
+        // A standalone dehumidifier is indoor space-conditioning equipment
+        // (it conditions the zone air) but is not an ASHRAE 152 duct fan, so
+        // it closes the windows without activating duct leakage.
+        let dehumidification_w = ports
+            .thermal
+            .iter()
+            .find(|t| t.zone == indoor_zone)
+            .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
+            .unwrap_or(0.0);
+        let dehumidifier_active =
+            dehumidification_w.abs() > 1.0 && control.actual_dehumidifier_active.unwrap_or(true);
+        let actual_space_cond_active = hvac_active || dehumidifier_active;
+
+        // The natural-ventilation interlock: the caller's predictive decision
+        // plus the actual-port fail-safe. The prepare build runs before any
+        // equipment steps (the ports are zeroed at the prior step's end), so
+        // the fail-safe is a no-op there and the pipeline's predictive bit
+        // alone closes the windows for the ideal-capacity solve. The
+        // integrate build runs after the equipment steps, so a fan that
+        // actually delivered closes the windows even when the predictive bit
+        // missed it. The legacy `prepare_inputs` / `integrate` entry points
+        // pass the default control (no predictive closure and no dwelling
+        // equipment scope); their actual-port fail-safe still applies.
+        AirflowBuildState {
+            hvac_active,
+            close_windows: control.close_windows_for_hvac
+                || (self.natural_ventilation_closes_on_hvac() && actual_space_cond_active),
+            #[cfg(feature = "observe")]
+            hvac_delivery_call: control.hvac_delivery_call || actual_space_cond_active,
+        }
     }
 
     pub fn integrate(
@@ -5672,28 +5816,38 @@ impl ThermalSolver {
         self.last_prepared_natural_vent_flow_m3_s
     }
 
-    fn set_last_prepared_duct_mechanical_flow(&mut self, forced_flow_m3_s: f64) {
-        let (supply, exhaust) = match self.last_prepared_duct_step_context.mechanical_direction {
-            hares_physics::duct_model::MechanicalVentilationDirection::Balanced => {
-                (forced_flow_m3_s, forced_flow_m3_s)
-            }
-            hares_physics::duct_model::MechanicalVentilationDirection::Supply => {
-                (forced_flow_m3_s, 0.0)
-            }
-            hares_physics::duct_model::MechanicalVentilationDirection::Exhaust => {
-                (0.0, forced_flow_m3_s)
-            }
-            hares_physics::duct_model::MechanicalVentilationDirection::Unknown => (0.0, 0.0),
+    /// Builds the directional duct airflow context from the indoor zone's raw
+    /// infiltration and mechanical baseline flows. The direction is
+    /// configuration state; `Balanced` exposes the baseline on both supply and
+    /// exhaust, `Supply`/`Exhaust` on one side, and `Unknown` on neither.
+    fn duct_context_from_flows(
+        &self,
+        raw_infiltration_m3_s: f64,
+        mechanical_baseline_m3_s: f64,
+    ) -> hares_physics::duct_model::DuctStepContext {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+        let mechanical_direction = self.config.ventilation.mechanical_direction;
+        let (mechanical_supply_m3_s, mechanical_exhaust_m3_s) = match mechanical_direction {
+            Direction::Balanced => (mechanical_baseline_m3_s, mechanical_baseline_m3_s),
+            Direction::Supply => (mechanical_baseline_m3_s, 0.0),
+            Direction::Exhaust => (0.0, mechanical_baseline_m3_s),
+            Direction::Unknown => (0.0, 0.0),
         };
-        self.last_prepared_duct_step_context.mechanical_supply_m3_s = supply;
-        self.last_prepared_duct_step_context.mechanical_exhaust_m3_s = exhaust;
+        hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s,
+            mechanical_supply_m3_s,
+            mechanical_exhaust_m3_s,
+            mechanical_direction,
+        }
     }
 
     /// The live duct airflow context the most recent prepare build produced
     /// for the indoor zone: fan-off infiltration plus the directional
     /// mechanical supply/exhaust baseline. The dwelling pipeline reads it
-    /// after every prepare and re-prepare and pushes it to ducted HVAC
-    /// equipment before ideal evaluation.
+    /// after a committing prepare or re-prepare. Calling steps resync it after
+    /// the preview; an idle lightweight preview skips the identical resync.
+    /// The open-window call preview reads the lightweight
+    /// [`Self::preview_duct_step_context`] copy instead.
     #[must_use]
     pub fn last_prepared_duct_step_context(&self) -> hares_physics::duct_model::DuctStepContext {
         self.last_prepared_duct_step_context
@@ -11471,6 +11625,529 @@ mod tests {
         );
         assert_eq!(second.mechanical_supply_m3_s, scheduled_flow_m3_s);
         assert_eq!(second.mechanical_exhaust_m3_s, scheduled_flow_m3_s);
+    }
+
+    fn natural_ventilation_preview_solver(env: &EnvironmentState) -> ThermalSolver {
+        let mut nv = NaturalVentilationConfig::from_window_area(12.0);
+        nv.close_on_hvac = false;
+        nv.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let mut solver = env_cache_solver_with_boundary_diagnostics(env, Vec::new(), Some(nv));
+        solver.config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
+        solver.config.supply_duct_leakage_m3_s = 0.01;
+        solver.config.return_duct_leakage_m3_s = 0.01;
+        solver
+    }
+
+    fn natural_vent_floor_buoyancy_solver(env: &EnvironmentState) -> ThermalSolver {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+        let mut nv = NaturalVentilationConfig::from_window_area(12.0);
+        nv.policy = NaturalVentilationPolicy::ForcedOpen {
+            max_outdoor_humidity_ratio: None,
+            min_outdoor_temp_c: None,
+            max_outdoor_temp_c: None,
+        };
+        let config = ThermalSolverConfig {
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ventilation_flow_m3_s: 0.05,
+            ventilation: MechanicalVentilationParams {
+                balanced: true,
+                mechanical_direction: Direction::Balanced,
+                ..MechanicalVentilationParams::default()
+            },
+            natural_ventilation: vec![(ZoneId(1), nv)],
+            supply_duct_leakage_m3_s: 0.01,
+            return_duct_leakage_m3_s: 0.01,
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            env,
+            env.zones[0].temperature_c,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![env.zones[0].temperature_c, 20.0]);
+        solver
+    }
+
+    fn assert_duct_context_bits_eq(
+        actual: hares_physics::duct_model::DuctStepContext,
+        expected: hares_physics::duct_model::DuctStepContext,
+        label: &str,
+    ) {
+        assert_eq!(
+            actual.mechanical_direction, expected.mechanical_direction,
+            "{label}: direction"
+        );
+        assert_eq!(
+            actual.raw_infiltration_m3_s.to_bits(),
+            expected.raw_infiltration_m3_s.to_bits(),
+            "{label}: raw infiltration"
+        );
+        assert_eq!(
+            actual.mechanical_supply_m3_s.to_bits(),
+            expected.mechanical_supply_m3_s.to_bits(),
+            "{label}: mechanical supply"
+        );
+        assert_eq!(
+            actual.mechanical_exhaust_m3_s.to_bits(),
+            expected.mechanical_exhaust_m3_s.to_bits(),
+            "{label}: mechanical exhaust"
+        );
+    }
+
+    fn assert_domain_update_bits_eq(actual: &DomainUpdate, expected: &DomainUpdate) {
+        assert_eq!(actual.domain_id, expected.domain_id);
+        assert_eq!(
+            actual.zone_temperatures_c.len(),
+            expected.zone_temperatures_c.len()
+        );
+        for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in actual
+            .zone_temperatures_c
+            .iter()
+            .zip(&expected.zone_temperatures_c)
+        {
+            assert_eq!(actual_zone, expected_zone);
+            assert_eq!(actual_temp.to_bits(), expected_temp.to_bits());
+        }
+        match (&actual.custom_payload, &expected.custom_payload) {
+            (Some(actual_payload), Some(expected_payload)) => {
+                assert_eq!(actual_payload.len(), expected_payload.len());
+                for (actual_value, expected_value) in actual_payload.iter().zip(expected_payload) {
+                    assert_eq!(actual_value.to_bits(), expected_value.to_bits());
+                }
+            }
+            (None, None) => {}
+            other => panic!("custom payload shape differs: {other:?}"),
+        }
+        assert_eq!(actual.interzone_exchanges, expected.interzone_exchanges);
+    }
+
+    /// The lightweight preview context matches the open full prepare's
+    /// context bit for bit across ventilation directions, the ASHRAE 152
+    /// duct-leakage adjustment, and scheduled-flow override rules.
+    #[test]
+    fn preview_duct_context_matches_open_prepare_context() {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+        let env = env_for_temp(22.0, 0.0);
+        let open = AirflowControl::default();
+        let hvac_ports = PortSlots {
+            thermal: vec![{
+                let mut accumulator = ThermalAccumulator::new(ZoneId(1));
+                accumulator.add(200.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+                accumulator
+            }],
+            ..Default::default()
+        };
+        let cases = [
+            (Direction::Balanced, true, PortSlots::default()),
+            (Direction::Supply, false, hvac_ports.clone()),
+            (Direction::Exhaust, false, PortSlots::default()),
+            (Direction::Unknown, false, hvac_ports),
+        ];
+        for (direction, balanced, ports) in cases {
+            let mut prepared = natural_ventilation_preview_solver(&env);
+            let mut previewed = natural_ventilation_preview_solver(&env);
+            for solver in [&mut prepared, &mut previewed] {
+                solver.config.ventilation.balanced = balanced;
+                solver.config.ventilation.mechanical_direction = direction;
+                solver.config.ventilation_flow_m3_s = 0.05;
+            }
+            let duct_flow_m3_s = Some(0.02);
+            prepared
+                .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, duct_flow_m3_s)
+                .unwrap();
+            let preview = previewed
+                .preview_duct_step_context(&ports, &env, open, duct_flow_m3_s)
+                .unwrap();
+            assert_duct_context_bits_eq(
+                preview,
+                prepared.last_prepared_duct_step_context(),
+                &format!("{direction:?} balanced={balanced}"),
+            );
+            assert!(
+                prepared.last_prepared_natural_vent_flow_m3_s() > 0.0,
+                "{direction:?}: the open prepare must run the AFN solve"
+            );
+        }
+
+        // A declared flow schedule stays authoritative over the equipment flow
+        // preview; a per-zone schedule supplies the baseline when no equipment
+        // flow overrides it.
+        let mut env = env_for_temp(22.0, 0.0);
+        let scheduled_flow_m3_s = 0.07;
+        env.domains.schedule.payload_mut().push(scheduled_flow_m3_s);
+        let mut prepared = flow_variant_solver(&env, &[scheduled_flow_m3_s]);
+        let mut previewed = flow_variant_solver(&env, &[scheduled_flow_m3_s]);
+        for solver in [&mut prepared, &mut previewed] {
+            solver.config.ventilation.balanced = true;
+            solver.config.ventilation.mechanical_direction = Direction::Balanced;
+        }
+        let ports = PortSlots::default();
+        prepared
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, Some(0.0))
+            .unwrap();
+        let preview = previewed
+            .preview_duct_step_context(&ports, &env, open, Some(0.0))
+            .unwrap();
+        let prepared_context = prepared.last_prepared_duct_step_context();
+        assert_eq!(prepared_context.mechanical_supply_m3_s, scheduled_flow_m3_s);
+        assert_duct_context_bits_eq(preview, prepared_context, "scheduled column");
+
+        let mut prepared = natural_ventilation_preview_solver(&env);
+        let mut previewed = natural_ventilation_preview_solver(&env);
+        for solver in [&mut prepared, &mut previewed] {
+            solver.config.ventilation.balanced = true;
+            solver.config.ventilation.mechanical_direction = Direction::Balanced;
+            solver
+                .config
+                .ventilation
+                .zone_flow_schedule_cols
+                .push((ZoneId(1), 0));
+        }
+        prepared
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, None)
+            .unwrap();
+        let preview = previewed
+            .preview_duct_step_context(&ports, &env, open, None)
+            .unwrap();
+        let prepared_context = prepared.last_prepared_duct_step_context();
+        assert_eq!(prepared_context.mechanical_supply_m3_s, scheduled_flow_m3_s);
+        assert_duct_context_bits_eq(preview, prepared_context, "per-zone schedule");
+    }
+
+    /// One closed committing prepare after a lightweight preview leaves the
+    /// same checkpointed solver state and integration output as the two-step
+    /// open-prepare then closed-prepare sequence, with one fewer prepare and
+    /// one fewer airflow solve.
+    #[test]
+    fn single_closed_prepare_matches_two_prepare_sequence() {
+        let env = env_for_temp(24.0, 5.0);
+        let ports = PortSlots {
+            thermal: vec![{
+                let mut accumulator = ThermalAccumulator::new(ZoneId(1));
+                accumulator.add(120.0, 0.0, 0.0, ThermalCategory::InternalGain);
+                accumulator
+            }],
+            ..Default::default()
+        };
+        let open = AirflowControl::default();
+        let closed = AirflowControl {
+            close_windows_for_hvac: true,
+            hvac_delivery_call: true,
+            actual_dehumidifier_active: None,
+        };
+        let mut two_prepare = natural_vent_floor_buoyancy_solver(&env);
+        let mut one_prepare = natural_vent_floor_buoyancy_solver(&env);
+
+        two_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, None)
+            .unwrap();
+        let open_context = two_prepare.last_prepared_duct_step_context();
+        assert!(two_prepare.last_prepared_natural_vent_flow_m3_s() > 0.0);
+        two_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
+            .unwrap();
+        assert_eq!(two_prepare.last_prepared_natural_vent_flow_m3_s(), 0.0);
+
+        let preview_context = one_prepare
+            .preview_duct_step_context(&ports, &env, open, None)
+            .unwrap();
+        assert_duct_context_bits_eq(preview_context, open_context, "preview vs open prepare");
+        assert_eq!(one_prepare.preview_duct_context_calls(), 1);
+        assert_eq!(one_prepare.full_prepare_calls(), 0);
+        assert_eq!(one_prepare.environment_evaluations(), 0);
+        assert_eq!(one_prepare.airflow_computations(), 0);
+
+        one_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
+            .unwrap();
+        assert_duct_context_bits_eq(
+            one_prepare.last_prepared_duct_step_context(),
+            two_prepare.last_prepared_duct_step_context(),
+            "closed prepare context",
+        );
+        assert_eq!(two_prepare.full_prepare_calls(), 2);
+        assert_eq!(one_prepare.full_prepare_calls(), 1);
+        assert_eq!(two_prepare.environment_evaluations(), 1);
+        assert_eq!(one_prepare.environment_evaluations(), 1);
+        assert_eq!(two_prepare.airflow_computations(), 2);
+        assert_eq!(one_prepare.airflow_computations(), 1);
+        assert_eq!(
+            one_prepare.last_prepared_natural_vent_flow_m3_s().to_bits(),
+            two_prepare.last_prepared_natural_vent_flow_m3_s().to_bits()
+        );
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap(),
+            "the single closed prepare must leave the same checkpointed solver state"
+        );
+
+        let two_capacity = two_prepare.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        let one_capacity = one_prepare.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        assert!(two_capacity.is_finite());
+        assert_eq!(one_capacity.to_bits(), two_capacity.to_bits());
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap(),
+            "the ideal-capacity solve must leave the same checkpointed state"
+        );
+
+        let mut two_out = DomainUpdate::empty(hares_types::THERMAL);
+        let mut one_out = DomainUpdate::empty(hares_types::THERMAL);
+        two_prepare
+            .integrate_with_control(&ports, &env, &mut two_out, closed)
+            .unwrap();
+        one_prepare
+            .integrate_with_control(&ports, &env, &mut one_out, closed)
+            .unwrap();
+        assert_domain_update_bits_eq(&one_out, &two_out);
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap(),
+            "post-integrate checkpointed solver state must match"
+        );
+        assert_eq!(two_prepare.environment_evaluations(), 1);
+        assert_eq!(one_prepare.environment_evaluations(), 1);
+        assert_eq!(two_prepare.airflow_computations(), 2);
+        assert_eq!(one_prepare.airflow_computations(), 1);
+    }
+
+    /// Two open prepares reuse the second prepare's environment and airflow
+    /// captures. Replacing the first with a lightweight preview still leaves
+    /// the same committed state and integration output when the committing
+    /// prepare has to rebuild those captures once.
+    #[test]
+    fn single_open_prepare_matches_two_open_prepare_sequence() {
+        let env = env_for_temp(24.0, 5.0);
+        let ports = PortSlots {
+            thermal: vec![{
+                let mut accumulator = ThermalAccumulator::new(ZoneId(1));
+                accumulator.add(120.0, 0.0, 0.0, ThermalCategory::InternalGain);
+                accumulator
+            }],
+            ..Default::default()
+        };
+        let preview_control = AirflowControl::default();
+        let commit_control = AirflowControl {
+            close_windows_for_hvac: false,
+            hvac_delivery_call: true,
+            actual_dehumidifier_active: None,
+        };
+        let mut two_prepare = natural_vent_floor_buoyancy_solver(&env);
+        let mut one_prepare = natural_vent_floor_buoyancy_solver(&env);
+
+        two_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, preview_control, None)
+            .unwrap();
+        let open_context = two_prepare.last_prepared_duct_step_context();
+        two_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, commit_control, None)
+            .unwrap();
+
+        let preview_context = one_prepare
+            .preview_duct_step_context(&ports, &env, preview_control, None)
+            .unwrap();
+        assert_duct_context_bits_eq(preview_context, open_context, "preview vs open prepare");
+        one_prepare
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, commit_control, None)
+            .unwrap();
+
+        assert_duct_context_bits_eq(
+            one_prepare.last_prepared_duct_step_context(),
+            two_prepare.last_prepared_duct_step_context(),
+            "open commit context",
+        );
+        assert_eq!(two_prepare.full_prepare_calls(), 2);
+        assert_eq!(one_prepare.full_prepare_calls(), 1);
+        assert_eq!(two_prepare.environment_evaluations(), 1);
+        assert_eq!(one_prepare.environment_evaluations(), 1);
+        assert_eq!(two_prepare.airflow_computations(), 1);
+        assert_eq!(one_prepare.airflow_computations(), 1);
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap()
+        );
+
+        let two_capacity = two_prepare.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        let one_capacity = one_prepare.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
+        assert!(two_capacity.is_finite());
+        assert_eq!(one_capacity.to_bits(), two_capacity.to_bits());
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap()
+        );
+
+        let mut two_out = DomainUpdate::empty(hares_types::THERMAL);
+        let mut one_out = DomainUpdate::empty(hares_types::THERMAL);
+        two_prepare
+            .integrate_with_control(&ports, &env, &mut two_out, commit_control)
+            .unwrap();
+        one_prepare
+            .integrate_with_control(&ports, &env, &mut one_out, commit_control)
+            .unwrap();
+        assert_domain_update_bits_eq(&one_out, &two_out);
+        assert_eq!(
+            serde_json::to_string(&one_prepare.snapshot_state()).unwrap(),
+            serde_json::to_string(&two_prepare.snapshot_state()).unwrap()
+        );
+    }
+
+    /// A lightweight preview reads a changed environment without touching any
+    /// committed state: snapshot, caches, counters, and the last prepared
+    /// context stay exactly as the previous prepare left them.
+    #[test]
+    fn preview_duct_context_does_not_mutate_committed_state() {
+        let env = env_for_temp(24.0, 5.0);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let open = AirflowControl::default();
+        let closed = AirflowControl {
+            close_windows_for_hvac: true,
+            hvac_delivery_call: true,
+            actual_dehumidifier_active: None,
+        };
+        let mut solver = natural_vent_floor_buoyancy_solver(&env);
+        solver
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
+            .unwrap();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+        solver
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
+            .unwrap();
+
+        let snapshot_before = serde_json::to_string(&solver.snapshot_state()).unwrap();
+        let context_before = solver.last_prepared_duct_step_context();
+        let nv_flow_before = solver.last_prepared_natural_vent_flow_m3_s();
+        let environment_before = solver.environment_evaluations();
+        let airflow_before = solver.airflow_computations();
+        let prepares_before = solver.full_prepare_calls();
+        let previews_before = solver.preview_duct_context_calls();
+
+        let mut changed_env = env.clone();
+        changed_env.zones[0].volume_m3 = 400.0;
+        let preview = solver
+            .preview_duct_step_context(&ports, &changed_env, open, Some(0.03))
+            .unwrap();
+        assert_ne!(
+            preview.raw_infiltration_m3_s.to_bits(),
+            context_before.raw_infiltration_m3_s.to_bits(),
+            "the preview must read the changed environment"
+        );
+        assert_eq!(solver.preview_duct_context_calls(), previews_before + 1);
+        assert_eq!(
+            serde_json::to_string(&solver.snapshot_state()).unwrap(),
+            snapshot_before
+        );
+        assert_eq!(solver.last_prepared_duct_step_context(), context_before);
+        assert_eq!(
+            solver.last_prepared_natural_vent_flow_m3_s().to_bits(),
+            nv_flow_before.to_bits()
+        );
+        assert_eq!(solver.environment_evaluations(), environment_before);
+        assert_eq!(solver.airflow_computations(), airflow_before);
+        assert_eq!(solver.full_prepare_calls(), prepares_before);
+    }
+
+    /// The lightweight preview returns the full prepare's typed validation
+    /// errors in the same order and leaves the solver untouched on either
+    /// failure.
+    #[test]
+    fn preview_duct_context_returns_full_prepare_errors_and_mutates_nothing() {
+        let env = env_for_temp(24.0, 5.0);
+        let ports = PortSlots::default();
+        let open = AirflowControl::default();
+
+        for bad_flow in [-0.5, f64::NAN] {
+            let mut prepared = natural_vent_floor_buoyancy_solver(&env);
+            let mut previewed = natural_vent_floor_buoyancy_solver(&env);
+            let before = serde_json::to_string(&previewed.snapshot_state()).unwrap();
+            let prepared_err = prepared
+                .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, Some(bad_flow))
+                .expect_err("invalid duct flow must fail the full prepare");
+            let preview_err = previewed
+                .preview_duct_step_context(&ports, &env, open, Some(bad_flow))
+                .expect_err("invalid duct flow must fail the preview");
+            assert_eq!(preview_err.to_string(), prepared_err.to_string());
+            assert_eq!(previewed.full_prepare_calls(), 0);
+            assert_eq!(previewed.preview_duct_context_calls(), 0);
+            assert_eq!(
+                serde_json::to_string(&previewed.snapshot_state()).unwrap(),
+                before
+            );
+        }
+
+        let schedule_solver = |env: &EnvironmentState| {
+            let mut solver = natural_vent_floor_buoyancy_solver(env);
+            solver.config.ventilation.flow_schedule_col = Some(0);
+            solver
+        };
+
+        // Implausible density wins over a schedule read error in both paths.
+        let mut bad_pressure = env.clone();
+        bad_pressure.weather.pressure_kpa = 10.0;
+        let mut prepared = schedule_solver(&bad_pressure);
+        let mut previewed = schedule_solver(&bad_pressure);
+        let prepared_err = prepared
+            .prepare_inputs_with_control(&ports, &bad_pressure, open)
+            .expect_err("implausible density must fail the full prepare");
+        let preview_err = previewed
+            .preview_duct_step_context(&ports, &bad_pressure, open, None)
+            .expect_err("implausible density must fail the preview");
+        assert_eq!(preview_err.to_string(), prepared_err.to_string());
+
+        // A schedule read error with valid density also matches.
+        let mut prepared = schedule_solver(&env);
+        let mut previewed = schedule_solver(&env);
+        let prepared_err = prepared
+            .prepare_inputs_with_control(&ports, &env, open)
+            .expect_err("missing schedule payload must fail the full prepare");
+        let preview_err = previewed
+            .preview_duct_step_context(&ports, &env, open, None)
+            .expect_err("missing schedule payload must fail the preview");
+        assert_eq!(preview_err.to_string(), prepared_err.to_string());
+        assert_eq!(previewed.preview_duct_context_calls(), 0);
+        assert_eq!(previewed.full_prepare_calls(), 0);
+    }
+
+    /// ScriptF interior longwave warm starts advance on every prepare, so the
+    /// StarMesh single-prepare predicate must reject it.
+    #[test]
+    fn script_f_keeps_the_two_prepare_fallback_requirement() {
+        let env = env_for_temp(24.0, 5.0);
+        let ports = PortSlots::default();
+        let open = AirflowControl::default();
+        let mut once = scriptf_cache_solver(&env);
+        let mut twice = scriptf_cache_solver(&env);
+        assert!(!once.can_drop_open_preview_prepare());
+        assert!(natural_vent_floor_buoyancy_solver(&env).can_drop_open_preview_prepare());
+        once.prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        twice
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        twice
+            .prepare_inputs_with_control(&ports, &env, open)
+            .unwrap();
+        assert_ne!(
+            serde_json::to_string(&once.snapshot_state().interior_surface_temps).unwrap(),
+            serde_json::to_string(&twice.snapshot_state().interior_surface_temps).unwrap(),
+            "ScriptF interior longwave warm starts advance on every prepare"
+        );
     }
 
     /// HRV with 70% sensible recovery should reduce ventilation sensible load

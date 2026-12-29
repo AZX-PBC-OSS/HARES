@@ -1,12 +1,13 @@
 //! Live `DuctStepContext` plumbing through the real `Dwelling` step pipeline.
 //!
 //! The thermal solver captures the prepared live context on every prepare
-//! build; the step pipeline must deliver that `Copy` context to every
-//! equipment model before ideal-capacity evaluation at the main prepare, the
-//! open-window latch re-prepare, and the three actor-override reconciliation
-//! re-prepares, including the first step after a checkpoint restore. A spy
-//! equipment records each delivery and each `ideal_target` evaluation in one
-//! ordered log so the tests prove both the delivery and its ordering.
+//! build and computes the same context for the lightweight call preview. The
+//! step pipeline must deliver each required `Copy` context to every equipment
+//! model before ideal-capacity evaluation at the main prepare, the open-window
+//! latch re-prepare, and the three actor-override reconciliation re-prepares,
+//! including the first step after a checkpoint restore. A spy equipment
+//! records each delivery and each `ideal_target` evaluation in one ordered log
+//! so the tests prove both the delivery and its ordering.
 
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
@@ -324,6 +325,46 @@ fn duct_context_precedes_natural_ventilation_call_preview() {
     );
 }
 
+/// A calling preview step delivers the lightweight open context before the
+/// call preview, then the committing prepare's final context, while running
+/// exactly one full prepare.
+#[test]
+fn call_step_delivers_preview_and_commit_contexts_from_one_full_prepare() {
+    let mut dwelling = common::synthetic_natural_ventilation_dwelling(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+    );
+    let log = install_spy(&mut dwelling);
+    dwelling.step().expect("the warm-up step succeeds");
+    log.lock().expect("spy log lock").clear();
+    let solver = dwelling.thermal_solver();
+    let prepares = solver.full_prepare_calls();
+    let previews = solver.preview_duct_context_calls();
+    let environment = solver.environment_evaluations();
+
+    let result = dwelling.step().expect("the calling step succeeds");
+    assert!(
+        result.hvac_heating_w > 0.0,
+        "the high heating setpoint forces a call"
+    );
+
+    let events = snapshot_events(&log);
+    let contexts = assert_context_precedes_each_ideal_pass(&events);
+    assert_eq!(
+        contexts.len(),
+        2,
+        "the lightweight preview and the committing prepare each deliver context, got {events:?}"
+    );
+    assert_eq!(contexts[0], contexts[1]);
+    let solver = dwelling.thermal_solver();
+    assert_eq!(solver.full_prepare_calls() - prepares, 1);
+    assert_eq!(solver.preview_duct_context_calls() - previews, 1);
+    assert_eq!(solver.environment_evaluations() - environment, 1);
+    assert_eq!(solver.last_prepared_duct_step_context(), contexts[1]);
+}
+
 #[test]
 fn main_prepare_delivers_context_before_ideal_evaluation() {
     let mut dwelling = common::synthetic_natural_ventilation_dwelling(
@@ -564,7 +605,7 @@ fn first_post_restore_step_recomputes_and_delivers_context() {
     assert_eq!(
         contexts.len(),
         2,
-        "the restored step must deliver context at both its prepare passes"
+        "the restored step must deliver both its preview and committing contexts"
     );
     let restored = contexts
         .last()

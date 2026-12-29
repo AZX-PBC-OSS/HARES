@@ -2420,3 +2420,29 @@ fn the_external_weather_step_allocates_nothing_in_steady_state() {
         after - before,
     );
 }
+
+/// A natural-ventilation dwelling stepping through the lightweight preview
+/// path allocates nothing in steady state, whether the HVAC call closes the
+/// windows or leaves them open.
+#[test]
+fn natural_ventilation_preview_step_allocates_nothing_in_steady_state() {
+    for (heating_c, label) in [(38.0, "calling"), (5.0, "idle")] {
+        let mut dwelling = common::synthetic_natural_ventilation_dwelling(
+            heating_c,
+            39.0,
+            0.0,
+            "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+        );
+        let mut result = StepResult::default();
+        step_n(&mut dwelling, &mut result, 4, label);
+        let before = thread_allocations().expect("the counting allocator is installed");
+        step_n(&mut dwelling, &mut result, 24, label);
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "{label} natural-ventilation preview step allocated {} times over 24 steady-state steps",
+            after - before,
+        );
+    }
+}

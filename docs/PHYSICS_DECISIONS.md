@@ -5987,11 +5987,15 @@ configurations without a declared ventilation type); the field is never
 checkpointed and `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `5`.
 `ThermalSolver::last_prepared_duct_step_context` returns the prepared
 context and `Equipment::set_duct_step_context` forwards it to every HVAC
-wrapper. `step_pipeline.rs` injects it at all prepare and re-prepare sites
-before ideal evaluation, including the first post-restore step, and a
-dynamic unit that is evaluated without a received context fails closed
-with a typed error rather than silently assuming a default airflow. A
-restored unit clears its context until the next prepare.
+wrapper. `step_pipeline.rs` injects each required prepared or re-prepared
+context before ideal evaluation, including the first post-restore step.
+On the production StarMesh path, a lightweight state-neutral preview supplies
+the same context before a natural-ventilation HVAC call preview without
+duplicating the full prepare; an idle preview skips the identical committing
+resync. A dynamic unit that is evaluated without a received context fails
+closed with a typed error rather than silently assuming a default airflow. A
+restored unit clears its context until the next prepared or lightweight
+preview context.
 
 `CHECKPOINT_VERSION` stays `36`, the per-equipment HVAC checkpoint versions
 stay unchanged (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`,
@@ -6485,7 +6489,8 @@ persist a postcard-safe duct snapshot at per-equipment versions 6, 9, and 10
 (now 6, 10, and 11 after the startup-reset-count persistence advance), with
 the cooler wrappers forwarding the air-conditioner version, and restore
 rebuilds the extended ports in the zero-allocation commit path. A restored
-dynamic unit starts without a prepared duct context until the next prepare.
+dynamic unit starts without a duct context until the next prepared or
+lightweight preview context.
 
 Ductless units report `None` from the equipment `duct_distribution` read-back
 while retaining their internal unity distribution for physics and

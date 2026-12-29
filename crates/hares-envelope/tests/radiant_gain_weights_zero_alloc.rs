@@ -896,6 +896,70 @@ fn natural_ventilation_reprepare_allocation_free_after_warmup() {
     );
 }
 
+/// The lightweight duct-context preview plus the single closed committing
+/// prepare and closed integrate reuse every buffer in steady state: the
+/// preview runs no full prepare and writes only the returned context.
+#[test]
+fn preview_duct_context_single_prepare_allocation_free_after_warmup() {
+    let env = make_env(26.0, 15.0);
+    let policy = NaturalVentilationPolicy::Scheduled {
+        schedule: hares_types::ScheduleSource::DailyProfile {
+            weekday: [0.5; 24],
+            weekend: [0.5; 24],
+            month_multipliers: [1.0; 12],
+            max_value: 1.0,
+        },
+        max_outdoor_humidity_ratio: None,
+        min_outdoor_temp_c: None,
+        max_outdoor_temp_c: None,
+    };
+    let mut solver = make_ground_airflow_solver(&env, Some(policy));
+    let ports = PortSlots {
+        thermal: vec![
+            ThermalAccumulator::new(ZoneId(1)),
+            ThermalAccumulator::new(ZoneId(2)),
+        ],
+        ..Default::default()
+    };
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    let open = AirflowControl::default();
+    let closed = AirflowControl {
+        close_windows_for_hvac: true,
+        hvac_delivery_call: true,
+        actual_dehumidifier_active: None,
+    };
+
+    for _ in 0..3 {
+        solver
+            .preview_duct_step_context(&ports, &env, open, Some(0.05))
+            .unwrap();
+        solver
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, Some(0.05))
+            .unwrap();
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+    }
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    for _ in 0..100 {
+        solver
+            .preview_duct_step_context(&ports, &env, open, Some(0.05))
+            .unwrap();
+        solver
+            .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, Some(0.05))
+            .unwrap();
+        solver
+            .integrate_with_control(&ports, &env, &mut out, closed)
+            .unwrap();
+    }
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    assert_eq!(
+        after - before,
+        0,
+        "preview, single closed prepare, and closed integrate must not allocate in steady state"
+    );
+}
+
 /// The conservative upward floor buoyancy projection and the ideal-capacity
 /// fixed point that folds it into the delivered share are allocation-free in
 /// steady state: the per-step response-vector selection, the

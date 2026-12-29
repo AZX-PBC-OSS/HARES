@@ -1285,7 +1285,8 @@ impl HvacEquipment {
     }
 
     /// Clears the per-step duct context so a restored unit fails closed until
-    /// the thermal solver pushes the next prepared context.
+    /// the thermal solver pushes the next prepared or lightweight preview
+    /// context.
     pub(crate) fn clear_duct_step_context(&mut self) {
         self.duct_step_context = DuctStepContext::default();
         self.duct_step_context_received = false;

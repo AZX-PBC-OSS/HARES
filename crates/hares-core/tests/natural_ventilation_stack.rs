@@ -552,13 +552,15 @@ fn synthetic_ventilation_dwelling(
     common::synthetic_natural_ventilation_dwelling(heating_c, cooling_c, deadband_c, nv_section)
 }
 
-/// Builds a deterministic synthetic dwelling for override comparisons: warm-up
-/// is disabled so two builds with the same seed start from the same initial
-/// zone temperature, and the heating setpoint warms the zone past the comfort
-/// base with the HVAC interlock disabled in the supplied
-/// `[natural_ventilation]` table body.
-fn synthetic_override_ventilation_dwelling(nv_section: &str) -> Dwelling {
-    let toml = format!(
+/// Returns deterministic synthetic TOML with warm-up disabled so every build
+/// starts from the same initial zone temperature with empty solver caches.
+fn synthetic_no_warmup_ventilation_toml(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+) -> String {
+    format!(
         r#"
 building_id = 1
 
@@ -580,11 +582,11 @@ wall_r_value_m2_k_w = 2.0
 equipment_name = "IdealHVAC"
 fuel = "electricity"
 heating_capacity_kbtu_h = 30.0
-deadband_c = 0.0
+deadband_c = {deadband_c}
 
 [setpoints]
-heating_c = 26.0
-cooling_c = 39.0
+heating_c = {heating_c}
+cooling_c = {cooling_c}
 
 [weather]
 outdoor_temp_c = 10.0
@@ -611,11 +613,33 @@ fraction_operable = 0.67
 [natural_ventilation]
 {nv_section}
 "#
-    );
+    )
+}
+
+/// Builds a deterministic synthetic dwelling with warm-up disabled so every
+/// build starts from the same initial zone temperature with empty solver
+/// caches, and the heating and cooling setpoints drive the supplied
+/// `[natural_ventilation]` table body.
+fn synthetic_no_warmup_ventilation_dwelling(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+) -> Dwelling {
+    let toml = synthetic_no_warmup_ventilation_toml(heating_c, cooling_c, deadband_c, nv_section);
     let dir = tempfile::tempdir().expect("temp dir");
-    let path = dir.path().join("override-nv.toml");
-    std::fs::write(&path, toml).expect("write the synthetic override TOML");
-    Dwelling::from_toml_config(&path).expect("the synthetic override dwelling builds")
+    let path = dir.path().join("no-warmup-nv.toml");
+    std::fs::write(&path, toml).expect("write the synthetic no-warmup TOML");
+    Dwelling::from_toml_config(&path).expect("the synthetic no-warmup dwelling builds")
+}
+
+/// Builds a deterministic synthetic dwelling for override comparisons:
+/// warm-up is disabled so two builds with the same seed start from the same
+/// initial zone temperature, and the heating setpoint warms the zone past the
+/// comfort base with the HVAC interlock disabled in the supplied
+/// `[natural_ventilation]` table body.
+fn synthetic_override_ventilation_dwelling(nv_section: &str) -> Dwelling {
+    synthetic_no_warmup_ventilation_dwelling(26.0, 39.0, 0.0, nv_section)
 }
 
 fn hourly_schedule_array(value: f64) -> String {
@@ -980,6 +1004,170 @@ fn actor_override_reconciliation_evaluates_the_environment_once() {
         1,
         "the Step 2c reconciliation reuses the environment capture"
     );
+}
+
+/// An idle natural-ventilation preview step runs one lightweight context
+/// preview and one committing full prepare, with the open airflow solve.
+#[test]
+fn idle_interlock_step_runs_one_lightweight_preview_and_one_prepare() {
+    let mut dwelling = synthetic_no_warmup_ventilation_dwelling(
+        5.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+    );
+    let solver = dwelling.thermal_solver();
+    let prepares = solver.full_prepare_calls();
+    let previews = solver.preview_duct_context_calls();
+    let environment = solver.environment_evaluations();
+    let airflows = solver.airflow_computations();
+
+    let result = dwelling.step().expect("the idle step succeeds");
+    assert_eq!(result.hvac_heating_w, 0.0);
+    let solver = dwelling.thermal_solver();
+    assert_eq!(solver.full_prepare_calls() - prepares, 1);
+    assert_eq!(solver.preview_duct_context_calls() - previews, 1);
+    assert_eq!(solver.environment_evaluations() - environment, 1);
+    assert_eq!(solver.airflow_computations() - airflows, 1);
+}
+
+/// A calling natural-ventilation step computes the lightweight preview
+/// context instead of an open preview prepare, then runs one closed committing
+/// full prepare and one closed airflow solve.
+#[test]
+fn calling_interlock_step_runs_one_lightweight_preview_and_one_prepare() {
+    let mut dwelling = synthetic_no_warmup_ventilation_dwelling(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+    );
+    let solver = dwelling.thermal_solver();
+    let prepares = solver.full_prepare_calls();
+    let previews = solver.preview_duct_context_calls();
+    let environment = solver.environment_evaluations();
+    let airflows = solver.airflow_computations();
+
+    let result = dwelling.step().expect("the calling step succeeds");
+    assert!(
+        result.hvac_heating_w > 0.0,
+        "the high heating setpoint forces a call"
+    );
+    let solver = dwelling.thermal_solver();
+    assert_eq!(solver.full_prepare_calls() - prepares, 1);
+    assert_eq!(solver.preview_duct_context_calls() - previews, 1);
+    assert_eq!(solver.environment_evaluations() - environment, 1);
+    assert_eq!(solver.airflow_computations() - airflows, 1);
+    assert_eq!(
+        solver.last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the committing prepare closes the windows for the call"
+    );
+}
+
+/// ScriptF keeps the full open preview prepare because its interior-longwave
+/// warm starts advance on every prepare, then runs the closed commit prepare.
+#[cfg(feature = "experimental-scriptf")]
+#[test]
+fn scriptf_calling_step_keeps_open_preview_and_closed_commit_prepares() {
+    let toml = synthetic_no_warmup_ventilation_toml(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("scriptf-interlock.toml");
+    std::fs::write(&path, toml).expect("write the ScriptF interlock TOML");
+    let mut dwelling = Dwelling::from_toml_config_with_interior_lwr_method(
+        &path,
+        None,
+        hares_envelope::InteriorLwrMethod::ScriptF,
+    )
+    .expect("the ScriptF interlock dwelling builds");
+
+    let result = dwelling.step().expect("the ScriptF calling step succeeds");
+    assert!(result.hvac_heating_w > 0.0);
+    let solver = dwelling.thermal_solver();
+    assert!(!solver.can_drop_open_preview_prepare());
+    assert_eq!(solver.full_prepare_calls(), 2);
+    assert_eq!(solver.preview_duct_context_calls(), 0);
+    assert_eq!(solver.environment_evaluations(), 1);
+    assert_eq!(solver.airflow_computations(), 2);
+    assert_eq!(solver.last_prepared_natural_vent_flow_m3_s(), 0.0);
+}
+
+/// With `close_on_hvac = false`, the observation-only preview path is gated on
+/// the observe feature; either way the step runs one committing prepare and
+/// one airflow solve.
+#[test]
+fn close_on_hvac_opt_out_preview_follows_the_feature_gate() {
+    let mut dwelling = synthetic_no_warmup_ventilation_dwelling(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = false",
+    );
+    let solver = dwelling.thermal_solver();
+    let prepares = solver.full_prepare_calls();
+    let previews = solver.preview_duct_context_calls();
+    let environment = solver.environment_evaluations();
+    let airflows = solver.airflow_computations();
+
+    let result = dwelling.step().expect("the calling step succeeds");
+    assert!(result.hvac_heating_w > 0.0);
+    let solver = dwelling.thermal_solver();
+    assert_eq!(solver.full_prepare_calls() - prepares, 1);
+    if cfg!(feature = "observe") {
+        assert_eq!(
+            solver.preview_duct_context_calls() - previews,
+            1,
+            "observe keeps the configured natural-ventilation delivery preview"
+        );
+    } else {
+        assert_eq!(
+            solver.preview_duct_context_calls() - previews,
+            0,
+            "without observe and without close_on_hvac no call preview runs"
+        );
+    }
+    assert_eq!(solver.environment_evaluations() - environment, 1);
+    assert_eq!(solver.airflow_computations() - airflows, 1);
+    assert!(
+        solver.last_prepared_natural_vent_flow_m3_s() > 0.0,
+        "close_on_hvac = false keeps the windows open under the call"
+    );
+}
+
+/// The Step 2c actor-override reconciliation still re-prepares after the
+/// lightweight preview; the preview does not add a full prepare or an airflow
+/// solve to the reconcile sequence.
+#[test]
+fn reconcile_step_keeps_one_preview_and_the_existing_full_prepares() {
+    let mut dwelling = synthetic_no_warmup_ventilation_dwelling(
+        38.0,
+        39.0,
+        0.0,
+        "mode = \"forced_open\"\nopen_fraction = 1.0\nclose_on_hvac = true",
+    );
+    let name = first_mode_overridable_indoor_hvac(&dwelling);
+    dwelling
+        .add_actor(Box::new(IndoorHvacSignalActor {
+            target: DispatchTarget::ByName(name.as_str().into()),
+            signal: ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+            priority: PriorityTier::Grid,
+        }))
+        .expect("the forcing actor registers");
+
+    let forced = dwelling.step().expect("the reconcile step succeeds");
+    assert_eq!(forced.hvac_heating_w, 0.0);
+    let solver = dwelling.thermal_solver();
+    assert_eq!(solver.preview_duct_context_calls(), 1);
+    assert_eq!(solver.full_prepare_calls(), 3);
+    assert_eq!(solver.environment_evaluations(), 1);
+    assert_eq!(solver.airflow_computations(), 2);
 }
 
 #[derive(Clone, Copy)]
