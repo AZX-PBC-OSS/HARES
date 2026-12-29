@@ -80,8 +80,8 @@
           "value": -2916.0359569241955
         },
         "window_conduction_kwh": {
-          "bits": "0xc0a52e942bbccb59",
-          "value": -2711.2893961904742
+          "bits": "0xc0a3d3f0ba276793",
+          "value": -2537.970170241731
         },
         "window_solar_kwh": {
           "bits": "0x4095074fb3e1d2b9",

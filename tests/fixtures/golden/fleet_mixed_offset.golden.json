@@ -78,8 +78,8 @@
           "value": 0.0
         },
         "window_conduction_kwh": {
-          "bits": "0xc06e849a0ea9db23",
-          "value": -244.14380582022667
+          "bits": "0xc0709ee2ad3a3fdf",
+          "value": -265.930340983903
         },
         "window_solar_kwh": {
           "bits": "0x40529184d8b52a88",
@@ -281,8 +281,8 @@
           "value": -2.8531568802897374
         },
         "window_conduction_kwh": {
-          "bits": "0xc040a9f25e442d5c",
-          "value": -33.32770899132694
+          "bits": "0xc0406c9bc3b8f5e7",
+          "value": -32.84850355654981
         },
         "window_solar_kwh": {
           "bits": "0x4043e61710240841",
@@ -484,8 +484,8 @@
           "value": 0.0
         },
         "window_conduction_kwh": {
-          "bits": "0xc04182aa7a7a1d9e",
-          "value": -35.020827588679126
+          "bits": "0xc03fb08fdeb84699",
+          "value": -31.689695281972124
         },
         "window_solar_kwh": {
           "bits": "0x404100604d1b5410",

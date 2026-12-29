@@ -2791,6 +2791,30 @@ Maturin builds against the Python in the active virtualenv. Verify with
   solver path and Rust output columns, with parsed Manual J design gains now
   feeding cooling autosizing; Python step dictionaries adopt the canonical
   single-zone keys described above.
+- 2026-12-28: Window heat-gain diagnostics now include the dynamic ISO 15099
+  interior convection and exact-T^4 interior longwave corrections at the
+  committed glass and zone temperatures, and massless Kiva ground drivers
+  include those corrected window-glass sources. Eleven manifests were
+  re-captured cleanly from the clean committed tree at `c547592a7`
+  (`git_dirty=false`) and compare bitwise identical under the default and
+  `-F dst` `compare-all` lanes; `resstock_2025_fleet` is unchanged. The
+  movements below are `envelope_loads_kwh.window_conduction_kwh`, rounded to
+  three decimals: `consumer_shape_900s` -1328.779 => -1209.668 kWh;
+  `der_pv_battery_900s` -20.003 => -15.304 kWh;
+  `der_pv_battery_ev_900s` -6.244 => -5.071 kWh;
+  `economizer_shoulder_season` -101.360 => -91.077 kWh, with 1344 cells in its
+  `Window Heat Gain - Indoor (W)` frame column also corrected;
+  `fleet_mixed_offset` home 0 -244.144 => -265.930 kWh, home 1
+  -33.328 => -32.849 kWh, and home 2 -35.021 => -31.690 kWh;
+  `fleet_same_offset_300s` home 0 -19.160 => -18.165 kWh, home 1
+  -11.635 => -11.467 kWh, and home 2 -14.783 => -13.978 kWh;
+  `full_year_900s_dst` -2711.289 => -2537.970 kWh;
+  `full_year_hourly` -2758.530 => -2575.170 kWh;
+  `leap_year_february_900s` -43.778 => -40.698 kWh;
+  `month_boundary_billing_3600s` -195.265 => -190.331 kWh; and
+  `weather_wrap_900s` -68.096 => -66.932 kWh. Other thermal-state results,
+  the resolved equipment parameters, defaults digest, feature sets, and schema
+  versions are unchanged.
 
 - 2026-12-28: The envelope now closes its exterior and interior surface balances
   with the corrected exterior longwave balance, exact-T^4 StarMesh interior

@@ -168,6 +168,18 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   preflight rejection without latching `terminal_error`, no added steady-state
   allocations over the existing step paths, and a fail-closed refused
   external-weather `Fleet::simulate`.
+- Changed: window heat-gain diagnostics now include the dynamic ISO 15099
+  interior convection and exact-T^4 interior longwave corrections at the
+  committed glass and zone temperatures, and massless Kiva ground drivers
+  include the corrected window-glass source in their implicit interface solve.
+  Eleven affected golden manifests re-captured cleanly with `git_dirty=false`;
+  `resstock_2025_fleet` is unchanged, and both `compare-all` lanes pass.
+
+- Fixed: a failed atomic thermal resolve restores the pre-prepare site
+  pressure and solved window-zone humidity as well as the checkpointed thermal
+  state, and zero-emissivity interior radiation enclosures validate and disable
+  radiative exchange instead of being rejected.
+
 - Changed: the thermal envelope now closes its exterior and interior surface
   balances with the corrected exterior longwave balance, exact-T^4 StarMesh
   interior longwave radiation, unified two-sided TARP interior convection on

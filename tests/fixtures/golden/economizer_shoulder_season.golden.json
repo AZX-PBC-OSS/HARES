@@ -78,8 +78,8 @@
           "value": -103.68707771466798
         },
         "window_conduction_kwh": {
-          "bits": "0xc059570717b7e510",
-          "value": -101.35980790098643
+          "bits": "0xc056c4e7960777b6",
+          "value": -91.07663489083538
         },
         "window_solar_kwh": {
           "bits": "0x404f55edadaf6735",
@@ -3098,22 +3098,22 @@
         },
         {
           "name": "Window Heat Gain - Indoor (W)",
-          "digest": "934109e028883e7c8315182d8fe383df8543eacaefa53ded5a899bb4825321dd",
+          "digest": "6a1dbf32280ae1fca25eb25c28d4485399181b953426b5ba291d5963b0f3c695",
           "blocks": [
-            "544a7d0237da3af838ec0c49d8bdb5b8150341034458eeec16d1aa52970cf55d",
-            "a2410d31d7fcb0f5cd35de718f584f74412a7f17423122700be681111c6409c2",
-            "a9fb2283b60d0d04873353e6b5ba3d890115a8aaaa5e65da90ad4916b94bfb13",
-            "64c2556e5c919b143c94c74be8955fd2350e717ccc15ff89c39f3253e03717ed",
-            "988b2c3eaa8c387eab73f4ee9b676057db9818aab404bf5b3f2a1bf3cf42d8b4",
-            "7850567fda80de5682e49f0e626d86a456de3c30dd58d8a1f44b9b056eba7e88",
-            "4c2e62c79418ae5071171b58b69e735e2cc06716f7c4def4d5c7ba7aace1ecf5",
-            "7a2764efa14c91e27fff1402b1ead65dc70c54c7719580063132ea3da65a8d18",
-            "81a1bd180690576a3ef4f2d078d63b922d29a05fb25974f5a67ae72113ab3402",
-            "3122124a14d8a5093f525290cb96655b631bc8221ca714e569f2a940232cf0f7",
-            "258ecc10dbce64f50326a8cf9246e46842683124dde0d2a3092446daf53e3bc4",
-            "eb801b2870136af1eba81ca7116f62ea08be6473392caf224d2c1c6e6d6baca5",
-            "8bd70f9205af64686c2544ad384a82946f163d7fae5084d237ac971de604fcbb",
-            "ee43ec0834e9b0b937d358668f6ab17de2702ca80590a0260bc523f44de8d179"
+            "38438b211b01c1a7f9cb4a32436cc1956b8840b4109dcc1629c7e79f9b69bce2",
+            "13737c5b0d9bcda54073f9e2dc689ee9e69e9dd7a9506cbfe475a2988d97323b",
+            "bc7bb51f59cef018924a8c4f02fbae7de4d55960ee5877072eaff453f60abe65",
+            "37787674631c9fc51e7ede904dc0c945af1b9bd9262332ce68f3b34cd3137655",
+            "6ab8414c8218990340d34516777dc4d4feda9cddeea90440582a149bae042bfb",
+            "2362229cefb12d82cc4f6afc3a1c997ae9667524f4ac83a12a630a5db709dffd",
+            "bc3465c1cfa1b581d29dbf93c051c60637288e34d8db78a9be1c349e88cb2507",
+            "f4d7dd9ed9f9b82ef51ab7188b3e7c75677af5bbbb91b7cc4329325e58688637",
+            "007fdd5b6d799a13784fc6a6c63333f8b0cbb0a890b2d3bc44ad9d88118ac1ae",
+            "a2770f0d4947744a1150d3d55c69d7407f9b0fd3f3447fe61a89ec8ba3ec105e",
+            "90f72204a9ff00f5741c8e04754a96b9496b945f983c69462a4a514f743340fe",
+            "7944cade08445b4cb9ea5a69116f3b4bd74936eb059960abc40d5e619c7e6289",
+            "615127d6fb5e46d68d8256aed0e5ea6d275ba6a508094c8aee0fef3580c58a0e",
+            "c118f49a269b11fd342063fc4e84496e547a1598df3638cfd18d6a20a529705d"
           ]
         },
         {
