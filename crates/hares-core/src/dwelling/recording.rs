@@ -29,7 +29,9 @@ use std::collections::HashMap;
 
 use hares_envelope::EnvelopeComponentGains;
 use hares_equipment::Equipment;
-use hares_output::recording::{DiagnosticsBindings, OutputRowBindings, ZoneColumnCaches};
+use hares_output::recording::{
+    DiagnosticsBindings, EndUseAggregateSlot, OutputRowBindings, ZoneColumnCaches,
+};
 use hares_output::{
     MetricsCalculator, OutputError, RowPlan, RowWriter, StreamingRecorder, unmet_hvac_load_c,
 };
@@ -754,7 +756,7 @@ impl RecordingLayer {
         // Each equipment's electric power is accumulated into the aggregate column
         // for its EndUse category (e.g. all HVAC_HEATING equipment contribute to
         // "HVAC Heating End Use Electric Power (kW)").
-        for (eq_idx, &agg_idx_opt) in self
+        for (eq_idx, &aggregate_slot) in self
             .bindings
             .end_use_aggregates
             .iter()
@@ -765,44 +767,62 @@ impl RecordingLayer {
                 continue;
             }
             let eq = &inputs.equipment[eq_idx];
-            // A hybrid battery books the balanced internal DC-PV transfer:
-            // its Battery column carries the grid-facing flow plus the solar
-            // charging, and the shared PV column carries the utilized solar
-            // negated. The two cancel in the premise total, and the battery
-            // round-trip efficiency stays physical without `metrics.rs`
-            // knowing the hybrid exists. When a hybrid joins after recording
-            // began and the frozen schema lacks one aggregate, the `else if`
-            // branch falls back to booking net consumption to Battery (if
-            // Battery exists but PV does not); if a full row has standalone
-            // PV and a premise total but no Battery aggregate, both branches
-            // are skipped so no unbalanced negative PV leg is written. When
-            // metrics already carry the counterpart in the hidden union (or
-            // append it), the balanced write lands in both slots and
-            // `ReportProjection` restores the pre-hybrid frozen report's
-            // visible cell. A PV-only projection has no premise total to
-            // balance and keeps the hybrid's utilized solar directly.
-            if eq.power_attribution().is_some()
-                && let Some(pv_idx) = self.bindings.pv_end_use_slot
-                && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())
-            {
-                if let Some(idx) = agg_idx_opt {
-                    writer.add(
-                        idx,
-                        attributed_end_use_electric_w(eq.as_ref(), &eq.descriptor().end_use),
-                    );
+            match aggregate_slot {
+                EndUseAggregateSlot::DualHvac { heating, cooling } => {
+                    // A dual-mode HVAC unit splits its meter across the heating
+                    // and cooling aggregates with the equipment's own exact
+                    // channel split; the two channels sum to the meter.
+                    if let Some(idx) = heating {
+                        writer.add(idx, eq.electric_power_for_end_use(&EndUse::HVAC_HEATING));
+                    }
+                    if let Some(idx) = cooling {
+                        writer.add(idx, eq.electric_power_for_end_use(&EndUse::HVAC_COOLING));
+                    }
                 }
-                writer.add(
-                    pv_idx,
-                    attributed_end_use_electric_w(eq.as_ref(), &EndUse::PV),
-                );
-            } else if let Some(idx) = agg_idx_opt {
-                writer.add(
-                    idx,
-                    eq.core_output()
-                        .flows
-                        .electric_w
-                        .map_or(0.0, |e| e.net_consumption_w()),
-                );
+                EndUseAggregateSlot::Single(agg_idx_opt) => {
+                    // A hybrid battery books the balanced internal DC-PV transfer:
+                    // its Battery column carries the grid-facing flow plus the solar
+                    // charging, and the shared PV column carries the utilized solar
+                    // negated. The two cancel in the premise total, and the battery
+                    // round-trip efficiency stays physical without `metrics.rs`
+                    // knowing the hybrid exists. When a hybrid joins after recording
+                    // began and the frozen schema lacks one aggregate, the `else if`
+                    // branch falls back to booking net consumption to Battery (if
+                    // Battery exists but PV does not); if a full row has standalone
+                    // PV and a premise total but no Battery aggregate, both branches
+                    // are skipped so no unbalanced negative PV leg is written. When
+                    // metrics already carry the counterpart in the hidden union (or
+                    // append it), the balanced write lands in both slots and
+                    // `ReportProjection` restores the pre-hybrid frozen report's
+                    // visible cell. A PV-only projection has no premise total to
+                    // balance and keeps the hybrid's utilized solar directly.
+                    if eq.power_attribution().is_some()
+                        && let Some(pv_idx) = self.bindings.pv_end_use_slot
+                        && (agg_idx_opt.is_some() || dwelling_columns.total_electric.is_none())
+                    {
+                        if let Some(idx) = agg_idx_opt {
+                            writer.add(
+                                idx,
+                                attributed_end_use_electric_w(
+                                    eq.as_ref(),
+                                    &eq.descriptor().end_use,
+                                ),
+                            );
+                        }
+                        writer.add(
+                            pv_idx,
+                            attributed_end_use_electric_w(eq.as_ref(), &EndUse::PV),
+                        );
+                    } else if let Some(idx) = agg_idx_opt {
+                        writer.add(
+                            idx,
+                            eq.core_output()
+                                .flows
+                                .electric_w
+                                .map_or(0.0, |e| e.net_consumption_w()),
+                        );
+                    }
+                }
             }
         }
 
@@ -1183,6 +1203,46 @@ impl RecordingLayer {
                         .sensible_for_category(hares_types::ThermalCategory::HvacCooling)
                         .abs(),
                 );
+            }
+        }
+
+        // Per-zone multi-head HVAC telemetry columns: sum the dual-mode
+        // equipment's per-zone attributed electric draw and unmet sensible
+        // demand across the equipment serving each zone. Cells stay null
+        // when no equipment reports a value.
+        for &(zone, cols) in &self.zones.multi_head_columns {
+            let mut electric_w: Option<f64> = None;
+            let mut unmet_heating_w: Option<f64> = None;
+            let mut unmet_cooling_w: Option<f64> = None;
+            for (eq_idx, eq) in inputs.equipment.iter().enumerate() {
+                if inputs.step_failed[eq_idx]
+                    || !eq.is_dual_mode_hvac()
+                    || !eq.serves_hvac_zone(zone)
+                {
+                    continue;
+                }
+                if let Some(w) = eq.per_zone_hvac_electric_w(zone) {
+                    electric_w = Some(electric_w.unwrap_or(0.0) + w);
+                }
+                if let Some((heating_w, cooling_w)) = eq.per_zone_unmet_sensible_w(zone) {
+                    unmet_heating_w = Some(unmet_heating_w.unwrap_or(0.0) + heating_w);
+                    unmet_cooling_w = Some(unmet_cooling_w.unwrap_or(0.0) + cooling_w);
+                }
+            }
+            if let Some(idx) = cols.electric
+                && let Some(w) = electric_w
+            {
+                writer.write(idx, w);
+            }
+            if let Some(idx) = cols.unmet_heating
+                && let Some(w) = unmet_heating_w
+            {
+                writer.write(idx, w);
+            }
+            if let Some(idx) = cols.unmet_cooling
+                && let Some(w) = unmet_cooling_w
+            {
+                writer.write(idx, w);
             }
         }
 

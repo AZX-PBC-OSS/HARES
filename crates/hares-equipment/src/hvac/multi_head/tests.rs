@@ -236,6 +236,25 @@ fn run_step(
 }
 
 #[test]
+fn cold_idle_step_publishes_standby_with_parasitic_draw_and_passes_core_contract() {
+    let env = env_with_zones(&[(1, 21.0), (2, 21.0)], -5.0, 0.003);
+    let mut eq = initialize(base_config(), &env);
+    run_step(&mut eq, &env, Duration::from_secs(60), &[]);
+    assert!(
+        metered_electric_w(&eq) > 0.0,
+        "a cold idle outdoor unit draws its crankcase and pan heaters"
+    );
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Standby),
+        "parasitic draw is Standby, never Off with non-zero flows"
+    );
+    let mut warnings = Vec::new();
+    hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut warnings)
+        .expect("the idle standby core output satisfies the contract");
+}
+
+#[test]
 fn registration_descriptor_and_schema_surface_are_wired() {
     use hares_types::DescribeFields;
 

@@ -863,7 +863,15 @@ impl MultiHeadMiniSplit {
         };
         let main_power_value = (p_meter - fan_total_meter).max(0.0);
         let main_power_w = Some(main_power_value);
-        let operating_mode = active_mode.as_operating_mode();
+        // An idle outdoor unit that still draws crankcase or pan-heater
+        // power is in Standby, not Off: the core-output contract forbids
+        // non-zero flows in Off mode.
+        let operating_mode =
+            if active_mode == OutdoorMode::Off && (p_meter != 0.0 || q_meter != 0.0) {
+                OperatingMode::Standby
+            } else {
+                active_mode.as_operating_mode()
+            };
         let speed_index = outdoor_eval.stage_index.min(u8::MAX as usize) as u8;
         let nominal_draw = {
             let raw = p_active_raw

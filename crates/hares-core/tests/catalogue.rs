@@ -139,12 +139,28 @@ fn built_in_actors() -> Vec<Box<dyn Actor>> {
 /// the same source `build_schema_for_specs` reads) or, for a name that
 /// is not a registered class, the pin's `"Television"`: no declaration at
 /// all (end use OTHER, no capabilities, no telemetry).
-fn constructed_class_surface(spec_name: &str) -> (EndUse, CoreCapabilities, Vec<TelemetryField>) {
+fn constructed_class_surface(
+    spec_name: &str,
+) -> (
+    EndUse,
+    Vec<EndUse>,
+    bool,
+    CoreCapabilities,
+    Vec<TelemetryField>,
+) {
     hares_equipment::class_declared_surface(spec_name).map_or(
-        (EndUse::OTHER, CoreCapabilities::default(), Vec::new()),
+        (
+            EndUse::OTHER,
+            vec![EndUse::OTHER],
+            false,
+            CoreCapabilities::default(),
+            Vec::new(),
+        ),
         |surface| {
             (
                 surface.end_use,
+                surface.declared_end_uses,
+                surface.is_dual_mode_hvac,
                 surface.core_capabilities,
                 surface.telemetry,
             )
@@ -157,13 +173,16 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
             .iter()
             .enumerate()
             .map(|(i, s)| {
-                let (end_use, core_capabilities, telemetry) = constructed_class_surface(&s.name);
+                let (end_use, declared_end_uses, is_dual_mode_hvac, core_capabilities, telemetry) =
+                    constructed_class_surface(&s.name);
                 CatalogueEquipment {
                     name: s.name.clone(),
                     instance_name: s.instance_name.clone(),
                     id: EquipmentId(u32::try_from(i + 1).expect("equipment count")),
                     fuel: s.fuel_type,
                     end_use,
+                    declared_end_uses,
+                    is_dual_mode_hvac,
                     core_capabilities,
                     telemetry,
                     has_integrated_dc_pv: false,
@@ -943,6 +962,8 @@ fn contradicting_equipment_declarations_fail_assembly() {
                 id: EquipmentId(1),
                 fuel: FuelType::Electric,
                 end_use: EndUse::EV,
+                declared_end_uses: vec![EndUse::EV],
+                is_dual_mode_hvac: false,
                 core_capabilities: CoreCapabilities::default(),
                 telemetry: vec![TelemetryField::code_code(
                     "connection_state",
@@ -958,6 +979,8 @@ fn contradicting_equipment_declarations_fail_assembly() {
                 id: EquipmentId(2),
                 fuel: FuelType::Electric,
                 end_use: EndUse::EV,
+                declared_end_uses: vec![EndUse::EV],
+                is_dual_mode_hvac: false,
                 core_capabilities: CoreCapabilities::default(),
                 telemetry: vec![TelemetryField::ratio(
                     "connection_state",
@@ -998,6 +1021,8 @@ fn static_column_contradicting_a_declared_channel_fails_assembly() {
             id: EquipmentId(1),
             fuel: FuelType::Electric,
             end_use: EndUse::EV,
+            declared_end_uses: vec![EndUse::EV],
+            is_dual_mode_hvac: false,
             core_capabilities: CoreCapabilities::default(),
             telemetry: vec![TelemetryField::ratio(
                 "connection_state",

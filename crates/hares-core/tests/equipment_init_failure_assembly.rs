@@ -10,6 +10,7 @@
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{Duration, TimeZone};
 use hares_core::dwelling::{DwellingBlueprint, DwellingBlueprintBuilder};
@@ -73,9 +74,42 @@ fn config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
-        zone_manifest: None,
+        zone_manifest: (hpxml.file_name().and_then(|name| name.to_str())
+            == Some("multizone_multi_head_minisplit.xml"))
+        .then(|| InputSource::Text(Arc::from(MULTI_HEAD_MANIFEST))),
     }
 }
+
+/// The zone manifest the multi-zone multi-head fixture needs for its explicit
+/// zone conditioning and occupancy assignments.
+const MULTI_HEAD_MANIFEST: &str = r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 30.0
+volume_m3 = 75.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+"#;
 
 /// An override payload setting one equipment's `sensible_gain_fraction`.
 fn gain_fraction_override(equipment_name: &str, sensible_gain_fraction: f64) -> Value {

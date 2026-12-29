@@ -120,10 +120,13 @@ fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
             continue;
         };
         accepted += 1;
-        if fixture.file_name().and_then(|name| name.to_str()) == Some("zones_spaces_v42.xml") {
-            // Parser-only fixture declaring no construction assemblies: its
-            // ambiguous LUT selection is not part of the pinned corpus
-            // warnings, and its boundary resolution is covered by
+        if matches!(
+            fixture.file_name().and_then(|name| name.to_str()),
+            Some("zones_spaces_v42.xml" | "multizone_multi_head_minisplit.xml")
+        ) {
+            // Parser/equipment fixtures declaring no construction assemblies:
+            // their ambiguous LUT selection is not part of the pinned corpus
+            // warnings, and their boundary resolution is covered by
             // `committed_fixtures_resolve_their_envelope_boundary_inputs`.
             continue;
         }
@@ -191,7 +194,7 @@ fn committed_corpus_raises_only_the_documented_envelope_lut_warnings() {
         }
     }
 
-    assert_eq!(accepted, 66, "the accepted corpus size is pinned");
+    assert_eq!(accepted, 67, "the accepted corpus size is pinned");
     assert_eq!(parity_fixtures, 13, "the parity fixture count is pinned");
     assert_eq!(
         unmatched_filter, 3,

@@ -307,6 +307,14 @@ pub struct CatalogueEquipment {
     /// The equipment's typed end use: what the rollup groups by and what
     /// decides the column families. The descriptor's own `end_use`.
     pub end_use: EndUse,
+    /// The end uses this equipment declares for the aggregate rollup, in
+    /// declaration order. A dual-mode HVAC unit declares both heating and
+    /// cooling; a single-end-use unit declares its descriptor end use. An
+    /// empty list falls back to the descriptor's single end use.
+    pub declared_end_uses: Vec<EndUse>,
+    /// Whether the equipment is a dual-mode HVAC unit serving both heating
+    /// and cooling end uses. Gates the per-zone multi-head columns.
+    pub is_dual_mode_hvac: bool,
     /// The equipment's declared core-output capabilities (the SOC
     /// column's family gate).
     pub core_capabilities: CoreCapabilities,
@@ -324,6 +332,19 @@ pub struct CatalogueEquipment {
     /// [`hares_equipment::Equipment::publishes_declared_telemetry_columns`];
     /// `false` for every built-in equipment, so no built-in schema changes.
     pub publishes_declared_telemetry_columns: bool,
+}
+
+impl CatalogueEquipment {
+    /// The declared end uses this equipment contributes to the aggregate
+    /// rollup. An empty declaration falls back to the descriptor's single
+    /// end use so legacy spec-shaped inputs keep one aggregate channel.
+    fn declared_end_uses_or_primary(&self) -> &[EndUse] {
+        if self.declared_end_uses.is_empty() {
+            std::slice::from_ref(&self.end_use)
+        } else {
+            &self.declared_end_uses
+        }
+    }
 }
 
 /// One actor's catalogue input: its registered name and typed declarations.
@@ -393,10 +414,15 @@ pub struct Catalogue {
     /// flags) reads them.
     equipment_names: Vec<String>,
     /// The instance-qualified equipment names paired with their typed end
-    /// uses, in the same order. The metrics' end-use equipment gate and
-    /// per-end-use equipment counts read this, so no column name is ever
-    /// classified by its own string.
+    /// uses, in the same order. The metrics' primary end-use view, preserved
+    /// for compatibility.
     equipment_end_uses: Vec<(String, EndUse)>,
+    /// The instance-qualified equipment names paired with every end use each
+    /// equipment declares, in equipment order and declaration order with
+    /// duplicates removed per equipment. The metrics' end-use equipment gate
+    /// and per-end-use equipment counts read this so a dual-mode HVAC unit
+    /// counts under both heating and cooling.
+    equipment_declared_end_uses: Vec<(String, EndUse)>,
     /// Whether this catalogue describes a multi-zone model.
     multi_zone: bool,
     /// Roster-frozen zone metadata shared with the table metrics feed.
@@ -430,13 +456,22 @@ impl Catalogue {
         &self.equipment_names
     }
 
-    /// The instance-qualified equipment names paired with their typed end
-    /// uses, in roster order. The metrics' end-use equipment gate and
-    /// per-end-use counts read this: the classification is the
-    /// declaration's, never the column name's.
+    /// The instance-qualified equipment names paired with their primary
+    /// typed end uses, in roster order. This one-entry-per-equipment view is
+    /// retained for compatibility; metrics reads
+    /// [`Self::equipment_declared_end_uses`] so dual-mode equipment is
+    /// classified under every end use it declares.
     #[must_use]
     pub fn equipment_end_uses(&self) -> &[(String, EndUse)] {
         &self.equipment_end_uses
+    }
+
+    /// The instance-qualified equipment names paired with every end use each
+    /// equipment declares, deduplicated per equipment. A dual-mode HVAC unit
+    /// appears under both its heating and cooling end uses.
+    #[must_use]
+    pub fn equipment_declared_end_uses(&self) -> &[(String, EndUse)] {
+        &self.equipment_declared_end_uses
     }
 
     /// Whether this catalogue describes a multi-zone model.
@@ -501,6 +536,7 @@ impl Catalogue {
             telemetry_keys: HashMap::new(),
             equipment_names: Vec::new(),
             equipment_end_uses: Vec::new(),
+            equipment_declared_end_uses: Vec::new(),
             multi_zone,
             zone_metrics: Vec::new(),
         })
@@ -911,24 +947,25 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
     // hybrid-only home, so the column is emitted from the battery's id.
     let mut hybrid_id: Option<EquipmentId> = None;
     for eq in &input.equipment {
-        let end_use = eq.end_use.clone();
-        tracing::debug!(
-            equipment = %eq.name,
-            end_use = %end_use.as_str(),
-            "equipment end use at catalogue build"
-        );
         if eq.has_integrated_dc_pv && hybrid_id.is_none() {
             hybrid_id = Some(eq.id);
         }
-        if seen_end_uses.insert(end_use.display_name().to_string()) {
-            let name = end_use_electric_power_column(&end_use);
-            push_traced(
-                &mut defs,
-                &mut tags,
-                variable_for(END_USE_AGGREGATE_VARIABLE.clone(), &name, eq.id),
-                1,
-                false,
-            )?;
+        for end_use in eq.declared_end_uses_or_primary() {
+            tracing::debug!(
+                equipment = %eq.name,
+                end_use = %end_use.as_str(),
+                "equipment end use at catalogue build"
+            );
+            if seen_end_uses.insert(end_use.display_name().to_string()) {
+                let name = end_use_electric_power_column(end_use);
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    variable_for(END_USE_AGGREGATE_VARIABLE.clone(), &name, eq.id),
+                    1,
+                    false,
+                )?;
+            }
         }
     }
     // A hybrid battery's integrated DC array produces the PV end-use
@@ -1391,6 +1428,42 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         }
     }
 
+    // Block: verbosity 9 - multi-head per-zone HVAC telemetry.
+    // Emitted only when the roster carries a dual-mode HVAC unit, so a
+    // legacy/single-head catalogue schema stays byte-identical. The minimum
+    // verbosity 9 keeps every report preset free of these columns while the
+    // metrics union at u8::MAX includes them.
+    if input.multi_zone && input.equipment.iter().any(|eq| eq.is_dual_mode_hvac) {
+        for (zone_id, label) in &input.zones {
+            for (prefix, description) in [
+                (
+                    "Multi-Head HVAC Electric Power - ",
+                    "Multi-head HVAC metered electric power attributed to the zone",
+                ),
+                (
+                    "Multi-Head Unmet Heating - ",
+                    "Multi-head HVAC unmet sensible heating demand in the zone",
+                ),
+                (
+                    "Multi-Head Unmet Cooling - ",
+                    "Multi-head HVAC unmet sensible cooling demand in the zone",
+                ),
+            ] {
+                let def = VariableDef {
+                    name: Cow::Owned(format!("{prefix}{label} (W)")),
+                    unit: Unit::Watt,
+                    kind: VariableKind::Power,
+                    aggregation: Aggregation::Mean,
+                    sampling: Sampling::IntervalMean,
+                    nullable: true,
+                    source: VariableSource::MultiZone(*zone_id),
+                    description: Cow::Borrowed(description),
+                };
+                push_traced(&mut defs, &mut tags, def, 9, false)?;
+            }
+        }
+    }
+
     // ── The engine's per-step weather channels: in no verbosity preset ─────
     // In the catalogue (a named selection resolves them) with a minimum
     // verbosity no preset reaches, so no preset's schema carries them.
@@ -1443,6 +1516,20 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         .iter()
         .map(|(eq, name)| (name.clone(), eq.end_use.clone()))
         .collect();
+    let declared_count: usize = instances
+        .iter()
+        .map(|(eq, _)| eq.declared_end_uses_or_primary().len())
+        .sum();
+    let mut equipment_declared_end_uses: Vec<(String, EndUse)> = Vec::with_capacity(declared_count);
+    for (eq, name) in &instances {
+        let declared = eq.declared_end_uses_or_primary();
+        for (position, end_use) in declared.iter().enumerate() {
+            if declared[..position].contains(end_use) {
+                continue;
+            }
+            equipment_declared_end_uses.push(((*name).clone(), end_use.clone()));
+        }
+    }
     Ok(Catalogue {
         defs,
         tags,
@@ -1450,6 +1537,7 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         telemetry_keys,
         equipment_names,
         equipment_end_uses,
+        equipment_declared_end_uses,
         multi_zone: input.multi_zone,
         zone_metrics: input.zone_metrics.clone(),
     })
@@ -3592,20 +3680,30 @@ pub fn build_schema_for_specs(
             .iter()
             .enumerate()
             .map(|(i, spec)| {
-                let (end_use, core_capabilities, telemetry) =
+                let (end_use, declared_end_uses, is_dual_mode_hvac, core_capabilities, telemetry) =
                     match hares_equipment::class_declared_surface(&spec.name) {
                         Some(surface) => (
                             surface.end_use,
+                            surface.declared_end_uses,
+                            surface.is_dual_mode_hvac,
                             surface.core_capabilities,
                             surface.telemetry,
                         ),
-                        None => (EndUse::OTHER, CoreCapabilities::default(), Vec::new()),
+                        None => (
+                            EndUse::OTHER,
+                            vec![EndUse::OTHER],
+                            false,
+                            CoreCapabilities::default(),
+                            Vec::new(),
+                        ),
                     };
                 CatalogueEquipment {
                     name: spec.name.clone(),
                     instance_name: spec.instance_name.clone(),
                     id: EquipmentId(u32::try_from(i + 1).expect("equipment count")),
                     fuel: spec.fuel_type,
+                    declared_end_uses,
+                    is_dual_mode_hvac,
                     end_use,
                     core_capabilities,
                     telemetry,
@@ -3685,6 +3783,7 @@ mod digest_tests {
             telemetry_keys: HashMap::new(),
             equipment_names: Vec::new(),
             equipment_end_uses: Vec::new(),
+            equipment_declared_end_uses: Vec::new(),
             multi_zone: false,
             zone_metrics: Vec::new(),
         }
@@ -3870,6 +3969,8 @@ mod host_equipment_columns_tests {
             end_use: EndUse::OTHER,
             core_capabilities: CoreCapabilities::empty(),
             telemetry,
+            declared_end_uses: vec![EndUse::OTHER],
+            is_dual_mode_hvac: false,
             has_integrated_dc_pv: false,
             publishes_declared_telemetry_columns: publishes,
         }
@@ -4165,6 +4266,120 @@ mod host_equipment_columns_tests {
                 .resolve("equipment:MyHeater:Total Electric Power (kW)")
                 .is_some(),
             "the reserved-looking field name is namespaced, not reserved"
+        );
+    }
+
+    #[test]
+    fn dual_mode_hvac_emits_both_end_use_aggregates_and_the_verbosity_nine_zone_columns() {
+        let dual = CatalogueEquipment {
+            name: "Multi Head Mini Split".to_string(),
+            instance_name: Some("Multi Head Mini Split".to_string()),
+            id: EquipmentId(1),
+            fuel: FuelType::Electric,
+            end_use: EndUse::HVAC_HEATING,
+            declared_end_uses: vec![EndUse::HVAC_HEATING, EndUse::HVAC_COOLING],
+            is_dual_mode_hvac: true,
+            core_capabilities: CoreCapabilities::ELECTRIC,
+            telemetry: Vec::new(),
+            has_integrated_dc_pv: false,
+            publishes_declared_telemetry_columns: false,
+        };
+        let mut input = catalogue_input(vec![dual]);
+        input.zones = vec![
+            (hares_types::ZoneId(1), "Living".to_string()),
+            (hares_types::ZoneId(2), "Bedroom".to_string()),
+        ];
+        input.multi_zone = true;
+        let catalogue = build_catalogue(&input).expect("the dual-mode catalogue builds");
+        assert!(
+            catalogue
+                .resolve("HVAC Heating End Use Electric Power (kW)")
+                .is_some(),
+            "the heating aggregate is emitted for the dual-mode unit"
+        );
+        assert!(
+            catalogue
+                .resolve("HVAC Cooling End Use Electric Power (kW)")
+                .is_some(),
+            "the cooling aggregate is emitted for the dual-mode unit"
+        );
+        assert_eq!(
+            catalogue.equipment_end_uses(),
+            &[("Multi Head Mini Split".to_string(), EndUse::HVAC_HEATING)],
+            "the primary one-per-equipment view stays compatible"
+        );
+        assert_eq!(
+            catalogue.equipment_declared_end_uses(),
+            &[
+                ("Multi Head Mini Split".to_string(), EndUse::HVAC_HEATING),
+                ("Multi Head Mini Split".to_string(), EndUse::HVAC_COOLING),
+            ],
+            "the declared view exposes both heating and cooling once each"
+        );
+
+        let verbosity8 = build_schema(&catalogue, 8, false);
+        let verbosity9 = build_schema(&catalogue, 9, false);
+        let names8: Vec<&str> = verbosity8
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        let names9: Vec<&str> = verbosity9
+            .fields()
+            .iter()
+            .map(|field| field.name().as_str())
+            .collect();
+        for label in ["Living", "Bedroom"] {
+            for prefix in [
+                "Multi-Head HVAC Electric Power - ",
+                "Multi-Head Unmet Heating - ",
+                "Multi-Head Unmet Cooling - ",
+            ] {
+                let name = format!("{prefix}{label} (W)");
+                assert!(
+                    !names8.contains(&name.as_str()),
+                    "verbosity 8 must not carry {name}"
+                );
+                assert!(
+                    names9.contains(&name.as_str()),
+                    "verbosity 9 must carry {name}"
+                );
+            }
+        }
+
+        // Without a dual-mode unit the three columns never appear.
+        let mut single_input = catalogue_input(vec![CatalogueEquipment {
+            name: "Gas Furnace".to_string(),
+            instance_name: None,
+            id: EquipmentId(2),
+            fuel: FuelType::Gas,
+            end_use: EndUse::HVAC_HEATING,
+            declared_end_uses: vec![EndUse::HVAC_HEATING],
+            is_dual_mode_hvac: false,
+            core_capabilities: CoreCapabilities::ELECTRIC,
+            telemetry: Vec::new(),
+            has_integrated_dc_pv: false,
+            publishes_declared_telemetry_columns: false,
+        }]);
+        single_input.zones = vec![(hares_types::ZoneId(1), "Living".to_string())];
+        single_input.multi_zone = true;
+        let single = build_catalogue(&single_input).expect("the single-head catalogue builds");
+        let single_names: Vec<String> = build_schema(&single, 9, false)
+            .fields()
+            .iter()
+            .map(|field| field.name().to_string())
+            .collect();
+        assert!(
+            !single_names
+                .iter()
+                .any(|name| name.starts_with("Multi-Head ")),
+            "a roster without dual-mode equipment emits no multi-head columns: {single_names:?}"
+        );
+        assert!(
+            single
+                .resolve("HVAC Cooling End Use Electric Power (kW)")
+                .is_none(),
+            "a single-end-use furnace emits only its own aggregate"
         );
     }
 }

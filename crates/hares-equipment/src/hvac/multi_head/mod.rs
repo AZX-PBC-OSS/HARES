@@ -1219,7 +1219,10 @@ impl Equipment for MultiHeadMiniSplit {
     }
 
     fn preview_hvac_call(&self, _env: &EnvironmentState) -> bool {
-        self.scratch.active_targets.iter().any(Option::is_some)
+        // A target alone does not imply delivery: outdoor-mode arbitration or
+        // the reversal lock can suppress every calling head. Defer the window
+        // decision to the zone-scoped solved-capacity delivery predicate.
+        false
     }
 
     fn ideal_capacity_has_delivery(

@@ -1063,7 +1063,10 @@ pub trait Equipment: Send + Sync {
     /// applies without mutating any FSM, deadband, lockout, economizer, or
     /// humidistat state. Step 1c reads the prepared state; the interlock's
     /// post-commit reconciliation reads the committed state. A non-HVAC unit
-    /// returns `false`.
+    /// returns `false`. Multi-target equipment also returns `false` here:
+    /// its per-head delivery is evaluated after the joint solve through
+    /// [`Self::ideal_capacity_has_delivery_for_zone`], not through this
+    /// scalar direct-call preview.
     fn preview_hvac_call(&self, _env: &EnvironmentState) -> bool {
         false
     }

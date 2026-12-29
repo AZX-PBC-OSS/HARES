@@ -25,6 +25,12 @@ pub type EquipmentFactory =
 pub struct ClassDeclaredSurface {
     /// The class's declared end use.
     pub end_use: EndUse,
+    /// The class's declared end uses for the aggregate rollup, in declaration
+    /// order (dual-mode HVAC declares both heating and cooling).
+    pub declared_end_uses: Vec<EndUse>,
+    /// Whether the class is a dual-mode HVAC unit serving both heating and
+    /// cooling end uses.
+    pub is_dual_mode_hvac: bool,
     /// The class's declared core-output capabilities.
     pub core_capabilities: CoreCapabilities,
     /// The class's declared telemetry fields (the heat-pump-heater
@@ -58,6 +64,8 @@ pub fn class_declared_surface(class: &str) -> Option<ClassDeclaredSurface> {
                         class.to_string(),
                         ClassDeclaredSurface {
                             end_use: d.end_use.clone(),
+                            declared_end_uses: eq.declared_end_uses().to_vec(),
+                            is_dual_mode_hvac: eq.is_dual_mode_hvac(),
                             core_capabilities: d.core_capabilities,
                             telemetry: d.telemetry_fields.clone(),
                         },
@@ -636,6 +644,16 @@ fn class_declared_surface_matches_the_constructed_descriptors() {
         assert_eq!(
             surface.telemetry, d.telemetry_fields,
             "'{class}' declared telemetry must match the constructed descriptor"
+        );
+        assert_eq!(
+            surface.declared_end_uses,
+            eq.declared_end_uses(),
+            "'{class}' declared end uses must match the constructed equipment"
+        );
+        assert_eq!(
+            surface.is_dual_mode_hvac,
+            eq.is_dual_mode_hvac(),
+            "'{class}' dual-mode flag must match the constructed equipment"
         );
     }
     // An unknown class declares nothing.

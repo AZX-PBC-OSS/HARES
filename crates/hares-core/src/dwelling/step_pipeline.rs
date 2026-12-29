@@ -26,8 +26,8 @@ use crate::observer::{
 /// One indoor HVAC unit's Step 1c state, captured before the committing
 /// Step 2a `update_control` so the pipeline can detect an actor override
 /// that changes the unit's call or ideal target and reconcile the window
-/// state. Reused across steps (cleared and refilled), never checkpointed.
-#[derive(Clone, Copy)]
+/// state. Reused across steps (refilled in place), never checkpointed.
+#[derive(Clone, Debug)]
 pub(super) struct HvacInterlockSnapshot {
     /// The equipment-vector index of the unit.
     pub(super) idx: usize,
@@ -41,6 +41,11 @@ pub(super) struct HvacInterlockSnapshot {
     /// The unit's dual-bound comfort band at the last reconciled pass, when
     /// its comfort band is non-degenerate and both bounds are solver-driven.
     pub(super) ideal_band_targets: Option<(hares_types::ZoneId, f64, f64)>,
+    /// The unit's per-zone ideal targets at the last reconciled pass, for
+    /// multi-target equipment whose legacy scalar target and band stay
+    /// `None`. The buffer is reused across steps: cleared and refilled in
+    /// place, never dropped and reallocated in the steady state.
+    pub(super) ideal_targets: Vec<hares_equipment::IdealTarget>,
 }
 
 /// Where the PV-time actor re-evaluation runs relative to thermal delivery.
@@ -898,7 +903,8 @@ impl StepPipeline {
         // target of every indoor HVAC unit, before the committing Step 2a
         // update_control. The pipeline compares the Step 2a committed state
         // against this to trigger a rare actor-override reconciliation.
-        d.hvac_interlock_snapshot.clear();
+        let mut snapshot_used = 0usize;
+        let mut interlock_targets = std::mem::take(&mut d.hvac_interlock_target_scratch);
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
         // No natural-ventilation consumer means no reason to resolve the new
         // HVAC previews: on the ordinary fixed-window roster they would add
@@ -953,16 +959,45 @@ impl StepPipeline {
                     let direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
                         && d.equipment[idx].preview_hvac_call(&d.latest_env);
                     direct_call_1c |= direct_call;
-                    d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
-                        idx,
-                        direct_call,
-                        committed_mode_active: false,
-                        ideal_target: d.equipment[idx].ideal_target(),
-                        ideal_band_targets: d.equipment[idx].ideal_band_targets(),
-                    });
+                    let ideal_target = d.equipment[idx].ideal_target();
+                    let ideal_band_targets = d.equipment[idx].ideal_band_targets();
+                    let multi_target = d.equipment[idx].has_multiple_ideal_targets();
+                    interlock_targets.clear();
+                    if multi_target {
+                        d.equipment[idx].ideal_targets(&mut interlock_targets);
+                    }
+                    if snapshot_used < d.hvac_interlock_snapshot.len() {
+                        let snap = &mut d.hvac_interlock_snapshot[snapshot_used];
+                        snap.idx = idx;
+                        snap.direct_call = direct_call;
+                        snap.committed_mode_active = false;
+                        snap.ideal_target = ideal_target;
+                        snap.ideal_band_targets = ideal_band_targets;
+                        snap.ideal_targets.clear();
+                        if multi_target {
+                            snap.ideal_targets.extend_from_slice(&interlock_targets);
+                        }
+                    } else {
+                        let ideal_targets = if multi_target {
+                            interlock_targets.clone()
+                        } else {
+                            Vec::new()
+                        };
+                        d.hvac_interlock_snapshot.push(HvacInterlockSnapshot {
+                            idx,
+                            direct_call,
+                            committed_mode_active: false,
+                            ideal_target,
+                            ideal_band_targets,
+                            ideal_targets,
+                        });
+                    }
+                    snapshot_used += 1;
                 }
             }
         }
+        d.hvac_interlock_snapshot.truncate(snapshot_used);
+        d.hvac_interlock_target_scratch = interlock_targets;
 
         // Step 1d: build current-step inputs with all non-HVAC gains already on
         // ports. The predictive interlock bit closes operable windows when an
@@ -1331,6 +1366,7 @@ impl StepPipeline {
         let direct_call_1c = d.hvac_interlock_snapshot.iter().any(|s| s.direct_call);
         let mut direct_call_2a = false;
         let mut any_ideal_target_changed = false;
+        let mut interlock_targets = std::mem::take(&mut d.hvac_interlock_target_scratch);
         for &idx in &d.roster.equipment_execution_order {
             if d.equipment[idx].descriptor().stage == ExecutionStage::Thermal {
                 let mode = d.equipment[idx].update_control(&d.latest_env);
@@ -1353,16 +1389,30 @@ impl StepPipeline {
                     }
                     let target_2a = d.equipment[idx].ideal_target();
                     let band_2a = d.equipment[idx].ideal_band_targets();
-                    if snap.ideal_target != target_2a || snap.ideal_band_targets != band_2a {
+                    let multi_target = d.equipment[idx].has_multiple_ideal_targets();
+                    interlock_targets.clear();
+                    if multi_target {
+                        d.equipment[idx].ideal_targets(&mut interlock_targets);
+                    }
+                    if snap.ideal_target != target_2a
+                        || snap.ideal_band_targets != band_2a
+                        || (multi_target
+                            && snap.ideal_targets.as_slice() != interlock_targets.as_slice())
+                    {
                         any_ideal_target_changed = true;
                     }
                     snap.committed_mode_active = mode_active;
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_2a;
                     snap.ideal_band_targets = band_2a;
+                    snap.ideal_targets.clear();
+                    if multi_target {
+                        snap.ideal_targets.extend_from_slice(&interlock_targets);
+                    }
                 }
             }
         }
+        d.hvac_interlock_target_scratch = interlock_targets;
 
         // Step 2c: conditional actor-override reconciliation. An actor
         // (Step 2/2b) can force an indoor HVAC unit on or off, or shift its
@@ -1739,6 +1789,10 @@ impl StepPipeline {
                     clear_companion_compressor_rtf(d, idx);
                     return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
                 }
+                if let Err(err) = d.verify_per_zone_thermal_consistency(idx) {
+                    clear_companion_compressor_rtf(d, idx);
+                    return Err(d.classify_step_validation_error(idx, err, pre_state_energy_j));
+                }
             }
             forward_companion_compressor_rtf(d, idx);
             d.record_equipment_step_success(idx);
@@ -1970,6 +2024,7 @@ impl StepPipeline {
             if pv_touched_indoor_hvac {
                 let mut direct_call_pv = false;
                 let mut any_ideal_target_changed = false;
+                let mut interlock_targets = std::mem::take(&mut d.hvac_interlock_target_scratch);
                 for snap in &mut d.hvac_interlock_snapshot {
                     let idx = snap.idx;
                     let unit_direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
@@ -1980,13 +2035,27 @@ impl StepPipeline {
                     }
                     let target_pv = d.equipment[idx].ideal_target();
                     let band_pv = d.equipment[idx].ideal_band_targets();
-                    if snap.ideal_target != target_pv || snap.ideal_band_targets != band_pv {
+                    let multi_target = d.equipment[idx].has_multiple_ideal_targets();
+                    interlock_targets.clear();
+                    if multi_target {
+                        d.equipment[idx].ideal_targets(&mut interlock_targets);
+                    }
+                    if snap.ideal_target != target_pv
+                        || snap.ideal_band_targets != band_pv
+                        || (multi_target
+                            && snap.ideal_targets.as_slice() != interlock_targets.as_slice())
+                    {
                         any_ideal_target_changed = true;
                     }
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_pv;
                     snap.ideal_band_targets = band_pv;
+                    snap.ideal_targets.clear();
+                    if multi_target {
+                        snap.ideal_targets.extend_from_slice(&interlock_targets);
+                    }
                 }
+                d.hvac_interlock_target_scratch = interlock_targets;
                 let redispatched = self.reconcile_indoor_hvac_interlock(
                     d,
                     direct_call_pv,

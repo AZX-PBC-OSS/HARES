@@ -1366,13 +1366,13 @@ impl DwellingCheckpoint {
                         zone.zone_key
                             .len()
                             .saturating_add(zone.display_name.len())
-                            .saturating_add(1024),
+                            .saturating_add(1280),
                     )
                 });
                 let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
                     0usize,
                     |total, accumulator| {
-                        total.saturating_add(accumulator.zone_key.len().saturating_add(1400))
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(1600))
                     },
                 );
                 1300usize
@@ -1569,13 +1569,13 @@ impl DwellingCheckpoint {
                         zone.zone_key
                             .len()
                             .saturating_add(zone.display_name.len())
-                            .saturating_add(320),
+                            .saturating_add(360),
                     )
                 });
                 let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
                     0usize,
                     |total, accumulator| {
-                        total.saturating_add(accumulator.zone_key.len().saturating_add(260))
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(300))
                     },
                 );
                 200usize
@@ -2250,7 +2250,7 @@ mod tests {
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "7059843ac68732a158a1df80ed4c63b687e26b1fb77cc64771a3cc922561da86";
+        "5feb7b02dd5f09a60e31774c5890d37d47d06c63e2a64ffb5ee0477a6f879e08";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -3938,6 +3938,7 @@ occupancy = 0.0
             floor_area_m2: 24.0,
             is_conditioned: true,
             served_by_hvac: true,
+            multi_head: false,
             deadband_c: 0.0,
             temperature_slot: 4,
             heating: hares_output::AxisSetpointSnapshot {
@@ -3952,6 +3953,9 @@ occupancy = 0.0
                 wall: Some(7),
                 ..hares_output::ZoneEnvelopeSlots::default()
             },
+            multi_head_hvac_electric: None,
+            multi_head_unmet_heating: None,
+            multi_head_unmet_cooling: None,
         };
         metrics.plan.zone_inputs = vec![
             zone_input("living", "Living", 1),
