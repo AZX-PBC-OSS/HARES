@@ -2738,7 +2738,10 @@ impl Dwelling {
             equipment: equipment_input,
             zones,
             zone_metrics: if multi_zone {
-                let frozen_plan = self.metrics_calculator.as_ref().map(|c| c.plan());
+                let frozen_plan = self
+                    .recording_started()
+                    .then(|| self.metrics_calculator.as_ref().map(|c| c.plan()))
+                    .flatten();
                 self.zone_metric_specs(equipment, frozen_plan)
             } else {
                 Vec::new()

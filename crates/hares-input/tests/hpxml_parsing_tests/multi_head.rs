@@ -760,3 +760,101 @@ fn multi_head_agreed_per_head_controller_metadata_reaches_the_composite() {
         .expect("the agreed controller metadata reaches the spec");
     assert_eq!(controller.remote_dr_addressable(), Some(false));
 }
+
+#[test]
+fn multi_head_hpxml_defrost_model_policy_matches_air_source_policy() {
+    use hares_equipment::hvac::heat_pump::constants::DEFAULT_DEFROST_TIME_FRACTION;
+    use hares_equipment::{DefrostControl, DefrostStrategy};
+    use hares_input::hpxml::DefrostModelType;
+
+    let xml = fixture_xml();
+    let resolve_with_model = |model: Option<DefrostModelType>| {
+        let mut building = parse_hpxml_str(&xml).expect("fixture parses");
+        building.defrost_model_type = model;
+        let mut warnings = Vec::new();
+        resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &defaults(),
+            None,
+            &mut warnings,
+        )
+    };
+
+    for model in [None, Some(DefrostModelType::Standard)] {
+        let specs = resolve_with_model(model).expect("standard/absent defrost model resolves");
+        let spec = specs
+            .iter()
+            .find(|spec| is_multi_head_mini_split(&spec.name))
+            .expect("composite spec");
+        let config = typed_config(spec);
+        assert_eq!(config.defrost.control, DefrostControl::Timed, "{model:?}");
+        assert_eq!(
+            config.defrost.strategy,
+            DefrostStrategy::ReverseCycle,
+            "{model:?}"
+        );
+        assert!(
+            (config.defrost.defrost_time_fraction - DEFAULT_DEFROST_TIME_FRACTION).abs() < 1e-12,
+            "{model:?}"
+        );
+        assert!(!config.defrost.defrost_discrete_cycle, "{model:?}");
+    }
+
+    let err = resolve_with_model(Some(DefrostModelType::Advanced))
+        .expect_err("advanced defrost model must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("DefrostModelType 'advanced' is not implemented"),
+        "expected the shared invalid-field message, got: {message}"
+    );
+}
+
+#[test]
+fn multi_head_hpxml_with_unbound_control_and_manifest_zone_setpoints_resolves() {
+    let xml = fixture_xml();
+    let living_control = "          <HVACControl>\n            <SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    assert!(xml.contains(living_control));
+    let unbound_xml = xml.replace(living_control, "").replace(
+        "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>",
+        "<SystemIdentifier id=\"ControlBedroom\"/>",
+    );
+    let manifest_toml = r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 30.0
+volume_m3 = 75.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+"#;
+    let manifest =
+        hares_input::parse_zone_manifest_str(manifest_toml, "manifest").expect("manifest parses");
+    let mut building = parse_hpxml_str(&unbound_xml).expect("xml parses");
+    hares_input::apply_zone_manifest(&mut building, &manifest).expect("manifest overlay applies");
+    let mut warnings = Vec::new();
+    let result = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &defaults(),
+        None,
+        &mut warnings,
+    );
+    assert!(
+        result.is_ok(),
+        "an unbound legacy HVACControl replaced by manifest zone setpoints must resolve for HPXML multi-head: {result:?}"
+    );
+}

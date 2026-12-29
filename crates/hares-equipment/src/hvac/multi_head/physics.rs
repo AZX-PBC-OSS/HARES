@@ -394,6 +394,10 @@ pub(crate) fn compose_effective_defrost(
         return EffectiveDefrost::inactive();
     }
     if discrete_cycle {
+        // Between discrete defrost events the weather evaluation already
+        // averages the derate over the whole step, so re-normalize it onto
+        // the non-defrost active fraction: applying the averaged multiplier
+        // unchanged would double-count the defrost time fraction.
         let active_fraction = (1.0 - weather.time_fraction).max(0.0);
         let capacity_multiplier = match config.control {
             DefrostControl::OnDemand => DEFROST_CAPACITY_MULTIPLIER_BASE,
@@ -649,6 +653,7 @@ fn evaluate_stages(
     let mut q_top_pre = 0.0;
     let mut q_top = 0.0;
     let mut q_min_base = 0.0;
+    let mut q_min_pre = 0.0;
     for index in 0..n {
         let cap_ft = biquadratic(&stages.stage_cap_ft[index], t_in, input.oat_c).max(0.0);
         let eir_ft =
@@ -661,6 +666,7 @@ fn evaluate_stages(
         }
         let corrected = pre * capacity_multiplier;
         if index == 0 {
+            q_min_pre = pre;
             q_min_base = corrected;
         }
         if index + 1 == n {
@@ -703,7 +709,7 @@ fn evaluate_stages(
         if q_op <= 0.0 {
             return Ok(out);
         }
-        let q_min = q_min_base.max(stages.min_plr * q_top_pre);
+        let q_min = q_min_pre.max(stages.min_plr * q_top_pre);
         let (rtf, plr_eval, plf) =
             stages_cycling_or_bracket_rtf(q_op, q_min, q_top_pre, stages, &mut out, owner)?;
         out.plr_raw = q_req / q_top_pre;
@@ -766,12 +772,17 @@ fn evaluate_stages(
             biquadratic(&stages.stage_eir_ft[hi], t_in, input.oat_c).max(EIR_OUTPUT_FLOOR);
         let eir_ft_blend = eir_ft_lo * (1.0 - frac) + eir_ft_hi * frac;
         out.stage_index = if frac > 0.0 { hi } else { lo };
-        out.p_compressor_w = (q_op / axis.f_cr) * eir_blend * eir_ft_blend * power_multiplier;
+        // Defrost derates both available capacity and power consumption on the
+        // same pre-defrost basis; recover pre-defrost q_op so power scales by
+        // power_multiplier alone (never capacity_multiplier * power_multiplier).
+        let q_op_pre = q_op / capacity_multiplier;
+        out.p_compressor_w = (q_op_pre / axis.f_cr) * eir_blend * eir_ft_blend * power_multiplier;
     } else {
         let eir0 = stages.stage_eirs[0];
         let eir_ft0 = biquadratic(&stages.stage_eir_ft[0], t_in, input.oat_c).max(EIR_OUTPUT_FLOOR);
         out.stage_index = 0;
-        out.p_compressor_w = (q_min / axis.f_cr) * eir0 * eir_ft0 * rtf * power_multiplier;
+        let q_min_pre_eff = q_min_pre.max(stages.min_plr * q_top_pre);
+        out.p_compressor_w = (q_min_pre_eff / axis.f_cr) * eir0 * eir_ft0 * rtf * power_multiplier;
     }
     out.p_defrost_w = defrost.power_base_w * rtf;
     Ok(out)

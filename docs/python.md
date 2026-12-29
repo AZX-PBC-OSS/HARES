@@ -1023,9 +1023,10 @@ zones. The Python API is three strictly typed objects re-exported from
   `ValueError` for fewer than two heads, duplicate head ids or zones, partial
   delivery fractions, invalid curves or stage tables, an unsupported
   `defrost_resistive_zone_fraction` above `0.0`, and invalid outdoor
-  settings. Blueprint assembly also raises `ValueError` for unknown or
-  mismatched zones and for final combination ratios outside the supported
-  envelope after rating resolution and autosizing.
+  settings. Blueprint assembly raises `ValueError` for unknown or mismatched
+  zones, and `HaresEquipmentError` (a `ValueError` subclass) for final
+  combination ratios outside the supported envelope after rating resolution
+  and autosizing.
 
 ```python
 from hares import DwellingBlueprint, MSHPHead, MSHPOutdoorUnit, MultiHeadMiniSplit

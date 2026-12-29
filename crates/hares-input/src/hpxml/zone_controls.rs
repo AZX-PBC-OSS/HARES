@@ -320,13 +320,28 @@ fn manifest_replaces_zone_controls(building: &Building) -> bool {
 }
 
 /// Per-zone `HVACControl` profiles when the building needs explicit control
-/// binding, or `None` for the legacy single-zone global control.
-type ZoneHvacControlProfiles = std::collections::HashMap<ZoneKey, Vec<(String, Value)>>;
+/// binding.
+pub(super) type ZoneHvacControlProfiles = std::collections::HashMap<ZoneKey, Vec<(String, Value)>>;
+
+/// Which control regime a building's HPXML `<HVACControl>` set selects.
+#[derive(Debug)]
+pub(super) enum ZoneHvacControls {
+    /// No `<HVACControl>` elements, or a single unbound control on a
+    /// single-zone building: callers read the legacy global control path.
+    LegacyGlobal,
+    /// Every HPXML `<HVACControl>` was unbound and skipped because the zone
+    /// manifest replaces per-zone controls; callers neither broadcast the
+    /// skipped control nor fail closed for missing per-zone profiles.
+    ManifestReplacedEmpty,
+    /// Non-empty map of `<HVACControl>` elements bound via
+    /// `<AttachedToZone idref=...>`.
+    ExplicitPerZone(ZoneHvacControlProfiles),
+}
 
 pub(super) fn collect_zone_hvac_controls(
     building: &Building,
     details: &XmlNode,
-) -> std::result::Result<Option<ZoneHvacControlProfiles>, HpxmlError> {
+) -> std::result::Result<ZoneHvacControls, HpxmlError> {
     let controls = super::xml_helpers::all_hvac_controls(details);
     if controls.is_empty()
         || (!building.is_multi_zone()
@@ -334,7 +349,7 @@ pub(super) fn collect_zone_hvac_controls(
             && controls[0].child(&ATTACHED_TO_ZONE).is_none()
             && !(building.has_zone_manifest && manifest_replaces_zone_controls(building)))
     {
-        return Ok(None);
+        return Ok(ZoneHvacControls::LegacyGlobal);
     }
     let mut profiles = std::collections::HashMap::new();
     for control in controls {
@@ -408,7 +423,10 @@ pub(super) fn collect_zone_hvac_controls(
         ));
         profiles.insert(key, params);
     }
-    Ok(Some(profiles))
+    if profiles.is_empty() {
+        return Ok(ZoneHvacControls::ManifestReplacedEmpty);
+    }
+    Ok(ZoneHvacControls::ExplicitPerZone(profiles))
 }
 
 pub(super) fn parse_hvac_setpoint_params_from_control(
@@ -620,7 +638,9 @@ pub fn apply_zone_hvac_control_profile(
     if !is_heating_equipment(&spec.name) && !is_cooling_equipment(&spec.name) {
         return Ok(());
     }
-    let Some(profiles) = collect_zone_hvac_controls(building, &building.details_xml)? else {
+    let ZoneHvacControls::ExplicitPerZone(profiles) =
+        collect_zone_hvac_controls(building, &building.details_xml)?
+    else {
         return Ok(());
     };
     let Some(zone_key) = spec.zone_key.as_ref() else {
@@ -725,7 +745,9 @@ fn apply_multi_head_zone_hvac_control_profile(
     building: &Building,
     spec: &mut EquipmentSpec,
 ) -> std::result::Result<(), HpxmlError> {
-    let Some(profiles) = collect_zone_hvac_controls(building, &building.details_xml)? else {
+    let ZoneHvacControls::ExplicitPerZone(profiles) =
+        collect_zone_hvac_controls(building, &building.details_xml)?
+    else {
         return Ok(());
     };
     let equipment_name = spec.effective_instance_name().to_string();

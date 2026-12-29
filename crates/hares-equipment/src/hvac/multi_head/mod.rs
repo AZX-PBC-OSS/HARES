@@ -40,9 +40,9 @@ use hares_types::{
     CorePerformance, CoreState, DRLevel, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelType, HaresError,
     HvacControllerMetadata, HvacControllerUpdate, IdealZoneCapacity, OperatingMode,
-    PortContribution, PortDeclaration, PortSlots, ResolvedHvacController, ScheduleSourceState,
-    Telemetry, ThermalCategory, ThermostatAxes, ThermostatAxis, ThermostatBandClass, Warning,
-    ZoneId, demand_response_command,
+    PortContribution, PortDeclaration, PortSlots, ResolvedHvacController, ScheduleSource,
+    ScheduleSourceState, Telemetry, ThermalCategory, ThermostatAxes, ThermostatAxis,
+    ThermostatBandClass, Warning, ZoneId, demand_response_command,
 };
 
 use self::allocation::allocate_in_place;
@@ -980,8 +980,139 @@ impl MultiHeadMiniSplit {
         }
     }
 
+    fn head_thermostat_setpoint_state(&self, head: &HeadRuntime) -> ThermostatSetpointState {
+        let fsm = &head.thermostat;
+        let scheduled = fsm
+            .static_setpoints
+            .with_schedule_override(fsm.schedule_setpoints);
+        let explicit = fsm.runtime_setpoints.unwrap_or_default();
+        let offset_c = match self.dr_level {
+            DRLevel::Moderate => 1.0,
+            DRLevel::High => 2.0,
+            DRLevel::Critical => 3.0,
+            DRLevel::Normal | DRLevel::GridEmergency => 0.0,
+        };
+        let dr_active = matches!(
+            self.dr_level,
+            DRLevel::Moderate | DRLevel::High | DRLevel::Critical
+        );
+        let runtime_heating_c = if dr_active {
+            let base = explicit.heating_c.unwrap_or(scheduled.heating_c);
+            Some(if base == HEATING_DISABLED_SETPOINT_C {
+                base
+            } else {
+                base - offset_c
+            })
+        } else if self.dr_level == DRLevel::GridEmergency {
+            None
+        } else {
+            explicit.heating_c
+        };
+        let runtime_cooling_c = if dr_active {
+            let base = explicit.cooling_c.unwrap_or(scheduled.cooling_c);
+            Some(if base == COOLING_DISABLED_SETPOINT_C {
+                base
+            } else {
+                base + offset_c
+            })
+        } else if self.dr_level == DRLevel::GridEmergency {
+            None
+        } else {
+            explicit.cooling_c
+        };
+        ThermostatSetpointState {
+            scheduled_heating_c: Some(scheduled.heating_c),
+            scheduled_cooling_c: Some(scheduled.cooling_c),
+            runtime_heating_c,
+            runtime_cooling_c,
+        }
+    }
+
     fn target_axis_for_head(&self, idx: usize) -> Option<ThermostatAxis> {
         self.scratch.active_targets[idx].map(|target| target.axis)
+    }
+
+    /// Outdoor mode arbitration over the joint ideal-capacity solve's per-zone
+    /// capacities, never over stale `pending_ideal` state.
+    fn preview_mode_from_solved(
+        &self,
+        env: &EnvironmentState,
+        solved: &[crate::IdealZonePreview],
+    ) -> OutdoorMode {
+        let head_capacity = |head_idx: usize| -> f64 {
+            if self.scratch.active_targets[head_idx].is_none() {
+                return 0.0;
+            }
+            let zone = self.heads[head_idx].zone;
+            solved
+                .iter()
+                .find(|entry| entry.zone == zone)
+                .filter(|entry| entry.solved_capacity_w.is_finite())
+                .map_or(0.0, |entry| entry.solved_capacity_w)
+        };
+        self.resolve_outdoor_mode_decision_with(
+            env,
+            |head_idx| head_capacity(head_idx).max(0.0),
+            |head_idx| (-head_capacity(head_idx)).max(0.0),
+        )
+        .mode
+    }
+
+    fn zone_delivers_in_mode(
+        &self,
+        env: &EnvironmentState,
+        zone: ZoneId,
+        solved_capacity_w: f64,
+        mode: OutdoorMode,
+    ) -> bool {
+        if !self.initialized || !solved_capacity_w.is_finite() || solved_capacity_w.abs() <= 1.0 {
+            return false;
+        }
+        let Some(idx) = self.head_index_for_zone(zone) else {
+            return false;
+        };
+        let direction = if solved_capacity_w > 0.0 {
+            ThermostatAxis::Heating
+        } else {
+            ThermostatAxis::Cooling
+        };
+        let Some(call_axis) = self.target_axis_for_head(idx) else {
+            return false;
+        };
+        if call_axis != direction {
+            return false;
+        }
+        if self.heads[idx].mode_override == Some(OperatingMode::Off) {
+            return false;
+        }
+        if !self.effective_globe_gates(env, direction) {
+            return false;
+        }
+        let desired = match direction {
+            ThermostatAxis::Heating => OutdoorMode::Heating,
+            ThermostatAxis::Cooling => OutdoorMode::Cooling,
+        };
+        if mode != desired {
+            return false;
+        }
+        let oat = env.weather.outdoor_temp_c;
+        match direction {
+            ThermostatAxis::Heating => {
+                if self.config.max_oat_heating_c.is_some_and(|max| oat > max) {
+                    return false;
+                }
+            }
+            ThermostatAxis::Cooling => {
+                if self
+                    .config
+                    .min_oat_compressor_cooling_c
+                    .is_some_and(|min| oat < min)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     fn shrink_to_initialized(&self) -> crate::Result<()> {
@@ -1088,9 +1219,42 @@ impl Equipment for MultiHeadMiniSplit {
                     &format!("{identity_base}:cooling_setpoint_source"),
                 ));
             }
+            // Seed static setpoints from daily profiles before the initial
+            // deadband check, matching HvacEquipment::init.
+            let heating_seeded = matches!(
+                &fsm.heating_setpoint_source,
+                Some(ScheduleSource::DailyProfile { .. })
+            );
+            if let Some(ScheduleSource::DailyProfile { weekday, .. }) = &fsm.heating_setpoint_source
+            {
+                fsm.static_setpoints.heating_c = weekday[0];
+            }
+            let cooling_seeded = matches!(
+                &fsm.cooling_setpoint_source,
+                Some(ScheduleSource::DailyProfile { .. })
+            );
+            if let Some(ScheduleSource::DailyProfile { weekday, .. }) = &fsm.cooling_setpoint_source
+            {
+                fsm.static_setpoints.cooling_c = weekday[0];
+            }
+            let heating_named = head.setpoint.heating_setpoint_c.is_some() && !heating_seeded;
+            let cooling_named = head.setpoint.cooling_setpoint_c.is_some() && !cooling_seeded;
             fsm.validate_configuration(env).map_err(|err| {
                 HaresError::Equipment(format!("{}: head '{}': {err}", config.name, head.head_id))
             })?;
+            fsm.static_setpoints = fsm
+                .static_setpoints
+                .reconcile_for_deadband_keeping_named(
+                    fsm.thermostat.min_setpoint_gap_c(),
+                    heating_named,
+                    cooling_named,
+                )
+                .map_err(|err| {
+                    HaresError::Equipment(format!(
+                        "{}: head '{}': {err}",
+                        config.name, head.head_id
+                    ))
+                })?;
             let rated_airflow_m3_s = head
                 .airflow_m3_s
                 .unwrap_or(crate::hvac::AIRFLOW_MSHP_COOLING_M3_S_PER_W * head.cooling_capacity_w);
@@ -1366,51 +1530,12 @@ impl Equipment for MultiHeadMiniSplit {
 
     fn thermostat_setpoint_state(&self) -> Option<ThermostatSetpointState> {
         let head = self.heads.first()?;
-        let fsm = &head.thermostat;
-        let scheduled = fsm
-            .static_setpoints
-            .with_schedule_override(fsm.schedule_setpoints);
-        let explicit = fsm.runtime_setpoints.unwrap_or_default();
-        let offset_c = match self.dr_level {
-            DRLevel::Moderate => 1.0,
-            DRLevel::High => 2.0,
-            DRLevel::Critical => 3.0,
-            DRLevel::Normal | DRLevel::GridEmergency => 0.0,
-        };
-        let dr_active = matches!(
-            self.dr_level,
-            DRLevel::Moderate | DRLevel::High | DRLevel::Critical
-        );
-        let runtime_heating_c = if dr_active {
-            let base = explicit.heating_c.unwrap_or(scheduled.heating_c);
-            Some(if base == HEATING_DISABLED_SETPOINT_C {
-                base
-            } else {
-                base - offset_c
-            })
-        } else if self.dr_level == DRLevel::GridEmergency {
-            None
-        } else {
-            explicit.heating_c
-        };
-        let runtime_cooling_c = if dr_active {
-            let base = explicit.cooling_c.unwrap_or(scheduled.cooling_c);
-            Some(if base == COOLING_DISABLED_SETPOINT_C {
-                base
-            } else {
-                base + offset_c
-            })
-        } else if self.dr_level == DRLevel::GridEmergency {
-            None
-        } else {
-            explicit.cooling_c
-        };
-        Some(ThermostatSetpointState {
-            scheduled_heating_c: Some(scheduled.heating_c),
-            scheduled_cooling_c: Some(scheduled.cooling_c),
-            runtime_heating_c,
-            runtime_cooling_c,
-        })
+        Some(self.head_thermostat_setpoint_state(head))
+    }
+
+    fn thermostat_setpoint_state_for_zone(&self, zone: ZoneId) -> Option<ThermostatSetpointState> {
+        let idx = self.head_index_for_zone(zone)?;
+        Some(self.head_thermostat_setpoint_state(&self.heads[idx]))
     }
 
     fn hvac_load_fraction(&self) -> Option<f64> {
@@ -1501,88 +1626,37 @@ impl Equipment for MultiHeadMiniSplit {
         solved_capacity_w: f64,
     ) -> bool {
         self.canonical_zone_ids.iter().any(|zone| {
-            self.ideal_capacity_has_delivery_for_zone(env, *zone, target_c, solved_capacity_w)
+            let solved = [crate::IdealZonePreview {
+                zone: *zone,
+                target_c,
+                solved_capacity_w,
+            }];
+            self.ideal_capacity_has_delivery_for_zone(env, *zone, &solved)
         })
+    }
+
+    fn ideal_capacities_have_delivery(
+        &self,
+        env: &EnvironmentState,
+        solved: &[crate::IdealZonePreview],
+    ) -> bool {
+        let mode = self.preview_mode_from_solved(env, solved);
+        solved
+            .iter()
+            .any(|entry| self.zone_delivers_in_mode(env, entry.zone, entry.solved_capacity_w, mode))
     }
 
     fn ideal_capacity_has_delivery_for_zone(
         &self,
         env: &EnvironmentState,
         zone: ZoneId,
-        _target_c: f64,
-        solved_capacity_w: f64,
+        solved: &[crate::IdealZonePreview],
     ) -> bool {
-        if !self.initialized || !solved_capacity_w.is_finite() || solved_capacity_w.abs() <= 1.0 {
-            return false;
-        }
-        let Some(idx) = self.head_index_for_zone(zone) else {
+        let Some(entry) = solved.iter().find(|entry| entry.zone == zone) else {
             return false;
         };
-        let direction = if solved_capacity_w > 0.0 {
-            ThermostatAxis::Heating
-        } else {
-            ThermostatAxis::Cooling
-        };
-        let Some(call_axis) = self.target_axis_for_head(idx) else {
-            return false;
-        };
-        if call_axis != direction {
-            return false;
-        }
-        if self.heads[idx].mode_override == Some(OperatingMode::Off) {
-            return false;
-        }
-        if !self.effective_globe_gates(env, direction) {
-            return false;
-        }
-        // Reuse the step's arbitration on the complete current per-head
-        // solved-demand vector: the queried zone uses the solver capacity
-        // handed to this preview, while the other heads use their current
-        // zone-scoped ideal signals. The closure keeps the preview allocation
-        // free.
-        let head_capacity = |head_idx: usize| -> f64 {
-            if self.scratch.active_targets[head_idx].is_none() {
-                return 0.0;
-            }
-            if head_idx == idx {
-                solved_capacity_w
-            } else {
-                match self.heads[head_idx].pending_ideal {
-                    Some((capacity_w, _degraded)) if capacity_w.is_finite() => capacity_w,
-                    _ => 0.0,
-                }
-            }
-        };
-        let desired = match direction {
-            ThermostatAxis::Heating => OutdoorMode::Heating,
-            ThermostatAxis::Cooling => OutdoorMode::Cooling,
-        };
-        let decision = self.resolve_outdoor_mode_decision_with(
-            env,
-            |head_idx| head_capacity(head_idx).max(0.0),
-            |head_idx| (-head_capacity(head_idx)).max(0.0),
-        );
-        if decision.mode != desired {
-            return false;
-        }
-        let oat = env.weather.outdoor_temp_c;
-        match direction {
-            ThermostatAxis::Heating => {
-                if self.config.max_oat_heating_c.is_some_and(|max| oat > max) {
-                    return false;
-                }
-            }
-            ThermostatAxis::Cooling => {
-                if self
-                    .config
-                    .min_oat_compressor_cooling_c
-                    .is_some_and(|min| oat < min)
-                {
-                    return false;
-                }
-            }
-        }
-        true
+        let mode = self.preview_mode_from_solved(env, solved);
+        self.zone_delivers_in_mode(env, zone, entry.solved_capacity_w, mode)
     }
 
     fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {

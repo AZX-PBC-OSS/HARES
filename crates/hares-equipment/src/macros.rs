@@ -236,11 +236,18 @@ macro_rules! delegate_equipment_body {
             &self,
             env: &hares_types::EnvironmentState,
             zone: hares_types::ZoneId,
-            target_c: f64,
-            solved_capacity_w: f64,
+            solved: &[$crate::IdealZonePreview],
         ) -> bool {
             self.$inner
-                .ideal_capacity_has_delivery_for_zone(env, zone, target_c, solved_capacity_w)
+                .ideal_capacity_has_delivery_for_zone(env, zone, solved)
+        }
+
+        fn ideal_capacities_have_delivery(
+            &self,
+            env: &hares_types::EnvironmentState,
+            solved: &[$crate::IdealZonePreview],
+        ) -> bool {
+            self.$inner.ideal_capacities_have_delivery(env, solved)
         }
 
         fn zone_bindings(&self) -> $crate::EquipmentZoneBindings<'_> {
@@ -401,6 +408,13 @@ macro_rules! delegate_equipment_body {
 
         fn thermostat_setpoint_state(&self) -> Option<$crate::ThermostatSetpointState> {
             self.$inner.thermostat_setpoint_state()
+        }
+
+        fn thermostat_setpoint_state_for_zone(
+            &self,
+            zone: hares_types::ZoneId,
+        ) -> Option<$crate::ThermostatSetpointState> {
+            self.$inner.thermostat_setpoint_state_for_zone(zone)
         }
 
         fn nominal_electric_draw_w(&self) -> Option<f64> {

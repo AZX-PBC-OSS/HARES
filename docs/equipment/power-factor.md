@@ -89,6 +89,7 @@ Every class name and coefficient set below is verified in `crates/hares-physics/
 | Dishwasher | 0.99 | 0.0 | 0.0 | 1.0 | OCHRE |
 | Range, Cooking Range | 1.0 | 1.0 | 0.0 | 0.0 | OCHRE |
 | ASHP/MSHP Heater | 0.84 | 14.78 | −23.71 | 9.93 | Hajagos & Danai 1998 (same as PUMPS) |
+| Multi Head Mini Split | 0.84 | 14.78 | -23.71 | 9.93 | HARES extension: composite VRF compressor inverters, heat-pump motor class (single row for both modes) |
 | GSHP/WSHP Heater | 0.84 | 14.78 | −23.71 | 9.93 | HARES extension: same compressor class as ASHP |
 | Air Conditioner / ASHP/MSHP Cooler / Room AC | 0.96 | 12.53 | −21.11 | 9.58 | Hajagos & Danai 1998 |
 | GSHP/WSHP Cooler | 0.96 | 12.53 | −21.11 | 9.58 | HARES extension: same compressor class as ASHP |

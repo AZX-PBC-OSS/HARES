@@ -960,3 +960,50 @@ fn live_removal_of_multi_head_succeeds_after_recording_with_metrics_enabled() {
         "pre-removal multi-head electric energy is preserved, not reset to zero"
     );
 }
+
+#[test]
+fn hpxml_multi_head_heads_receive_manifest_zone_setpoint_defaults() {
+    // Bound HPXML controls declare 68/78 F (20.0/25.56 C), while the manifest
+    // declares 20.0/27.0 C for both zones. Like single-head HVAC, the manifest
+    // zone setpoints must reach every HPXML-declared composite head.
+    let manifest = manifest_with("");
+    let dwelling = Dwelling::from_config(config_with_xml_and_manifest(
+        &fixture_xml(),
+        Some(&manifest),
+    ))
+    .expect("dwelling with bound HPXML controls builds");
+    let composite = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split")
+        .expect("composite assembled");
+    for zone in [ZoneId(1), ZoneId(2)] {
+        assert_eq!(
+            composite.per_zone_setpoints_c(zone),
+            Some((20.0, 27.0)),
+            "zone {zone:?} with bound HPXML controls should use manifest zone setpoints"
+        );
+    }
+
+    // Without HPXML HVACControl elements, the manifest zone setpoints must
+    // still reach every composite head rather than falling back to 20/24 C.
+    let xml = fixture_xml();
+    let start = xml.find("          <HVACControl>").expect("controls start");
+    let end = xml.find("        </HVAC>").expect("HVAC close");
+    let stripped = format!("{}{}", &xml[..start], &xml[end..]);
+    let dwelling_no_ctrl =
+        Dwelling::from_config(config_with_xml_and_manifest(&stripped, Some(&manifest)))
+            .expect("dwelling without HPXML controls builds");
+    let composite_no_ctrl = dwelling_no_ctrl
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split")
+        .expect("composite assembled without HPXML controls");
+    for zone in [ZoneId(1), ZoneId(2)] {
+        assert_eq!(
+            composite_no_ctrl.per_zone_setpoints_c(zone),
+            Some((20.0, 27.0)),
+            "zone {zone:?} without HPXML controls should use manifest zone setpoints"
+        );
+    }
+}

@@ -26,7 +26,15 @@ use crate::hvac::DefrostConfig;
 use crate::hvac::heat_pump::defrost::{
     DefrostInputs, DefrostPowerModel, evaluate_defrost_weather_for_model,
 };
-use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig};
+use crate::{Equipment, EquipmentConfig, EquipmentTypedConfig, IdealZonePreview};
+
+fn zone_preview(zone: u16, target_c: f64, solved_capacity_w: f64) -> IdealZonePreview {
+    IdealZonePreview {
+        zone: ZoneId(zone),
+        target_c,
+        solved_capacity_w,
+    }
+}
 
 fn env_with_zones(zone_temps: &[(u16, f64)], oat_c: f64, humidity_ratio: f64) -> EnvironmentState {
     let pressure_kpa = 101.325;
@@ -252,6 +260,49 @@ fn cold_idle_step_publishes_standby_with_parasitic_draw_and_passes_core_contract
     let mut warnings = Vec::new();
     hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut warnings)
         .expect("the idle standby core output satisfies the contract");
+}
+
+#[test]
+fn zero_capacity_heating_step_stays_off_and_checkpoint_restores() {
+    let mut config = base_config();
+    config.crankcase_heater_w = 0.0;
+    config.pan_heater_w = 0.0;
+    let OutdoorPerformanceModel::VrfSysCurve(axis) = &mut config.heating else {
+        panic!("base heating axis is VRF");
+    };
+    // Capacity-temperature curves are floored at zero. A valid declaration
+    // can therefore leave a heating call with no deliverable capacity.
+    axis.cap_ft = [0.0; 6];
+    let env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    let mut eq = initialize(config.clone(), &env);
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 1500.0), (ZoneId(2), 1500.0)],
+    );
+
+    assert_eq!(metered_electric_w(&eq), 0.0);
+    assert_eq!(
+        eq.per_zone_unmet_sensible_w(ZoneId(1)),
+        Some((1500.0, 0.0)),
+        "the zero-capacity call remains fully unmet"
+    );
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Off),
+        "no thermal or electrical flow means the unit is Off, not active Heating"
+    );
+    hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new())
+        .expect("zero-capacity output satisfies the mode/flow contract");
+
+    let saved = eq.save_state().expect("zero-capacity state saves");
+    let mut restored = initialize(config, &env);
+    restored
+        .load_state(&saved)
+        .expect("a state produced by a successful step restores");
+    assert_eq!(restored.save_state().unwrap(), saved);
+    assert_eq!(restored.core_output(), eq.core_output());
 }
 
 #[test]
@@ -1389,10 +1440,14 @@ fn ideal_capacity_delivery_preview_is_pure_and_honors_gates() {
     let mut eq = initialize(cfg, &env);
     let before = eq.save_state().unwrap();
     eq.prepare_control(&env);
-    assert!(eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1200.0));
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, -1200.0));
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1.0));
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(99), 20.0, 1200.0));
+    let heating = [zone_preview(1, 20.0, 1200.0)];
+    let cooling = [zone_preview(1, 20.0, -1200.0)];
+    let tiny = [zone_preview(1, 20.0, 1.0)];
+    let unknown = [zone_preview(99, 20.0, 1200.0)];
+    assert!(eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &heating));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &cooling));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &tiny));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(99), &unknown));
     assert_eq!(
         eq.save_state().unwrap(),
         before,
@@ -1405,19 +1460,19 @@ fn ideal_capacity_delivery_preview_is_pure_and_honors_gates() {
         ..GridState::default()
     };
     eq.prepare_control(&outage);
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&outage, ZoneId(1), 20.0, 1200.0));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&outage, ZoneId(1), &heating));
 
     eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
         .unwrap();
     eq.prepare_control(&env);
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1200.0));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &heating));
     eq.apply_control(&ControlSignal::LoadFraction { fraction: 1.0 })
         .unwrap();
 
     eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
         .unwrap();
     eq.prepare_control(&env);
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1200.0));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &heating));
     eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 1.0 })
         .unwrap();
 
@@ -1427,7 +1482,7 @@ fn ideal_capacity_delivery_preview_is_pure_and_honors_gates() {
     })
     .unwrap();
     eq.prepare_control(&env);
-    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1200.0));
+    assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &heating));
 
     let mut master_cfg = base_config();
     master_cfg.mode_priority = ModePriority::MasterZone {
@@ -1436,8 +1491,9 @@ fn ideal_capacity_delivery_preview_is_pure_and_honors_gates() {
     let master_env = env_with_zones(&[(1, 21.0), (2, 18.0)], 10.0, 0.005);
     let mut master = initialize(master_cfg, &master_env);
     master.prepare_control(&master_env);
+    let master_solved = [zone_preview(2, 20.0, 1200.0)];
     assert!(
-        !master.ideal_capacity_has_delivery_for_zone(&master_env, ZoneId(2), 20.0, 1200.0),
+        !master.ideal_capacity_has_delivery_for_zone(&master_env, ZoneId(2), &master_solved),
         "a non-master call cannot deliver when the zero-demand master selects Off"
     );
 }
@@ -1765,6 +1821,25 @@ fn checkpoint_rejects_inconsistent_end_use_split_atomically() {
     assert!(err.to_string().contains("end-use"), "{err}");
     assert_eq!(eq.save_state().unwrap(), state_before);
     assert_eq!(eq.core_output(), &core_before);
+
+    decoded.last_operating_mode = OperatingMode::Standby;
+    decoded.last_electric_w = 100.0;
+    decoded.heads[0].last_electric_w = 100.0;
+    decoded.last_electric_heating_w = 0.0;
+    decoded.last_electric_cooling_w = 100.0;
+    let bytes = crate::try_save_versioned(
+        &decoded,
+        MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+    )
+    .unwrap();
+    let err = eq.load_state(&bytes).unwrap_err();
+    assert!(
+        err.to_string().contains("end-use") && err.to_string().contains("mode"),
+        "standby before any active cycle must retain its parasitics on the heating channel: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
 }
 
 #[test]
@@ -1792,6 +1867,45 @@ fn checkpoint_rejects_inconsistent_head_meter_split_atomically() {
 
         let err = eq.load_state(&bytes).unwrap_err();
         assert!(err.to_string().contains("per-head"), "{err}");
+        assert_eq!(eq.save_state().unwrap(), state_before);
+        assert_eq!(eq.core_output(), &core_before);
+    }
+}
+
+#[test]
+fn checkpoint_rejects_inconsistent_head_thermal_split_atomically() {
+    let env = env_with_zones(&[(1, 28.0), (2, 28.0)], 35.0, 0.004);
+    let mut eq = initialize(base_config(), &env);
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), -1500.0), (ZoneId(2), -1500.0)],
+    );
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    for case in 0..3 {
+        let mut decoded: checkpoint::MultiHeadCheckpointState = crate::load_versioned(
+            &state_before,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            EquipmentId(0),
+        )
+        .unwrap();
+        match case {
+            0 => *decoded.last_thermal_output_w.as_mut().unwrap() -= 100.0,
+            1 => *decoded.last_sensible_cooling_w.as_mut().unwrap() -= 1.0,
+            _ => *decoded.last_latent_cooling_w.as_mut().unwrap() -= 1.0,
+        }
+        let bytes = crate::try_save_versioned(
+            &decoded,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+        )
+        .unwrap();
+
+        let err = eq.load_state(&bytes).unwrap_err();
+        assert!(err.to_string().contains("per-head"), "case {case}: {err}");
         assert_eq!(eq.save_state().unwrap(), state_before);
         assert_eq!(eq.core_output(), &core_before);
     }
@@ -2243,8 +2357,13 @@ fn delivery_preview_honors_load_and_zone_count_arbitration() {
             }))
             .unwrap();
     }
-    assert!(load_eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), 20.0, 1500.0));
-    assert!(!load_eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), 24.0, -1500.0));
+    let load_solved = [
+        zone_preview(1, 20.0, 1500.0),
+        zone_preview(2, 24.0, -1500.0),
+    ];
+    assert!(load_eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &load_solved));
+    assert!(!load_eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), &load_solved));
+    assert!(load_eq.ideal_capacities_have_delivery(&env, &load_solved));
     load_eq.update_control(&env);
     let mut ports = ports_for(&load_eq);
     load_eq
@@ -2281,9 +2400,14 @@ fn delivery_preview_honors_load_and_zone_count_arbitration() {
             }))
             .unwrap();
     }
-    assert!(!count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(1), 20.0, 1500.0));
-    assert!(count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(2), 24.0, -1200.0));
-    assert!(count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(3), 24.0, -1200.0));
+    let count_solved = [
+        zone_preview(1, 20.0, 1500.0),
+        zone_preview(2, 24.0, -1200.0),
+        zone_preview(3, 24.0, -1200.0),
+    ];
+    assert!(!count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(1), &count_solved));
+    assert!(count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(2), &count_solved));
+    assert!(count_eq.ideal_capacity_has_delivery_for_zone(&env3, ZoneId(3), &count_solved));
     count_eq.update_control(&env3);
     let mut ports = ports_for(&count_eq);
     count_eq
@@ -3204,4 +3328,537 @@ fn mixed_axis_load_priority_preview_keeps_label_and_commit_uses_demand_weights()
         .unwrap();
     assert_eq!(eq.active_mode, OutdoorMode::Cooling);
     assert_eq!(eq.descriptor().end_use, hares_types::EndUse::HVAC_COOLING);
+}
+
+#[test]
+fn discrete_defrost_accumulating_multipliers_de_average_the_weather_derate() {
+    use super::physics::compose_effective_defrost;
+    use crate::hvac::heat_pump::constants::{
+        DEFROST_CAPACITY_MULTIPLIER_BASE, DEFROST_POWER_MULTIPLIER_NUMERATOR,
+    };
+    use crate::hvac::heat_pump::defrost::DefrostWeatherEval;
+
+    let weather = DefrostWeatherEval {
+        active: true,
+        time_fraction: 0.1,
+        capacity_multiplier: 0.6,
+        power_multiplier: 0.7,
+        q_defrost_w: 50.0,
+        runtime_scaled_power_w: 200.0,
+        fixed_power_w: 0.0,
+    };
+    let active_fraction = 1.0 - weather.time_fraction;
+
+    let mut on_demand = DefrostConfig::on_demand(0.9, 0.0);
+    on_demand.control = crate::hvac::DefrostControl::OnDemand;
+    let eff = compose_effective_defrost(&on_demand, Some(&weather), false, 0.0, true);
+    assert!((eff.capacity_multiplier - DEFROST_CAPACITY_MULTIPLIER_BASE * 0.9).abs() < 1e-12);
+    assert!((eff.power_multiplier - DEFROST_POWER_MULTIPLIER_NUMERATOR).abs() < 1e-12);
+    assert!(!eff.discrete_defrosting);
+
+    let mut timed = on_demand;
+    timed.control = crate::hvac::DefrostControl::Timed;
+    let eff = compose_effective_defrost(&timed, Some(&weather), false, 0.0, true);
+    let expected_cap = (weather.capacity_multiplier / active_fraction).clamp(0.0, 1.0) * 0.9;
+    let expected_power = (weather.power_multiplier / active_fraction).max(0.0);
+    assert!((eff.capacity_multiplier - expected_cap).abs() < 1e-12);
+    assert!((eff.power_multiplier - expected_power).abs() < 1e-12);
+}
+
+#[test]
+fn staged_heating_defrost_scales_compressor_power_by_power_multiplier_only() {
+    let model = OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
+        stage_capacities_w: vec![2000.0, 3000.0, 4000.0],
+        stage_eirs: vec![0.40, 0.35, 0.30],
+        speed_control_mode: crate::hvac::SpeedControlMode::MultiSpeedInterpolated,
+        plf_cd: 0.25,
+        min_plr: None,
+        curves: None,
+    });
+    let mut warnings = Vec::new();
+    let axis = physics::resolve_outdoor_axis(
+        &model,
+        None,
+        1.0,
+        4000.0,
+        "staged_defrost",
+        "heating",
+        &mut warnings,
+    )
+    .expect("axis resolves");
+    let mut fractions = [0.0; 8];
+    let defrost = EffectiveDefrost {
+        active: true,
+        time_fraction: 0.131_413_635_826,
+        capacity_multiplier: 0.760_013_068_652,
+        power_multiplier: 0.828_631_391_422,
+        q_defrost_load_w: 0.0,
+        power_base_w: 0.0,
+        discrete_defrosting: false,
+    };
+
+    // Bracketed stage operation (above Stage-0 capacity).
+    let bracket_base = OutdoorEvalInput {
+        is_heating: true,
+        oat_c: 0.0,
+        entering_db_c: 20.0,
+        entering_wb_c: 15.0,
+        total_request_w: 5000.0,
+        f_max: 1.0,
+        defrost: EffectiveDefrost::inactive(),
+    };
+    let clear_bracket =
+        evaluate_outdoor(&axis, &bracket_base, &mut fractions, "staged_defrost").unwrap();
+    let frosted_bracket = evaluate_outdoor(
+        &axis,
+        &OutdoorEvalInput {
+            defrost,
+            ..bracket_base
+        },
+        &mut fractions,
+        "staged_defrost",
+    )
+    .unwrap();
+    assert!(
+        (frosted_bracket.p_compressor_w / clear_bracket.p_compressor_w - defrost.power_multiplier)
+            .abs()
+            < 1e-6,
+        "bracketed staged defrost power ratio {} must equal power_multiplier {} (not M_cap * M_power)",
+        frosted_bracket.p_compressor_w / clear_bracket.p_compressor_w,
+        defrost.power_multiplier
+    );
+
+    // Stage-0 cycling operation (below Stage-0 capacity).
+    let stage0_base = OutdoorEvalInput {
+        total_request_w: 1000.0,
+        ..bracket_base
+    };
+    let clear_stage0 =
+        evaluate_outdoor(&axis, &stage0_base, &mut fractions, "staged_defrost").unwrap();
+    let frosted_stage0 = evaluate_outdoor(
+        &axis,
+        &OutdoorEvalInput {
+            defrost,
+            ..stage0_base
+        },
+        &mut fractions,
+        "staged_defrost",
+    )
+    .unwrap();
+    let stage0_full_power_ratio = (frosted_stage0.p_compressor_w / frosted_stage0.rtf)
+        / (clear_stage0.p_compressor_w / clear_stage0.rtf);
+    assert!(
+        (stage0_full_power_ratio - defrost.power_multiplier).abs() < 1e-6,
+        "Stage-0 cycling defrost full-power ratio {stage0_full_power_ratio} must equal power_multiplier {}",
+        defrost.power_multiplier
+    );
+}
+
+#[test]
+fn default_zip_publishes_non_zero_reactive_power_and_voltage_response() {
+    let mut nominal_env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    nominal_env.grid.voltage_pu = 1.0;
+    let mut config = base_config();
+    config.heads[0].fan_power_w = 0.0;
+    config.heads[1].fan_power_w = 0.0;
+    config.crankcase_heater_w = 0.0;
+    config.pan_heater_w = 0.0;
+    let mut nominal_eq = initialize(config.clone(), &nominal_env);
+    run_step(
+        &mut nominal_eq,
+        &nominal_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 2000.0), (ZoneId(2), 2000.0)],
+    );
+    let q_nominal = nominal_eq
+        .core_output()
+        .flows
+        .reactive_power_var
+        .unwrap_or(0.0);
+    let p_nominal = metered_electric_w(&nominal_eq);
+    assert!(
+        q_nominal.abs() > 1.0,
+        "default Multi Head Mini Split should resolve a non-unity ZIP class row with reactive draw, got Q={q_nominal} var"
+    );
+
+    let mut sag_env = nominal_env.clone();
+    sag_env.grid.voltage_pu = 0.90;
+    let mut sag_eq = initialize(config, &sag_env);
+    run_step(
+        &mut sag_eq,
+        &sag_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 2000.0), (ZoneId(2), 2000.0)],
+    );
+    let p_sag = metered_electric_w(&sag_eq);
+    assert!(
+        (p_sag - p_nominal).abs() > 1.0,
+        "default Multi Head Mini Split should exhibit voltage response at 0.90 pu (nominal={p_nominal} W, sag={p_sag} W)"
+    );
+}
+
+#[test]
+fn resistive_defrost_scales_as_v_squared_with_zero_reactive_power() {
+    let zip = hares_physics::zip::zip_defaults_for_class("ASHP Heater").expect("ASHP Heater ZIP");
+    let mut config = base_config();
+    config.heads[0].fan_power_w = 0.0;
+    config.heads[1].fan_power_w = 0.0;
+    config.crankcase_heater_w = 0.0;
+    config.pan_heater_w = 0.0;
+    config.defrost = DefrostConfig {
+        control: crate::hvac::DefrostControl::Timed,
+        strategy: crate::hvac::DefrostStrategy::Resistive,
+        defrost_time_fraction: 0.25,
+        resistive_defrost_capacity_w: 2000.0,
+        resistive_defrost_zone_fraction: 0.0,
+        defrost_discrete_cycle: false,
+        ..DefrostConfig::on_demand(1.0, 0.0)
+    };
+
+    let mut nominal_env = env_with_zones(&[(1, 18.0), (2, 18.0)], -2.0, 0.003);
+    nominal_env.grid.voltage_pu = 1.0;
+    let mut sag_env = nominal_env.clone();
+    sag_env.grid.voltage_pu = 0.90;
+
+    // Compare two valid resistive-defrost capacities (1000 W vs 3000 W) at the
+    // same compressor operating point so the incremental 2000 W resistive
+    // element (500 W average at 0.25 time fraction) and its reactive
+    // contribution are isolated directly.
+    let mut low_resistive = config.clone();
+    low_resistive.defrost.resistive_defrost_capacity_w = 1000.0;
+    let mut high_resistive = config;
+    high_resistive.defrost.resistive_defrost_capacity_w = 3000.0;
+
+    let mut base_eq = initialize_with(low_resistive, &sag_env, Some(zip));
+    run_step(
+        &mut base_eq,
+        &sag_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 3000.0), (ZoneId(2), 3000.0)],
+    );
+    let p_base = metered_electric_w(&base_eq);
+    let q_base = base_eq
+        .core_output()
+        .flows
+        .reactive_power_var
+        .unwrap_or(0.0);
+
+    let mut res_eq = initialize_with(high_resistive, &sag_env, Some(zip));
+    run_step(
+        &mut res_eq,
+        &sag_env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 3000.0), (ZoneId(2), 3000.0)],
+    );
+    let p_res = metered_electric_w(&res_eq);
+    let q_res = res_eq.core_output().flows.reactive_power_var.unwrap_or(0.0);
+
+    // At full runtime (rtf = 1.0), raw resistive defrost draw is 2000 * 0.25 = 500 W.
+    // Under 0.90 pu sag, pure resistive draw is 500 * 0.90^2 = 405 W with 0 var.
+    let expected_delta_p = 500.0 * 0.90 * 0.90;
+    assert!(
+        ((p_res - p_base) - expected_delta_p).abs() < 1e-6,
+        "resistive defrost real power delta at 0.90 pu must follow V^2 ({expected_delta_p} W), got {} W",
+        p_res - p_base
+    );
+    assert!(
+        (q_res - q_base).abs() < 1e-6,
+        "resistive defrost must contribute zero reactive power, got delta Q={} var",
+        q_res - q_base
+    );
+}
+
+#[test]
+fn resistive_defrost_power_limit_at_elevated_voltage_caps_the_meter() {
+    let zip = hares_physics::zip::zip_defaults_for_class("ASHP Heater").expect("ASHP Heater ZIP");
+    let mut config = base_config();
+    config.heads[0].fan_power_w = 0.0;
+    config.heads[1].fan_power_w = 0.0;
+    config.crankcase_heater_w = 0.0;
+    config.pan_heater_w = 0.0;
+    config.defrost = DefrostConfig {
+        control: crate::hvac::DefrostControl::Timed,
+        strategy: crate::hvac::DefrostStrategy::Resistive,
+        defrost_time_fraction: 0.25,
+        resistive_defrost_capacity_w: 2000.0,
+        resistive_defrost_zone_fraction: 0.0,
+        defrost_discrete_cycle: false,
+        ..DefrostConfig::on_demand(1.0, 0.0)
+    };
+    let mut env = env_with_zones(&[(1, 18.0), (2, 18.0)], -2.0, 0.003);
+    env.grid.voltage_pu = 1.10;
+    let limit = 500.0;
+    let mut eq = initialize_with(config, &env, Some(zip));
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: limit,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 3000.0), (ZoneId(2), 3000.0)],
+    );
+    let meter = metered_electric_w(&eq);
+    assert!(
+        meter <= limit + 1e-9,
+        "PowerLimit must cap the metered draw including V^2-scaled resistive defrost at 1.10 pu, got {meter} W"
+    );
+    assert!(
+        (meter - limit).abs() < 1e-6,
+        "the capped high-voltage resistive step should sit at the limit, got {meter} W"
+    );
+}
+
+#[test]
+fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
+    let mut config = base_config();
+    config.mode_priority = ModePriority::LoadPriority;
+    config.min_mode_switch_time_s = 0.0;
+    config.heads[0].setpoint.heating_setpoint_c = Some(21.0);
+    config.heads[0].setpoint.cooling_setpoint_c = Some(25.0);
+    config.heads[1].setpoint.heating_setpoint_c = Some(21.0);
+    config.heads[1].setpoint.cooling_setpoint_c = Some(25.0);
+    let env = env_with_zones(&[(1, 18.0), (2, 28.0)], 5.0, 0.004);
+    let mut eq = initialize(config, &env);
+    let dt = Duration::from_secs(60);
+
+    // Step 1: 3000 W heating beats 1000 W cooling, then step() clears pending_ideal.
+    run_step(
+        &mut eq,
+        &env,
+        dt,
+        &[(ZoneId(1), 3000.0), (ZoneId(2), -1000.0)],
+    );
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Heating)
+    );
+
+    // Deferred-solve shape: pending_ideal is cleared while solver returns
+    // zone 1 +500 W and zone 2 -1000 W.
+    eq.prepare_control(&env);
+    let fresh_solved = [zone_preview(1, 21.0, 500.0), zone_preview(2, 25.0, -1000.0)];
+    let deferred_heating_verdict =
+        eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &fresh_solved);
+    let deferred_cooling_verdict =
+        eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), &fresh_solved);
+
+    // Stale-reconcile shape: prior capacities remain on the heads while the
+    // solver now returns +500 W and -1000 W.
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(1),
+        capacity_w: 3000.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(2),
+        capacity_w: -4000.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    let stale_heating_verdict =
+        eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &fresh_solved);
+    let stale_cooling_verdict =
+        eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), &fresh_solved);
+    let stale_preview_any = stale_heating_verdict || stale_cooling_verdict;
+
+    // Deliver the fresh capacities and commit the real step.
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(1),
+        capacity_w: 500.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+        zone: ZoneId(2),
+        capacity_w: -1000.0,
+        degraded: false,
+    }))
+    .expect("ideal signal accepted");
+    eq.update_control(&env);
+    let mut ports = ports_for(&eq);
+    eq.step(&env, dt, &mut ports).expect("second step succeeds");
+
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Cooling)
+    );
+    assert!(eq.per_zone_thermal_output_w(ZoneId(2)).unwrap() < -1.0);
+    assert!(eq.per_zone_thermal_output_w(ZoneId(1)).unwrap().abs() <= 1.0);
+
+    assert!(
+        stale_preview_any,
+        "stale-vector preview must agree that cooling delivers (heating={stale_heating_verdict}, cooling={stale_cooling_verdict}, deferred cooling={deferred_cooling_verdict})"
+    );
+    assert!(
+        !deferred_heating_verdict,
+        "suppressed heating head must not report delivery in preview when another head has larger cooling demand"
+    );
+}
+
+#[test]
+fn checkpoint_rejects_mode_flow_and_thermal_sign_contradictions_atomically() {
+    let env = env_with_zones(&[(1, 18.0), (2, 18.0)], 5.0, 0.004);
+    let mut eq = initialize(base_config(), &env);
+    run_step(
+        &mut eq,
+        &env,
+        Duration::from_secs(60),
+        &[(ZoneId(1), 1500.0), (ZoneId(2), 1500.0)],
+    );
+    let state_before = eq.save_state().unwrap();
+    let core_before = eq.core_output().clone();
+    let decode = |bytes: &[u8]| -> checkpoint::MultiHeadCheckpointState {
+        crate::load_versioned(
+            bytes,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            EquipmentId(0),
+        )
+        .unwrap()
+    };
+    let encode = |state: &checkpoint::MultiHeadCheckpointState| -> Vec<u8> {
+        crate::try_save_versioned(
+            state,
+            MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+        )
+        .unwrap()
+    };
+    let set_thermal_split = |state: &mut checkpoint::MultiHeadCheckpointState, value: f64| {
+        state.last_thermal_output_w = Some(value);
+        for (index, head) in state.heads.iter_mut().enumerate() {
+            head.last_thermal_output_w = if index == 0 { value } else { 0.0 };
+        }
+    };
+
+    // Case 1: Off mode with nonzero electric flow (matching head sums & end-use split).
+    let mut off_with_power = decode(&state_before);
+    off_with_power.outdoor.active_mode = OutdoorMode::Off;
+    off_with_power.last_operating_mode = OperatingMode::Off;
+    set_thermal_split(&mut off_with_power, 0.0);
+    off_with_power.last_electric_w = 100.0;
+    off_with_power.last_electric_heating_w = 100.0;
+    off_with_power.last_electric_cooling_w = 0.0;
+    off_with_power.heads[0].last_electric_w = 100.0;
+    off_with_power.heads[1].last_electric_w = 0.0;
+    off_with_power.last_reactive_var = 0.0;
+    off_with_power.heads[0].last_reactive_var = 0.0;
+    off_with_power.heads[1].last_reactive_var = 0.0;
+    let err = eq.load_state(&encode(&off_with_power)).expect_err(
+        "CRC-valid checkpoint with Off mode and nonzero electric flow must fail closed",
+    );
+    assert!(
+        err.to_string().contains("Off mode with nonzero flows"),
+        "the rejection must come from the Off-mode guard, not an earlier consistency check: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 2: Heating mode with negative thermal output.
+    let mut heating_negative_thermal = decode(&state_before);
+    heating_negative_thermal.outdoor.active_mode = OutdoorMode::Heating;
+    heating_negative_thermal.outdoor.last_non_off_mode = Some(OutdoorMode::Heating);
+    heating_negative_thermal.last_operating_mode = OperatingMode::Heating;
+    set_thermal_split(&mut heating_negative_thermal, -500.0);
+    let err = eq
+        .load_state(&encode(&heating_negative_thermal))
+        .expect_err(
+            "CRC-valid checkpoint with Heating mode and negative thermal output must fail closed",
+        );
+    assert!(
+        err.to_string().contains("negative thermal output")
+            && err.to_string().contains("contradicts mode"),
+        "the rejection must come from the thermal-sign guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 3: Active Heating mode with zero flows.
+    let mut active_zero_flows = decode(&state_before);
+    active_zero_flows.outdoor.active_mode = OutdoorMode::Heating;
+    active_zero_flows.outdoor.last_non_off_mode = Some(OutdoorMode::Heating);
+    active_zero_flows.last_operating_mode = OperatingMode::Heating;
+    active_zero_flows.last_electric_w = 0.0;
+    active_zero_flows.last_electric_heating_w = 0.0;
+    active_zero_flows.last_electric_cooling_w = 0.0;
+    active_zero_flows.last_reactive_var = 0.0;
+    active_zero_flows.last_thermal_output_w = Some(0.0);
+    for head in &mut active_zero_flows.heads {
+        head.last_electric_w = 0.0;
+        head.last_reactive_var = 0.0;
+        head.last_thermal_output_w = 0.0;
+    }
+    let err = eq.load_state(&encode(&active_zero_flows)).expect_err(
+        "CRC-valid checkpoint with active Heating mode and zero flows must fail closed",
+    );
+    assert!(
+        err.to_string().contains("active mode") && err.to_string().contains("zero flows"),
+        "the rejection must come from the active-mode zero-flow guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 4: Cooling mode with positive thermal output.
+    let mut cooling_positive_thermal = decode(&state_before);
+    cooling_positive_thermal.outdoor.active_mode = OutdoorMode::Cooling;
+    cooling_positive_thermal.outdoor.last_non_off_mode = Some(OutdoorMode::Cooling);
+    cooling_positive_thermal.last_operating_mode = OperatingMode::Cooling;
+    set_thermal_split(&mut cooling_positive_thermal, 500.0);
+    cooling_positive_thermal.last_electric_heating_w = 0.0;
+    cooling_positive_thermal.last_electric_cooling_w = cooling_positive_thermal.last_electric_w;
+    let err = eq
+        .load_state(&encode(&cooling_positive_thermal))
+        .expect_err(
+            "CRC-valid checkpoint with Cooling mode and positive thermal output must fail closed",
+        );
+    assert!(
+        err.to_string().contains("positive thermal output")
+            && err.to_string().contains("contradicts mode"),
+        "the rejection must come from the thermal-sign guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 5: Standby mode with nonzero thermal output.
+    let mut standby_with_thermal = decode(&state_before);
+    standby_with_thermal.outdoor.active_mode = OutdoorMode::Off;
+    standby_with_thermal.last_operating_mode = OperatingMode::Standby;
+    set_thermal_split(&mut standby_with_thermal, 500.0);
+    let err = eq.load_state(&encode(&standby_with_thermal)).expect_err(
+        "CRC-valid checkpoint with Standby mode and nonzero thermal output must fail closed",
+    );
+    assert!(
+        err.to_string().contains("positive thermal output")
+            && err.to_string().contains("contradicts mode"),
+        "the rejection must come from the thermal-sign guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 6: Off mode with nonzero reactive power only.
+    let mut off_with_reactive = decode(&state_before);
+    off_with_reactive.outdoor.active_mode = OutdoorMode::Off;
+    off_with_reactive.last_operating_mode = OperatingMode::Off;
+    off_with_reactive.last_electric_w = 0.0;
+    off_with_reactive.last_electric_heating_w = 0.0;
+    off_with_reactive.last_electric_cooling_w = 0.0;
+    set_thermal_split(&mut off_with_reactive, 0.0);
+    off_with_reactive.last_reactive_var = 50.0;
+    for (index, head) in off_with_reactive.heads.iter_mut().enumerate() {
+        head.last_electric_w = 0.0;
+        head.last_reactive_var = if index == 0 { 50.0 } else { 0.0 };
+    }
+    let err = eq.load_state(&encode(&off_with_reactive)).expect_err(
+        "CRC-valid checkpoint with Off mode and nonzero reactive power must fail closed",
+    );
+    assert!(
+        err.to_string().contains("Off mode with nonzero flows"),
+        "the rejection must come from the Off-mode guard, not an earlier consistency check: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
 }

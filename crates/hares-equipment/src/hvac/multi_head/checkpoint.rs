@@ -357,11 +357,96 @@ impl MultiHeadCheckpointState {
         check_unit(owner, "last_rtf", self.last_rtf)?;
         check_finite_non_negative(owner, "last_crankcase_w", self.last_crankcase_w)?;
         check_finite_non_negative(owner, "last_pan_heater_w", self.last_pan_heater_w)?;
+        let head_thermal_output_w: f64 = self
+            .heads
+            .iter()
+            .map(|head| head.last_thermal_output_w)
+            .sum();
+        if self.last_thermal_output_w != Some(head_thermal_output_w) {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: per-head thermal contributions {head_thermal_output_w} W do not sum to the aggregate {:?} W",
+                self.last_thermal_output_w
+            )));
+        }
+        let head_sensible_cooling_w: f64 = self
+            .heads
+            .iter()
+            .map(|head| head.last_sensible_cooling_w)
+            .sum();
+        if self.last_sensible_cooling_w != Some(head_sensible_cooling_w) {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: per-head sensible-cooling contributions {head_sensible_cooling_w} W do not sum to the aggregate {:?} W",
+                self.last_sensible_cooling_w
+            )));
+        }
+        let head_latent_cooling_w: f64 = self
+            .heads
+            .iter()
+            .map(|head| head.last_latent_cooling_w)
+            .sum();
+        if self.last_latent_cooling_w != Some(-head_latent_cooling_w) {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: per-head latent-cooling contributions {head_latent_cooling_w} W do not sum to the aggregate {:?} W",
+                self.last_latent_cooling_w
+            )));
+        }
         if self.last_electric_heating_w + self.last_electric_cooling_w != self.last_electric_w {
             return Err(HaresError::Equipment(format!(
                 "Multi Head Mini Split '{owner}' checkpoint: end-use electric channels {} W + {} W do not sum to the meter {} W",
                 self.last_electric_heating_w, self.last_electric_cooling_w, self.last_electric_w
             )));
+        }
+        let expected_heating_w = match self.last_operating_mode {
+            OperatingMode::Heating => self.last_electric_w,
+            OperatingMode::Cooling => 0.0,
+            OperatingMode::Off | OperatingMode::Standby
+                if outdoor.last_non_off_mode == Some(OutdoorMode::Cooling) =>
+            {
+                0.0
+            }
+            OperatingMode::Off | OperatingMode::Standby => self.last_electric_w,
+            _ => unreachable!("operating-mode consistency was validated above"),
+        };
+        let expected_cooling_w = self.last_electric_w - expected_heating_w;
+        if self.last_electric_heating_w != expected_heating_w
+            || self.last_electric_cooling_w != expected_cooling_w
+        {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: end-use electric channels {} W heating + {} W cooling contradict mode {:?} and last non-off mode {:?}",
+                self.last_electric_heating_w,
+                self.last_electric_cooling_w,
+                self.last_operating_mode,
+                outdoor.last_non_off_mode
+            )));
+        }
+        let has_flow = self.last_electric_w != 0.0
+            || self.last_reactive_var != 0.0
+            || self.last_thermal_output_w.is_some_and(|value| value != 0.0);
+        if self.last_operating_mode.is_active() && !has_flow {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: active mode {:?} with zero flows",
+                self.last_operating_mode
+            )));
+        }
+        if self.last_operating_mode == OperatingMode::Off && has_flow {
+            return Err(HaresError::Equipment(format!(
+                "Multi Head Mini Split '{owner}' checkpoint: Off mode with nonzero flows (electric={} W, reactive={} var, thermal={:?} W)",
+                self.last_electric_w, self.last_reactive_var, self.last_thermal_output_w
+            )));
+        }
+        if let Some(thermal) = self.last_thermal_output_w {
+            if thermal > 0.0 && !self.last_operating_mode.is_heating_variant() {
+                return Err(HaresError::Equipment(format!(
+                    "Multi Head Mini Split '{owner}' checkpoint: positive thermal output {thermal} W contradicts mode {:?}",
+                    self.last_operating_mode
+                )));
+            }
+            if thermal < 0.0 && !self.last_operating_mode.is_cooling_variant() {
+                return Err(HaresError::Equipment(format!(
+                    "Multi Head Mini Split '{owner}' checkpoint: negative thermal output {thermal} W contradicts mode {:?}",
+                    self.last_operating_mode
+                )));
+            }
         }
         Ok(())
     }

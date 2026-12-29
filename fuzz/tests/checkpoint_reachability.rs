@@ -312,4 +312,78 @@ fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
         message.contains("payload decode failed"),
         "the fleet seed must reach the payload decoder, got: {message}"
     );
+
+    // A multi-head checkpoint: the selector names `FramedMultiHeadCheckpoint`,
+    // so the decoder frames the payload and decodes it into a valid
+    // `MultiHeadCheckpointState` that passes checkpoint validation.
+    let (frame, payload) = split_seed(include_bytes!(
+        "../corpus/checkpoint_decode/multi_head_checkpoint"
+    ));
+    assert!(
+        matches!(frame, CheckpointFrame::FramedMultiHeadCheckpoint),
+        "got {frame:?}"
+    );
+    let framed = versioned_crc_frame(payload, hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION);
+    let decoded = load_multi_head_checkpoint(&framed)
+        .expect("the committed multi-head seed must pass the version and CRC gates");
+    decoded
+        .validate("Multi Head Mini Split", &decoded.topology)
+        .expect("the committed multi-head seed must validate");
+}
+
+fn load_multi_head_checkpoint(
+    framed: &[u8],
+) -> Result<hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState, HaresError> {
+    hares_equipment::load_versioned(
+        framed,
+        hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+        EquipmentId(0),
+    )
+}
+
+#[test]
+fn multi_head_checkpoint_frame_round_trips_and_rejects_malformed_payloads() {
+    use hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState;
+
+    let (_, payload) = split_seed(include_bytes!(
+        "../corpus/checkpoint_decode/multi_head_checkpoint"
+    ));
+    let framed = versioned_crc_frame(payload, hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION);
+    let decoded: MultiHeadCheckpointState =
+        load_multi_head_checkpoint(&framed).expect("valid seed decodes");
+    decoded
+        .validate("Multi Head Mini Split", &decoded.topology)
+        .expect("valid seed validates");
+    let reencoded = hares_equipment::try_save_versioned(
+        &decoded,
+        hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+        "Multi Head Mini Split",
+    )
+    .expect("re-encode the decoded state");
+    assert_eq!(
+        reencoded, framed,
+        "checkpoint round-trip must be byte-identical"
+    );
+
+    // A valid CRC/version frame around an unterminated varint reaches the
+    // postcard decoder and fails there rather than at the integrity gate.
+    let malformed = versioned_crc_frame(
+        &[0xFF; 8],
+        hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+    );
+    let err =
+        load_multi_head_checkpoint(&malformed).expect_err("an unterminated varint cannot decode");
+    assert!(matches!(err, HaresError::Equipment(_)), "got: {err:?}");
+    assert!(
+        hares_fuzz::checkpoint::decode(CheckpointFrame::FramedMultiHeadCheckpoint, &[0xFF; 8])
+            .is_none(),
+        "the multi-head arm discards its decoder error and returns None"
+    );
+
+    // A flipped CRC byte is rejected at the integrity gate before decoding.
+    let mut bad_crc = framed.clone();
+    let last = bad_crc.len() - 1;
+    bad_crc[last] ^= 0xFF;
+    assert!(load_multi_head_checkpoint(&bad_crc).is_err());
 }

@@ -230,6 +230,10 @@ pub mod checkpoint {
         /// `FleetSnapshot::from_bytes`: reaches the directory walk and the
         /// inner postcard decoder instead of stopping at the CRC gate.
         FramedFleetSnapshot,
+        /// A version-prefixed valid CRC32 frame, then the multi-head
+        /// mini-split versioned decoder and its checkpoint invariant
+        /// validation.
+        FramedMultiHeadCheckpoint,
     }
 
     /// Append the CRC32/ISCSI little-endian suffix `postcard::from_bytes_crc32`
@@ -346,6 +350,22 @@ pub mod checkpoint {
             CheckpointFrame::FramedFleetSnapshot => {
                 let framed = fleet_snapshot_frame(payload);
                 return Some(hares_fleet::FleetSnapshot::from_bytes(&framed).map(|_| ()));
+            }
+            CheckpointFrame::FramedMultiHeadCheckpoint => {
+                let framed = versioned_crc_frame(
+                    payload,
+                    hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+                );
+                if let Ok(decoded) = hares_equipment::load_versioned::<
+                    hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState,
+                >(
+                    &framed,
+                    hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+                    "Multi Head Mini Split",
+                    hares_types::EquipmentId(0),
+                ) {
+                    let _ = decoded.validate("Multi Head Mini Split", &decoded.topology);
+                }
             }
         }
         None

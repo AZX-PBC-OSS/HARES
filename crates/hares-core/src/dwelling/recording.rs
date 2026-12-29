@@ -900,10 +900,7 @@ impl RecordingLayer {
                 let mut heating_state = None;
                 let mut cooling_state = None;
                 for eq in inputs.equipment {
-                    if eq.descriptor().zone != Some(*zone_id) {
-                        continue;
-                    }
-                    let Some(state) = eq.thermostat_setpoint_state() else {
+                    let Some(state) = eq.thermostat_setpoint_state_for_zone(*zone_id) else {
                         continue;
                     };
                     if heating_state.is_none()

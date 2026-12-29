@@ -6,7 +6,6 @@
 
 use serde_json::{Map, Value, json};
 
-use hares_equipment::hvac::multi_head::config::defrost_default_vrf;
 use hares_equipment::{
     CapacityAllocationPolicy, CondenserType, HvacSetpointConfig, ModePriority,
     MultispeedOutdoorAxisConfig, VrfSysCurveAxisConfig,
@@ -108,18 +107,23 @@ fn building_head_control_params(
     building: &Building,
     zone_key: &ZoneKey,
 ) -> Result<Map<String, Value>, HpxmlError> {
-    if let Some(profiles) = collect_zone_hvac_controls(building, &building.details_xml)? {
-        let profile = profiles.get(zone_key).ok_or_else(|| {
-            HpxmlError::SchemaValidation(ValidationError::new(
-                "MultiHeadMiniSplit",
-                format!(
-                    "head zone '{zone_key}' has no explicit HVACControl profile; a multi-zone control set must bind every head zone"
-                ),
-            ))
-        })?;
-        return Ok(profile_map(profile));
+    match collect_zone_hvac_controls(building, &building.details_xml)? {
+        super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => {
+            let profile = profiles.get(zone_key).ok_or_else(|| {
+                HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "head zone '{zone_key}' has no explicit HVACControl profile; a multi-zone control set must bind every head zone"
+                    ),
+                ))
+            })?;
+            Ok(profile_map(profile))
+        }
+        super::zone_controls::ZoneHvacControls::LegacyGlobal => {
+            global_control_params_for_building(building)
+        }
+        super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => Ok(Map::new()),
     }
-    global_control_params_for_building(building)
 }
 
 /// Resolve the building control fallback for one manifest-declared head.
@@ -143,12 +147,18 @@ pub(crate) fn building_composite_control_metadata(
     building: &Building,
     ordered_zone_keys: &[ZoneKey],
 ) -> Result<(Option<Value>, Option<Value>), HpxmlError> {
-    if collect_zone_hvac_controls(building, &building.details_xml)?.is_none() {
-        let params = global_control_params_for_building(building)?;
-        return Ok((
-            params.get("hvac_controller").cloned(),
-            params.get("setpoints_reconciled").cloned(),
-        ));
+    match collect_zone_hvac_controls(building, &building.details_xml)? {
+        super::zone_controls::ZoneHvacControls::LegacyGlobal => {
+            let params = global_control_params_for_building(building)?;
+            return Ok((
+                params.get("hvac_controller").cloned(),
+                params.get("setpoints_reconciled").cloned(),
+            ));
+        }
+        super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => {
+            return Ok((None, None));
+        }
+        super::zone_controls::ZoneHvacControls::ExplicitPerZone(_) => {}
     }
     let mut controller: Option<(ZoneKey, hares_types::HvacControllerMetadata)> = None;
     let mut reconciled: Vec<Value> = Vec::new();
@@ -413,7 +423,10 @@ pub(crate) fn resolve_multi_head_heat_pump(
     }
 
     let zone_controls = collect_zone_hvac_controls(building, &building.details_xml)?;
-    let global_control_params = if zone_controls.is_none() {
+    let global_control_params = if matches!(
+        zone_controls,
+        super::zone_controls::ZoneHvacControls::LegacyGlobal
+    ) {
         Some(global_control_params_for_building(building)?)
     } else {
         None
@@ -568,7 +581,7 @@ pub(crate) fn resolve_multi_head_heat_pump(
             None => None,
         };
         let setpoint = match &zone_controls {
-            Some(profiles) => {
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => {
                 let profile = profiles.get(&zone_key).ok_or_else(|| {
                     HpxmlError::SchemaValidation(ValidationError::new(
                         "MultiHeadMiniSplit",
@@ -579,11 +592,14 @@ pub(crate) fn resolve_multi_head_heat_pump(
                 })?;
                 head_setpoint_from_profile(profile)?
             }
-            None => {
+            super::zone_controls::ZoneHvacControls::LegacyGlobal => {
                 let global = global_control_params
                     .as_ref()
                     .expect("global control params");
                 setpoint_config_from_params(global)?
+            }
+            super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => {
+                setpoint_config_from_params(&Map::new())?
             }
         };
         parsed_heads.push((
@@ -678,9 +694,18 @@ pub(crate) fn resolve_multi_head_heat_pump(
             HpxmlError::Parse(format!("allocation policy serialization failed: {err}").into())
         })?,
     );
+    let defrost = {
+        let mut config = super::resolve_hvac::air_source_defrost_config(
+            building.defrost_model_type,
+            &system_id,
+        )?;
+        // Composite VRF multi-head units keep the continuous default.
+        config.defrost_discrete_cycle = false;
+        config
+    };
     params.insert(
         "defrost".to_string(),
-        serde_json::to_value(defrost_default_vrf()).map_err(|err| {
+        serde_json::to_value(defrost).map_err(|err| {
             HpxmlError::Parse(format!("defrost serialization failed: {err}").into())
         })?,
     );

@@ -52,7 +52,7 @@ graph TD
 ### Routing Modes
 
 - **ByName**: targets a specific equipment instance (e.g., `"Garage Battery"`)
-- **ByEndUse**: broadcasts to ALL equipment with matching `EndUse` (e.g., all batteries)
+- **ByEndUse**: broadcasts to ALL equipment with matching `EndUse` (e.g., all batteries), filtered for zone-scoped signals to the equipment units that serve the named zone
 
 Statically supported, numerically valid broadcast `ByEndUse` active
 demand-response signals treat an explicitly not-addressable HVAC unit as
@@ -84,7 +84,7 @@ HVAC controller updates validate every target before any unit mutates and filter
 
 ## Capability Gating
 
-27 capabilities as `u32` bitflags:
+28 capabilities as `u32` bitflags:
 
 | Capability | Signal |
 |-----------|--------|
@@ -115,6 +115,9 @@ HVAC controller updates validate every target before any unit mutates and filter
 | `MAX_CAPACITY_FRACTION` | `MaxCapacityFraction` |
 | `NON_HVAC_ZONE_INPUT` | `NonHvacZoneInput` |
 | `USAGE_MULTIPLIER` | `UsageMultiplier` |
+| `ZONE_SCOPED_CONTROL` | `IdealCapacityForZone`, `ZoneThermalSetpoint`, `ZoneThermalSetpointDelta`, `ZoneModeOverride` |
+
+The four zone-scoped variants target one head zone of a multi-zone unit and require `ZONE_SCOPED_CONTROL` alongside their unscoped family bit: `IdealCapacityForZone` also requires `IDEAL_CAPACITY`, `ZoneThermalSetpoint` also requires `THERMAL_SETPOINT`, `ZoneThermalSetpointDelta` also requires `THERMAL_SETPOINT_DELTA`, and `ZoneModeOverride` also requires `MODE_OVERRIDE`. A `ByEndUse` broadcast carrying a zone-scoped signal reaches only the equipment units that serve the named zone (`serves_hvac_zone`); named targets still require the unit to serve the zone at apply time. Cross-pass priority conflict detection is zone-scoped too: two zone-scoped signals on the same equipment conflict only when they name the same zone, while an unscoped signal conflicts with any zone-scoped signal on that equipment.
 
 Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability, central numeric bounds, and remote DR addressability in that order before dispatching to `apply_signal()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 

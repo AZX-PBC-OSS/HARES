@@ -597,6 +597,7 @@ pub const ZIP_CLASS_NAMES: &[&str] = &[
     "Cooking Range",
     "ASHP Heater",
     "MSHP Heater",
+    "Multi Head Mini Split",
     "GSHP Heater",
     "WSHP Heater",
     "Electric Baseboard",
@@ -646,6 +647,7 @@ pub fn deep_sag_row_evaluates_as_fitted(class_name: &str) -> bool {
             | "Gas Boiler"
             | "ASHP Heater"
             | "MSHP Heater"
+            | "Multi Head Mini Split"
             | "GSHP Heater"
             | "WSHP Heater"
             | "Air Conditioner"
@@ -908,6 +910,10 @@ pub fn zip_defaults_for_class(class_name: &str) -> Option<ZipLoad> {
         "Dishwasher" => Some(DISHWASHER),
         "Range" | "Cooking Range" => Some(RANGE),
         "ASHP Heater" | "MSHP Heater" => Some(HVAC_HEAT_PUMP),
+        // HARES extension: composite VRF multi-head mini-split draws through
+        // compressor inverters in both modes; the single-row class table uses
+        // the heat-pump compressor motor family (pf 0.84).
+        "Multi Head Mini Split" => Some(HVAC_HEAT_PUMP),
         // HARES extension: ground/water-source heat pump heating is the same
         // compressor motor class as air-source heat pumps (pf 0.84).
         "GSHP Heater" | "WSHP Heater" => Some(HVAC_HEAT_PUMP),
@@ -1547,6 +1553,7 @@ mod tests {
             "Gas Boiler",
             "ASHP Heater",
             "MSHP Heater",
+            "Multi Head Mini Split",
             "GSHP Heater",
             "WSHP Heater",
             "Air Conditioner",

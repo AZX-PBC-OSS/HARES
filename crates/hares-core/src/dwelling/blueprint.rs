@@ -227,6 +227,7 @@ fn apply_manifest_equipment_bindings(
     manifest: Option<&hares_input::ZoneManifest>,
     building: &hares_input::Building,
     specs: &mut Vec<EquipmentSpec>,
+    hpxml_spec_count: usize,
 ) -> Result<(), HaresError> {
     let Some(manifest) = manifest else {
         return Ok(());
@@ -339,9 +340,14 @@ fn apply_manifest_equipment_bindings(
     // explicit manifest binding. Explicit binding setpoints already override
     // the zone defaults and must not be overwritten here.
     for (idx, spec) in specs.iter_mut().enumerate() {
+        if hares_input::hpxml::is_multi_head_mini_split(&spec.name) {
+            if idx < hpxml_spec_count {
+                apply_manifest_zone_defaults_to_hpxml_composite(manifest, spec)?;
+            }
+            continue;
+        }
         if hvac_bound_specs.contains(&idx)
             || !hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
-            || hares_input::hpxml::is_multi_head_mini_split(&spec.name)
         {
             continue;
         }
@@ -570,6 +576,110 @@ pub(super) fn bind_spec_zone(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// Apply manifest zone setpoint defaults to every head of an HPXML-declared
+/// multi-head composite spec. Manifest-declared composites resolve their own
+/// per-head precedence during materialization and are not routed here.
+fn apply_manifest_zone_defaults_to_hpxml_composite(
+    manifest: &hares_input::ZoneManifest,
+    spec: &mut EquipmentSpec,
+) -> Result<(), HaresError> {
+    let updates: Vec<(hares_types::ZoneKey, Option<f64>, Option<f64>)> = spec
+        .head_zone_keys
+        .iter()
+        .filter_map(|zone_key| {
+            let zone = manifest.zone(zone_key)?;
+            let heating = hares_input::ZoneManifest::zone_heating_setpoint_c(zone);
+            let cooling = hares_input::ZoneManifest::zone_cooling_setpoint_c(zone);
+            (heating.is_some() || cooling.is_some()).then(|| (zone_key.clone(), heating, cooling))
+        })
+        .collect();
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let equipment_name = spec.effective_instance_name().to_string();
+    let apply_setpoint = |setpoint: &mut serde_json::Map<String, serde_json::Value>,
+                          heating: Option<f64>,
+                          cooling: Option<f64>| {
+        if let Some(value) = heating {
+            setpoint.insert("heating_setpoint_c".to_string(), serde_json::json!(value));
+            setpoint.insert(
+                "heating_setpoint_source".to_string(),
+                serde_json::Value::Null,
+            );
+        }
+        if let Some(value) = cooling {
+            setpoint.insert("cooling_setpoint_c".to_string(), serde_json::json!(value));
+            setpoint.insert(
+                "cooling_setpoint_source".to_string(),
+                serde_json::Value::Null,
+            );
+        }
+    };
+    let apply_heads = |heads: &mut Vec<serde_json::Value>, label: &str| -> Result<(), HaresError> {
+        for head in heads {
+            let Some(zone_key) = head.get("zone_key").and_then(serde_json::Value::as_str) else {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': {label} head is missing its zone_key",
+                    equipment_name
+                )));
+            };
+            let Some((_, heating, cooling)) = updates
+                .iter()
+                .find(|(candidate, _, _)| candidate.as_str() == zone_key)
+            else {
+                continue;
+            };
+            let head_object = head.as_object_mut().ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}': {label} head is not an object",
+                    equipment_name
+                ))
+            })?;
+            let setpoint = head_object
+                .entry("setpoint".to_string())
+                .or_insert_with(|| serde_json::json!({}));
+            let setpoint = setpoint.as_object_mut().ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}': {label} head setpoint is not an object",
+                    equipment_name
+                ))
+            })?;
+            apply_setpoint(setpoint, *heating, *cooling);
+        }
+        Ok(())
+    };
+    if let Some(heads) = spec
+        .parameters
+        .get_mut("heads")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        apply_heads(heads, "parameter")?;
+    }
+    if let Some(config) = spec.typed_config.as_mut()
+        && let hares_equipment::ConfigPayload::Typed {
+            type_name, data, ..
+        } = &mut config.payload
+    {
+        let heads = data
+            .get_mut("heads")
+            .and_then(serde_json::Value::as_array_mut)
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}': typed payload carries no heads",
+                    equipment_name
+                ))
+            })?;
+        apply_heads(heads, "typed")?;
+        hares_equipment::validate_typed_payload(type_name, data).map_err(|err| {
+            HaresError::Dwelling(format!(
+                "equipment '{}': manifest setpoint defaults were rejected by the typed config: {err}",
+                equipment_name
+            ))
+        })?;
     }
     Ok(())
 }
@@ -1336,6 +1446,7 @@ impl DwellingBlueprintBuilder {
         .map_err(|e| HaresError::Io(e.to_string()))?;
         normalize_resolved_one_zone_composition(&mut inputs, &mut equipment_specs)?;
         let building = inputs.hpxml.building();
+        let hpxml_spec_count = equipment_specs.len();
         hares_input::apply_manifest_mini_split_systems(
             inputs.zone_manifest.as_deref(),
             &building,
@@ -1347,6 +1458,7 @@ impl DwellingBlueprintBuilder {
             inputs.zone_manifest.as_deref(),
             &building,
             &mut equipment_specs,
+            hpxml_spec_count,
         )?;
         validate_multi_zone_equipment_bindings(&building, &equipment_specs)?;
         if inputs.zone_manifest.is_some() || building.is_multi_zone() {

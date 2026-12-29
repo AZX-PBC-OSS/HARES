@@ -2397,3 +2397,90 @@ fn live_observations_book_heating_electric_to_heating_end_use() {
         "winter heating fixture must deliver heat within 6 steps"
     );
 }
+
+#[test]
+fn multi_head_zone_records_per_head_scheduled_and_runtime_setpoints() {
+    let manifest = manifest_with_setpoints(20.0, 27.0, 19.0, 26.0);
+    let mut config = multi_head_config(&fixture_xml(), &manifest, 2, 7);
+    config.settings.sim_config.metrics = false;
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let living = zone_id(&dwelling, "living");
+    let bedroom = zone_id(&dwelling, "bedroom");
+    for (zone, heating_setpoint_c, cooling_setpoint_c) in
+        [(living, 15.0, 22.0), (bedroom, 16.0, 23.0)]
+    {
+        dwelling.apply_control(
+            "Multi Head Mini Split",
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(heating_setpoint_c),
+                cooling_setpoint_c: Some(cooling_setpoint_c),
+                deadband_c: None,
+            },
+        );
+    }
+    dwelling.step().expect("step succeeds");
+    let result = dwelling.finish().expect("finish succeeds");
+    let batch = &result.reports[0].batches()[0];
+    let schema = batch.schema();
+    let living_label = dwelling
+        .zone_labels()
+        .entries()
+        .iter()
+        .find(|entry| entry.key.as_str() == "living")
+        .expect("living zone present")
+        .label
+        .clone();
+    let find = |name: &str| -> Option<f64> {
+        let idx = schema
+            .index_of(name)
+            .unwrap_or_else(|_| panic!("report carries {name}: {:?}", schema.fields()));
+        let col = batch
+            .column(idx)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .expect("float column");
+        (!col.is_null(0)).then(|| col.value(0))
+    };
+    assert_eq!(
+        find(&format!("Scheduled Heating Setpoint - {living_label} (C)")),
+        Some(20.0),
+        "multi-head zone scheduled heating setpoint column must record the head's scheduled setpoint"
+    );
+    assert_eq!(
+        find(&format!("Scheduled Cooling Setpoint - {living_label} (C)")),
+        Some(27.0),
+        "multi-head zone scheduled cooling setpoint column must record the head's scheduled setpoint"
+    );
+    assert_eq!(
+        find(&format!("Runtime Heating Setpoint - {living_label} (C)")),
+        Some(15.0),
+        "multi-head zone runtime heating setpoint column must record the head's runtime setpoint"
+    );
+    assert_eq!(
+        find(&format!("Runtime Cooling Setpoint - {living_label} (C)")),
+        Some(22.0),
+        "multi-head zone runtime cooling setpoint column must record the head's runtime setpoint"
+    );
+
+    let bedroom_label = dwelling
+        .zone_labels()
+        .entries()
+        .iter()
+        .find(|entry| entry.key.as_str() == "bedroom")
+        .expect("bedroom zone present")
+        .label
+        .clone();
+    for (column, expected) in [
+        ("Scheduled Heating Setpoint", 19.0),
+        ("Scheduled Cooling Setpoint", 26.0),
+        ("Runtime Heating Setpoint", 16.0),
+        ("Runtime Cooling Setpoint", 23.0),
+    ] {
+        assert_eq!(
+            find(&format!("{column} - {bedroom_label} (C)")),
+            Some(expected),
+            "the second head must record its own {column}, not the first head's state"
+        );
+    }
+}

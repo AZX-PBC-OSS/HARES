@@ -661,6 +661,18 @@ pub struct IdealTarget {
     pub axis: hares_types::ThermostatAxis,
 }
 
+/// One zone's entry in the joint ideal-capacity solve handed to a
+/// multi-zone delivery preview.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdealZonePreview {
+    /// Zone the solved capacity applies to.
+    pub zone: hares_types::ZoneId,
+    /// Target temperature the solve was sized against.
+    pub target_c: f64,
+    /// Solved capacity `[W]` after any sequential scaling.
+    pub solved_capacity_w: f64,
+}
+
 /// Zones an equipment unit binds to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EquipmentZoneBindings<'a> {
@@ -1091,19 +1103,39 @@ pub trait Equipment: Send + Sync {
     }
 
     /// Zone-scoped twin of [`Self::ideal_capacity_has_delivery`] for units
-    /// serving multiple zones.
+    /// serving multiple zones, evaluated against the joint solve's full
+    /// per-zone capacity slice so mode arbitration sees every head's demand.
     ///
-    /// The default delegates to [`Self::ideal_capacity_has_delivery`], which
-    /// is exactly the single-zone contract; multi-zone equipment overrides it
-    /// to preview delivery for the requested zone's head.
+    /// The default looks the requested zone up in `solved`; a zone absent
+    /// from the joint solve cannot deliver and returns `false`. Otherwise it
+    /// delegates to [`Self::ideal_capacity_has_delivery`], which is exactly
+    /// the single-zone contract.
     fn ideal_capacity_has_delivery_for_zone(
         &self,
         env: &EnvironmentState,
-        _zone: hares_types::ZoneId,
-        target_c: f64,
-        solved_capacity_w: f64,
+        zone: hares_types::ZoneId,
+        solved: &[IdealZonePreview],
     ) -> bool {
-        self.ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+        let Some(entry) = solved.iter().find(|entry| entry.zone == zone) else {
+            return false;
+        };
+        self.ideal_capacity_has_delivery(env, entry.target_c, entry.solved_capacity_w)
+    }
+
+    /// Whether any zone in the joint ideal-capacity solve will produce
+    /// nonzero space-conditioning delivery during [`Self::step`].
+    ///
+    /// The default checks each solved zone through
+    /// [`Self::ideal_capacity_has_delivery_for_zone`] so single-zone units and
+    /// multi-zone composite units share one preview contract.
+    fn ideal_capacities_have_delivery(
+        &self,
+        env: &EnvironmentState,
+        solved: &[IdealZonePreview],
+    ) -> bool {
+        solved
+            .iter()
+            .any(|entry| self.ideal_capacity_has_delivery_for_zone(env, entry.zone, solved))
     }
 
     /// The zones this equipment unit serves.
@@ -1771,6 +1803,21 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Per-zone twin of [`Self::thermostat_setpoint_state`] for equipment
+    /// serving multiple zones.
+    ///
+    /// The default forwards the scalar state when the descriptor's zone
+    /// matches the requested zone, preserving the single-zone contract;
+    /// multi-zone equipment overrides it to read each head's thermostat.
+    fn thermostat_setpoint_state_for_zone(
+        &self,
+        zone: hares_types::ZoneId,
+    ) -> Option<ThermostatSetpointState> {
+        (self.descriptor().zone == Some(zone))
+            .then(|| self.thermostat_setpoint_state())
+            .flatten()
+    }
+
     /// How this equipment's expected mean real power (W, SI) over the loaded
     /// schedule horizon can be determined, for premise-level ZIP
     /// aggregation ([`hares_physics::zip::ResolvedZip`] mixes weighted by
@@ -2243,7 +2290,7 @@ mod tests {
     use crate::config::ConfigPayload;
     use crate::{
         DetachedEquipment, Equipment, EquipmentConfig, EquipmentRegistry, EquipmentZoneBindings,
-        IdealTarget, load_versioned, try_save_postcard, try_save_versioned,
+        IdealTarget, IdealZonePreview, load_versioned, try_save_postcard, try_save_versioned,
     };
     use chrono::{FixedOffset, TimeZone};
     use hares_types::{
@@ -4323,9 +4370,18 @@ mod tests {
         eq.descriptor.end_use = EndUse::HVAC_HEATING;
 
         eq.ideal_capacity_has_delivery = true;
-        assert!(eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(9), 21.5, 500.0));
+        let present = [IdealZonePreview {
+            zone: ZoneId(9),
+            target_c: 21.5,
+            solved_capacity_w: 500.0,
+        }];
+        assert!(eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(9), &present));
+        assert!(
+            !eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(3), &present),
+            "a zone absent from the joint solve cannot deliver"
+        );
         eq.ideal_capacity_has_delivery = false;
-        assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(3), 21.5, 500.0));
+        assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(9), &present));
 
         assert_eq!(eq.zone_bindings(), EquipmentZoneBindings::Single(ZoneId(3)));
         assert!(eq.serves_hvac_zone(ZoneId(3)));
@@ -4437,10 +4493,12 @@ mod tests {
             &self,
             _env: &EnvironmentState,
             zone: ZoneId,
-            _target_c: f64,
-            solved_capacity_w: f64,
+            solved: &[IdealZonePreview],
         ) -> bool {
-            zone == ZoneId(77) && solved_capacity_w > 0.0
+            solved
+                .iter()
+                .find(|entry| entry.zone == zone)
+                .is_some_and(|entry| zone == ZoneId(77) && entry.solved_capacity_w > 0.0)
         }
 
         fn zone_bindings(&self) -> EquipmentZoneBindings<'_> {
@@ -4509,8 +4567,20 @@ mod tests {
                 },
             ]
         );
-        assert!(eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(77), 20.0, 10.0));
-        assert!(!eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(78), 20.0, 10.0));
+        let solved = [
+            IdealZonePreview {
+                zone: ZoneId(77),
+                target_c: 20.0,
+                solved_capacity_w: 10.0,
+            },
+            IdealZonePreview {
+                zone: ZoneId(78),
+                target_c: 20.0,
+                solved_capacity_w: 10.0,
+            },
+        ];
+        assert!(eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(77), &solved));
+        assert!(!eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(78), &solved));
         assert_eq!(eq.zone_bindings(), EquipmentZoneBindings::Many(&MANY_ZONES));
         assert!(eq.serves_hvac_zone(ZoneId(77)));
         assert!(!eq.serves_hvac_zone(ZoneId(78)));

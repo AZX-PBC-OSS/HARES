@@ -80,36 +80,7 @@ pub fn apply_manifest_mini_split_systems(
                     head.zone_key
                 ))
             })?;
-            let building_setpoint =
-                building_head_setpoint(building, &head.zone_key).map_err(|err| {
-                    HaresError::Dwelling(format!(
-                        "mini_split_systems entry '{identity}': head '{}': {err}",
-                        head.head_id
-                    ))
-                })?;
             let mut setpoint = head.setpoint.clone();
-            if setpoint.heating_setpoint_c.is_none() && setpoint.heating_setpoint_source.is_none() {
-                if let Some(value) = manifest
-                    .zone(&head.zone_key)
-                    .and_then(ZoneManifest::zone_heating_setpoint_c)
-                {
-                    setpoint.heating_setpoint_c = Some(value);
-                } else {
-                    setpoint.heating_setpoint_c = building_setpoint.heating_setpoint_c;
-                    setpoint.heating_setpoint_source = building_setpoint.heating_setpoint_source;
-                }
-            }
-            if setpoint.cooling_setpoint_c.is_none() && setpoint.cooling_setpoint_source.is_none() {
-                if let Some(value) = manifest
-                    .zone(&head.zone_key)
-                    .and_then(ZoneManifest::zone_cooling_setpoint_c)
-                {
-                    setpoint.cooling_setpoint_c = Some(value);
-                } else {
-                    setpoint.cooling_setpoint_c = building_setpoint.cooling_setpoint_c;
-                    setpoint.cooling_setpoint_source = building_setpoint.cooling_setpoint_source;
-                }
-            }
             if let Some(heat) = head.heating_setpoint_c {
                 setpoint.heating_setpoint_c = Some(heat);
                 setpoint.heating_setpoint_source = None;
@@ -117,6 +88,45 @@ pub fn apply_manifest_mini_split_systems(
             if let Some(cool) = head.cooling_setpoint_c {
                 setpoint.cooling_setpoint_c = Some(cool);
                 setpoint.cooling_setpoint_source = None;
+            }
+            let manifest_zone = manifest.zone(&head.zone_key);
+            let manifest_heating = manifest_zone.and_then(ZoneManifest::zone_heating_setpoint_c);
+            let manifest_cooling = manifest_zone.and_then(ZoneManifest::zone_cooling_setpoint_c);
+            let heating_resolved = setpoint.heating_setpoint_c.is_some()
+                || setpoint.heating_setpoint_source.is_some()
+                || manifest_heating.is_some();
+            let cooling_resolved = setpoint.cooling_setpoint_c.is_some()
+                || setpoint.cooling_setpoint_source.is_some()
+                || manifest_cooling.is_some();
+            let building_setpoint = if heating_resolved && cooling_resolved {
+                None
+            } else {
+                Some(
+                    building_head_setpoint(building, &head.zone_key).map_err(|err| {
+                        HaresError::Dwelling(format!(
+                            "mini_split_systems entry '{identity}': head '{}': {err}",
+                            head.head_id
+                        ))
+                    })?,
+                )
+            };
+            if setpoint.heating_setpoint_c.is_none() && setpoint.heating_setpoint_source.is_none() {
+                if let Some(value) = manifest_heating {
+                    setpoint.heating_setpoint_c = Some(value);
+                } else if let Some(building_setpoint) = &building_setpoint {
+                    setpoint.heating_setpoint_c = building_setpoint.heating_setpoint_c;
+                    setpoint.heating_setpoint_source =
+                        building_setpoint.heating_setpoint_source.clone();
+                }
+            }
+            if setpoint.cooling_setpoint_c.is_none() && setpoint.cooling_setpoint_source.is_none() {
+                if let Some(value) = manifest_cooling {
+                    setpoint.cooling_setpoint_c = Some(value);
+                } else if let Some(building_setpoint) = &building_setpoint {
+                    setpoint.cooling_setpoint_c = building_setpoint.cooling_setpoint_c;
+                    setpoint.cooling_setpoint_source =
+                        building_setpoint.cooling_setpoint_source.clone();
+                }
             }
             parsed_heads.push((
                 zone_id,

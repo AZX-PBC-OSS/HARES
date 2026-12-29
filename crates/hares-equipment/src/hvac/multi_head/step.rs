@@ -302,6 +302,14 @@ impl MultiHeadMiniSplit {
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let compressor_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
         let fan_multiplier = secondary_motor_real_multiplier(&FAN_MOTOR_ZIP, bus_voltage_pu);
+        let resistive_multiplier = bus_voltage_pu * bus_voltage_pu;
+        let defrost_is_resistive =
+            self.config.defrost.strategy == crate::hvac::DefrostStrategy::Resistive;
+        let defrost_multiplier = if defrost_is_resistive {
+            resistive_multiplier
+        } else {
+            compressor_multiplier
+        };
         // The coil request and final zone heat both use the served fan power;
         // the raw value remains the reference-voltage draw for nominal accounting.
         let effective_load = (self.ctrl_duty_cycle
@@ -571,8 +579,9 @@ impl MultiHeadMiniSplit {
                     }
                 })
                 .sum();
-            let active_raw_total = outdoor_eval.p_compressor_w + outdoor_eval.p_defrost_w;
-            let active_meter = active_raw_total * compressor_multiplier * availability_fraction;
+            let active_meter = (outdoor_eval.p_compressor_w * compressor_multiplier
+                + outdoor_eval.p_defrost_w * defrost_multiplier)
+                * availability_fraction;
             let fan_meter = fan_raw_sum * fan_multiplier * availability_fraction;
             let total_active_fan = active_meter + fan_meter;
             if total_active_fan.is_finite() && total_active_fan > limit {
@@ -671,10 +680,20 @@ impl MultiHeadMiniSplit {
 
         // Stage 8: parasitics, voltage scaling and residual attribution.
         let p_active_raw = outdoor_eval.p_compressor_w + outdoor_eval.p_defrost_w;
-        let p_active_w = p_active_raw * compressor_multiplier * availability_fraction;
+        let p_compressor_w =
+            outdoor_eval.p_compressor_w * compressor_multiplier * availability_fraction;
+        let p_defrost_w = outdoor_eval.p_defrost_w * defrost_multiplier * availability_fraction;
+        let p_active_w = p_compressor_w + p_defrost_w;
+        // A resistive defrost element draws no reactive power and does not
+        // follow the compressor motor's ZIP curve.
+        let q_basis_w = if defrost_is_resistive {
+            p_compressor_w
+        } else {
+            p_active_w
+        };
         let q_active = self
             .zip
-            .reactive_var_cached(&self.zip_pf_cache, p_active_w, bus_voltage_pu);
+            .reactive_var_cached(&self.zip_pf_cache, q_basis_w, bus_voltage_pu);
         let p_crankcase_raw = if bus_ok {
             crankcase_power_w(
                 self.config.crankcase_heater_w,
@@ -695,7 +714,6 @@ impl MultiHeadMiniSplit {
         } else {
             0.0
         };
-        let resistive_multiplier = bus_voltage_pu * bus_voltage_pu;
         let p_crankcase = p_crankcase_raw * resistive_multiplier * availability_fraction;
         let p_pan = p_pan_raw * resistive_multiplier * availability_fraction;
         let p_standby_w = p_crankcase + p_pan;
@@ -822,6 +840,15 @@ impl MultiHeadMiniSplit {
         };
         let main_power_value = (p_meter - fan_total_meter).max(0.0);
         let main_power_w = Some(main_power_value);
+        // A requested active cycle with no delivered thermal or electrical
+        // flow is Off, not an active mode with zero flows. Keep
+        // `last_non_off_new` unchanged so the reversal lock still remembers
+        // the requested cycle on a later step with available capacity.
+        let active_mode = if p_meter == 0.0 && q_meter == 0.0 && thermal_total == 0.0 {
+            OutdoorMode::Off
+        } else {
+            active_mode
+        };
         // An idle outdoor unit that still draws crankcase or pan-heater
         // power is in Standby, not Off: the core-output contract forbids
         // non-zero flows in Off mode.

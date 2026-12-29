@@ -1487,3 +1487,52 @@ occupancy = 0.0
         "the verbosity-7 table feed scores bit-identically to in-run metrics",
     );
 }
+
+#[test]
+fn pre_step_removal_of_multi_head_keeps_catalogue_metadata_consistent() {
+    let fixture_xml = std::fs::read_to_string(
+        repo_root().join("tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"),
+    )
+    .expect("multi-head fixture reads");
+    let manifest = r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 30.0
+volume_m3 = 75.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+"#;
+    let mut config = dwelling_config(&sim_toml(&memory_report("frame", 8)));
+    config.hpxml = InputSource::Text(Arc::from(fixture_xml));
+    config.zone_manifest = Some(InputSource::Text(Arc::from(manifest)));
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    dwelling
+        .remove_equipment("Multi Head Mini Split")
+        .expect("pre-step removal succeeds");
+    let catalogue = dwelling.catalogue();
+    dwelling.step().expect("step succeeds");
+    let result = dwelling.finish().expect("finish succeeds");
+    let batches = result.reports[0].batches();
+    metrics_from_table(batches, catalogue.as_ref(), Duration::seconds(900), None)
+        .expect("the run's own verbosity-8 table scores against its catalogue");
+}

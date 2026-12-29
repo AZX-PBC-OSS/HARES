@@ -12,7 +12,7 @@
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_envelope::{IdealCapacityRequest, IdealCapacityTarget, ThermalSolver};
-use hares_equipment::{Equipment, IdealTarget};
+use hares_equipment::{Equipment, IdealTarget, IdealZonePreview};
 use hares_types::{
     ControlSignal, EnvironmentState, HaresError, IdealZoneCapacity, TelemetryField, ThermostatAxis,
     ZoneId,
@@ -80,6 +80,10 @@ struct PendingIdealCapacity {
 pub struct SolverFeedbackActor {
     /// Pre-allocated buffer for pending ideal capacity dispatches.
     pending: Vec<PendingIdealCapacity>,
+    /// Per-zone preview entries parallel to the zone-scoped `pending` entries
+    /// (scalar entries contribute none). Contiguous per equipment because
+    /// `collect_and_solve` iterates equipment in index order.
+    pending_previews: Vec<IdealZonePreview>,
     /// Pre-cached dispatch targets indexed by equipment position.
     /// Set once at init via `set_dispatch_targets()`, avoids per-step name cloning.
     dispatch_targets: Vec<DispatchTarget>,
@@ -106,6 +110,7 @@ impl SolverFeedbackActor {
     pub fn new() -> Self {
         Self {
             pending: Vec::with_capacity(4),
+            pending_previews: Vec::with_capacity(4),
             dispatch_targets: Vec::new(),
             sequential_delivery_scales: Vec::new(),
             requests: Vec::with_capacity(4),
@@ -127,6 +132,22 @@ impl SolverFeedbackActor {
     /// active-axis share rather than the whole solved load.
     pub(crate) fn set_sequential_delivery_scales(&mut self, scales: Vec<SequentialDeliveryScales>) {
         self.sequential_delivery_scales = scales;
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.pending_previews.clear();
+    }
+
+    fn push_pending(&mut self, entry: PendingIdealCapacity) {
+        if let Some(zone) = entry.zone {
+            self.pending_previews.push(IdealZonePreview {
+                zone,
+                target_c: entry.target_c,
+                solved_capacity_w: entry.capacity_w,
+            });
+        }
+        self.pending.push(entry);
     }
 
     /// Collect ideal targets from equipment and solve for capacities.
@@ -163,7 +184,7 @@ impl SolverFeedbackActor {
         equipment: &[Box<dyn Equipment>],
         solver: &mut ThermalSolver,
     ) -> Result<()> {
-        self.pending.clear();
+        self.clear_pending();
         self.requests.clear();
         self.request_equipment.clear();
         self.solved_capacities.clear();
@@ -230,7 +251,7 @@ impl SolverFeedbackActor {
             let request = self.requests[position];
             let idx = self.request_equipment[position];
             let multi_target = equipment[idx].has_multiple_ideal_targets();
-            let solved_capacity_w = self.solved_capacity_for_request(equipment, idx, request)?;
+            let solved_capacity_w = self.solved_capacity_for_request(equipment, idx, &request)?;
             self.push_pending_dispatch(
                 solver,
                 idx,
@@ -284,7 +305,7 @@ impl SolverFeedbackActor {
             solved_capacity_w * scale
         };
         let degraded = solver.zone_capacity_degraded(zone);
-        self.pending.push(PendingIdealCapacity {
+        self.push_pending(PendingIdealCapacity {
             equipment_index: idx,
             zone: multi_target_equipment.map(|_| zone),
             target_c,
@@ -367,23 +388,38 @@ impl SolverFeedbackActor {
         env: &EnvironmentState,
         is_indoor_hvac: &[bool],
     ) -> bool {
-        self.pending.iter().any(|entry| {
-            let idx = entry.equipment_index;
-            is_indoor_hvac.get(idx).copied().unwrap_or(false)
-                && match entry.zone {
-                    Some(zone) => equipment[idx].ideal_capacity_has_delivery_for_zone(
+        let mut preview_base = 0usize;
+        let mut start = 0usize;
+        while start < self.pending.len() {
+            let idx = self.pending[start].equipment_index;
+            let mut end = start + 1;
+            while end < self.pending.len() && self.pending[end].equipment_index == idx {
+                end += 1;
+            }
+            let run = &self.pending[start..end];
+            let zone_scoped = run.iter().all(|entry| entry.zone.is_some());
+            if is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                if zone_scoped {
+                    let previews = &self.pending_previews[preview_base..preview_base + run.len()];
+                    if equipment[idx].ideal_capacities_have_delivery(env, previews) {
+                        return true;
+                    }
+                } else if run.iter().any(|entry| {
+                    equipment[idx].ideal_capacity_has_delivery(
                         env,
-                        zone,
                         entry.target_c,
                         entry.capacity_w,
-                    ),
-                    None => equipment[idx].ideal_capacity_has_delivery(
-                        env,
-                        entry.target_c,
-                        entry.capacity_w,
-                    ),
+                    )
+                }) {
+                    return true;
                 }
-        })
+            }
+            if zone_scoped {
+                preview_base += run.len();
+            }
+            start = end;
+        }
+        false
     }
 
     /// Queue the pending ideal-capacity signals directly into `out`.
@@ -391,6 +427,7 @@ impl SolverFeedbackActor {
     /// Used by the pipeline's reconciliation path, which has already run the
     /// step's main pass and must dispatch only the re-solved capacities.
     pub fn decide_ideal_capacities_only(&mut self, out: &mut Vec<DispatchRequest>) {
+        self.pending_previews.clear();
         for entry in self.pending.drain(..) {
             let Some(target) = self.dispatch_targets.get(entry.equipment_index) else {
                 tracing::warn!(
@@ -443,7 +480,7 @@ impl SolverFeedbackActor {
         capacity_w: f64,
         degraded: bool,
     ) {
-        self.pending.push(PendingIdealCapacity {
+        self.push_pending(PendingIdealCapacity {
             equipment_index,
             zone: None,
             target_c: 20.0,
@@ -458,11 +495,11 @@ impl SolverFeedbackActor {
         equipment: &[Box<dyn Equipment>],
         mut solve: impl FnMut(hares_types::ZoneId, f64) -> f64,
     ) {
-        self.pending.clear();
+        self.clear_pending();
         for (idx, eq) in equipment.iter().enumerate() {
             if let Some((zone, target_c)) = eq.ideal_target() {
                 let capacity_w = solve(zone, target_c);
-                self.pending.push(PendingIdealCapacity {
+                self.push_pending(PendingIdealCapacity {
                     equipment_index: idx,
                     zone: None,
                     target_c,
@@ -520,7 +557,7 @@ mod tests {
     fn decide_produces_correct_dispatch_request() {
         let mut actor = SolverFeedbackActor::new();
         actor.set_dispatch_targets(mock_targets());
-        actor.pending.push(PendingIdealCapacity {
+        actor.push_pending(PendingIdealCapacity {
             equipment_index: 0,
             zone: None,
             target_c: 20.0,
@@ -551,14 +588,14 @@ mod tests {
     fn decide_drains_pending_buffer() {
         let mut actor = SolverFeedbackActor::new();
         actor.set_dispatch_targets(mock_targets());
-        actor.pending.push(PendingIdealCapacity {
+        actor.push_pending(PendingIdealCapacity {
             equipment_index: 0,
             zone: None,
             target_c: 20.0,
             capacity_w: 5000.0,
             degraded: false,
         });
-        actor.pending.push(PendingIdealCapacity {
+        actor.push_pending(PendingIdealCapacity {
             equipment_index: 1,
             zone: None,
             target_c: 26.0,
@@ -743,6 +780,20 @@ mod tests {
 
         fn ideal_targets(&self, out: &mut Vec<IdealTarget>) {
             out.extend_from_slice(&self.targets);
+        }
+
+        fn ideal_capacities_have_delivery(
+            &self,
+            _env: &EnvironmentState,
+            solved: &[IdealZonePreview],
+        ) -> bool {
+            !self.targets.is_empty()
+                && solved.len() == self.targets.len()
+                && solved.iter().all(|entry| {
+                    self.targets.iter().any(|target| {
+                        target.zone == entry.zone && target.target_c == entry.target_c
+                    })
+                })
         }
     }
 
@@ -1125,6 +1176,44 @@ mod tests {
             ..Default::default()
         };
         solver.prepare_inputs(&ports, env).unwrap();
+    }
+
+    #[test]
+    fn multi_target_delivery_preview_receives_the_joint_solved_zone_slice() {
+        let env = multi_zone_env();
+        let targets = vec![
+            IdealTarget {
+                zone: ZoneId(1),
+                target_c: 21.0,
+                axis: ThermostatAxis::Heating,
+            },
+            IdealTarget {
+                zone: ZoneId(2),
+                target_c: 25.0,
+                axis: ThermostatAxis::Cooling,
+            },
+        ];
+        let equipment: Vec<Box<dyn Equipment>> =
+            vec![Box::new(MockIdealEquipment::multi_target("MSHP", targets))];
+        let mut actor = SolverFeedbackActor::new();
+        actor.push_pending(PendingIdealCapacity {
+            equipment_index: 0,
+            zone: Some(ZoneId(1)),
+            target_c: 21.0,
+            capacity_w: 900.0,
+            degraded: false,
+        });
+        actor.push_pending(PendingIdealCapacity {
+            equipment_index: 0,
+            zone: Some(ZoneId(2)),
+            target_c: 25.0,
+            capacity_w: -600.0,
+            degraded: false,
+        });
+        assert!(
+            actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true]),
+            "the multi-target preview must receive both zones' solved capacities together"
+        );
     }
 
     #[test]

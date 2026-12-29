@@ -660,3 +660,35 @@ fn manifest_materialization_rejects_conflicting_per_head_controllers() {
     );
     assert!(specs.is_empty());
 }
+
+#[test]
+fn manifest_mini_split_with_unbound_hpxml_control_and_manifest_zone_setpoints_resolves() {
+    let xml = std::fs::read_to_string(
+        project_root().join("tests/fixtures/hpxml/multizone_multi_head_minisplit.xml"),
+    )
+    .expect("fixture reads");
+    let living_control = "          <HVACControl>\n            <SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    assert!(xml.contains(living_control));
+    let unbound_xml = xml.replace(living_control, "").replace(
+        "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>",
+        "<SystemIdentifier id=\"ControlBedroom\"/>",
+    );
+    let manifest =
+        parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest").expect("parses");
+    let mut building = parse_hpxml_str(&unbound_xml).expect("xml parses");
+    hares_input::apply_zone_manifest(&mut building, &manifest).expect("manifest overlay applies");
+    let mut specs = Vec::new();
+    let mut warnings = Vec::new();
+    let result = apply_manifest_mini_split_systems(
+        Some(&manifest),
+        &building,
+        &mut specs,
+        &defaults(),
+        &mut warnings,
+    );
+    assert!(
+        result.is_ok(),
+        "an unbound legacy HVACControl replaced by manifest zone setpoints must resolve for manifest mini_split_systems: {result:?}"
+    );
+    assert_eq!(specs.len(), 1);
+}

@@ -7240,7 +7240,10 @@ rated_eir * CAPFT * EIRFT * EIRFPLR(PLR_eval) * RTF * M_defrost_power`
 with no `f_cr` factor in rated compressor power, and defrost power is its base
 draw times `RTF`. `f_cr` scales available outdoor capacity only. Non-finite
 available capacity fails closed; zero effective capacity reports full unmet
-demand and zero compressor power rather than manufacturing a finite PLR.
+demand and zero compressor power rather than manufacturing a finite PLR. The
+mode is `Off` only when real electrical, reactive, and thermal flows are all
+zero; parasitic draw keeps the requested mode active instead of producing an
+active mode with zero flows.
 Entering temperatures are not recomputed after allocation. A positive external
 `PowerLimit` first scales available capacity, active draw and `RTF` before
 allocation; its post-allocation active-plus-fan closure then scales allocated
@@ -7373,9 +7376,12 @@ clamp(0.909 - 107.33 * delta_omega, 0, 1)` and `M_power = clamp(0.90 - 36.45
 * delta_omega, 0, 1)`, with the `[0, 1]` clamps documented as HARES safety
 guards. Continuous defrost is the `VrfSysCurve` default. The existing discrete
 `DefrostCycleTracker` is supported as an optional extension: it advances once
-per `step()` and falls back to the continuous multipliers between events, which
-is explicitly a HARES coarse-step extension rather than EnergyPlus event-level
-parity. Reverse-cycle defrost load enters heating raw PLR multiplicatively and
+per `step()` and, between events, re-normalizes the averaged weather derate
+onto the non-defrost active fraction (`capacity = 0.875 * capacity_reduction_factor`
+and `power = 0.954` for `OnDemand`; `capacity =
+clamp(M_cap / (1 - f), 0, 1) * capacity_reduction_factor` and `power =
+max(M_power / (1 - f), 0)` for `Timed`), which is explicitly a HARES
+coarse-step extension rather than EnergyPlus event-level parity. Reverse-cycle defrost load enters heating raw PLR multiplicatively and
 is never subtracted a second time from available capacity; the base defrost
 power is scaled by the shared condenser `RTF` exactly once.
 

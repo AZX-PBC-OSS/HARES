@@ -3989,11 +3989,10 @@ fn zone_type_to_ashrae152_str(zone: &Zone, building: &Building) -> super::Result
 /// reverse-cycle defaults only where the caller has not already specified them;
 /// the advanced model is not implemented and fails closed with the system's
 /// identity.
-fn apply_air_source_defrost_policy(
-    heater_params: &mut Map<String, Value>,
+pub(super) fn air_source_defrost_config(
     model: Option<DefrostModelType>,
     system_id: &str,
-) -> std::result::Result<(), HpxmlError> {
+) -> std::result::Result<DefrostConfig, HpxmlError> {
     match model {
         Some(DefrostModelType::Advanced) => Err(HpxmlError::InvalidField {
             path: "SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType",
@@ -4004,19 +4003,31 @@ fn apply_air_source_defrost_policy(
                      the element"
                 .into(),
         }),
-        None | Some(DefrostModelType::Standard) => {
-            heater_params
-                .entry("defrost_control".to_string())
-                .or_insert_with(|| json!("Timed"));
-            heater_params
-                .entry("defrost_strategy".to_string())
-                .or_insert_with(|| json!("ReverseCycle"));
-            heater_params
-                .entry("defrost_time_fraction".to_string())
-                .or_insert_with(|| json!(DEFAULT_DEFROST_TIME_FRACTION));
-            Ok(())
-        }
+        None | Some(DefrostModelType::Standard) => Ok(DefrostConfig {
+            control: hares_equipment::DefrostControl::Timed,
+            strategy: hares_equipment::DefrostStrategy::ReverseCycle,
+            defrost_time_fraction: DEFAULT_DEFROST_TIME_FRACTION,
+            ..DefrostConfig::default()
+        }),
     }
+}
+
+fn apply_air_source_defrost_policy(
+    heater_params: &mut Map<String, Value>,
+    model: Option<DefrostModelType>,
+    system_id: &str,
+) -> std::result::Result<(), HpxmlError> {
+    let policy = air_source_defrost_config(model, system_id)?;
+    heater_params
+        .entry("defrost_control".to_string())
+        .or_insert_with(|| json!(policy.control));
+    heater_params
+        .entry("defrost_strategy".to_string())
+        .or_insert_with(|| json!(policy.strategy));
+    heater_params
+        .entry("defrost_time_fraction".to_string())
+        .or_insert_with(|| json!(policy.defrost_time_fraction));
+    Ok(())
 }
 
 pub(super) fn resolve_hvac(
@@ -4044,7 +4055,10 @@ pub(super) fn resolve_hvac(
     // attaches both sidecars, and autosize rebuilds re-read them from
     // spec.parameters.
     let zone_controls = collect_zone_hvac_controls(building, details)?;
-    let control_params = if zone_controls.is_none() {
+    let control_params = if matches!(
+        zone_controls,
+        super::zone_controls::ZoneHvacControls::LegacyGlobal
+    ) {
         let mut params = parse_hvac_setpoint_params(details)?;
         params.push((
             "hvac_controller".to_string(),
@@ -4213,17 +4227,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, heating, true, false, false)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => heating_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => heating_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
         }
         if name == "Ideal HVAC"
@@ -4514,17 +4532,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => cooling_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => cooling_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, false, true)?;
         }
         // Room AC and MSHP Cooler are ductless — skip duct params.
@@ -4915,17 +4937,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => hp_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => hp_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, true, true)?;
         }
         if heat_pump_type != "mini-split" {

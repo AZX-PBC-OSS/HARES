@@ -1315,9 +1315,12 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
                         .iter()
                         .find(|field| field.name == "speed_index")
                     && let (
-                        VariableKind::Enum { labels: declared },
+                        VariableKind::Enum {
+                            labels: declared @ hares_types::EnumLabels::Runtime(_),
+                        },
                         VariableKind::Enum { labels: output },
                     ) = (&speed.kind, &mut def.kind)
+                    && declared.len() > output.len()
                 {
                     *output = declared.clone();
                 }
@@ -4447,5 +4450,46 @@ mod host_equipment_columns_tests {
             panic!("speed must stay enumerated")
         };
         assert_eq!(labels.get(5), Some("5"));
+    }
+
+    #[test]
+    fn legacy_hvac_core_speed_column_preserves_five_speed_labels() {
+        let legacy = CatalogueEquipment {
+            name: "ASHP Heater".to_string(),
+            instance_name: Some("ASHP Heater".to_string()),
+            id: EquipmentId(1),
+            fuel: FuelType::Electric,
+            end_use: EndUse::HVAC_HEATING,
+            declared_end_uses: vec![EndUse::HVAC_HEATING],
+            is_dual_mode_hvac: false,
+            core_capabilities: CoreCapabilities::HAS_SPEED,
+            telemetry: vec![TelemetryField {
+                name: Cow::Borrowed("speed_index"),
+                unit: Unit::Code,
+                kind: VariableKind::Enum {
+                    labels: EnumLabels::Static(&["0", "1", "2", "3"]),
+                },
+                aggregation: Aggregation::Mode,
+                sampling: Sampling::InstantAtEnd,
+                nullable: true,
+                description: Cow::Borrowed("Selected compressor speed stage"),
+            }],
+            has_integrated_dc_pv: false,
+            publishes_declared_telemetry_columns: false,
+        };
+        let catalogue = build_catalogue(&catalogue_input(vec![legacy]))
+            .expect("legacy ASHP Heater catalogue builds");
+        let speed = catalogue
+            .resolve("ASHP Heater Speed (-)")
+            .expect("legacy speed column emitted");
+        let VariableKind::Enum { labels } = &speed.kind else {
+            panic!("speed must stay enumerated")
+        };
+        let actual: Vec<&str> = (0..labels.len()).filter_map(|i| labels.get(i)).collect();
+        assert_eq!(
+            actual,
+            vec!["0", "1", "2", "3", "4"],
+            "legacy HVAC Speed (-) must retain its five-label compatibility contract"
+        );
     }
 }
