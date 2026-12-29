@@ -419,9 +419,11 @@ pub struct SolveScratch {
     /// Cached target-independent projection paired with `free_tail_key`.
     free_tail: ScalarFreeTail,
     /// Monotonic generation of the shared prefix (`n_x`, `b_u`, `rhs`),
-    /// bumped whenever the prefix is written or invalidated so a cached free
-    /// tail keyed on it cannot outlive the `x` and background it was
-    /// computed from.
+    /// bumped by [`StateSpaceModel::fill_shared_prefix_from_nx`] (and thus
+    /// [`StateSpaceModel::fill_shared_prefix`]) and
+    /// [`SolveScratch::invalidate_prefix`]; [`StateSpaceModel::fill_n_x`]
+    /// alone does not bump it. A cached free tail keyed on it cannot outlive
+    /// the `x` and background it was computed from.
     prefix_generation: u64,
     /// Test-visible count of same-step scalar-tail gain cache hits.
     #[cfg(test)]
@@ -1866,7 +1868,7 @@ impl StateSpaceModel {
     /// The tail runs on `scratch.tail_rhs`, a per-call copy of the shared
     /// `rhs`, so the shared prefix survives across the step's calls: the
     /// coupling subtraction, the `d_agg` aggregation, the gain division and
-    /// the 1×1 products are computed on a free-tail cache miss from inputs
+    /// the 1x1 products are computed on a free-tail cache miss from inputs
     /// that are unchanged within the step. A same-key hit reuses their exact
     /// result and leaves the per-call buffers valid for the floor fold. The
     /// miss applies the same operations in the same order as the full solve,
@@ -1921,6 +1923,7 @@ impl StateSpaceModel {
         if let Some(tail) = scratch.cached_free_tail(key) {
             return Ok((tail, true));
         }
+        scratch.free_tail_key = None;
         let u_i_original = self.stage_scalar_tail_rhs(u, input_index, scratch)?;
         let n = self.state_dim();
         for &(idx, d_diag, forcing) in couplings {
@@ -2841,6 +2844,7 @@ impl StateSpaceModel {
         if let Some(tail) = solve.cached_free_tail(key) {
             return Ok((tail, true));
         }
+        solve.free_tail_key = None;
         let u_i_original = self.stage_scalar_tail_rhs(u, input_index, solve)?;
         let n = self.state_dim();
         let m = scratch.m;
@@ -3251,6 +3255,7 @@ impl StateSpaceModel {
         if let Some(tail) = scratch.cached_free_tail(key) {
             return Ok((tail, true));
         }
+        scratch.free_tail_key = None;
         let u_i_original = self.stage_scalar_tail_rhs(u, input_index, scratch)?;
 
         // Gain: how much does x_next change per unit of u[input_index]?
@@ -8043,5 +8048,119 @@ mod tests {
                 .is_err(),
             "identity-coupled tail must reject an unprimed SolveScratch"
         );
+    }
+
+    #[test]
+    fn failed_free_tail_miss_clears_cached_key_and_later_projection_restores_buffers() {
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+            DMatrix::from_row_slice(2, 2, &[2.0, 0.0, 0.0, 2.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("large-gain test model builds");
+        let x = DVector::from_row_slice(&[20.0, 18.0]);
+        let u_good = DVector::from_row_slice(&[1.0, 2.0]);
+        let mut u_bad = u_good.clone();
+        u_bad[0] = f64::MAX;
+
+        let mut solve = SolveScratch::new(2);
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        let (initial, hit) = model
+            .scalar_free_tail_uncoupled(&u_good, 0, 0, &mut solve)
+            .expect("initial uncoupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_uncoupled(&u_bad, 1, 0, &mut solve);
+        assert!(
+            failed.is_err(),
+            "the finite overflowing input must fail the uncoupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed uncoupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_uncoupled(&u_good, 0, 0, &mut solve)
+            .expect("the later uncoupled projection computes");
+        assert!(!hit, "the later uncoupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "uncoupled tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "uncoupled gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "uncoupled d_agg");
+
+        let mut solve = SolveScratch::new(2);
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        let couplings = [(0usize, 0.5, 1.0)];
+        let (initial, hit) = model
+            .scalar_free_tail_identity_coupled(&x, &u_good, 0, 0, &couplings, &mut solve)
+            .expect("initial identity-coupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_identity_coupled(
+            &x,
+            &u_good,
+            0,
+            0,
+            &[(0usize, -1.0, 0.0)],
+            &mut solve,
+        );
+        assert!(
+            failed.is_err(),
+            "the singular coupled divisor must fail the identity-coupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed identity-coupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_identity_coupled(&x, &u_good, 0, 0, &couplings, &mut solve)
+            .expect("the later identity-coupled projection computes");
+        assert!(!hit, "the later identity-coupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "identity tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "identity gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "identity d_agg");
+
+        let mut solve = SolveScratch::new(2);
+        let mut woodbury = WoodburyScratch::new(2, 1);
+        let couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 0.5,
+            driving_temp_c: 20.0,
+        }];
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        model
+            .factor_column_couplings(&couplings, &mut woodbury)
+            .expect("column couplings factor");
+        let (initial, hit) = model
+            .scalar_free_tail_column_coupled(&u_good, 0, 0, &mut solve, &mut woodbury)
+            .expect("initial column-coupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_column_coupled(&u_bad, 1, 0, &mut solve, &mut woodbury);
+        assert!(
+            failed.is_err(),
+            "the finite overflowing input must fail the column-coupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed column-coupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_column_coupled(&u_good, 0, 0, &mut solve, &mut woodbury)
+            .expect("the later column-coupled projection computes");
+        assert!(!hit, "the later column-coupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "column tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "column gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "column d_agg");
     }
 }

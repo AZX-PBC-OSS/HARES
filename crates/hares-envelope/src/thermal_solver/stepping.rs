@@ -1477,10 +1477,6 @@ impl ThermalSolver {
         prior_warned: bool,
         prior_degraded_warned: bool,
     ) -> f64 {
-        #[cfg(any(test, feature = "profiling"))]
-        {
-            self.ideal_capacity_counters.roots_solved += 1;
-        }
         let target = ScalarSolveTarget {
             y_target: target_c,
             output_index: projection.output_idx,
@@ -1492,6 +1488,10 @@ impl ThermalSolver {
             .map_err(|err| HaresError::Envelope(err.to_string()));
         match total {
             Ok(capacity) => {
+                #[cfg(any(test, feature = "profiling"))]
+                {
+                    self.ideal_capacity_counters.roots_solved += 1;
+                }
                 let zone = projection.zone;
                 // The solve returns the zone sensible column's absolute value;
                 // the HVAC equipment must deliver only its own share of that

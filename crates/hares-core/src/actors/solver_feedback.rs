@@ -39,6 +39,19 @@ fn typed_ideal_request(equipment: &dyn Equipment) -> Option<IdealCapacityRequest
     })
 }
 
+/// Selects the equipment target temperature reported with a solved capacity:
+/// a negative band capacity is cooling and selects the cooling bound, while a
+/// non-negative band capacity selects the heating bound.
+fn pending_target_c(target: IdealCapacityTarget, solved_capacity_w: f64) -> f64 {
+    match target {
+        IdealCapacityTarget::Band { cooling_c, .. } if solved_capacity_w < 0.0 => cooling_c,
+        IdealCapacityTarget::Band { heating_c, .. } => heating_c,
+        IdealCapacityTarget::Heating(heating_c) => heating_c,
+        IdealCapacityTarget::Cooling(cooling_c) => cooling_c,
+        IdealCapacityTarget::Fixed(target_c) => target_c,
+    }
+}
+
 /// Actor that bridges the thermal solver back-solve to ideal-capacity equipment.
 ///
 /// Stored as a typed field on `Dwelling` (not in the generic `actors` Vec)
@@ -115,10 +128,14 @@ impl SolverFeedbackActor {
     /// The step pipeline's rare post-Step-2a actor-override reconciliation
     /// calls this to re-size the ideal solve under the corrected window
     /// state, then dispatches through [`Self::decide_ideal_capacities_only`].
-    /// All active targets are solved jointly so conductive partitions and
-    /// doorway mixing are accounted for in one step; identical duplicate
-    /// same-zone targets deduplicate in the solver, while conflicting targets
-    /// fail closed and leave no pending dispatch.
+    ///
+    /// Multi-zone solvers solve all active targets jointly so conductive
+    /// partitions and doorway mixing are accounted for in one step; identical
+    /// duplicate same-zone targets deduplicate in the solver, while
+    /// conflicting targets fail closed and leave no pending dispatch.
+    ///
+    /// Single-zone solvers resolve each unit independently through the
+    /// directed scalar path without cross-unit merging or conflict rejection.
     pub fn collect_ideal_capacities_only(
         &mut self,
         equipment: &[Box<dyn Equipment>],
@@ -149,23 +166,13 @@ impl SolverFeedbackActor {
                 };
                 let solved_capacity_w =
                     solver.solve_ideal_capacity_for_target_directed(request.zone, request.target);
-                let target_c = match request.target {
-                    IdealCapacityTarget::Band { cooling_c, .. } if solved_capacity_w < 0.0 => {
-                        cooling_c
-                    }
-                    IdealCapacityTarget::Band { heating_c, .. } => heating_c,
-                    IdealCapacityTarget::Heating(heating_c) => heating_c,
-                    IdealCapacityTarget::Cooling(cooling_c) => cooling_c,
-                    IdealCapacityTarget::Fixed(target_c) => target_c,
-                };
-                let scale = self
-                    .sequential_delivery_scales
-                    .get(idx)
-                    .copied()
-                    .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
-                let capacity_w = solved_capacity_w * scale;
-                let degraded = solver.zone_capacity_degraded(request.zone);
-                self.pending.push((idx, target_c, capacity_w, degraded));
+                self.push_pending_dispatch(
+                    solver,
+                    idx,
+                    request.zone,
+                    request.target,
+                    solved_capacity_w,
+                );
             }
             return Ok(());
         }
@@ -175,9 +182,10 @@ impl SolverFeedbackActor {
         solver
             .solve_ideal_capacities_for_targets(&self.requests, &mut self.solved_capacities)
             .map_err(|err| HaresError::Control(format!("ideal-capacity solve failed: {err}")))?;
-        for (position, request) in self.requests.iter().enumerate() {
+        for position in 0..self.requests.len() {
+            let request = self.requests[position];
             let idx = self.request_equipment[position];
-            let Some((_, solved_capacity_w)) = self
+            let Some(&(_, solved_capacity_w)) = self
                 .solved_capacities
                 .iter()
                 .find(|(zone, _)| *zone == request.zone)
@@ -187,30 +195,41 @@ impl SolverFeedbackActor {
                     request.zone.0
                 )));
             };
-            let solved_capacity_w = *solved_capacity_w;
-            let target_c = match request.target {
-                IdealCapacityTarget::Heating(heating_c) => heating_c,
-                IdealCapacityTarget::Cooling(cooling_c) => cooling_c,
-                IdealCapacityTarget::Band { cooling_c, .. } if solved_capacity_w < 0.0 => cooling_c,
-                IdealCapacityTarget::Band { heating_c, .. } => heating_c,
-                IdealCapacityTarget::Fixed(target_c) => target_c,
-            };
-            // A sequential group member is evaluated against its own
-            // active-axis share of the real load, not the whole solved
-            // load or its share on the other axis. The signed solve
-            // selects the only axis whose equipment direction can deliver;
-            // an in-band no-call solve remains suppressed by the
-            // equipment's target-direction predicate.
-            let scale = self
-                .sequential_delivery_scales
-                .get(idx)
-                .copied()
-                .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
-            let capacity_w = solved_capacity_w * scale;
-            let degraded = solver.zone_capacity_degraded(request.zone);
-            self.pending.push((idx, target_c, capacity_w, degraded));
+            self.push_pending_dispatch(
+                solver,
+                idx,
+                request.zone,
+                request.target,
+                solved_capacity_w,
+            );
         }
         Ok(())
+    }
+
+    /// Builds one pending ideal-capacity dispatch entry, applying the shared
+    /// target selection, sequential delivery scale, and degraded flag.
+    fn push_pending_dispatch(
+        &mut self,
+        solver: &ThermalSolver,
+        idx: usize,
+        zone: hares_types::ZoneId,
+        target: IdealCapacityTarget,
+        solved_capacity_w: f64,
+    ) {
+        let target_c = pending_target_c(target, solved_capacity_w);
+        // A sequential group member is evaluated against its own active-axis
+        // share of the real load, not the whole solved load or its share on
+        // the other axis. The signed solve selects the only axis whose
+        // equipment direction can deliver; an in-band no-call solve remains
+        // suppressed by the equipment's target-direction predicate.
+        let scale = self
+            .sequential_delivery_scales
+            .get(idx)
+            .copied()
+            .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
+        let capacity_w = solved_capacity_w * scale;
+        let degraded = solver.zone_capacity_degraded(zone);
+        self.pending.push((idx, target_c, capacity_w, degraded));
     }
 
     /// Returns the capacity a sequential group should allocate for one target.
@@ -568,7 +587,7 @@ mod tests {
         }
     }
 
-    fn single_zone_solver(env: &EnvironmentState) -> ThermalSolver {
+    fn multi_zone_solver(env: &EnvironmentState) -> ThermalSolver {
         let c = 200_000.0;
         let a_c = DMatrix::from_row_slice(1, 1, &[-10.0 / c]);
         let b_c = DMatrix::from_row_slice(1, 2, &[10.0 / c, 1.0 / c]);
@@ -798,7 +817,7 @@ mod tests {
     #[test]
     fn collect_and_solve_rejects_conflicting_same_zone_targets_fail_closed() {
         let env = multi_zone_env();
-        let mut solver = single_zone_solver(&env);
+        let mut solver = multi_zone_solver(&env);
         let ports = PortSlots {
             thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
             ..Default::default()
@@ -828,7 +847,7 @@ mod tests {
     #[test]
     fn collect_and_solve_deduplicates_identical_targets_and_scales_each_unit() {
         let env = multi_zone_env();
-        let mut solver = single_zone_solver(&env);
+        let mut solver = multi_zone_solver(&env);
         let ports = PortSlots {
             thermal: vec![hares_types::ThermalAccumulator::new(ZoneId(1))],
             ..Default::default()
@@ -868,5 +887,59 @@ mod tests {
             (second - first * 0.4).abs() < 1e-9,
             "deduplicated identical targets must still scale each unit's share: first={first}, second={second}"
         );
+    }
+
+    #[test]
+    fn single_zone_and_multi_zone_branches_choose_the_same_band_bound_by_capacity_sign() {
+        for (temp_c, expected_target_c, expect_cooling) in [(26.0, 25.0, true), (18.0, 21.0, false)]
+        {
+            for multi_zone in [false, true] {
+                let mut env = multi_zone_env();
+                env.zones[0].temperature_c = temp_c;
+                env.zones.push(hares_types::ZoneState {
+                    id: ZoneId(2),
+                    temperature_c: temp_c,
+                    humidity_ratio: 0.008,
+                    volume_m3: 200.0,
+                });
+                let mut solver = two_zone_solver(&env, multi_zone);
+                let ports = PortSlots {
+                    thermal: vec![
+                        hares_types::ThermalAccumulator::new(ZoneId(1)),
+                        hares_types::ThermalAccumulator::new(ZoneId(2)),
+                    ],
+                    ..Default::default()
+                };
+                solver.prepare_inputs(&ports, &env).unwrap();
+                let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(MockIdealEquipment::new(
+                    "band",
+                    None,
+                    Some((ZoneId(1), 21.0, 25.0)),
+                ))];
+                let mut actor = SolverFeedbackActor::new();
+                actor.collect_and_solve(&equipment, &mut solver).unwrap();
+                assert_eq!(actor.pending.len(), 1);
+                let (idx, target_c, capacity_w, degraded) = actor.pending[0];
+                assert_eq!(idx, 0);
+                assert_eq!(
+                    target_c, expected_target_c,
+                    "multi_zone={multi_zone}, temp={temp_c}"
+                );
+                assert!(!degraded);
+                if expect_cooling {
+                    assert!(
+                        capacity_w < 0.0,
+                        "expected cooling capacity, multi_zone={multi_zone}, temp={temp_c}, \
+                         got {capacity_w}"
+                    );
+                } else {
+                    assert!(
+                        capacity_w > 0.0,
+                        "expected heating capacity, multi_zone={multi_zone}, temp={temp_c}, \
+                         got {capacity_w}"
+                    );
+                }
+            }
+        }
     }
 }
