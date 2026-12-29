@@ -2794,9 +2794,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
 - 2026-12-29: The StarMesh exact-T^4 interior longwave enclosure now excludes
   conditioned same-zone internal-mass surfaces, matching the radiation star
   built by `boundary_rc.rs`; internal mass keeps its TARP convection
-  projection. All twelve committed golden manifests compare bitwise identical
-  under the default and `-F dst` `compare-all` lanes, so no golden payload
-  moved and no numeric pin changed. Generated synthetic clear-sky weather and
+  projection. `resstock_2025_fleet` was re-captured cleanly from the committed
+  tree at `650c3177d` (`git_dirty=false`) and compares bitwise identical; all
+  twelve committed golden manifests compare bitwise identical under the
+  default and `-F dst` `compare-all` lanes, so no golden payload moved and no
+  numeric pin changed. Generated synthetic clear-sky weather and
   metadata now follow a declared site override (with the Denver fallback),
   EPW-backed synthetic site provenance reports the weather file, non-finite
   ground temperature overrides fail closed for both weather suppliers, and an
