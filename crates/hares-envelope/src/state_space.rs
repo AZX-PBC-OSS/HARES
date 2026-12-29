@@ -344,6 +344,33 @@ pub struct ScalarSolveTarget {
     pub input_index: usize,
 }
 
+/// Target-independent result of a scalar ideal-input tail: the fixed output
+/// `y_fixed` with the varying input held at zero and the effective gain
+/// `effective_gain` per unit of that input. For any target `y_target` the
+/// solved input is `(y_target - y_fixed) / effective_gain` through
+/// [`ScalarFreeTail::solve_for`], the same validation and expression the
+/// full scalar tails use.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ScalarFreeTail {
+    pub(crate) y_fixed: f64,
+    pub(crate) effective_gain: f64,
+}
+
+impl ScalarFreeTail {
+    /// Solves this free tail for `target`, validating the target and the
+    /// cached operands exactly as the full scalar tails do.
+    pub(crate) fn solve_for(&self, target: ScalarSolveTarget) -> Result<f64> {
+        if !target.y_target.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "target",
+                index: target.output_index,
+                value: target.y_target,
+            });
+        }
+        StateSpaceModel::finish_scalar_tail(target, self.y_fixed, self.effective_gain)
+    }
+}
+
 /// Persistent scratch for the scalar ideal-input solves
 /// ([`StateSpaceModel::solve_for_output_input`],
 /// [`StateSpaceModel::solve_for_input`],
@@ -386,6 +413,18 @@ pub struct SolveScratch {
     gain_cache_key: Option<TailGainKey>,
     /// Cached effective gain paired with `gain_cache_key`.
     gain_cache_effective_gain: f64,
+    /// Key of the cached target-independent free tail in `free_tail`, or
+    /// `None` when no same-step projection is cached.
+    free_tail_key: Option<TailFreeKey>,
+    /// Cached target-independent projection paired with `free_tail_key`.
+    free_tail: ScalarFreeTail,
+    /// Monotonic generation of the shared prefix (`n_x`, `b_u`, `rhs`),
+    /// bumped by [`StateSpaceModel::fill_shared_prefix_from_nx`] (and thus
+    /// [`StateSpaceModel::fill_shared_prefix`]) and
+    /// [`SolveScratch::invalidate_prefix`]; [`StateSpaceModel::fill_n_x`]
+    /// alone does not bump it. A cached free tail keyed on it cannot outlive
+    /// the `x` and background it was computed from.
+    prefix_generation: u64,
     /// Test-visible count of same-step scalar-tail gain cache hits.
     #[cfg(test)]
     gain_cache_hits: usize,
@@ -410,18 +449,64 @@ pub(crate) enum TailGainMode {
     ColumnCoupled,
 }
 
+/// Target key for the same-step scalar-tail free projection reuse. Unlike
+/// [`TailGainKey`] it includes the prefix generation and any coupling forcing
+/// that enters the fixed output, so a background or driving-temperature change
+/// cannot reuse a stale `y_fixed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailFreeKey {
+    output_index: usize,
+    input_index: usize,
+    mode: TailGainMode,
+    coupling_generation: u64,
+    prefix_generation: u64,
+}
+
+const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fingerprint_words(words: impl IntoIterator<Item = u64>) -> u64 {
+    let mut generation = 0xcbf2_9ce4_8422_2325_u64;
+    for word in words {
+        generation ^= word;
+        generation = generation.wrapping_mul(FNV1A_PRIME);
+    }
+    generation
+}
+
 /// Order-sensitive fingerprint of an identity/legacy coupling slice's
 /// state indices and damping coefficients; driving temperatures only affect
 /// the tail RHS, not the cached gain vector or effective gain.
 fn identity_coupling_generation(couplings: &[(usize, f64, f64)]) -> u64 {
-    let mut generation = 0xcbf2_9ce4_8422_2325_u64;
-    for &(idx, damping, _) in couplings {
-        for word in [idx as u64, damping.to_bits()] {
-            generation ^= word;
-            generation = generation.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-    }
-    generation
+    fingerprint_words(
+        couplings
+            .iter()
+            .flat_map(|&(idx, damping, _)| [idx as u64, damping.to_bits()]),
+    )
+}
+
+/// Order-sensitive fingerprint of an identity/legacy coupling slice including
+/// the forcing term, which enters the tail's fixed output `y_fixed`.
+fn identity_free_tail_generation(couplings: &[(usize, f64, f64)]) -> u64 {
+    fingerprint_words(
+        couplings.iter().flat_map(|&(idx, damping, forcing)| {
+            [idx as u64, damping.to_bits(), forcing.to_bits()]
+        }),
+    )
+}
+
+/// Fingerprint of the column-coupled tail's factorization generation and its
+/// driving-temperature RHS; a forcing-only factorization reuse keeps the
+/// coupling generation but changes `y_fixed`.
+fn column_free_tail_generation(scratch: &WoodburyScratch) -> u64 {
+    fingerprint_words(
+        std::iter::once(scratch.coupling_generation())
+            .chain(std::iter::once(scratch.m as u64))
+            .chain(
+                scratch.driving_temps[..scratch.m]
+                    .iter()
+                    .map(|t| t.to_bits()),
+            ),
+    )
 }
 
 impl SolveScratch {
@@ -438,6 +523,12 @@ impl SolveScratch {
             d_agg: DVector::zeros(state_dim),
             gain_cache_key: None,
             gain_cache_effective_gain: 0.0,
+            free_tail_key: None,
+            free_tail: ScalarFreeTail {
+                y_fixed: 0.0,
+                effective_gain: 0.0,
+            },
+            prefix_generation: 0,
             #[cfg(test)]
             gain_cache_hits: 0,
         }
@@ -512,17 +603,44 @@ impl SolveScratch {
         self.gain_cache_key
     }
 
+    /// The cached free tail for `key`, when the target-independent projection
+    /// already in `tail_rhs`/`gain` was computed for the same site, coupling
+    /// operator, forcing, and prefix generation this step.
+    fn cached_free_tail(&self, key: TailFreeKey) -> Option<ScalarFreeTail> {
+        (self.free_tail_key == Some(key)).then_some(self.free_tail)
+    }
+
+    /// Records a freshly computed free tail and its key. The per-call
+    /// `tail_rhs`/`gain`/`d_agg` buffers already hold the same projection, so
+    /// a later hit for this key leaves them valid for the floor fold.
+    fn record_free_tail(&mut self, key: TailFreeKey, tail: ScalarFreeTail) {
+        self.free_tail_key = Some(key);
+        self.free_tail = tail;
+    }
+
+    /// Clears the same-step target-independent free-tail cache because the
+    /// background, coupling forcing, or model it was computed against changed.
+    pub(crate) fn invalidate_free_tail_cache(&mut self) {
+        self.free_tail_key = None;
+        self.free_tail = ScalarFreeTail {
+            y_fixed: 0.0,
+            effective_gain: 0.0,
+        };
+    }
+
     /// Clears the same-step scalar-tail gain/effective-gain cache because the
     /// coupling operator or model it was computed against changed.
     pub(crate) fn invalidate_gain_cache(&mut self) {
         self.gain_cache_key = None;
         self.gain_cache_effective_gain = 0.0;
+        self.invalidate_free_tail_cache();
     }
 
-    /// Marks the shared prefix and any same-step tail gain cache as stale so a
-    /// tail cannot read old buffers.
+    /// Marks the shared prefix and any same-step tail projection cache as
+    /// stale so a tail cannot read old buffers.
     pub(crate) fn invalidate_prefix(&mut self) {
         self.prefix_input_dim = None;
+        self.prefix_generation = self.prefix_generation.wrapping_add(1);
         self.invalidate_gain_cache();
     }
 }
@@ -1750,10 +1868,11 @@ impl StateSpaceModel {
     /// The tail runs on `scratch.tail_rhs`, a per-call copy of the shared
     /// `rhs`, so the shared prefix survives across the step's calls: the
     /// coupling subtraction, the `d_agg` aggregation, the gain division and
-    /// the 1×1 products are recomputed per target from inputs that are
-    /// unchanged within the step. The copy is exact and the tail applies the
-    /// same operations in the same order as the full solve, so the result is
-    /// bitwise equal.
+    /// the 1x1 products are computed on a free-tail cache miss from inputs
+    /// that are unchanged within the step. A same-key hit reuses their exact
+    /// result and leaves the per-call buffers valid for the floor fold. The
+    /// miss applies the same operations in the same order as the full solve,
+    /// so either path is bitwise equal.
     pub(crate) fn solve_identity_coupled_tail(
         &self,
         x: &DVector<f64>,
@@ -1762,8 +1881,50 @@ impl StateSpaceModel {
         couplings: &[(usize, f64, f64)],
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
-        let u_i_original = self.prepare_scalar_tail(u, target, scratch)?;
+        self.validate_scalar_tail_request(
+            u,
+            target.output_index,
+            target.input_index,
+            Some(target.y_target),
+            scratch,
+        )?;
         self.validate_state_vector(x, "x")?;
+        let (tail, _) = self.identity_coupled_free_tail_validated(
+            x,
+            u,
+            target.output_index,
+            target.input_index,
+            couplings,
+            scratch,
+        )?;
+        tail.solve_for(target)
+    }
+
+    /// Target-independent identity-coupled free tail: the fixed output and
+    /// effective gain before any target value enters. Returns the projection
+    /// and whether it came from the same-step cache; on a hit the per-call
+    /// `tail_rhs`/`d_agg`/`gain` buffers already hold this key's projection.
+    fn identity_coupled_free_tail_validated(
+        &self,
+        x: &DVector<f64>,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        couplings: &[(usize, f64, f64)],
+        scratch: &mut SolveScratch,
+    ) -> Result<(ScalarFreeTail, bool)> {
+        let key = TailFreeKey {
+            output_index,
+            input_index,
+            mode: TailGainMode::IdentityCoupled,
+            coupling_generation: identity_free_tail_generation(couplings),
+            prefix_generation: scratch.prefix_generation,
+        };
+        if let Some(tail) = scratch.cached_free_tail(key) {
+            return Ok((tail, true));
+        }
+        scratch.free_tail_key = None;
+        let u_i_original = self.stage_scalar_tail_rhs(u, input_index, scratch)?;
         let n = self.state_dim();
         for &(idx, d_diag, forcing) in couplings {
             debug_assert!(idx < n, "coupling index {idx} out of bounds");
@@ -1789,8 +1950,8 @@ impl StateSpaceModel {
         ensure_vector_finite(&scratch.tail_rhs, "x_next_fixed")?;
 
         let gain_key = TailGainKey {
-            output_index: target.output_index,
-            input_index: target.input_index,
+            output_index,
+            input_index,
             mode: TailGainMode::IdentityCoupled,
             coupling_generation: identity_coupling_generation(couplings),
         };
@@ -1798,8 +1959,8 @@ impl StateSpaceModel {
             cached
         } else {
             let effective_gain = self.identity_coupled_effective_gain(
-                target.output_index,
-                target.input_index,
+                output_index,
+                input_index,
                 &scratch.d_agg,
                 &mut scratch.gain,
             );
@@ -1808,11 +1969,39 @@ impl StateSpaceModel {
             effective_gain
         };
 
-        let c_row = self.c.row(target.output_index);
-        let d_row = self.d.row(target.output_index);
-        let y_fixed = (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0]
-            - d_row[target.input_index] * u_i_original;
-        Self::finish_scalar_tail(target, y_fixed, effective_gain)
+        let c_row = self.c.row(output_index);
+        let d_row = self.d.row(output_index);
+        let y_fixed =
+            (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0] - d_row[input_index] * u_i_original;
+        let tail = ScalarFreeTail {
+            y_fixed,
+            effective_gain,
+        };
+        scratch.record_free_tail(key, tail);
+        Ok((tail, false))
+    }
+
+    /// Public crate-visible entry for the target-independent identity-coupled
+    /// tail, validating the request before checking the same-step cache.
+    pub(crate) fn scalar_free_tail_identity_coupled(
+        &self,
+        x: &DVector<f64>,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        couplings: &[(usize, f64, f64)],
+        scratch: &mut SolveScratch,
+    ) -> Result<(ScalarFreeTail, bool)> {
+        self.validate_scalar_tail_request(u, output_index, input_index, None, scratch)?;
+        self.validate_state_vector(x, "x")?;
+        self.identity_coupled_free_tail_validated(
+            x,
+            u,
+            output_index,
+            input_index,
+            couplings,
+            scratch,
+        )
     }
 
     /// Effective gain of output `output_index` per unit of input
@@ -2615,8 +2804,48 @@ impl StateSpaceModel {
         solve: &mut SolveScratch,
         scratch: &mut WoodburyScratch,
     ) -> Result<f64> {
-        let u_i_original = self.prepare_scalar_tail(u, target, solve)?;
+        self.validate_scalar_tail_request(
+            u,
+            target.output_index,
+            target.input_index,
+            Some(target.y_target),
+            solve,
+        )?;
         self.validate_coupling_scratch(scratch)?;
+        let (tail, _) = self.column_coupled_free_tail_validated(
+            u,
+            target.output_index,
+            target.input_index,
+            solve,
+            scratch,
+        )?;
+        tail.solve_for(target)
+    }
+
+    /// Target-independent column-coupled free tail: the fixed output and
+    /// effective gain before any target value enters. Returns the projection
+    /// and whether it came from the same-step cache; on a hit the per-call
+    /// `tail_rhs`/`gain` buffers already hold this key's projection.
+    fn column_coupled_free_tail_validated(
+        &self,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        solve: &mut SolveScratch,
+        scratch: &mut WoodburyScratch,
+    ) -> Result<(ScalarFreeTail, bool)> {
+        let key = TailFreeKey {
+            output_index,
+            input_index,
+            mode: TailGainMode::ColumnCoupled,
+            coupling_generation: column_free_tail_generation(scratch),
+            prefix_generation: solve.prefix_generation,
+        };
+        if let Some(tail) = solve.cached_free_tail(key) {
+            return Ok((tail, true));
+        }
+        solve.free_tail_key = None;
+        let u_i_original = self.stage_scalar_tail_rhs(u, input_index, solve)?;
         let n = self.state_dim();
         let m = scratch.m;
 
@@ -2638,17 +2867,17 @@ impl StateSpaceModel {
 
         let mut y_fixed = 0.0;
         for i in 0..n {
-            y_fixed += self.c[(target.output_index, i)] * solve.tail_rhs[i];
+            y_fixed += self.c[(output_index, i)] * solve.tail_rhs[i];
         }
         let mut du = 0.0;
         for j in 0..self.input_dim() {
-            du += self.d[(target.output_index, j)] * u[j];
+            du += self.d[(output_index, j)] * u[j];
         }
-        y_fixed += du - self.d[(target.output_index, target.input_index)] * u_i_original;
+        y_fixed += du - self.d[(output_index, input_index)] * u_i_original;
 
         let gain_key = TailGainKey {
-            output_index: target.output_index,
-            input_index: target.input_index,
+            output_index,
+            input_index,
             mode: TailGainMode::ColumnCoupled,
             coupling_generation: scratch.coupling_generation(),
         };
@@ -2656,13 +2885,13 @@ impl StateSpaceModel {
             cached
         } else {
             for i in 0..n {
-                solve.gain[i] = self.b_eff[(i, target.input_index)];
+                solve.gain[i] = self.b_eff[(i, input_index)];
             }
             if m > 0 {
                 for k in 0..m {
                     let state_idx = scratch.state_indices[k];
                     let conductance = scratch.conductances[k];
-                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, target.input_index)];
+                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
                 }
                 scratch.solve_rhs_into_dq()?;
                 self.add_coupling_columns_into(
@@ -2672,14 +2901,34 @@ impl StateSpaceModel {
                 );
             }
             ensure_vector_finite(&solve.gain, "gain")?;
-            let mut effective_gain = self.d[(target.output_index, target.input_index)];
+            let mut effective_gain = self.d[(output_index, input_index)];
             for i in 0..n {
-                effective_gain += self.c[(target.output_index, i)] * solve.gain[i];
+                effective_gain += self.c[(output_index, i)] * solve.gain[i];
             }
             solve.record_effective_gain(gain_key, effective_gain);
             effective_gain
         };
-        Self::finish_scalar_tail(target, y_fixed, effective_gain)
+        let tail = ScalarFreeTail {
+            y_fixed,
+            effective_gain,
+        };
+        solve.record_free_tail(key, tail);
+        Ok((tail, false))
+    }
+
+    /// Public crate-visible entry for the target-independent column-coupled
+    /// tail, validating the request before checking the same-step cache.
+    pub(crate) fn scalar_free_tail_column_coupled(
+        &self,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        solve: &mut SolveScratch,
+        scratch: &mut WoodburyScratch,
+    ) -> Result<(ScalarFreeTail, bool)> {
+        self.validate_scalar_tail_request(u, output_index, input_index, None, solve)?;
+        self.validate_coupling_scratch(scratch)?;
+        self.column_coupled_free_tail_validated(u, output_index, input_index, solve, scratch)
     }
 
     /// Convenience full column-coupled scalar ideal-input solve: validates
@@ -2954,6 +3203,7 @@ impl StateSpaceModel {
             rhs[i] += scratch.b_u[i];
         }
         scratch.prefix_input_dim = Some(self.input_dim());
+        scratch.prefix_generation = scratch.prefix_generation.wrapping_add(1);
     }
 
     /// Target-dependent tail of the uncoupled scalar solve, reading the
@@ -2979,7 +3229,34 @@ impl StateSpaceModel {
             output_index,
             input_index,
         };
-        let u_i_original = self.prepare_scalar_tail(u, target, scratch)?;
+        self.validate_scalar_tail_request(u, output_index, input_index, Some(y_target), scratch)?;
+        let (tail, _) =
+            self.uncoupled_free_tail_validated(u, output_index, input_index, scratch)?;
+        tail.solve_for(target)
+    }
+
+    /// Target-independent uncoupled free tail: the fixed output and effective
+    /// gain before any target value enters. Returns the projection and whether
+    /// it came from the same-step cache.
+    fn uncoupled_free_tail_validated(
+        &self,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        scratch: &mut SolveScratch,
+    ) -> Result<(ScalarFreeTail, bool)> {
+        let key = TailFreeKey {
+            output_index,
+            input_index,
+            mode: TailGainMode::Uncoupled,
+            coupling_generation: 0,
+            prefix_generation: scratch.prefix_generation,
+        };
+        if let Some(tail) = scratch.cached_free_tail(key) {
+            return Ok((tail, true));
+        }
+        scratch.free_tail_key = None;
+        let u_i_original = self.stage_scalar_tail_rhs(u, input_index, scratch)?;
 
         // Gain: how much does x_next change per unit of u[input_index]?
         // The uncoupled solve divides nothing, so the gain is the column
@@ -3004,24 +3281,37 @@ impl StateSpaceModel {
             scratch.record_effective_gain(gain_key, effective_gain);
             effective_gain
         };
-        Self::finish_scalar_tail(target, y_fixed, effective_gain)
+        let tail = ScalarFreeTail {
+            y_fixed,
+            effective_gain,
+        };
+        scratch.record_free_tail(key, tail);
+        Ok((tail, false))
     }
 
-    /// Validates the scalar tail's indices, target, scratch dimensions, and
-    /// input vector, then copies the shared prefix onto `scratch.tail_rhs`
-    /// and subtracts the variable input's contribution. Returns the original
-    /// value of `u[target.input_index]`.
-    fn prepare_scalar_tail(
+    /// Public crate-visible entry for the target-independent uncoupled tail,
+    /// validating the request before checking the same-step cache.
+    pub(crate) fn scalar_free_tail_uncoupled(
         &self,
         u: &DVector<f64>,
-        target: ScalarSolveTarget,
+        output_index: usize,
+        input_index: usize,
         scratch: &mut SolveScratch,
-    ) -> Result<f64> {
-        let ScalarSolveTarget {
-            y_target,
-            output_index,
-            input_index,
-        } = target;
+    ) -> Result<(ScalarFreeTail, bool)> {
+        self.validate_scalar_tail_request(u, output_index, input_index, None, scratch)?;
+        self.uncoupled_free_tail_validated(u, output_index, input_index, scratch)
+    }
+
+    /// Validates the scalar tail's indices, optional target finiteness,
+    /// scratch dimensions, and input vector without touching per-call buffers.
+    fn validate_scalar_tail_request(
+        &self,
+        u: &DVector<f64>,
+        output_index: usize,
+        input_index: usize,
+        y_target: Option<f64>,
+        scratch: &SolveScratch,
+    ) -> Result<()> {
         if output_index >= self.output_dim() {
             return Err(StateSpaceError::OutputIndexOutOfBounds {
                 output_index,
@@ -3034,7 +3324,9 @@ impl StateSpaceModel {
                 input_dim: self.input_dim(),
             });
         }
-        if !y_target.is_finite() {
+        if let Some(y_target) = y_target
+            && !y_target.is_finite()
+        {
             return Err(StateSpaceError::NonFiniteCouplingValue {
                 stage: "target",
                 index: output_index,
@@ -3062,7 +3354,19 @@ impl StateSpaceModel {
             )));
         }
         self.validate_input_vector(u)?;
+        Ok(())
+    }
 
+    /// Copies the shared prefix onto `scratch.tail_rhs` and subtracts the
+    /// variable input's contribution, returning the original value of
+    /// `u[input_index]`.
+    fn stage_scalar_tail_rhs(
+        &self,
+        u: &DVector<f64>,
+        input_index: usize,
+        scratch: &mut SolveScratch,
+    ) -> Result<f64> {
+        let n = self.state_dim();
         let u_i_original = u[input_index];
         // Fixed-input RHS: the shared prefix minus the variable input's
         // contribution, computed on the per-call copy. The `mul_to`-produced
@@ -7744,5 +8048,119 @@ mod tests {
                 .is_err(),
             "identity-coupled tail must reject an unprimed SolveScratch"
         );
+    }
+
+    #[test]
+    fn failed_free_tail_miss_clears_cached_key_and_later_projection_restores_buffers() {
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+            DMatrix::from_row_slice(2, 2, &[2.0, 0.0, 0.0, 2.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("large-gain test model builds");
+        let x = DVector::from_row_slice(&[20.0, 18.0]);
+        let u_good = DVector::from_row_slice(&[1.0, 2.0]);
+        let mut u_bad = u_good.clone();
+        u_bad[0] = f64::MAX;
+
+        let mut solve = SolveScratch::new(2);
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        let (initial, hit) = model
+            .scalar_free_tail_uncoupled(&u_good, 0, 0, &mut solve)
+            .expect("initial uncoupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_uncoupled(&u_bad, 1, 0, &mut solve);
+        assert!(
+            failed.is_err(),
+            "the finite overflowing input must fail the uncoupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed uncoupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_uncoupled(&u_good, 0, 0, &mut solve)
+            .expect("the later uncoupled projection computes");
+        assert!(!hit, "the later uncoupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "uncoupled tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "uncoupled gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "uncoupled d_agg");
+
+        let mut solve = SolveScratch::new(2);
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        let couplings = [(0usize, 0.5, 1.0)];
+        let (initial, hit) = model
+            .scalar_free_tail_identity_coupled(&x, &u_good, 0, 0, &couplings, &mut solve)
+            .expect("initial identity-coupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_identity_coupled(
+            &x,
+            &u_good,
+            0,
+            0,
+            &[(0usize, -1.0, 0.0)],
+            &mut solve,
+        );
+        assert!(
+            failed.is_err(),
+            "the singular coupled divisor must fail the identity-coupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed identity-coupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_identity_coupled(&x, &u_good, 0, 0, &couplings, &mut solve)
+            .expect("the later identity-coupled projection computes");
+        assert!(!hit, "the later identity-coupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "identity tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "identity gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "identity d_agg");
+
+        let mut solve = SolveScratch::new(2);
+        let mut woodbury = WoodburyScratch::new(2, 1);
+        let couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 0.5,
+            driving_temp_c: 20.0,
+        }];
+        model.fill_shared_prefix(&x, &u_good, &mut solve);
+        model
+            .factor_column_couplings(&couplings, &mut woodbury)
+            .expect("column couplings factor");
+        let (initial, hit) = model
+            .scalar_free_tail_column_coupled(&u_good, 0, 0, &mut solve, &mut woodbury)
+            .expect("initial column-coupled free tail computes");
+        assert!(!hit);
+        let tail_rhs = solve.tail_rhs().clone();
+        let gain = solve.gain().clone();
+        let d_agg = solve.d_agg().clone();
+        let failed = model.scalar_free_tail_column_coupled(&u_bad, 1, 0, &mut solve, &mut woodbury);
+        assert!(
+            failed.is_err(),
+            "the finite overflowing input must fail the column-coupled miss"
+        );
+        assert!(
+            solve.free_tail_key.is_none(),
+            "a failed column-coupled miss must not keep the previous free-tail key"
+        );
+        let (restored, hit) = model
+            .scalar_free_tail_column_coupled(&u_good, 0, 0, &mut solve, &mut woodbury)
+            .expect("the later column-coupled projection computes");
+        assert!(!hit, "the later column-coupled projection must recompute");
+        assert_eq!(restored, initial);
+        assert_vector_bits_equal(solve.tail_rhs(), &tail_rhs, "column tail_rhs");
+        assert_vector_bits_equal(solve.gain(), &gain, "column gain");
+        assert_vector_bits_equal(solve.d_agg(), &d_agg, "column d_agg");
     }
 }

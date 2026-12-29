@@ -26,13 +26,14 @@ use hares_types::{
 use nalgebra::{DMatrix, DVector};
 
 use super::ActiveModelToken;
+use super::IdealCapacityTarget;
 use super::ThermalInputPhase;
 use super::ThermalSolver;
 use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
-use crate::state_space::ScalarSolveTarget;
+use crate::state_space::{ScalarFreeTail, ScalarSolveTarget};
 
 /// Site coordinates and elevation for the solar-geometry and film-model
 /// inputs of the autosizing entry points.
@@ -44,6 +45,35 @@ pub struct SiteLocation {
     pub longitude_deg: f64,
     /// Site elevation in meters above sea level.
     pub elevation_m: f64,
+}
+
+/// One prepared scalar ideal-capacity projection: the registered zone's
+/// solve-site indices plus the target-independent free tail and coupling mode
+/// the directed classification and any full root share.
+#[derive(Clone, Copy)]
+struct ScalarProjection {
+    zone: ZoneId,
+    input_idx: usize,
+    output_idx: usize,
+    free: ScalarFreeTail,
+    coupled: bool,
+}
+
+/// Targets the directed scalar path rejects at the boundary and hands to the
+/// legacy full root: non-finite bounds and malformed or equal bands keep the
+/// exact legacy behaviour (including its band resolution and failure
+/// accounting).
+fn directed_target_needs_legacy_fallback(target: IdealCapacityTarget) -> bool {
+    match target {
+        IdealCapacityTarget::Fixed(_) => true,
+        IdealCapacityTarget::Heating(value) | IdealCapacityTarget::Cooling(value) => {
+            !value.is_finite()
+        }
+        IdealCapacityTarget::Band {
+            heating_c,
+            cooling_c,
+        } => !heating_c.is_finite() || !cooling_c.is_finite() || heating_c >= cooling_c,
+    }
 }
 
 /// One DC-gain autosize request: the design target, wiring indices, boundary
@@ -974,10 +1004,12 @@ impl ThermalSolver {
     ///
     /// Shared-prefix reuse: the solve's prefix (`N·x`, `B_eff·u` and their
     /// elementwise sum) depends only on the step's `x` and background inputs, so the
-    /// first call of a step fills it and later calls in the same step (the
-    /// remaining equipment of `collect_and_solve`) skip the recomputation
-    /// and run only the target-dependent tail into `SolveScratch`'s per-call
-    /// region. `prepare_inputs`, `integrate` and `restore_state` invalidate
+    /// first call of a step fills it and computes the target-independent free
+    /// tail. Later calls for the same site and coupling (the remaining
+    /// equipment of `collect_and_solve`) reuse both and evaluate only the
+    /// target division, floor fold, and netting; a different solve site
+    /// recomputes the free tail while retaining the shared prefix.
+    /// `prepare_inputs`, `integrate` and `restore_state` invalidate
     /// the prefix, so the validity window is exactly "same x and u as when
     /// the prefix was filled"; reuse of unchanged values is bitwise
     /// identical to recomputation, and the test
@@ -1013,13 +1045,8 @@ impl ThermalSolver {
         else {
             return 0.0;
         };
-        let prior_failure_count = self
-            .ideal_capacity_failure_counts
-            .get(&zone)
-            .copied()
-            .unwrap_or(0);
-        let prior_warned = self.ideal_capacity_warned_zones.contains(&zone);
-        let prior_degraded_warned = self.ideal_capacity_degraded_warned_zones.contains(&zone);
+        let (prior_failure_count, prior_warned, prior_degraded_warned) =
+            self.scalar_accounting_state(zone);
         if self.doorway_mixing_active() {
             return match self.solve_ideal_capacity_doorway_coupled(zone, target_c) {
                 Ok(capacity) => self.record_scalar_ideal_capacity_success(
@@ -1032,7 +1059,252 @@ impl ThermalSolver {
                 Err(err) => self.record_scalar_ideal_capacity_failure(zone, target_c, &err),
             };
         }
+        match self.prepare_scalar_projection(zone, input_idx, output_idx) {
+            Ok(projection) => self.resolve_scalar_root_from_projection(
+                projection,
+                target_c,
+                prior_failure_count,
+                prior_warned,
+                prior_degraded_warned,
+            ),
+            Err(err) => self.record_scalar_ideal_capacity_failure(zone, target_c, &err),
+        }
+    }
 
+    /// Solves a typed ideal-capacity target, skipping a root that the exact
+    /// pre-fold free-float projection proves non-delivering.
+    ///
+    /// `Fixed` always resolves the existing full scalar root unchanged.
+    /// `Heating` and `Cooling` skip a root whose exact pre-fold HVAC share is
+    /// non-positive (heating) or non-negative (cooling) when no
+    /// floor-buoyancy surface can fold the share back into delivery; a
+    /// delivering root resolves through the same full netting, floor fold,
+    /// and accounting as [`Self::solve_ideal_capacity_for_target`]. A
+    /// malformed or non-finite band, doorway mixing, or any free-tail
+    /// validation, coupling, or zero-gain error falls back to the existing
+    /// scalar sequence once, so failure counters and logs are never
+    /// double-counted.
+    ///
+    /// Returns watts with the target's permitted sign: positive heating,
+    /// negative cooling, or zero for a proven non-delivering target. An
+    /// unknown zone returns zero without accounting.
+    pub fn solve_ideal_capacity_for_target_directed(
+        &mut self,
+        zone: ZoneId,
+        target: IdealCapacityTarget,
+    ) -> f64 {
+        if let IdealCapacityTarget::Fixed(target_c) = target {
+            return self.solve_ideal_capacity_for_target(zone, target_c);
+        }
+        let Some(&(_, input_idx, output_idx)) =
+            self.zone_solve_indices.iter().find(|(z, _, _)| *z == zone)
+        else {
+            return 0.0;
+        };
+        self.solve_directed_scalar_target(zone, input_idx, output_idx, target)
+    }
+
+    fn solve_directed_scalar_target(
+        &mut self,
+        zone: ZoneId,
+        input_idx: usize,
+        output_idx: usize,
+        target: IdealCapacityTarget,
+    ) -> f64 {
+        if self.doorway_mixing_active() || directed_target_needs_legacy_fallback(target) {
+            return self.solve_directed_legacy_fallback(zone, target);
+        }
+        let projection = match self.prepare_scalar_projection(zone, input_idx, output_idx) {
+            Ok(projection) => projection,
+            Err(_) => return self.solve_directed_legacy_fallback(zone, target),
+        };
+        match target {
+            IdealCapacityTarget::Heating(heating_c) => {
+                let Ok(total) = projection.free.solve_for(ScalarSolveTarget {
+                    y_target: heating_c,
+                    output_index: output_idx,
+                    input_index: input_idx,
+                }) else {
+                    return self.solve_directed_legacy_fallback(zone, target);
+                };
+                if self.net_scalar_zone_share(zone, input_idx, total) <= 0.0 {
+                    return self.record_directed_scalar_skip(zone);
+                }
+                let (prior_failure_count, prior_warned, prior_degraded_warned) =
+                    self.scalar_accounting_state(zone);
+                let capacity = self.resolve_scalar_root_from_projection(
+                    projection,
+                    heating_c,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                );
+                if capacity > 0.0 { capacity } else { 0.0 }
+            }
+            IdealCapacityTarget::Cooling(cooling_c) => {
+                let Ok(total) = projection.free.solve_for(ScalarSolveTarget {
+                    y_target: cooling_c,
+                    output_index: output_idx,
+                    input_index: input_idx,
+                }) else {
+                    return self.solve_directed_legacy_fallback(zone, target);
+                };
+                let pre_fold_share = self.net_scalar_zone_share(zone, input_idx, total);
+                if !self.floor_buoyancy_affects_zone(zone) && pre_fold_share >= 0.0 {
+                    return self.record_directed_scalar_skip(zone);
+                }
+                let (prior_failure_count, prior_warned, prior_degraded_warned) =
+                    self.scalar_accounting_state(zone);
+                let capacity = self.resolve_scalar_root_from_projection(
+                    projection,
+                    cooling_c,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                );
+                if capacity < 0.0 { capacity } else { 0.0 }
+            }
+            IdealCapacityTarget::Band {
+                heating_c,
+                cooling_c,
+            } => {
+                let Ok(total_heat) = projection.free.solve_for(ScalarSolveTarget {
+                    y_target: heating_c,
+                    output_index: output_idx,
+                    input_index: input_idx,
+                }) else {
+                    return self.solve_directed_legacy_fallback(zone, target);
+                };
+                let Ok(total_cool) = projection.free.solve_for(ScalarSolveTarget {
+                    y_target: cooling_c,
+                    output_index: output_idx,
+                    input_index: input_idx,
+                }) else {
+                    return self.solve_directed_legacy_fallback(zone, target);
+                };
+                let heating_share = self.net_scalar_zone_share(zone, input_idx, total_heat);
+                let cooling_share = self.net_scalar_zone_share(zone, input_idx, total_cool);
+                if heating_share > 0.0 {
+                    let (prior_failure_count, prior_warned, prior_degraded_warned) =
+                        self.scalar_accounting_state(zone);
+                    let q_heat = self.resolve_scalar_root_from_projection(
+                        projection,
+                        heating_c,
+                        prior_failure_count,
+                        prior_warned,
+                        prior_degraded_warned,
+                    );
+                    if q_heat > 0.0 {
+                        return q_heat;
+                    }
+                } else {
+                    self.record_directed_scalar_skip(zone);
+                }
+                if !self.floor_buoyancy_affects_zone(zone) && cooling_share >= 0.0 {
+                    self.record_directed_scalar_skip(zone);
+                    return 0.0;
+                }
+                let (prior_failure_count, prior_warned, prior_degraded_warned) =
+                    self.scalar_accounting_state(zone);
+                let q_cool = self.resolve_scalar_root_from_projection(
+                    projection,
+                    cooling_c,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                );
+                if q_cool < 0.0 { q_cool } else { 0.0 }
+            }
+            IdealCapacityTarget::Fixed(target_c) => {
+                let (prior_failure_count, prior_warned, prior_degraded_warned) =
+                    self.scalar_accounting_state(zone);
+                self.resolve_scalar_root_from_projection(
+                    projection,
+                    target_c,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                )
+            }
+        }
+    }
+
+    /// Existing full scalar behaviour for a target that cannot take the
+    /// directed projection path: doorway mixing, a malformed or non-finite
+    /// target, or a free-tail preparation error. Each root runs through
+    /// [`Self::solve_ideal_capacity_for_target`] exactly once so failure,
+    /// recovery, and last-good accounting and log text stay unchanged.
+    fn solve_directed_legacy_fallback(&mut self, zone: ZoneId, target: IdealCapacityTarget) -> f64 {
+        match target {
+            IdealCapacityTarget::Fixed(target_c) => {
+                self.solve_ideal_capacity_for_target(zone, target_c)
+            }
+            IdealCapacityTarget::Heating(heating_c) => {
+                let q = self.solve_ideal_capacity_for_target(zone, heating_c);
+                if q > 0.0 { q } else { 0.0 }
+            }
+            IdealCapacityTarget::Cooling(cooling_c) => {
+                let q = self.solve_ideal_capacity_for_target(zone, cooling_c);
+                if q < 0.0 { q } else { 0.0 }
+            }
+            IdealCapacityTarget::Band {
+                heating_c,
+                cooling_c,
+            } => {
+                let q_heat = self.solve_ideal_capacity_for_target(zone, heating_c);
+                if q_heat > 0.0 {
+                    q_heat
+                } else {
+                    let q_cool = self.solve_ideal_capacity_for_target(zone, cooling_c);
+                    if q_cool < 0.0 { q_cool } else { 0.0 }
+                }
+            }
+        }
+    }
+
+    /// Records a proven non-delivering directed target exactly like a
+    /// successful zero scalar solve: zero capacity becomes the last-good
+    /// value, failure and warning state clears, and the step-scoped degraded
+    /// set is left untouched.
+    fn record_directed_scalar_skip(&mut self, zone: ZoneId) -> f64 {
+        #[cfg(any(test, feature = "profiling"))]
+        {
+            self.ideal_capacity_counters.roots_skipped += 1;
+        }
+        let (prior_failure_count, prior_warned, prior_degraded_warned) =
+            self.scalar_accounting_state(zone);
+        self.record_scalar_ideal_capacity_success(
+            zone,
+            0.0,
+            prior_failure_count,
+            prior_warned,
+            prior_degraded_warned,
+        )
+    }
+
+    fn scalar_accounting_state(&self, zone: ZoneId) -> (usize, bool, bool) {
+        (
+            self.ideal_capacity_failure_counts
+                .get(&zone)
+                .copied()
+                .unwrap_or(0),
+            self.ideal_capacity_warned_zones.contains(&zone),
+            self.ideal_capacity_degraded_warned_zones.contains(&zone),
+        )
+    }
+
+    /// Prepares the target-independent scalar projection for `zone`: coupling
+    /// operator setup, background assembly, Kiva cross-source refresh, shared
+    /// prefix fill, and the free-tail computation. Errors are returned for the
+    /// caller to route through the legacy full root (accounting happens only
+    /// there) and committed solver state is left exactly as the legacy setup
+    /// leaves it.
+    fn prepare_scalar_projection(
+        &mut self,
+        zone: ZoneId,
+        input_idx: usize,
+        output_idx: usize,
+    ) -> std::result::Result<ScalarProjection, HaresError> {
         let has_diag = !self.diag_coupling_buf.is_empty();
         let legacy_result = if has_diag {
             self.build_legacy_couplings()
@@ -1121,7 +1393,7 @@ impl ThermalSolver {
             self.solve_tail_calls += 1;
         }
 
-        let total: std::result::Result<f64, HaresError> =
+        let projection_result: std::result::Result<(ScalarFreeTail, bool), HaresError> =
             if let Err(err) = background_refresh_result {
                 Err(err)
             } else if has_diag {
@@ -1131,14 +1403,11 @@ impl ThermalSolver {
                         None => &self.model,
                     };
                     model
-                        .solve_identity_coupled_tail(
+                        .scalar_free_tail_identity_coupled(
                             &self.x,
                             background,
-                            ScalarSolveTarget {
-                                y_target: target_c,
-                                output_index: output_idx,
-                                input_index: input_idx,
-                            },
+                            output_idx,
+                            input_idx,
                             &self.legacy_coupling_buf,
                             &mut self.solve_scratch,
                         )
@@ -1150,10 +1419,8 @@ impl ThermalSolver {
                     None => &self.model,
                 };
                 model
-                    .solve_uncoupled_tail(
-                        &self.x,
+                    .scalar_free_tail_uncoupled(
                         background,
-                        target_c,
                         output_idx,
                         input_idx,
                         &mut self.solve_scratch,
@@ -1166,21 +1433,66 @@ impl ThermalSolver {
                         None => &self.model,
                     };
                     model
-                        .solve_column_coupled_tail(
+                        .scalar_free_tail_column_coupled(
                             background,
-                            ScalarSolveTarget {
-                                y_target: target_c,
-                                output_index: output_idx,
-                                input_index: input_idx,
-                            },
+                            output_idx,
+                            input_idx,
                             &mut self.solve_scratch,
                             &mut self.woodbury_scratch,
                         )
                         .map_err(|err| HaresError::Envelope(err.to_string()))
                 })
             };
+        let (free, cache_hit) = projection_result?;
+        if !cache_hit {
+            self.record_free_float_projection();
+        }
+        Ok(ScalarProjection {
+            zone,
+            input_idx,
+            output_idx,
+            free,
+            coupled: !self.last_coupling.is_empty() || !self.diag_coupling_buf.is_empty(),
+        })
+    }
+
+    /// Records one computed free-float projection when the counters are
+    /// compiled in; a no-op in the default release build.
+    #[inline]
+    fn record_free_float_projection(&mut self) {
+        #[cfg(any(test, feature = "profiling"))]
+        {
+            self.ideal_capacity_counters.free_float_projections += 1;
+        }
+    }
+
+    /// Resolves one target through a prepared projection: the same free-tail
+    /// solve expression, floor fold, netting grouping, and success/failure
+    /// accounting the legacy full scalar path uses.
+    fn resolve_scalar_root_from_projection(
+        &mut self,
+        projection: ScalarProjection,
+        target_c: f64,
+        prior_failure_count: usize,
+        prior_warned: bool,
+        prior_degraded_warned: bool,
+    ) -> f64 {
+        let target = ScalarSolveTarget {
+            y_target: target_c,
+            output_index: projection.output_idx,
+            input_index: projection.input_idx,
+        };
+        let total: std::result::Result<f64, HaresError> = projection
+            .free
+            .solve_for(target)
+            .map_err(|err| HaresError::Envelope(err.to_string()));
         match total {
             Ok(capacity) => {
+                #[cfg(any(test, feature = "profiling"))]
+                {
+                    self.ideal_capacity_counters.roots_solved += 1;
+                }
+                let zone = projection.zone;
                 // The solve returns the zone sensible column's absolute value;
                 // the HVAC equipment must deliver only its own share of that
                 // column. Two non-HVAC injections are netted out: the current
@@ -1197,30 +1509,10 @@ impl ThermalSolver {
                     // integration rebuilds the transfer, so the pre-transfer
                     // zone input the equipment must reach is below the
                     // absolute solve's result.
-                    self.floor_buoyancy_capacity_share(
-                        zone,
-                        capacity,
-                        !self.last_coupling.is_empty() || !self.diag_coupling_buf.is_empty(),
-                    )
-                    .0
+                    self.floor_buoyancy_capacity_share(zone, capacity, projection.coupled)
+                        .0
                 };
-                let non_port_w = self
-                    .non_port_zone_input_w
-                    .iter()
-                    .find(|(z, _)| *z == zone)
-                    .map(|(_, w)| *w)
-                    .unwrap_or(0.0);
-                let non_hvac_w = self
-                    .non_hvac_port_input_w
-                    .get(input_idx)
-                    .copied()
-                    .unwrap_or(0.0)
-                    + self
-                        .late_non_hvac_port_input_delta
-                        .get(input_idx)
-                        .copied()
-                        .unwrap_or(0.0);
-                let hvac_share = zone_input - non_port_w - non_hvac_w;
+                let hvac_share = self.net_scalar_zone_share(zone, projection.input_idx, zone_input);
                 self.record_scalar_ideal_capacity_success(
                     zone,
                     hvac_share,
@@ -1229,8 +1521,47 @@ impl ThermalSolver {
                     prior_degraded_warned,
                 )
             }
-            Err(e) => self.record_scalar_ideal_capacity_failure(zone, target_c, &e),
+            Err(err) => self.record_scalar_ideal_capacity_failure(projection.zone, target_c, &err),
         }
+    }
+
+    /// The scalar path's exact non-HVAC netting: absolute zone input less the
+    /// non-port environmental injection and the non-HVAC port share in the
+    /// legacy left-associative grouping.
+    fn net_scalar_zone_share(&self, zone: ZoneId, input_idx: usize, zone_input: f64) -> f64 {
+        let non_port_w = self
+            .non_port_zone_input_w
+            .iter()
+            .find(|(z, _)| *z == zone)
+            .map(|(_, w)| *w)
+            .unwrap_or(0.0);
+        let non_hvac_w = self
+            .non_hvac_port_input_w
+            .get(input_idx)
+            .copied()
+            .unwrap_or(0.0)
+            + self
+                .late_non_hvac_port_input_delta
+                .get(input_idx)
+                .copied()
+                .unwrap_or(0.0);
+        zone_input - non_port_w - non_hvac_w
+    }
+
+    /// Whether any configured floor-buoyancy surface can fold this zone's
+    /// pre-transfer input; a surface belonging to another zone leaves this
+    /// zone's fold the identity.
+    fn floor_buoyancy_affects_zone(&self, zone: ZoneId) -> bool {
+        if self.config.floor_buoyancy_surfaces.is_empty() {
+            return false;
+        }
+        let Some(&zone_row) = self.wiring.zone_state_indices.get(&zone) else {
+            return false;
+        };
+        self.config
+            .floor_buoyancy_surfaces
+            .iter()
+            .any(|surface| surface.zone_state_row == zone_row)
     }
 
     /// Scalar ideal-capacity success accounting: records the zone's last-good
@@ -2046,6 +2377,10 @@ impl ThermalSolver {
         total: f64,
         coupled: bool,
     ) -> (f64, bool) {
+        #[cfg(any(test, feature = "profiling"))]
+        {
+            self.ideal_capacity_counters.floor_folds += 1;
+        }
         let Some(&zone_row) = self.wiring.zone_state_indices.get(&zone) else {
             return (total, false);
         };

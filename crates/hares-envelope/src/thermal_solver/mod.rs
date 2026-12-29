@@ -110,6 +110,26 @@ const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ActiveModelToken(Option<usize>);
 
+/// Work counters for the ideal-capacity solves, compiled only for unit tests
+/// and the `profiling` feature so the default release layout is unchanged.
+#[cfg(any(test, feature = "profiling"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IdealCapacityCounters {
+    /// Free-tail projections actually computed (cache misses), not cache hits.
+    pub free_float_projections: usize,
+    /// Scalar roots resolved through the full tail.
+    pub roots_solved: usize,
+    /// Directed scalar targets proven non-delivering and skipped.
+    pub roots_skipped: usize,
+    /// Scalar floor-buoyancy capacity folds evaluated.
+    pub floor_folds: usize,
+    /// Joint multi-zone sensitivity responses computed.
+    pub joint_sensitivity_responses: usize,
+    /// Joint multi-zone solves returned by the all-inactive early return.
+    pub joint_early_returns: usize,
+}
+
 /// Port- and control-derived airflow state shared by the full prepare build
 /// and the lightweight duct-context preview.
 #[derive(Clone, Copy)]
@@ -647,6 +667,10 @@ pub struct ThermalSolver {
     /// only the RHS.
     #[cfg(test)]
     woodbury_factorizations: usize,
+    /// Ideal-capacity work counters, compiled only for unit tests and the
+    /// `profiling` feature so the default release layout is unchanged.
+    #[cfg(any(test, feature = "profiling"))]
+    ideal_capacity_counters: IdealCapacityCounters,
     /// Instrumentation: number of times the infiltration/ventilation solve
     /// actually computed (an `AirflowCache` miss). Read by the cache
     /// hit-rate witnesses and the pipeline preview counts; the count stays
@@ -1772,6 +1796,10 @@ impl ThermalSolver {
         self.ideal_capacity_degraded_warned_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.lwr_linearised_warned_zones.clear();
+        #[cfg(any(test, feature = "profiling"))]
+        {
+            self.ideal_capacity_counters = IdealCapacityCounters::default();
+        }
         self.last_prepared_natural_vent_flow_m3_s = 0.0;
         self.last_prepared_duct_step_context =
             hares_physics::duct_model::DuctStepContext::default();
@@ -2231,6 +2259,14 @@ impl ThermalSolver {
         self.natural_ventilation_open_fraction_override =
             snapshot::validate_open_fraction_override(override_fraction)?;
         Ok(())
+    }
+
+    /// Accumulated ideal-capacity work counters. Available only to unit tests
+    /// and `profiling` builds; the default release layout carries no counters.
+    #[cfg(any(test, feature = "profiling"))]
+    #[must_use]
+    pub fn ideal_capacity_counters(&self) -> IdealCapacityCounters {
+        self.ideal_capacity_counters
     }
 
     /// Returns true when the zone's most recent `solve_ideal_capacity_for_target`
@@ -3835,6 +3871,8 @@ impl ThermalSolver {
             solve_tail_calls: 0,
             #[cfg(test)]
             woodbury_factorizations: 0,
+            #[cfg(any(test, feature = "profiling"))]
+            ideal_capacity_counters: IdealCapacityCounters::default(),
             airflow_computations: 0,
             max_column_couplings,
             max_diag_couplings,
@@ -22431,4 +22469,6 @@ mod tests {
             "the clearing refresh must drop the retained late delta"
         );
     }
+
+    mod ideal_capacity;
 }
