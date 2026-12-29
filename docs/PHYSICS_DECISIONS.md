@@ -1809,8 +1809,8 @@ The primary sources, per equation:
 - **1D mass balance.** The zone reference pressure is the unique root of
   `Phi(p) = sum_k m_dot_net,k(p) = 0`, found by safeguarded
   Newton-Raphson with a bisection fallback in one allocation-free scan.
-  Non-convergence fails closed with a typed `HaresError`; the solver
-  never returns a midpoint or zero on failure.
+  Whenever the AFN solve runs, non-convergence fails closed with a typed
+  `HaresError`; the solver never returns a midpoint or zero on failure.
 - **Single-sided floor.** When every active aperture lies on one facade,
   or on opposite facades under parallel wind, uniform wall-averaged
   pressure coefficients leave no cross-facade pressure. The solved
@@ -1957,6 +1957,17 @@ deliver. The integrate pass also closes the windows when a space
 conditioning fan actually delivered. Every interlocked row of the
 equipment and actor truth table sizes its ideal capacity and
 integrates against the same window state.
+
+On the production StarMesh path, the open-window preview before the call
+decision is lightweight: it computes the step's duct airflow context
+without an airflow-network solve. When a calling step's final committing
+prepare ends with the windows closed, the lightweight preview skips the
+open-window airflow-network solve and the closed commit returns before
+`model.solve_step`. Input validation still runs in the same typed-error
+order through the preview and the committing prepare. ScriptF and other
+non-StarMesh configurations keep the legacy open-preview prepare followed
+by the closed committing prepare. The fail-closed non-convergence rule
+above still holds whenever the AFN solve runs.
 
 **ASHRAE 152 separation.** The interlock's predictive window closure
 never feeds the ASHRAE 152 duct-leakage model: `hvac_fan_active`
@@ -5987,11 +5998,22 @@ configurations without a declared ventilation type); the field is never
 checkpointed and `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `5`.
 `ThermalSolver::last_prepared_duct_step_context` returns the prepared
 context and `Equipment::set_duct_step_context` forwards it to every HVAC
-wrapper. `step_pipeline.rs` injects it at all prepare and re-prepare sites
-before ideal evaluation, including the first post-restore step, and a
-dynamic unit that is evaluated without a received context fails closed
-with a typed error rather than silently assuming a default airflow. A
-restored unit clears its context until the next prepare.
+wrapper. `step_pipeline.rs` injects each required prepared, re-prepared, or
+lightweight preview context before ideal evaluation, including the first
+post-restore step. On the production StarMesh path, a lightweight
+state-neutral preview supplies the same context before a natural-ventilation
+HVAC call preview without duplicating the full prepare, and the committing
+prepare still delivers its final context on both calling and idle steps. When
+a calling step's final committing prepare ends with the windows closed, the
+lightweight preview skips the open-window airflow-network solve and the
+closed commit returns before `model.solve_step`. Input validation still runs
+in the same typed-error order through the preview and the committing
+prepare, and non-convergence still fails closed whenever the AFN solve runs.
+ScriptF and other non-StarMesh configurations keep the legacy open-preview
+prepare followed by the closed committing prepare. A dynamic unit that is
+evaluated without a received context fails closed with a typed error rather
+than silently assuming a default airflow. A restored unit clears its context
+until the next prepared or lightweight preview context.
 
 `CHECKPOINT_VERSION` stays `36`, the per-equipment HVAC checkpoint versions
 stay unchanged (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`,
@@ -6485,7 +6507,8 @@ persist a postcard-safe duct snapshot at per-equipment versions 6, 9, and 10
 (now 6, 10, and 11 after the startup-reset-count persistence advance), with
 the cooler wrappers forwarding the air-conditioner version, and restore
 rebuilds the extended ports in the zero-allocation commit path. A restored
-dynamic unit starts without a prepared duct context until the next prepare.
+dynamic unit starts without a duct context until the next prepared or
+lightweight preview context.
 
 Ductless units report `None` from the equipment `duct_distribution` read-back
 while retaining their internal unity distribution for physics and

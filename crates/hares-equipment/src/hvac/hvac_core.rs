@@ -637,7 +637,7 @@ pub struct HvacEquipment {
     pub(crate) controller: HvacControllerMetadata,
     /// The thermal solver's live per-step duct airflow context, pushed before
     /// ideal-capacity evaluation. `Copy` and transient: never checkpointed,
-    /// recomputed by every prepare.
+    /// recomputed by every prepare and lightweight preview.
     pub duct_step_context: hares_physics::duct_model::DuctStepContext,
     /// Whether a duct step context has been injected for this step. Transient;
     /// a dynamic-duct unit fails closed until the thermal solver pushes one.

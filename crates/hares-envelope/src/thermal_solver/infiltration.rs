@@ -5,7 +5,9 @@ use hares_physics::infiltration::{
     ach_infiltration, ashrae_wind_stack, duct_leakage_infiltration_m3_s, ela_infiltration,
 };
 use hares_physics::natural_ventilation::{AirflowConditions, NaturalVentilationModel};
-use hares_types::{BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId};
+use hares_types::{
+    BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId, ZoneState,
+};
 
 use super::H_FG_J_PER_KG;
 use super::config::{InfiltrationMethod, ThermalSolverConfig};
@@ -159,6 +161,120 @@ pub(crate) fn recompute_sensible_airflow_conductances(
     inf.combined_flow_m3_s = sensible_flow_m3_s;
 }
 
+/// The zone's raw infiltration flow [m3/s] for this step: the configured
+/// method evaluated at the zone and weather state, with the ASHRAE 152
+/// duct-leakage superposition applied to the conditioned zone while the HVAC
+/// fan runs. Shared by the full airflow solve and the lightweight duct-context
+/// preview so their arithmetic cannot drift.
+pub(crate) fn raw_infiltration_m3_s(
+    config: &ThermalSolverConfig,
+    zone: &ZoneState,
+    outdoor_temp_c: f64,
+    wind_speed_m_s: f64,
+    hvac_active: bool,
+) -> f64 {
+    // Look up per-zone infiltration; default to zero ACH if not configured.
+    let method = config
+        .infiltration
+        .iter()
+        .find(|(id, _)| *id == zone.id)
+        .map(|(_, m)| *m)
+        .unwrap_or_default();
+
+    // Both AshraeWindStack and Ela branches pass raw met-station wind speed
+    // directly. Terrain/height correction is already embedded in the
+    // pre-computed coefficients:
+    //   - AshraeWindStack: shelter_coeff via terrain_wind_speed(1.0, ...) in
+    //     aim2_coefficients_from_ach50
+    //   - Ela: wind_coeff via OS-HPXML's sherman_grimsrud_terrain_factor in
+    //     calculate_ela_coefficients
+    // Applying a second terrain correction at runtime would double-correct.
+    // Per ASHRAE HoF 2021 Ch.16, AIM-2 embeds the terrain correction in shelter
+    // coefficients during setup; EnergyPlus similarly corrects globally upstream
+    // so all infiltration models see the already-corrected wind speed. HARES
+    // embeds it in the coefficients and keeps runtime wind uncorrected.
+    let mut q_inf_m3_s = match method {
+        InfiltrationMethod::AshraeWindStack {
+            c_s,
+            c_w,
+            shielding_coeff,
+            n_i,
+        } => ashrae_wind_stack(
+            c_s,
+            c_w,
+            outdoor_temp_c - zone.temperature_c,
+            wind_speed_m_s,
+            shielding_coeff,
+            n_i,
+        ),
+        InfiltrationMethod::Ela {
+            ela_m2,
+            stack_coeff,
+            wind_coeff,
+        } => ela_infiltration(
+            ela_m2,
+            stack_coeff,
+            wind_coeff,
+            outdoor_temp_c - zone.temperature_c,
+            wind_speed_m_s,
+        ),
+        InfiltrationMethod::Ach { ach } => ach_infiltration(ach, zone.volume_m3),
+    };
+
+    // ASHRAE 152: duct leakage imbalance adjusts infiltration when the HVAC
+    // fan is running. Only applied to the conditioned zone (duct leakage does
+    // not directly pressurise unconditioned zones).
+    if hvac_active
+        && zone.id == config.indoor_zone_id
+        && (config.supply_duct_leakage_m3_s > 0.0 || config.return_duct_leakage_m3_s > 0.0)
+    {
+        q_inf_m3_s = duct_leakage_infiltration_m3_s(
+            q_inf_m3_s,
+            config.supply_duct_leakage_m3_s,
+            config.return_duct_leakage_m3_s,
+            zone.volume_m3,
+        );
+    }
+    q_inf_m3_s
+}
+
+/// The zone's forced mechanical ventilation flow [m3/s] for this step. The
+/// scheduled indoor flow or per-zone scheduled flow wins when declared; the
+/// indoor zone falls back to the configured constant and other zones to zero.
+/// Shared by the full airflow solve and the lightweight duct-context preview.
+pub(crate) fn forced_ventilation_flow_m3_s(
+    config: &ThermalSolverConfig,
+    zone_id: ZoneId,
+    scheduled_flow_m3_s: Option<f64>,
+    zone_scheduled_flows: &[(ZoneId, f64)],
+) -> f64 {
+    if zone_id == config.indoor_zone_id {
+        match scheduled_flow_m3_s.or_else(|| {
+            zone_scheduled_flows
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, flow)| *flow)
+        }) {
+            Some(flow) => flow,
+            None => config
+                .ventilation
+                .zone_flow_m3_s
+                .get(&zone_id)
+                .copied()
+                .unwrap_or(config.ventilation_flow_m3_s),
+        }
+    } else if let Some(&(_, flow)) = zone_scheduled_flows.iter().find(|(id, _)| *id == zone_id) {
+        flow
+    } else {
+        config
+            .ventilation
+            .zone_flow_m3_s
+            .get(&zone_id)
+            .copied()
+            .unwrap_or(0.0)
+    }
+}
+
 /// Reject a negative scheduled ventilation rate before it becomes a coupling.
 fn check_scheduled_ventilation_flow(flow: f64, col: usize) -> Result<f64, HaresError> {
     if flow < 0.0 {
@@ -287,68 +403,8 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
     };
 
     for zone in &env.zones {
-        // Look up per-zone infiltration; default to zero ACH if not configured.
-        let method = config
-            .infiltration
-            .iter()
-            .find(|(id, _)| *id == zone.id)
-            .map(|(_, m)| *m)
-            .unwrap_or_default();
-
-        // Both AshraeWindStack and Ela branches pass raw met-station wind speed
-        // (env.weather.wind_speed_m_s) directly. Terrain/height correction is already
-        // embedded in the pre-computed coefficients:
-        //   - AshraeWindStack: shelter_coeff via terrain_wind_speed(1.0, ...) in
-        //     aim2_coefficients_from_ach50
-        //   - Ela: wind_coeff via OS-HPXML's sherman_grimsrud_terrain_factor in
-        //     calculate_ela_coefficients
-        // Applying a second terrain correction at runtime would double-correct.
-        // Per ASHRAE HoF 2021 Ch.16, AIM-2 embeds the terrain correction in shelter
-        // coefficients during setup; EnergyPlus similarly corrects globally upstream
-        // so all infiltration models see the already-corrected wind speed. HARES
-        // embeds it in the coefficients and keeps runtime wind uncorrected.
-        let mut q_inf_m3_s = match method {
-            InfiltrationMethod::AshraeWindStack {
-                c_s,
-                c_w,
-                shielding_coeff,
-                n_i,
-            } => ashrae_wind_stack(
-                c_s,
-                c_w,
-                t_out - zone.temperature_c,
-                env.weather.wind_speed_m_s,
-                shielding_coeff,
-                n_i,
-            ),
-            InfiltrationMethod::Ela {
-                ela_m2,
-                stack_coeff,
-                wind_coeff,
-            } => ela_infiltration(
-                ela_m2,
-                stack_coeff,
-                wind_coeff,
-                t_out - zone.temperature_c,
-                env.weather.wind_speed_m_s,
-            ),
-            InfiltrationMethod::Ach { ach } => ach_infiltration(ach, zone.volume_m3),
-        };
-
-        // ASHRAE 152: duct leakage imbalance adjusts infiltration when the
-        // HVAC fan is running.  Only applied to the conditioned zone (duct leakage
-        // does not directly pressurise unconditioned zones).
-        if hvac_active
-            && zone.id == config.indoor_zone_id
-            && (config.supply_duct_leakage_m3_s > 0.0 || config.return_duct_leakage_m3_s > 0.0)
-        {
-            q_inf_m3_s = duct_leakage_infiltration_m3_s(
-                q_inf_m3_s,
-                config.supply_duct_leakage_m3_s,
-                config.return_duct_leakage_m3_s,
-                zone.volume_m3,
-            );
-        }
+        let q_inf_m3_s =
+            raw_infiltration_m3_s(config, zone, t_out, env.weather.wind_speed_m_s, hvac_active);
 
         // Natural ventilation is only applied to the indoor/conditioned zone.
         // The control policy resolves the `UnavailablePeriod` precedence, the
@@ -448,32 +504,12 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
         // address, so an hour-declared fan is the hour's value held across the
         // hour's steps); the constants govern every zone the schedule does not
         // cover and every configuration that declares no column.
-        let forced_flow_m3_s = if zone.id == config.indoor_zone_id {
-            match scheduled_flow_m3_s.or_else(|| {
-                zone_scheduled_flows
-                    .iter()
-                    .find(|(id, _)| *id == zone.id)
-                    .map(|(_, flow)| *flow)
-            }) {
-                Some(flow) => flow,
-                None => config
-                    .ventilation
-                    .zone_flow_m3_s
-                    .get(&zone.id)
-                    .copied()
-                    .unwrap_or(config.ventilation_flow_m3_s),
-            }
-        } else if let Some(&(_, flow)) = zone_scheduled_flows.iter().find(|(id, _)| *id == zone.id)
-        {
-            flow
-        } else {
-            config
-                .ventilation
-                .zone_flow_m3_s
-                .get(&zone.id)
-                .copied()
-                .unwrap_or(0.0)
-        };
+        let forced_flow_m3_s = forced_ventilation_flow_m3_s(
+            config,
+            zone.id,
+            scheduled_flow_m3_s,
+            zone_scheduled_flows,
+        );
 
         // Combine infiltration + natural ventilation + forced ventilation.
         // OCHRE Envelope.py:59-87: the sensible combination (balanced or

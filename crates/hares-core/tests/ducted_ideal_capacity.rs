@@ -57,7 +57,7 @@ fn project_root() -> PathBuf {
 /// The two-zone sample home through the production HPXML entry point with its
 /// own heating and cooling systems removed, so the ducted equipment under test
 /// is the only space-conditioning source.
-fn ducted_host() -> Dwelling {
+fn ducted_host_with_overrides(overrides: Option<serde_json::Value>) -> Dwelling {
     let root = project_root();
     let mut dwelling = Dwelling::from_hpxml(
         &root.join("tests/fixtures/hpxml/ochre_samples/base.xml"),
@@ -69,7 +69,7 @@ fn ducted_host() -> Dwelling {
             .expect("the sample start time parses"),
         Duration::seconds(TIME_RES_S),
         Duration::hours(6),
-        None,
+        overrides,
         &root.join("python/hares/defaults"),
     )
     .expect("the sample dwelling builds");
@@ -77,6 +77,10 @@ fn ducted_host() -> Dwelling {
         .remove_equipment_by_end_use(&[EndUse::HVAC_HEATING, EndUse::HVAC_COOLING])
         .expect("the sample heating and cooling systems leave the roster");
     dwelling
+}
+
+fn ducted_host() -> Dwelling {
+    ducted_host_with_overrides(None)
 }
 
 /// A ducted electric furnace serving `fraction` of the heating axis with the
@@ -649,6 +653,48 @@ fn dynamic_ducted_furnace_routes_physical_duct_loss_and_infiltration() {
     assert!(
         infiltration.is_finite(),
         "duct infiltration telemetry must be finite"
+    );
+}
+
+/// The lightweight natural-ventilation preview supplies the live context a
+/// dynamic-duct call decision needs before the single committing prepare.
+#[test]
+fn natural_ventilation_preview_enables_dynamic_ducted_heating_call() {
+    let mut dwelling = ducted_host_with_overrides(Some(serde_json::json!({
+        "natural_ventilation": {
+            "mode": "forced_open",
+            "open_fraction": 1.0,
+            "close_on_hvac": true
+        }
+    })));
+    add_dynamic_ducted_furnace(&mut dwelling, "Dynamic Furnace", 50_000.0);
+    assert!(
+        dwelling
+            .thermal_solver()
+            .natural_ventilation_closes_on_hvac()
+    );
+    assert!(
+        !equipment(&dwelling, "Dynamic Furnace").preview_hvac_call(dwelling.latest_env()),
+        "a dynamic-duct preview without any step context must fail closed"
+    );
+
+    let previews = dwelling.thermal_solver().preview_duct_context_calls();
+    let prepares = dwelling.thermal_solver().full_prepare_calls();
+    let result = dwelling.step().expect("the dynamic-duct dwelling steps");
+
+    assert!(result.hvac_heating_w > 0.0);
+    assert!(delivered_w(&dwelling, "Dynamic Furnace") > 0.0);
+    assert_eq!(
+        dwelling.thermal_solver().preview_duct_context_calls() - previews,
+        1
+    );
+    assert_eq!(dwelling.thermal_solver().full_prepare_calls() - prepares, 1);
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the valid preview context leads to a call and closes the windows"
     );
 }
 

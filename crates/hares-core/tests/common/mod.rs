@@ -441,17 +441,40 @@ pub fn assert_step_bitwise(
     }
 }
 
-/// Builds a synthetic single-zone dwelling with an operable south window and
-/// the supplied `[natural_ventilation]` table body. Shared by the suites that
-/// exercise the operable-window HVAC interlock and the duct-context plumbing
-/// through the real `Dwelling` entry point.
-pub fn synthetic_natural_ventilation_dwelling(
+/// Options for [`synthetic_natural_ventilation_toml`] and
+/// [`synthetic_natural_ventilation_dwelling_with_options`].
+#[derive(Clone, Copy, Default)]
+pub struct SyntheticNaturalVentilationOptions {
+    /// Disable warm-up so every build starts from the same initial zone
+    /// temperature with empty solver caches.
+    pub warmup_disabled: bool,
+    /// Emit an explicit `[weather]` section with fixed outdoor conditions.
+    pub explicit_weather: bool,
+}
+
+/// Builds the synthetic single-zone natural-ventilation TOML body with an
+/// operable south window and the supplied `[natural_ventilation]` table body.
+/// The default options preserve the warm-up and weather defaults of
+/// [`synthetic_natural_ventilation_dwelling`].
+pub fn synthetic_natural_ventilation_toml(
     heating_c: f64,
     cooling_c: f64,
     deadband_c: f64,
     nv_section: &str,
-) -> Dwelling {
-    let toml = format!(
+    options: SyntheticNaturalVentilationOptions,
+) -> String {
+    let warmup = if options.warmup_disabled {
+        "warmup = \"disabled\"\n"
+    } else {
+        ""
+    };
+    let weather = if options.explicit_weather {
+        "\n[weather]\noutdoor_temp_c = 10.0\ndew_point_c = 5.0\n\
+         rel_humidity_pct = 50.0\npressure_kpa = 101.325\n"
+    } else {
+        ""
+    };
+    format!(
         r#"
 building_id = 1
 
@@ -459,7 +482,7 @@ building_id = 1
 start_time = "2024-01-01T00:00:00Z"
 time_res = 3600
 duration = 172800
-
+{warmup}
 [geometry]
 number_of_bedrooms = 3.0
 floor_area_m2 = 48.0
@@ -477,7 +500,7 @@ deadband_c = {deadband_c}
 [setpoints]
 heating_c = {heating_c}
 cooling_c = {cooling_c}
-
+{weather}
 [infiltration]
 ach = 0.5
 
@@ -497,7 +520,39 @@ fraction_operable = 0.67
 [natural_ventilation]
 {nv_section}
 "#
-    );
+    )
+}
+
+/// Builds a synthetic single-zone dwelling with an operable south window and
+/// the supplied `[natural_ventilation]` table body. Shared by the suites that
+/// exercise the operable-window HVAC interlock and the duct-context plumbing
+/// through the real `Dwelling` entry point.
+pub fn synthetic_natural_ventilation_dwelling(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+) -> Dwelling {
+    synthetic_natural_ventilation_dwelling_with_options(
+        heating_c,
+        cooling_c,
+        deadband_c,
+        nv_section,
+        SyntheticNaturalVentilationOptions::default(),
+    )
+}
+
+/// Builds [`synthetic_natural_ventilation_toml`] with explicit options and
+/// loads it through the real `Dwelling` entry point.
+pub fn synthetic_natural_ventilation_dwelling_with_options(
+    heating_c: f64,
+    cooling_c: f64,
+    deadband_c: f64,
+    nv_section: &str,
+    options: SyntheticNaturalVentilationOptions,
+) -> Dwelling {
+    let toml =
+        synthetic_natural_ventilation_toml(heating_c, cooling_c, deadband_c, nv_section, options);
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("interlock.toml");
     std::fs::write(&path, toml).expect("write the synthetic interlock TOML");
