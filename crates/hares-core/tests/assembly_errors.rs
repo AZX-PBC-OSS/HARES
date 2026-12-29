@@ -99,6 +99,7 @@ fn unreadable_ventilation_config_fails_the_build() {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         })
         .expect("add spec");
     let err = builder

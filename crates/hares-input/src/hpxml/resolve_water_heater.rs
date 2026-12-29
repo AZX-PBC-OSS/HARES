@@ -904,6 +904,7 @@ where
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     })
 }
 

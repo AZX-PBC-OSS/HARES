@@ -68,7 +68,7 @@ pub use config::{
 };
 pub use stage_table::{
     MultiHeadHeadSummary, MultiHeadOutdoorAxisSummary, MultiHeadOutdoorModelKind,
-    MultiHeadStageTable, MultiHeadVrfCurveSummary,
+    MultiHeadStageTable, MultiHeadVrfCurveSummary, axis_summary,
 };
 
 use hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;

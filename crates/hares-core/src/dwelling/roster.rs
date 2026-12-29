@@ -17,6 +17,7 @@ use arrow::datatypes::Schema;
 use chrono_tz::Tz;
 use hares_control::DispatchTarget;
 use hares_equipment::Equipment;
+use hares_equipment::EquipmentZoneBindings;
 use hares_equipment::StateTransferPolicy;
 use hares_input::{EquipmentSpec, Selection};
 use hares_output::{
@@ -1143,6 +1144,11 @@ impl Dwelling {
         mut actors: Vec<Box<dyn Actor>>,
         initialize: bool,
     ) -> Result<()> {
+        if eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split" {
+            return Err(super::live_spec::live_multi_head_rejection(
+                &eq.descriptor().name,
+            ));
+        }
         if self.recording_started() && (initialize || eq.publishes_declared_telemetry_columns()) {
             return Err(HaresError::Equipment(format!(
                 "equipment '{}' cannot join after recording has started: its declared \
@@ -1435,24 +1441,26 @@ impl Dwelling {
             let is_conditioning_equipment = descriptor.end_use.is_hvac() || is_ventilation_fan;
             let multi_zone = self.thermal_solver.is_multi_zone();
             if is_conditioning_equipment {
-                let zone = match descriptor.zone {
-                    Some(zone) => Some(zone),
-                    None if multi_zone => {
-                        return Err(HaresError::Equipment(format!(
-                            "equipment '{}' has no explicit zone binding in a multi-zone building",
-                            descriptor.name
-                        )));
-                    }
-                    None => None,
+                let bound_zones: Vec<hares_types::ZoneId> = match eq.zone_bindings() {
+                    EquipmentZoneBindings::Many(zones) => zones.to_vec(),
+                    EquipmentZoneBindings::Single(zone) => vec![zone],
+                    EquipmentZoneBindings::None => descriptor.zone.into_iter().collect(),
                 };
-                if let Some(zone) = zone {
+                if bound_zones.is_empty() && multi_zone {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment '{}' has no explicit zone binding in a multi-zone building",
+                        descriptor.name
+                    )));
+                }
+                for &bound_zone in &bound_zones {
                     super::blueprint::validate_conditioning_equipment_zone(
                         &self.blueprint.building,
                         &descriptor.name,
-                        zone,
+                        bound_zone,
                         is_ventilation_fan,
                     )?;
                 }
+                let zone = descriptor.zone.or_else(|| bound_zones.first().copied());
                 if let Some(physics) = fan_physics {
                     let target_zone =
                         zone.unwrap_or_else(|| self.thermal_solver.config().indoor_zone_id);
@@ -2003,6 +2011,17 @@ impl Dwelling {
         initialize: bool,
         policy: StateTransferPolicy,
     ) -> Result<Box<dyn Equipment>> {
+        if new_equipment.descriptor().equipment_type.as_ref() == "Multi Head Mini Split" {
+            return Err(super::live_spec::live_multi_head_rejection(
+                &new_equipment.descriptor().name,
+            ));
+        }
+        if self.equipment.iter().any(|equipment| {
+            let descriptor = equipment.descriptor();
+            descriptor.name == name && descriptor.equipment_type.as_ref() == "Multi Head Mini Split"
+        }) {
+            return Err(super::live_spec::live_multi_head_rejection(name));
+        }
         if self.recording_started()
             && (initialize || new_equipment.publishes_declared_telemetry_columns())
         {
@@ -2414,6 +2433,8 @@ impl Dwelling {
             self.live_equipment_specs.insert(new_name.clone(), spec);
         }
         self.hvac_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(&new_name);
         if let Some(table) = candidate_stage_table {
             self.hvac_stage_tables.insert(new_name.clone(), table);
         }
@@ -3399,6 +3420,8 @@ impl Dwelling {
         // removal, end-use removal, and clearing; replacements explicitly
         // drop the old table above because their reused name stays live.
         self.hvac_stage_tables
+            .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
+        self.multi_head_stage_tables
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
         self.setpoints_reconciled_by_equipment
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));

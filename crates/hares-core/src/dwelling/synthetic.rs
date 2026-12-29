@@ -101,6 +101,8 @@ pub(crate) struct SyntheticTomlConfig {
     #[serde(default)]
     pub(crate) hvac_bindings: Vec<hares_input::ManifestHvacBinding>,
     #[serde(default)]
+    pub(crate) mini_split_systems: Vec<hares_input::ManifestMiniSplitSystem>,
+    #[serde(default)]
     pub(crate) occupancy: Vec<hares_input::ManifestOccupancy>,
     #[serde(default)]
     pub(crate) zone_loads: Vec<hares_input::ManifestZoneLoad>,
@@ -121,6 +123,7 @@ pub(crate) fn synthetic_zone_manifest(
         || !config.partitions.is_empty()
         || !config.doorways.is_empty()
         || !config.hvac_bindings.is_empty()
+        || !config.mini_split_systems.is_empty()
         || !config.occupancy.is_empty()
         || !config.zone_loads.is_empty()
         || config.apportion_by_floor_area;
@@ -151,6 +154,7 @@ pub(crate) fn synthetic_zone_manifest(
         partitions: config.partitions.clone(),
         doorways: config.doorways.clone(),
         hvac_bindings: config.hvac_bindings.clone(),
+        mini_split_systems: config.mini_split_systems.clone(),
         occupancy: config.occupancy.clone(),
         zone_loads: config.zone_loads.clone(),
     };

@@ -78,6 +78,7 @@ fn make_spec_annual_kwh(name: &str, annual_kwh: f64) -> EquipmentSpec {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 
@@ -107,6 +108,7 @@ fn make_spec_with_duty_cycle(name: &str, annual_kwh: f64, duty_cycle: f64) -> Eq
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 

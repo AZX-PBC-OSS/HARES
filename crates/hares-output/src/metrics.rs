@@ -4355,6 +4355,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);
         let result = plan_for(&schema, &test_config(None));

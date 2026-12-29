@@ -108,6 +108,20 @@ fn hvac_stage_table_for(specs: &[EquipmentSpec], name: &str) -> Option<HvacStage
     HvacStageTable::from_spec(spec).ok().flatten()
 }
 
+/// The resolved multi-head stage summary of the `Multi Head Mini Split`
+/// equipment named `name` among `specs`, or `None` for any other class.
+fn multi_head_stage_table_for(
+    specs: &[EquipmentSpec],
+    name: &str,
+) -> Option<hares_equipment::MultiHeadStageTable> {
+    let spec = specs
+        .iter()
+        .find(|spec| spec.instance_name.as_deref().unwrap_or(&spec.name) == name)?;
+    hares_input::multi_head_stage_table_from_spec(spec)
+        .ok()
+        .flatten()
+}
+
 /// Resolves the dwelling's electrical service from wholesale precedence: an
 /// explicit configured service wins without merging any HPXML panel field,
 /// otherwise a single HPXML service panel supplies its ampacity (and 120 V
@@ -254,6 +268,15 @@ fn apply_manifest_equipment_bindings(
                 binding.equipment
             )));
         }
+        if indices
+            .iter()
+            .any(|&idx| hares_input::hpxml::is_multi_head_mini_split(&specs[idx].name))
+        {
+            return Err(HaresError::Dwelling(format!(
+                "hvac_bindings entry '{}' cannot bind a Multi Head Mini Split; declare its head zones in [[mini_split_systems]]",
+                binding.equipment
+            )));
+        }
         for idx in indices {
             if !bound_specs.insert(idx) {
                 return Err(HaresError::Dwelling(format!(
@@ -318,6 +341,7 @@ fn apply_manifest_equipment_bindings(
     for (idx, spec) in specs.iter_mut().enumerate() {
         if hvac_bound_specs.contains(&idx)
             || !hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
+            || hares_input::hpxml::is_multi_head_mini_split(&spec.name)
         {
             continue;
         }
@@ -506,6 +530,18 @@ pub(super) fn bind_spec_zone(
     zone_id: u16,
     zone_key: &hares_types::ZoneKey,
 ) -> Result<(), HaresError> {
+    if hares_input::hpxml::is_multi_head_mini_split(&spec.name) {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}' has conflicting zone bindings: a Multi Head Mini Split uses ordered head_zone_keys, not zone_key/zone_id",
+            spec.effective_instance_name()
+        )));
+    }
+    if !spec.head_zone_keys.is_empty() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': head_zone_keys is only supported on Multi Head Mini Split equipment",
+            spec.effective_instance_name()
+        )));
+    }
     spec.zone_key = Some(zone_key.clone());
     spec.parameters
         .insert("zone_id".to_string(), serde_json::json!(zone_id));
@@ -656,6 +692,79 @@ fn validate_multi_zone_equipment_bindings(
     specs: &[EquipmentSpec],
 ) -> Result<(), HaresError> {
     for spec in specs {
+        let is_multi_head = hares_input::hpxml::is_multi_head_mini_split(&spec.name);
+        if !is_multi_head && !spec.head_zone_keys.is_empty() {
+            return Err(HaresError::Dwelling(format!(
+                "equipment '{}': head_zone_keys is only supported on Multi Head Mini Split equipment",
+                spec.effective_instance_name()
+            )));
+        }
+        if is_multi_head {
+            if spec.zone_key.is_some() || spec.parameters.contains_key("zone_id") {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}' has conflicting zone bindings: a Multi Head Mini Split uses ordered head_zone_keys, not zone_key/zone_id",
+                    spec.effective_instance_name()
+                )));
+            }
+            if spec.head_zone_keys.len() < 2 {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': head_zone_keys must contain at least 2 heads mapped to unique conditioned indoor zones",
+                    spec.effective_instance_name()
+                )));
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            for key in &spec.head_zone_keys {
+                if !seen.insert(key.clone()) {
+                    return Err(HaresError::Dwelling(format!(
+                        "equipment '{}': Multi Head Mini Split head zone '{}' is declared more than once",
+                        spec.effective_instance_name(),
+                        key
+                    )));
+                }
+            }
+            let heads = hares_input::hpxml::multi_head_spec_heads(spec)
+                .map_err(|err| HaresError::Dwelling(err.to_string()))?;
+            if heads.len() != spec.head_zone_keys.len() {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': head declaration count {} does not match head_zone_keys count {}",
+                    spec.effective_instance_name(),
+                    heads.len(),
+                    spec.head_zone_keys.len()
+                )));
+            }
+            let mut ordered_pairs: Vec<(hares_types::ZoneId, String)> =
+                Vec::with_capacity(heads.len());
+            for (index, key) in spec.head_zone_keys.iter().enumerate() {
+                let zone_index = building.zone_index_by_key(key).ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "equipment '{}' references unknown zone '{}'",
+                        spec.effective_instance_name(),
+                        key
+                    ))
+                })?;
+                let zone_id = hares_types::ZoneId(u16::try_from(zone_index + 1).map_err(|_| {
+                    HaresError::Dwelling(format!(
+                        "equipment '{}' references zone '{}' beyond the u16 zone range",
+                        spec.effective_instance_name(),
+                        key
+                    ))
+                })?);
+                validate_conditioning_equipment_zone(
+                    building,
+                    spec.effective_instance_name(),
+                    zone_id,
+                    false,
+                )?;
+                ordered_pairs.push((zone_id, heads[index].head_id.clone()));
+            }
+            if ordered_pairs.windows(2).any(|pair| pair[0] >= pair[1]) {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': head_zone_keys must be ordered by ascending (ZoneId, head_id)",
+                    spec.effective_instance_name()
+                )));
+            }
+            continue;
+        }
         let is_conditioning_equipment = hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
             || matches!(spec.name.as_str(), "Dehumidifier" | "Ventilation Fan");
         if !is_conditioning_equipment {
@@ -793,6 +902,17 @@ impl DwellingBlueprint {
     #[must_use]
     pub fn hvac_stage_table(&self, name: &str) -> Option<HvacStageTable> {
         hvac_stage_table_for(&self.equipment_specs, name)
+    }
+
+    /// The composition-resolved multi-head stage summary of the
+    /// `Multi Head Mini Split` equipment named `name`, or `None` for any other
+    /// class.
+    #[must_use]
+    pub fn multi_head_stage_table(
+        &self,
+        name: &str,
+    ) -> Option<hares_equipment::MultiHeadStageTable> {
+        multi_head_stage_table_for(&self.equipment_specs, name)
     }
 
     /// The weather grid resampled to the blueprint's step, shared with
@@ -1216,6 +1336,13 @@ impl DwellingBlueprintBuilder {
         .map_err(|e| HaresError::Io(e.to_string()))?;
         normalize_resolved_one_zone_composition(&mut inputs, &mut equipment_specs)?;
         let building = inputs.hpxml.building();
+        hares_input::apply_manifest_mini_split_systems(
+            inputs.zone_manifest.as_deref(),
+            &building,
+            &mut equipment_specs,
+            &inputs.defaults.store(),
+            &mut equipment_warnings,
+        )?;
         apply_manifest_equipment_bindings(
             inputs.zone_manifest.as_deref(),
             &building,
@@ -1313,6 +1440,17 @@ impl DwellingBlueprintBuilder {
     #[must_use]
     pub fn hvac_stage_table(&self, name: &str) -> Option<HvacStageTable> {
         hvac_stage_table_for(&self.equipment_specs, name)
+    }
+
+    /// The composition-resolved multi-head stage summary of the
+    /// `Multi Head Mini Split` equipment named `name`, or `None` for any other
+    /// class.
+    #[must_use]
+    pub fn multi_head_stage_table(
+        &self,
+        name: &str,
+    ) -> Option<hares_equipment::MultiHeadStageTable> {
+        multi_head_stage_table_for(&self.equipment_specs, name)
     }
 
     /// Return display names (instance_name if set, otherwise canonical name) of all
@@ -2049,6 +2187,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 

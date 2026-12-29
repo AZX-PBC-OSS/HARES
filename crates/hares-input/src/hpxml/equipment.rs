@@ -52,6 +52,9 @@ pub struct EquipmentSpec {
     /// `system_id` so a multi-head system keeps both its condenser group and
     /// its served zone.
     pub zone_key: Option<hares_types::ZoneKey>,
+    /// Ordered head-zone bindings of a `Multi Head Mini Split` composite.
+    /// Empty for every other equipment class.
+    pub head_zone_keys: Vec<hares_types::ZoneKey>,
     /// HPXML `DistributionSystem/@idref` the system references, for pairing
     /// furnace and central air-conditioner air handlers that share one
     /// distribution system.
@@ -394,6 +397,7 @@ pub(crate) fn build_spec(
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        head_zone_keys: Vec::new(),
     }
 }
 
@@ -436,6 +440,7 @@ where
         heating_setpoint_source: None,
         cooling_setpoint_source: None,
         electrical_bus_id: None,
+        head_zone_keys: Vec::new(),
     })
 }
 

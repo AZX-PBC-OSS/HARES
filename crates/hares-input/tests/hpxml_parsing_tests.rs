@@ -46,6 +46,9 @@ mod declared_zones;
 #[path = "hpxml_parsing_tests/ducts.rs"]
 mod ducts;
 
+#[path = "hpxml_parsing_tests/multi_head.rs"]
+mod multi_head;
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

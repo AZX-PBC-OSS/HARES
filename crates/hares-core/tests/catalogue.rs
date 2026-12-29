@@ -62,6 +62,7 @@ fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentS
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 

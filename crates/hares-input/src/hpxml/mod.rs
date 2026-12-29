@@ -17,6 +17,8 @@ mod foundation_wall_thermal;
 mod hvac_sequence;
 mod hvac_values;
 pub mod infiltration_geometry;
+pub mod multi_head;
+mod multi_head_spec;
 pub(crate) mod partition_wall_mass;
 mod resolve_der;
 pub mod resolve_hvac;
@@ -60,6 +62,10 @@ pub use equipment::{
 pub use foundation_wall_thermal::{
     FoundationWallLayer, FoundationWallStrip, FoundationWallThermalSpec,
 };
+pub use multi_head::{
+    MultiHeadSpecHead, is_multi_head_mini_split, multi_head_spec_heads,
+    resolve_multi_head_spec_with_defaults,
+};
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;
 pub use resolve_loads::{
@@ -70,7 +76,8 @@ pub use resolve_water_heater::{extract_bedroom_count, rebuild_wh_typed_config};
 pub use slab_thermal::SlabThermalSpec;
 pub use validation::{ValidationReport, ValidationWarning};
 pub use zone_controls::{
-    apply_zone_hvac_control_profile, is_hvac_setpoint_equipment, validate_zone_hvac_bindings,
+    apply_zone_hvac_control_profile, is_hvac_setpoint_equipment, validate_multi_head_hvac_bindings,
+    validate_zone_hvac_bindings,
 };
 
 /// Structured parse error carrying position and element context.

@@ -455,6 +455,15 @@ fn equipment_zone_capacitance_j_per_k(
     {
         return Ok(None);
     }
+    if matches!(
+        &config.payload,
+        hares_equipment::ConfigPayload::Typed { type_name, .. }
+            if type_name == "Multi Head Mini Split"
+    ) {
+        // The composite serves several zones through its head list; its
+        // single-valued config sidecar has no per-zone capacitance role.
+        return Ok(None);
+    }
     let zone_id = match config.zone_id()? {
         Some(zone) => Some(zone),
         None => match zone_map.require(ZoneRole::Indoor, "equipment zone capacitance") {
@@ -2060,6 +2069,10 @@ pub struct Dwelling {
     /// holds the autosized ladder while leaving `ResolvedModel` and the
     /// checkpoint schema untouched.
     hvac_stage_tables: HashMap<String, hares_input::HvacStageTable>,
+    /// Post-autosize multi-head stage summaries keyed by equipment display
+    /// name: the read-only inspection surface
+    /// [`Dwelling::multi_head_stage_table`] serves.
+    multi_head_stage_tables: HashMap<String, hares_equipment::MultiHeadStageTable>,
     equipment: Vec<Box<dyn Equipment>>,
     /// The effective post-preparation `EquipmentSpec` each live built-in
     /// equipment was constructed from, keyed by display name. The live spec
@@ -3870,6 +3883,8 @@ fn assemble_from_blueprint_with_seed(
     // value.
     let electrical_service = bp.electrical_service;
     let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
+    let mut multi_head_stage_tables: HashMap<String, hares_equipment::MultiHeadStageTable> =
+        HashMap::new();
     // One config generation per equipment: the merged config (the spec's
     // typed payload with the dwelling-level overrides applied and validated
     // against the typed struct; a blueprint-added spec's own parameters
@@ -3889,6 +3904,11 @@ fn assemble_from_blueprint_with_seed(
             &merged_cfg,
             hvac_autosize[spec_index],
         )?;
+        if let Some(table) =
+            hares_input::multi_head_stage_table_from_effective_config(spec, &merged_cfg)?
+        {
+            multi_head_stage_tables.insert(spec.effective_instance_name().to_string(), table);
+        }
         prepared_configs.push(design_airflow::PreparedAirflowConfig {
             spec_index,
             config: merged_cfg,
@@ -4284,6 +4304,7 @@ fn assemble_from_blueprint_with_seed(
         resolved,
         electrical_service,
         hvac_stage_tables,
+        multi_head_stage_tables,
         failed: false,
         restored_from_checkpoint: false,
         // The site's standard-time offset, resolved with the site location
@@ -5152,6 +5173,17 @@ impl Dwelling {
     #[must_use]
     pub fn hvac_stage_table(&self, name: &str) -> Option<hares_input::HvacStageTable> {
         self.hvac_stage_tables.get(name).cloned()
+    }
+
+    /// The post-autosize multi-head stage summary of the
+    /// `Multi Head Mini Split` equipment named `name`, or `None` for any other
+    /// class.
+    #[must_use]
+    pub fn multi_head_stage_table(
+        &self,
+        name: &str,
+    ) -> Option<hares_equipment::MultiHeadStageTable> {
+        self.multi_head_stage_tables.get(name).cloned()
     }
 
     /// The dwelling's aggregate real-power voltage response, without
@@ -15651,6 +15683,7 @@ occupancy = 1.0
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");

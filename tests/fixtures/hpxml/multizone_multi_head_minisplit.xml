@@ -1,0 +1,182 @@
+<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.2">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site>
+          <SiteType>suburban</SiteType>
+          <ShieldingofHome>normal</ShieldingofHome>
+          <Surroundings>stand-alone</Surroundings>
+          <VerticalSurroundings>no units above or below</VerticalSurroundings>
+          <AzimuthOfFrontOfHome>180</AzimuthOfFrontOfHome>
+        </Site>
+        <BuildingConstruction>
+          <ResidentialFacilityType>single-family detached</ResidentialFacilityType>
+          <NumberofConditionedFloors>1.0</NumberofConditionedFloors>
+          <NumberofConditionedFloorsAboveGrade>1.0</NumberofConditionedFloorsAboveGrade>
+          <AverageCeilingHeight>2.5</AverageCeilingHeight>
+          <NumberofBedrooms>2</NumberofBedrooms>
+          <ConditionedFloorArea units="m2">70</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">175</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Zones>
+        <Zone>
+          <SystemIdentifier id="living"/>
+          <ZoneName>Living</ZoneName>
+          <ZoneType>conditioned</ZoneType>
+          <Spaces>
+            <Space>
+              <SystemIdentifier id="SpaceLiving"/>
+              <SpaceName>Living</SpaceName>
+              <FloorArea units="m2">40</FloorArea>
+              <CeilingHeight units="m">2.5</CeilingHeight>
+            </Space>
+          </Spaces>
+        </Zone>
+        <Zone>
+          <SystemIdentifier id="bedroom"/>
+          <ZoneName>Bedroom</ZoneName>
+          <ZoneType>conditioned</ZoneType>
+          <Spaces>
+            <Space>
+              <SystemIdentifier id="SpaceBedroom"/>
+              <SpaceName>Bedroom</SpaceName>
+              <FloorArea units="m2">30</FloorArea>
+              <CeilingHeight units="m">2.5</CeilingHeight>
+            </Space>
+          </Spaces>
+        </Zone>
+      </Zones>
+      <Enclosure>
+        <AirInfiltration>
+          <AirInfiltrationMeasurement>
+            <SystemIdentifier id="AirInfiltrationMeasurement1"/>
+            <HousePressure>50.0</HousePressure>
+            <BuildingAirLeakage>
+              <UnitofMeasure>ACH</UnitofMeasure>
+              <AirLeakage>3.0</AirLeakage>
+            </BuildingAirLeakage>
+            <InfiltrationVolume>175.0</InfiltrationVolume>
+          </AirInfiltrationMeasurement>
+        </AirInfiltration>
+        <Walls>
+          <Wall>
+            <SystemIdentifier id="WallLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+            <Azimuth>0</Azimuth>
+          </Wall>
+          <Wall>
+            <SystemIdentifier id="WallBedroom"/>
+            <AttachedToSpace idref="SpaceBedroom"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">30</Area>
+            <Azimuth>90</Azimuth>
+          </Wall>
+        </Walls>
+        <Roofs>
+          <Roof>
+            <SystemIdentifier id="RoofLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+            <Azimuth>0</Azimuth>
+            <Pitch>4</Pitch>
+          </Roof>
+          <Roof>
+            <SystemIdentifier id="RoofBedroom"/>
+            <AttachedToSpace idref="SpaceBedroom"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">30</Area>
+            <Azimuth>90</Azimuth>
+            <Pitch>4</Pitch>
+          </Roof>
+        </Roofs>
+        <Floors>
+          <Floor>
+            <SystemIdentifier id="FloorLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+          </Floor>
+          <Floor>
+            <SystemIdentifier id="FloorBedroom"/>
+            <AttachedToSpace idref="SpaceBedroom"/>
+            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>
+            <Area units="m2">30</Area>
+          </Floor>
+        </Floors>
+      </Enclosure>
+      <Systems>
+        <HVAC>
+          <HeatPump>
+            <SystemIdentifier id="MultiHead1"/>
+            <HeatPumpType>mini-split</HeatPumpType>
+            <CompressorType>variable speed</CompressorType>
+            <HeatingCapacity units="Btu/hr">24000</HeatingCapacity>
+            <CoolingCapacity units="Btu/hr">24000</CoolingCapacity>
+            <AnnualHeatingEfficiency>
+              <Units>HSPF2</Units>
+              <Value>10</Value>
+            </AnnualHeatingEfficiency>
+            <AnnualCoolingEfficiency>
+              <Units>SEER2</Units>
+              <Value>20</Value>
+            </AnnualCoolingEfficiency>
+            <CoolingSensibleHeatFraction>0.78</CoolingSensibleHeatFraction>
+            <extension>
+              <MultiHeadMiniSplit>
+                <ModePriority>MasterZone</ModePriority>
+                <MasterHead idref="HeadLiving"/>
+                <MinModeSwitchTimeSeconds>300</MinModeSwitchTimeSeconds>
+                <CapacityAllocationPolicy>WaterFilling</CapacityAllocationPolicy>
+                <PanHeaterWatts>150</PanHeaterWatts>
+                <PanHeaterTempC>0</PanHeaterTempC>
+                <PipingCorrectionFactorCooling>0.98</PipingCorrectionFactorCooling>
+                <PipingCorrectionFactorHeating>0.97</PipingCorrectionFactorHeating>
+                <IndoorHeads>
+                  <IndoorHead>
+                    <SystemIdentifier id="HeadLiving"/>
+                    <AttachedToZone idref="living"/>
+                    <CoolingCapacity units="Btu/hr">12000</CoolingCapacity>
+                    <HeatingCapacity units="Btu/hr">12000</HeatingCapacity>
+                    <RatedSHR>0.8</RatedSHR>
+                    <FanPowerWatts>30</FanPowerWatts>
+                    <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+                    <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
+                    <Priority>1</Priority>
+                  </IndoorHead>
+                  <IndoorHead>
+                    <SystemIdentifier id="HeadBedroom"/>
+                    <AttachedToZone idref="bedroom"/>
+                    <CoolingCapacity units="Btu/hr">10000</CoolingCapacity>
+                    <HeatingCapacity units="Btu/hr">10000</HeatingCapacity>
+                    <RatedSHR>0.8</RatedSHR>
+                    <FanPowerWatts>25</FanPowerWatts>
+                    <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+                    <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
+                    <Priority>2</Priority>
+                  </IndoorHead>
+                </IndoorHeads>
+              </MultiHeadMiniSplit>
+            </extension>
+          </HeatPump>
+          <HVACControl>
+            <SystemIdentifier id="ControlLiving"/>
+            <AttachedToZone idref="living"/>
+            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>
+            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>
+          </HVACControl>
+          <HVACControl>
+            <SystemIdentifier id="ControlBedroom"/>
+            <AttachedToZone idref="bedroom"/>
+            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>
+            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>
+          </HVACControl>
+        </HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>

@@ -614,6 +614,9 @@ pub fn apply_zone_hvac_control_profile(
     building: &Building,
     spec: &mut EquipmentSpec,
 ) -> std::result::Result<(), HpxmlError> {
+    if super::multi_head::is_multi_head_mini_split(&spec.name) {
+        return apply_multi_head_zone_hvac_control_profile(building, spec);
+    }
     if !is_heating_equipment(&spec.name) && !is_cooling_equipment(&spec.name) {
         return Ok(());
     }
@@ -718,6 +721,199 @@ pub fn apply_zone_hvac_control_profile(
     Ok(())
 }
 
+fn apply_multi_head_zone_hvac_control_profile(
+    building: &Building,
+    spec: &mut EquipmentSpec,
+) -> std::result::Result<(), HpxmlError> {
+    let Some(profiles) = collect_zone_hvac_controls(building, &building.details_xml)? else {
+        return Ok(());
+    };
+    let equipment_name = spec.effective_instance_name().to_string();
+    let zone_keys = spec.head_zone_keys.clone();
+    if zone_keys.is_empty() {
+        return Ok(());
+    }
+    let mut profile_setpoints = Vec::with_capacity(zone_keys.len());
+    for key in &zone_keys {
+        let profile = profiles.get(key).ok_or_else(|| {
+            HpxmlError::SchemaValidation(ValidationError::new(
+                "MultiHeadMiniSplit",
+                format!(
+                    "head zone '{key}' has no explicit HVACControl profile; a multi-zone control set must bind every head zone"
+                ),
+            ))
+        })?;
+        let setpoint = super::multi_head::head_setpoint_from_profile(profile)?;
+        profile_setpoints.push((setpoint, profile.clone()));
+    }
+    let apply_to_heads = |heads_value: &mut Value,
+                          label: &str|
+     -> std::result::Result<(), HpxmlError> {
+        let Some(array) = heads_value.as_array_mut() else {
+            return Err(HpxmlError::Parse(
+                format!("equipment '{equipment_name}': {label} heads payload is not an array")
+                    .into(),
+            ));
+        };
+        if array.len() != zone_keys.len() {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "equipment '{equipment_name}': {label} heads payload has {} entries but head_zone_keys has {}",
+                    array.len(),
+                    zone_keys.len()
+                )
+                .into(),
+            ));
+        }
+        for (index, (setpoint, _)) in profile_setpoints.iter().enumerate() {
+            let head = array[index].as_object_mut().ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!("equipment '{equipment_name}': {label} head {index} is not an object")
+                        .into(),
+                )
+            })?;
+            if head.get("zone_key").and_then(Value::as_str) != Some(zone_keys[index].as_str()) {
+                return Err(HpxmlError::Parse(
+                    format!(
+                        "equipment '{equipment_name}': {label} head {index} zone does not match head_zone_keys[{}]",
+                        index
+                    )
+                    .into(),
+                ));
+            }
+            let mut merged = head
+                .get("setpoint")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            let new_setpoint = serde_json::to_value(setpoint).map_err(|err| {
+                HpxmlError::Parse(
+                    format!("equipment '{equipment_name}': setpoint serialization failed: {err}")
+                        .into(),
+                )
+            })?;
+            for key in [
+                "heating_setpoint_c",
+                "heating_setpoint_source",
+                "cooling_setpoint_c",
+                "cooling_setpoint_source",
+            ] {
+                if let Some(value) = new_setpoint.get(key) {
+                    merged.insert(key.to_string(), value.clone());
+                } else {
+                    merged.remove(key);
+                }
+            }
+            head.insert("setpoint".to_string(), Value::Object(merged));
+        }
+        Ok(())
+    };
+    let heads_from_params = spec.parameters.get_mut("heads").ok_or_else(|| {
+        HpxmlError::Parse(
+            format!(
+                "equipment '{equipment_name}': Multi Head Mini Split parameters carry no heads"
+            )
+            .into(),
+        )
+    })?;
+    apply_to_heads(heads_from_params, "parameter")?;
+    if let Some(config) = spec.typed_config.as_mut() {
+        let ConfigPayload::Typed {
+            type_name, data, ..
+        } = &mut config.payload
+        else {
+            return Ok(());
+        };
+        let Some(object) = data.as_object_mut() else {
+            return Err(HpxmlError::Parse(
+                format!("equipment '{equipment_name}': its typed payload is not an object").into(),
+            ));
+        };
+        let heads = object.get_mut("heads").ok_or_else(|| {
+            HpxmlError::Parse(
+                format!("equipment '{equipment_name}': its typed payload carries no heads").into(),
+            )
+        })?;
+        apply_to_heads(heads, "typed")?;
+        hares_equipment::validate_typed_payload(type_name, data).map_err(|err| {
+            HpxmlError::Parse(
+                format!(
+                    "equipment '{equipment_name}': its zone control was rejected by the typed config: {err}"
+                )
+                .into(),
+            )
+        })?;
+    }
+    for key in [
+        "heating_setpoint_source",
+        "cooling_setpoint_source",
+        "setpoints_reconciled",
+        "hvac_controller",
+    ] {
+        spec.parameters.remove(key);
+    }
+    spec.heating_setpoint_source = None;
+    spec.cooling_setpoint_source = None;
+    if let Some((_, first_profile)) = profile_setpoints.first() {
+        let first_map: Map<String, Value> = first_profile.iter().cloned().collect();
+        if let Some(value) = first_map.get("hvac_controller") {
+            serde_json::from_value::<hares_types::HvacControllerMetadata>(value.clone()).map_err(
+                |err| {
+                    HpxmlError::Parse(
+                        format!(
+                            "equipment '{equipment_name}': invalid zone-controller metadata: {err}"
+                        )
+                        .into(),
+                    )
+                },
+            )?;
+            spec.parameters
+                .insert("hvac_controller".to_string(), value.clone());
+        }
+        if let Some(value) = first_map.get("setpoints_reconciled") {
+            serde_json::from_value::<Vec<hares_equipment::SetpointReconciliation>>(value.clone())
+                .map_err(|err| {
+                    HpxmlError::Parse(
+                        format!(
+                            "equipment '{equipment_name}': invalid zone-control reconciliation data: {err}"
+                        )
+                        .into(),
+                    )
+                })?;
+            spec.parameters
+                .insert("setpoints_reconciled".to_string(), value.clone());
+        }
+        if let Some(config) = spec.typed_config.as_mut() {
+            config.hvac_controller = first_map
+                .get("hvac_controller")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|err| {
+                    HpxmlError::Parse(
+                        format!(
+                            "equipment '{equipment_name}': invalid zone-controller metadata: {err}"
+                        )
+                        .into(),
+                    )
+                })?
+                .unwrap_or_default();
+            config.setpoints_reconciled = first_map
+                .get("setpoints_reconciled")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()
+                .map_err(|err| {
+                    HpxmlError::Parse(
+                        format!(
+                            "equipment '{equipment_name}': invalid zone-control reconciliation data: {err}"
+                        )
+                        .into(),
+                    )
+                })?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether `name` is an HVAC system whose setpoints the thermostat controls.
 /// Dehumidifiers, water heaters, ventilation fans, and loads are excluded so a
 /// manifest zone setpoint cannot attach heating/cooling setpoint metadata to
@@ -770,6 +966,7 @@ pub fn validate_zone_hvac_bindings(
     building: &Building,
     specs: &mut [EquipmentSpec],
 ) -> std::result::Result<(), HpxmlError> {
+    validate_multi_head_hvac_bindings(building, specs)?;
     fn axis_value(spec: &EquipmentSpec, key: &str) -> Option<f64> {
         spec.parameters
             .get(key)
@@ -951,6 +1148,175 @@ pub fn validate_zone_hvac_bindings(
                     )));
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Validate the per-head zone bindings of every `Multi Head Mini Split` spec:
+/// conditioned indoor zones, full `[1.0, 1.01]` load fractions on both axes,
+/// and head-zone exclusivity against every other conditioning system.
+pub fn validate_multi_head_hvac_bindings(
+    building: &Building,
+    specs: &[EquipmentSpec],
+) -> std::result::Result<(), HpxmlError> {
+    use hares_equipment::hvac::multi_head::config::{HEAD_FRACTION_MAX, HEAD_FRACTION_MIN};
+
+    let mut composite_zones: std::collections::BTreeMap<ZoneKey, (String, String)> =
+        std::collections::BTreeMap::new();
+    for spec in specs {
+        if !super::multi_head::is_multi_head_mini_split(&spec.name) {
+            continue;
+        }
+        let heads = super::multi_head::multi_head_spec_heads(spec).map_err(|err| {
+            HpxmlError::SchemaValidation(ValidationError::new(
+                "MultiHeadMiniSplit",
+                format!("equipment '{}': {err}", spec.effective_instance_name()),
+            ))
+        })?;
+        for head in heads {
+            let zone_index = building.zone_index_by_key(&head.zone_key).ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "equipment '{}': head '{}' zone '{}' matches no declared zone",
+                        spec.effective_instance_name(),
+                        head.head_id,
+                        head.zone_key
+                    )
+                    .into(),
+                )
+            })?;
+            let zone = &building.zones[zone_index];
+            if zone.kind != SpaceKind::Indoor {
+                return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "zone '{}': a Multi Head Mini Split head requires a conditioned indoor zone",
+                        head.zone_key
+                    ),
+                )));
+            }
+            if zone.conditioning != Conditioning::Conditioned {
+                return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "zone '{}': a Multi Head Mini Split head requires a conditioned indoor zone",
+                        head.zone_key
+                    ),
+                )));
+            }
+            for (axis, fraction) in [
+                ("heating", head.fraction_heat_load_served),
+                ("cooling", head.fraction_cool_load_served),
+            ] {
+                if !fraction.is_finite()
+                    || !(HEAD_FRACTION_MIN..=HEAD_FRACTION_MAX).contains(&fraction)
+                {
+                    return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                        "MultiHeadMiniSplit",
+                        format!(
+                            "zone '{}': Multi Head Mini Split head '{}' declares {axis} load fraction {fraction}; v1 requires 1.0 on both axes",
+                            head.zone_key, head.head_id
+                        ),
+                    )));
+                }
+            }
+            if composite_zones
+                .insert(
+                    head.zone_key.clone(),
+                    (
+                        spec.effective_instance_name().to_string(),
+                        head.head_id.clone(),
+                    ),
+                )
+                .is_some()
+            {
+                return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                    "MultiHeadMiniSplit",
+                    format!(
+                        "zone '{}': a Multi Head Mini Split head shares the zone with another conditioning system; v1 supports only one conditioning system per head zone",
+                        head.zone_key
+                    ),
+                )));
+            }
+        }
+    }
+    if composite_zones.is_empty() {
+        return Ok(());
+    }
+    let spec_zone_index = |spec: &EquipmentSpec| -> std::result::Result<Option<usize>, HpxmlError> {
+        if let Some(key) = spec.zone_key.as_ref() {
+            let index = building.zone_index_by_key(key).ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "zone-bound HVAC validation: equipment '{}' references unknown zone '{}'",
+                        spec.effective_instance_name(),
+                        key
+                    )
+                    .into(),
+                )
+            })?;
+            return Ok(Some(index));
+        }
+        let raw = match spec.parameters.get("zone_id") {
+            None => None,
+            Some(value) => {
+                let id = value.as_f64().filter(|id| {
+                    id.is_finite() && *id >= 1.0 && id.fract() == 0.0 && *id <= f64::from(u16::MAX)
+                });
+                let Some(id) = id else {
+                    return Err(HpxmlError::Parse(
+                        format!(
+                            "equipment '{}' has malformed zone_id {value}",
+                            spec.effective_instance_name()
+                        )
+                        .into(),
+                    ));
+                };
+                Some(id as u16)
+            }
+        };
+        let typed = spec
+            .typed_config
+            .as_ref()
+            .map(hares_equipment::EquipmentConfig::zone_id)
+            .transpose()
+            .map_err(|err| {
+                HpxmlError::Parse(
+                    format!(
+                        "equipment '{}' zone_id could not be read: {err}",
+                        spec.effective_instance_name()
+                    )
+                    .into(),
+                )
+            })?
+            .flatten()
+            .map(|zone| zone.0);
+        let zone_id = raw.or(typed);
+        Ok(zone_id.and_then(|id| {
+            usize::from(id)
+                .checked_sub(1)
+                .filter(|index| *index < building.zones.len())
+        }))
+    };
+    for spec in specs {
+        if super::multi_head::is_multi_head_mini_split(&spec.name)
+            || spec.hvac_is_backup
+            || (!is_heating_equipment(&spec.name) && !is_cooling_equipment(&spec.name))
+        {
+            continue;
+        }
+        let Some(zone_index) = spec_zone_index(spec)? else {
+            continue;
+        };
+        let zone_key = &building.zones[zone_index].key;
+        if composite_zones.contains_key(zone_key) {
+            return Err(HpxmlError::SchemaValidation(ValidationError::new(
+                "MultiHeadMiniSplit",
+                format!(
+                    "zone '{zone_key}': a Multi Head Mini Split head shares the zone with another conditioning system; v1 supports only one conditioning system per head zone"
+                ),
+            )));
         }
     }
     Ok(())

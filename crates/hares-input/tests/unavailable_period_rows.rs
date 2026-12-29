@@ -59,6 +59,7 @@ fn lighting_spec() -> EquipmentSpec {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 
@@ -174,6 +175,7 @@ fn ceiling_fan_design_level_keeps_pre_period_mean_and_climate_duty() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }];
     hares_input::inject_schedule_into_specs_with_pre_period(
         &mut specs,

@@ -745,6 +745,7 @@ fn dehumidifier_spec(instance: &str, equipment_id: u32) -> hares_input::Equipmen
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 

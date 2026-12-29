@@ -107,7 +107,8 @@ fn default_cr_input_max() -> f64 {
     COMBINATION_RATIO_MAX
 }
 
-pub(crate) fn defrost_default_vrf() -> DefrostConfig {
+/// Default continuous EnergyPlus VRF defrost configuration for input resolvers.
+pub fn defrost_default_vrf() -> DefrostConfig {
     DefrostConfig {
         defrost_discrete_cycle: false,
         ..DefrostConfig::default()
@@ -383,10 +384,10 @@ pub struct MultiHeadMiniSplitConfig {
     /// Continuous indoor-fan flag; v1 rejects continuous-fan contracts.
     #[serde(default)]
     pub continuous_fan: bool,
-    /// Whether the input layer autosized the heating axis outdoor capacity.
+    /// Whether the input layer autosized any head or outdoor capacity on the heating axis.
     #[serde(default)]
     pub autosize_heating: bool,
-    /// Whether the input layer autosized the cooling axis outdoor capacity.
+    /// Whether the input layer autosized any head or outdoor capacity on the cooling axis.
     #[serde(default)]
     pub autosize_cooling: bool,
 }
@@ -754,8 +755,10 @@ impl HeadConfig {
 }
 
 impl MultiHeadMiniSplitConfig {
-    /// Validate the complete composite configuration (fail-closed v1 scope).
-    pub fn validate(&self) -> crate::Result<()> {
+    /// Validate every composite field except the post-capacity combination
+    /// ratio envelope. Used by input layers to fail closed on an
+    /// autosize-pending declaration whose capacities are not final yet.
+    pub fn validate_parts(&self) -> crate::Result<()> {
         if self.heads.len() < 2 {
             return Err(HaresError::Equipment(format!(
                 "Multi Head Mini Split requires at least two indoor heads; got {}",
@@ -906,6 +909,12 @@ impl MultiHeadMiniSplitConfig {
         if let Some(curve) = &self.cr_curve_heating {
             curve.validate("Multi Head Mini Split cr_curve_heating")?;
         }
+        Ok(())
+    }
+
+    /// Validate the complete composite configuration (fail-closed v1 scope).
+    pub fn validate(&self) -> crate::Result<()> {
+        self.validate_parts()?;
         let heating_sum: f64 = self.heads.iter().map(|head| head.heating_capacity_w).sum();
         let cooling_sum: f64 = self.heads.iter().map(|head| head.cooling_capacity_w).sum();
         validate_combination_ratio("cooling", cooling_sum, self.cooling.rated_capacity_w())?;

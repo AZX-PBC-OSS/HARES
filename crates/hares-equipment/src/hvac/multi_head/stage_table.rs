@@ -63,7 +63,7 @@ pub struct MultiHeadOutdoorAxisSummary {
     pub speed_control_mode: Option<SpeedControlMode>,
     /// VRF curve summary when the axis uses `VrfSysCurve`.
     pub curve_summary: Option<MultiHeadVrfCurveSummary>,
-    /// Whether the input layer autosized the outdoor capacity.
+    /// Whether the input layer autosized any head or outdoor capacity on this axis.
     pub autosize: bool,
 }
 

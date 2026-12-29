@@ -1092,6 +1092,7 @@ fn load_equipment_init_warning_reaches_dwelling_and_run_result() {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         })
         .expect("add the microwave spec");
     let mut dwelling = blueprint.build().expect("dwelling builds");

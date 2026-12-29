@@ -749,8 +749,8 @@ pub fn unavailable_period_rows(class: &str) -> &'static [UnavailableRow] {
         // HVAC cooling equipment
         "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" | "GSHP Cooler"
         | "WSHP Cooler" => rows!("space_cooling", OUTAGE_OR_NO_COOLING),
-        // The ideal unit serves both axes by mode.
-        "Ideal HVAC" => IDEAL_ROWS,
+        // The ideal unit and the multi-head composite serve both axes by mode.
+        "Ideal HVAC" | "Multi Head Mini Split" => IDEAL_ROWS,
         "Dehumidifier" => rows!("dehumidifier", OUTAGE_ONLY),
         // Water heaters: the setpoint holds 2 C through the period, so
         // standby losses continue.
