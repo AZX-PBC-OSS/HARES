@@ -46,8 +46,9 @@ pub struct VehicleMappingEntry {
 ///
 /// Source citations:
 /// - Vehicle parameters: capacity, charger power, and efficiency sourced from
-///   the BEV/PHEV aggregate session CSV files in `defaults/ev/` (generated via
-///   NREL EVI-Pro / EVERMI mid-size SUV 2030 projections)
+///   the BEV/PHEV aggregate session CSV files in the OCHRE submodule
+///   `vendors/OCHRE/ochre/defaults/EV/` (generated via NREL EVI-Pro
+///   mid-size SUV 2030 projections)
 /// - Vehicle fleet mix: 35 BEV / 15 PHEV (70%/30%), consistent with NREL
 ///   Electrification Futures Study 2030 medium-electrification scenario
 /// - Driving archetypes: round-robin assignment of 4 pdf_Veh profiles across
@@ -307,8 +308,8 @@ fn check_ev_mapping_invariants(entries: &[VehicleMappingEntry]) -> Vec<String> {
     }
 
     // Check capacity_kwh matches vehicle_type.
-    // BEV_SUV: 117.6 kWh (NREL EVI-Pro/EVERMI mid-size SUV 2030 projection)
-    // PHEV_SUV: 14.8 kWh (NREL EVI-Pro/EVERMI mid-size SUV 2030 projection)
+    // BEV_SUV: 117.6 kWh (NREL EVI-Pro mid-size SUV 2030 projection)
+    // PHEV_SUV: 14.8 kWh (NREL EVI-Pro mid-size SUV 2030 projection)
     for entry in entries {
         let expected_capacity = match entry.vehicle_type.as_str() {
             "MY2030_BEV_SUV" => 117.6,
