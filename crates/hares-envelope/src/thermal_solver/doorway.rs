@@ -21,6 +21,14 @@ use hares_types::{DomainUpdate, EnvironmentState, HaresError, InterzoneExchange,
 use super::{DoorwayConnection, ThermalSolver};
 use crate::interzone_mixing::{InterzoneMixingRecord, PivotedLu, brown_solvason_doorway_flow};
 
+/// Memory layout of a row-block passed to `apply_doorway_operator_to_row_columns`:
+/// either `rows.len() x n_cols` row-major or `n_cols x rows.len()` column-major.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::thermal_solver) enum RowBlockLayout {
+    RowMajor,
+    ColumnMajor,
+}
+
 impl ThermalSolver {
     /// Whether the solver models more than one zone or carries configured
     /// doorway connections, i.e. the coupled multi-zone paths are active.
@@ -347,10 +355,11 @@ impl ThermalSolver {
         Ok(())
     }
 
-    /// Applies the doorway operator to a row-major `rows.len() x n_cols` block
-    /// of state vectors evaluated on `rows` (the interior-exchange needed-row
-    /// basis). `row_local` maps global state rows to positions in `rows`; it is
-    /// only read for the doorway endpoint zone rows, which the basis includes.
+    /// Applies the doorway operator to a `rows.len() x n_cols` block of state
+    /// vectors evaluated on `rows` (the interior-exchange needed-row basis),
+    /// stored in `layout` order. `row_local` maps global state rows to
+    /// positions in `rows`; it is only read for the doorway endpoint zone
+    /// rows, which the basis includes.
     #[expect(
         clippy::too_many_arguments,
         reason = "the helper borrows the doorway fields separately to stay allocation-free"
@@ -366,7 +375,7 @@ impl ThermalSolver {
         row_local: &[usize],
         data: &mut [f64],
         n_cols: usize,
-        col_major: bool,
+        layout: RowBlockLayout,
     ) -> std::result::Result<(), HaresError> {
         let doorway_count = doorway_connections.len();
         if doorway_count == 0 {
@@ -374,10 +383,9 @@ impl ThermalSolver {
         }
         let n_rows = rows.len();
         let index = |local: usize, col: usize| -> usize {
-            if col_major {
-                col * n_rows + local
-            } else {
-                local * n_cols + col
+            match layout {
+                RowBlockLayout::ColumnMajor => col * n_rows + local,
+                RowBlockLayout::RowMajor => local * n_cols + col,
             }
         };
         for col in 0..n_cols {
@@ -438,7 +446,7 @@ impl ThermalSolver {
             interior_exchange_state.row_local_basis(),
             values,
             1,
-            false,
+            RowBlockLayout::RowMajor,
         )
     }
 

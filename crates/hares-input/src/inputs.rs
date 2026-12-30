@@ -917,6 +917,7 @@ fn weather_meta_from_lines(
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: crate::weather::PressureSource::ElevationDerived,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         }),
         WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
             "external weather has no weather document text".to_string(),

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use hares_envelope::ScheduledVentilationCombination;
 use hares_input::{
     Building, ColumnAggregation, PressureSource, ScheduleColumn, ScheduleTimeSeries,
-    ScheduleTimestampOrigin, SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
+    ScheduleTimestampOrigin, SimulationConfig, SiteLocation, SiteLocationOverride, WeatherDstDates,
+    WeatherMeta, WeatherTimeSeries, WeatherTimezoneSource,
 };
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::film_coefficients::SurfaceRoughness;
-use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
+use hares_physics::solar::{SolarSiteGeometry, solar_position_precomputed};
 use hares_types::HaresError;
 use serde::Deserialize;
 use serde_json::Value;
@@ -279,10 +280,11 @@ pub(crate) struct SyntheticWeatherConfig {
     pub(crate) epw_path: Option<String>,
     /// Constant deep-ground temperature override [°C].
     ///
-    /// When `Some(t)`, overrides the temporal-mean ground temperature
-    /// approximation. When `None` (default), ground temperature is the
-    /// temporal mean of the dry-bulb series — which, for a constant synthetic
-    /// profile, equals `outdoor_temp_c`.
+    /// When `Some(t)`, overrides the generated weather's temporal-mean ground
+    /// temperature (which otherwise is the mean of the dry-bulb series — for
+    /// a constant synthetic profile, `outdoor_temp_c`) and replaces every
+    /// EPW-derived ground temperature row with the constant `t`. Non-finite
+    /// values are rejected on both paths.
     ///
     /// This approximates an undisturbed deep-ground temperature with zero
     /// seasonal amplitude per the Kusuda-Achenbach (1965) model:
@@ -2178,70 +2180,89 @@ pub(crate) fn build_synthetic_building(
     Ok(building)
 }
 
-/// Spencer (1971) solar altitude for hourly synthetic weather.
+/// Resolve the generated weather's site location: the declared
+/// `[simulation.site_location]` override over the legacy Denver fallback,
+/// resolved through the same site-location resolver the dwelling uses.
+fn resolve_generated_site_location(site_location: &SiteLocationOverride) -> Result<SiteLocation> {
+    let site = hares_input::hpxml::Site {
+        elevation_m: Some(SYNTHETIC_SITE_ELEVATION_M),
+        site_type: None,
+        shielding_of_home: None,
+        latitude_deg: Some(SYNTHETIC_SITE_LATITUDE_DEG),
+        longitude_deg: Some(SYNTHETIC_SITE_LONGITUDE_DEG),
+        utc_offset_h: None,
+        dst_observed: None,
+        dst_window: None,
+    };
+    let weather = WeatherMeta {
+        location: "Synthetic".to_string(),
+        latitude: 0.0,
+        longitude: 0.0,
+        timezone_offset_h: 0.0,
+        elevation_m: 0.0,
+        wf_allows_leap_years: true,
+        source_step_secs: 3600,
+        record_label: hares_input::RecordLabel::IntervalEnd,
+        stamp_convention: hares_input::StampConvention::Standard,
+        data_period: hares_input::DataPeriod::complete_year(),
+        has_embedded_location: false,
+        station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
+        timezone_source: WeatherTimezoneSource::CoordinateDerived,
+    };
+    let (resolved, _diagnostics) =
+        hares_input::resolve_site_location_with_diagnostics(&site, &weather, site_location);
+    Ok(resolved)
+}
+
+/// Local standard-time timestamp for generated-weather hour index `hour`
+/// on the non-leap reference year the generator's day-of-year indexing uses.
+fn synthetic_hour_datetime(
+    utc_offset: chrono::FixedOffset,
+    hour: u32,
+) -> chrono::DateTime<chrono::FixedOffset> {
+    use chrono::{NaiveDate, TimeZone};
+    let day_of_year = hour / 24 + 1;
+    let date = NaiveDate::from_yo_opt(2023, day_of_year)
+        .expect("generated-weather hour index maps to a day of the reference year");
+    let naive = date
+        .and_hms_opt(hour % 24, 0, 0)
+        .expect("hour-of-day is in 0..24");
+    utc_offset
+        .from_local_datetime(&naive)
+        .single()
+        .expect("a fixed UTC offset maps one local instant")
+}
+
+/// Spencer (1971) solar altitude for one generated-weather hour, evaluated at
+/// the row's local standard wall time through the shared solar model.
+fn solar_altitude_precomputed(
+    geometry: &SolarSiteGeometry,
+    utc_offset: chrono::FixedOffset,
+    hour: u32,
+) -> f64 {
+    let day_of_year = hour / 24 + 1;
+    let local_datetime = synthetic_hour_datetime(utc_offset, hour);
+    solar_position_precomputed(geometry, local_datetime, day_of_year).altitude_deg
+}
+
+/// Spencer (1971) solar altitude [degrees] for one generated-weather hour at
+/// the given coordinates and standard-time UTC offset.
 ///
-/// Computes solar altitude [degrees] from latitude, longitude, and the
-/// hour-of-year index (0..8759). Uses the same Spencer Fourier-series
-/// declination/EOT model as `hares_physics::solar::solar_position`, but
-/// operates on hour index directly so no DateTime construction is needed.
+/// # Errors
 ///
-/// # References
-/// - Spencer, J.W. (1971), Search 2(5):172.
-/// - ASHRAE HoF 2021 Ch.14 Eq.6: sin(α) = sin(φ)·sin(δ) + cos(φ)·cos(δ)·cos(ω).
-fn solar_altitude_spencer(latitude_deg: f64, longitude_deg: f64, hour: u32) -> f64 {
-    use std::f64::consts::PI;
-
-    const MINUTES_PER_HOUR_F64: f64 = 60.0;
-    const MINUTES_PER_DAY_F64: f64 = 1440.0;
-    const SOLAR_NOON_MINUTES_F64: f64 = 720.0;
-    const EOT_SCALE: f64 = 229.18;
-    const DEGREES_HALF_CIRCLE: f64 = 180.0;
-    const DEGREES_FULL_CIRCLE: f64 = 360.0;
-    const MINUTES_PER_DEGREE_LONGITUDE: f64 = 4.0;
-    const DEGREES_PER_MINUTE_SOLAR: f64 = 0.25;
-    const DAYS_PER_YEAR: f64 = 365.0;
-
-    // Spencer (1971) EOT constants from hares_physics::solar.
-    // Corrected from misprint noted in pvlib-python (0.000075 → 0.0000075).
-
-    let day = f64::from(hour / 24) + 1.0;
-    let minutes_utc = f64::from(hour % 24) * MINUTES_PER_HOUR_F64;
-
-    let gamma = 2.0 * PI / DAYS_PER_YEAR
-        * (day - 1.0 + (minutes_utc - SOLAR_NOON_MINUTES_F64) / MINUTES_PER_DAY_F64);
-
-    // Spencer (1971) Fourier series for declination.
-    let decl_rad = 0.006_918 - 0.399_912 * libm::cos(gamma) + 0.070_257 * libm::sin(gamma)
-        - 0.006_758 * libm::cos(2.0 * gamma)
-        + 0.000_907 * libm::sin(2.0 * gamma)
-        - 0.002_697 * libm::cos(3.0 * gamma)
-        + 0.001_48 * libm::sin(3.0 * gamma);
-
-    // Spencer (1971) equation of time [minutes].
-    let eq_time_min = EOT_SCALE
-        * (EOT_C0
-            + EOT_C1 * libm::cos(gamma)
-            + EOT_C2 * libm::sin(gamma)
-            + EOT_C3 * libm::cos(2.0 * gamma)
-            + EOT_C4 * libm::sin(2.0 * gamma));
-
-    let true_solar_time_min =
-        minutes_utc + eq_time_min + MINUTES_PER_DEGREE_LONGITUDE * longitude_deg;
-    let mut hour_angle_deg = true_solar_time_min * DEGREES_PER_MINUTE_SOLAR - DEGREES_HALF_CIRCLE;
-    if hour_angle_deg < -DEGREES_HALF_CIRCLE {
-        hour_angle_deg += DEGREES_FULL_CIRCLE;
-    } else if hour_angle_deg > DEGREES_HALF_CIRCLE {
-        hour_angle_deg -= DEGREES_FULL_CIRCLE;
-    }
-
-    let lat_rad = latitude_deg.to_radians();
-    let hour_angle_rad = hour_angle_deg.to_radians();
-
-    let cos_zenith = (libm::sin(lat_rad) * libm::sin(decl_rad)
-        + libm::cos(lat_rad) * libm::cos(decl_rad) * libm::cos(hour_angle_rad))
-    .clamp(-1.0, 1.0);
-    let zenith_rad = libm::acos(cos_zenith);
-    90.0 - zenith_rad.to_degrees()
+/// [`HaresError::Dwelling`] when `utc_offset_h` is outside the valid range.
+#[cfg(test)]
+fn solar_altitude_spencer(
+    latitude_deg: f64,
+    longitude_deg: f64,
+    utc_offset_h: f64,
+    hour: u32,
+) -> Result<f64> {
+    let utc_offset = super::blueprint::checked_offset(utc_offset_h)?;
+    let geometry = SolarSiteGeometry::new(latitude_deg, longitude_deg);
+    Ok(solar_altitude_precomputed(&geometry, utc_offset, hour))
 }
 
 pub(crate) fn build_synthetic_weather(
@@ -2268,18 +2289,18 @@ pub(crate) fn build_synthetic_weather(
 
     let n = 8760usize;
     let site_location = &config.simulation.site_location;
+    let resolved_site = resolve_generated_site_location(site_location)?;
+    let timezone_source = if site_location.utc_offset_h.is_some() {
+        WeatherTimezoneSource::Explicit
+    } else {
+        WeatherTimezoneSource::CoordinateDerived
+    };
     let meta = WeatherMeta {
         location: "Synthetic".to_string(),
-        latitude: site_location
-            .latitude_deg
-            .unwrap_or(SYNTHETIC_SITE_LATITUDE_DEG),
-        longitude: site_location
-            .longitude_deg
-            .unwrap_or(SYNTHETIC_SITE_LONGITUDE_DEG),
-        timezone_offset_h: site_location.utc_offset_h.unwrap_or(0.0),
-        elevation_m: site_location
-            .elevation_m
-            .unwrap_or(SYNTHETIC_SITE_ELEVATION_M),
+        latitude: resolved_site.latitude_deg,
+        longitude: resolved_site.longitude_deg,
+        timezone_offset_h: resolved_site.utc_offset_h,
+        elevation_m: resolved_site.elevation_m,
         wf_allows_leap_years: true,
         source_step_secs: 3600,
         record_label: hares_input::RecordLabel::IntervalEnd,
@@ -2289,7 +2310,10 @@ pub(crate) fn build_synthetic_weather(
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: PressureSource::Explicit,
+        timezone_source,
     };
+    let solar_utc_offset = super::blueprint::checked_offset(meta.timezone_offset_h)?;
+    let solar_geometry = SolarSiteGeometry::new(meta.latitude, meta.longitude);
 
     let outdoor_temp_c = config.weather.outdoor_temp_c;
     let dew_point_c = config.weather.dew_point_c;
@@ -2344,8 +2368,6 @@ pub(crate) fn build_synthetic_weather(
     // Cite: Spencer, J.W. (1971), Search 2(5):172.
     // Cite: ASHRAE HoF 2013 Ch.33 Table 9.8.
     let (ghi_w_m2, dni_w_m2, dhi_w_m2) = if config.weather.clear_sky_solar {
-        let latitude_deg = meta.latitude;
-        let longitude_deg = meta.longitude;
         let beam_tau = config.weather.beam_optical_depth.unwrap_or(0.556); // ASHRAE HoF 2013 Ch.33 Table 9.8
         let diffuse_tau = config.weather.diffuse_optical_depth.unwrap_or(2.0); // ASHRAE HoF 2013 Ch.33 Table 9.8
 
@@ -2355,7 +2377,8 @@ pub(crate) fn build_synthetic_weather(
 
         for hour in 0..n {
             let day_of_year = (hour / 24) as u32 + 1;
-            let altitude_deg = solar_altitude_spencer(latitude_deg, longitude_deg, hour as u32);
+            let altitude_deg =
+                solar_altitude_precomputed(&solar_geometry, solar_utc_offset, hour as u32);
             let (dni_val, dhi_val, ghi_val) = hares_physics::solar::clear_sky_irradiance_params(
                 day_of_year,
                 altitude_deg,
@@ -2382,7 +2405,7 @@ pub(crate) fn build_synthetic_weather(
         for hour in 0..n {
             if ghi_w_m2[hour] > 0.0 {
                 let altitude_deg =
-                    solar_altitude_spencer(meta.latitude, meta.longitude, hour as u32);
+                    solar_altitude_precomputed(&solar_geometry, solar_utc_offset, hour as u32);
                 let zenith_deg = 90.0 - altitude_deg;
                 let ghi_check =
                     dni_w_m2[hour] * libm::cos(zenith_deg.to_radians()) + dhi_w_m2[hour];
@@ -2974,8 +2997,8 @@ equipment_name = "None"
         let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
         // July 21 is day_of_year 202 (31+28+31+30+31+30+21).
         // Hours (202-1)*24 = 4824 through 4824+23 represent July 21.
-        // Denver at -104.86° longitude: solar noon UTC ≈ hour 19 of each day,
-        // so peak DNI should be around hour 4824 + 19 = 4843.
+        // Denver at -104.86° longitude in standard time (UTC-7): solar noon is
+        // near 12:00 local wall clock, i.e. hour 4824 + 12.
         let july_21_start = (202 - 1) * 24;
         let mut peak_ghi = 0.0_f64;
         let mut peak_hour = 0;
@@ -2990,10 +3013,11 @@ equipment_name = "None"
             peak_ghi > 500.0,
             "peak GHI {peak_ghi} at hour_of_day {hour_of_day} (Denver lat 39.76° N on Jul 21) should exceed 500 W/m²"
         );
-        // Solar noon UTC at Denver longitude (-104.86°) should be near hour 19
+        // Solar noon at Denver longitude (-104.86°) in standard time should be
+        // near local hour 12.
         assert!(
-            (17..=21).contains(&hour_of_day),
-            "peak hour_of_day {hour_of_day} should be near 19 UTC for Denver longitude"
+            (11..=13).contains(&hour_of_day),
+            "peak hour_of_day {hour_of_day} should be near 12 local standard time for Denver"
         );
     }
 
@@ -3028,7 +3052,13 @@ equipment_name = "None"
         // and day 364 (all within the 8760-hour series).
         for hour in [12, 24 + 12, 179 * 24 + 12, 363 * 24 + 12] {
             let day_of_year = (hour / 24) as u32 + 1;
-            let altitude_deg = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let altitude_deg = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             let (dni_expected, dhi_expected, ghi_expected) =
                 hares_physics::solar::clear_sky_irradiance(day_of_year, altitude_deg);
             let ghi_actual = weather.ghi_w_m2[hour];
@@ -3077,7 +3107,13 @@ equipment_name = "None"
         let longitude = weather.meta.longitude;
 
         for hour in 0..8760 {
-            let altitude_deg = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let altitude_deg = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             if altitude_deg <= 0.0 {
                 assert!(
                     weather.ghi_w_m2[hour] < 0.01,
@@ -3128,7 +3164,13 @@ equipment_name = "None"
         let mut max_alt = -1.0_f64;
         let mut max_alt_hour = 0;
         for hour in 0..24 {
-            let alt = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let alt = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             if alt > max_alt {
                 max_alt = alt;
                 max_alt_hour = hour;
@@ -3211,10 +3253,10 @@ clear_sky_solar = false
         let dir = tempfile::tempdir().expect("temp dir");
         let toml_path = dir.path().join("solar.toml");
         // Minimum BESTEST-600-like config with no EPW path (synthetic weather),
-        // start time at solar noon UTC (~19:00) for Denver longitude (-104.86°).
+        // start time at solar noon local standard time in Denver (UTC-7).
         let content = r#"building_id = 600
 [simulation]
-start_time = "2024-07-21T19:00:00Z"
+start_time = "2024-07-21T12:00:00-07:00"
 time_res = 3600
 duration = 3600
 output_chunk_size = 1000
@@ -3251,7 +3293,7 @@ occupants_present = false"#;
         let dni = env.weather.dni_w_m2;
         let dhi = env.weather.dhi_w_m2;
 
-        // At Denver lat 39.76° N on July 21, 19:00 UTC ≈ solar noon → GHI >> 0.
+        // At Denver lat 39.76° N on July 21, 12:00 local standard time ≈ solar noon → GHI >> 0.
         assert!(
             ghi > 500.0,
             "GHI {ghi:.1} W/m² at Denver solar noon on Jul 21 should exceed 500 W/m²"
@@ -6480,6 +6522,54 @@ specific_heat_j_kg_k = 900.0
         );
     }
 
+    /// Out-of-range or non-finite exterior optics and unrecognized exterior
+    /// roughness tokens are rejected at the synthetic input boundary with the
+    /// owning boundary and field named.
+    #[test]
+    fn invalid_exterior_optics_and_roughness_returned_as_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = std::fs::read_to_string(root.join("tests/fixtures/bestest/600.toml"))
+            .expect("Case 600 fixture reads");
+        for (field, value) in [
+            ("exterior_solar_absorptance", -0.1),
+            ("exterior_solar_absorptance", 1.1),
+            ("exterior_solar_absorptance", f64::NAN),
+            ("exterior_solar_absorptance", f64::INFINITY),
+            ("exterior_emittance", -0.1),
+            ("exterior_emittance", 1.1),
+            ("exterior_emittance", f64::NAN),
+            ("exterior_emittance", f64::INFINITY),
+        ] {
+            let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+            let boundary = &mut config.boundaries.as_mut().expect("boundaries")[0];
+            match field {
+                "exterior_solar_absorptance" => boundary.exterior_solar_absorptance = Some(value),
+                "exterior_emittance" => boundary.exterior_emittance = Some(value),
+                _ => unreachable!("field table is exhaustive"),
+            }
+            let err = build_synthetic_building(&config, None, None, None, None)
+                .expect_err("invalid exterior optics must be rejected")
+                .to_string();
+            assert!(err.contains("south-wall"), "names the boundary: {err}");
+            assert!(
+                err.contains(field),
+                "names the invalid field {field}: {err}"
+            );
+        }
+
+        let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+        config.boundaries.as_mut().expect("boundaries")[0].exterior_roughness =
+            Some("Glossy".to_string());
+        let err = build_synthetic_building(&config, None, None, None, None)
+            .expect_err("unknown exterior roughness token must be rejected")
+            .to_string();
+        assert!(err.contains("south-wall"), "names the boundary: {err}");
+        assert!(
+            err.contains("Glossy"),
+            "names the invalid roughness token: {err}"
+        );
+    }
+
     /// Negative U-factor is rejected.
     #[test]
     fn negative_u_factor_returned_as_error() {
@@ -7216,8 +7306,8 @@ occupants_present = false
         assert_eq!(weather.meta.elevation_m, 180.0);
         assert_eq!(weather.meta.timezone_offset_h, -6.0);
 
-        // July 21 solar noon at longitude -86.81 is near 18:00 UTC rather
-        // than Denver's 19:00 UTC.
+        // July 21 solar noon at longitude -86.81 in standard time (UTC-6)
+        // is near local hour 12.
         let july_21_start = (202 - 1) * 24;
         let mut peak_ghi = 0.0_f64;
         let mut peak_hour = 0;
@@ -7230,14 +7320,16 @@ occupants_present = false
         let hour_of_day = peak_hour % 24;
         assert!(peak_ghi > 500.0, "peak GHI {peak_ghi} W/m^2 too low");
         assert!(
-            (16..=18).contains(&hour_of_day),
-            "peak hour_of_day {hour_of_day} should be near 18 UTC for longitude -86.81"
+            (11..=13).contains(&hour_of_day),
+            "peak hour_of_day {hour_of_day} should be near 12 local standard time for longitude -86.81"
         );
         let altitude = solar_altitude_spencer(
             weather.meta.latitude,
             weather.meta.longitude,
+            weather.meta.timezone_offset_h,
             peak_hour as u32,
-        );
+        )
+        .expect("site offset is valid");
         let (_, _, expected_ghi) =
             hares_physics::solar::clear_sky_irradiance((peak_hour / 24) as u32 + 1, altitude);
         assert!(

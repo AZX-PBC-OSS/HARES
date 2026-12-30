@@ -177,9 +177,9 @@ fn exact_flux_matches_t4_hand_calculation_to_machine_precision() {
     }
 }
 
-#[test]
-fn exact_correction_jacobian_matches_finite_differences() {
-    let (surfaces, coeffs) = mixed_enclosure();
+fn assert_row_factor_jacobian_matches_finite_differences(surfaces: &[InteriorSurface]) {
+    let coeffs = ScriptFCoefficients::compute(surfaces);
+    let n = surfaces.len();
     let area_emissivity: Vec<f64> = surfaces.iter().map(|s| s.area_m2 * s.emissivity).collect();
     let linear_h_area: Vec<f64> = surfaces
         .iter()
@@ -188,24 +188,28 @@ fn exact_correction_jacobian_matches_finite_differences() {
                 * s.area_m2
         })
         .collect();
-    let temps = [32.0, 18.0, 9.0, 24.0];
-    let mut delta = vec![0.0; temps.len()];
-    let mut jac = vec![0.0; temps.len() * temps.len()];
-    coeffs.exact_correction_and_jacobian_w_into_slice(
+    let temps: Vec<f64> = (0..n).map(|i| 32.0 - 2.5 * i as f64).collect();
+    let mut delta = vec![0.0; n];
+    let mut diag = vec![0.0; n];
+    let mut d_total = vec![0.0; n];
+    coeffs.exact_correction_and_row_factors_w_into_slice(
         &area_emissivity,
         &linear_h_area,
         &temps,
         &mut delta,
-        &mut jac,
+        &mut diag,
+        &mut d_total,
     );
+    let inv_total_ea = 1.0 / coeffs.total_ea();
+    let weights = coeffs.radiosity_weights();
     let eps = 1.0e-6;
-    for j in 0..temps.len() {
-        let mut plus = temps;
-        let mut minus = temps;
+    for j in 0..n {
+        let mut plus = temps.clone();
+        let mut minus = temps.clone();
         plus[j] += eps;
         minus[j] -= eps;
-        let mut delta_plus = vec![0.0; temps.len()];
-        let mut delta_minus = vec![0.0; temps.len()];
+        let mut delta_plus = vec![0.0; n];
+        let mut delta_minus = vec![0.0; n];
         coeffs.exact_correction_w_into_slice(
             &area_emissivity,
             &linear_h_area,
@@ -218,15 +222,32 @@ fn exact_correction_jacobian_matches_finite_differences() {
             &minus,
             &mut delta_minus,
         );
-        for i in 0..temps.len() {
+        let ea_weight = area_emissivity[j] * inv_total_ea;
+        for i in 0..n {
             let finite_difference = (delta_plus[i] - delta_minus[i]) / (2.0 * eps);
-            let analytic = jac[i * temps.len() + j];
+            let mut analytic = weights[i] * d_total[j] - linear_h_area[i] * ea_weight;
+            if i == j {
+                analytic += diag[i];
+            }
             assert!(
                 (finite_difference - analytic).abs() < 1e-4,
-                "jac[{i},{j}]: analytic {analytic}, finite difference {finite_difference}"
+                "n={n} jac[{i},{j}]: analytic {analytic}, finite difference {finite_difference}"
             );
         }
     }
+}
+
+#[test]
+fn exact_correction_jacobian_matches_finite_differences() {
+    let (surfaces, _) = mixed_enclosure();
+    assert_row_factor_jacobian_matches_finite_differences(&surfaces);
+    let six_surface_enclosure: Vec<InteriorSurface> = (0..6)
+        .map(|i| InteriorSurface {
+            area_m2: 8.0 + 3.0 * i as f64,
+            emissivity: if i == 2 { EMISSIVITY_WINDOW } else { 0.9 },
+        })
+        .collect();
+    assert_row_factor_jacobian_matches_finite_differences(&six_surface_enclosure);
 }
 
 #[test]

@@ -18,6 +18,7 @@ use thiserror::Error;
 use super::ActiveModelToken;
 use super::ThermalSolver;
 use super::config::InteriorConvectionSurface;
+use super::doorway::RowBlockLayout;
 use crate::flat_lu::{
     factor_dense_lu, factor_unpivoted_contiguous, solve_dense_lu_factored,
     solve_unpivoted_contiguous,
@@ -1037,7 +1038,7 @@ impl ThermalSolver {
                 interior_exchange_state.row_local_basis(),
                 interior_convection_coupled_responses,
                 n_surfaces,
-                true,
+                RowBlockLayout::ColumnMajor,
             )
             .map_err(|err| InteriorConvectionProjectionError::Operation {
                 detail: format!("TARP doorway response failed: {err}"),

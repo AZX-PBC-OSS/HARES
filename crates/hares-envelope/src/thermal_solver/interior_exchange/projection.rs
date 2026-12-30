@@ -1,4 +1,5 @@
 use super::*;
+use crate::thermal_solver::doorway::RowBlockLayout;
 
 pub(super) fn validate_window_pressure(pressure_pa: f64) -> Result<(), HaresError> {
     if !(pressure_pa.is_finite() && pressure_pa > 0.0) {
@@ -403,8 +404,9 @@ impl ThermalSolver {
                 return Ok(());
             }
             // A replay miss invalidates the cached result. Its correction must
-            // not seed this solve: identical delivered inputs must produce the
-            // same state whether or not a capacity solve populated the cache.
+            // not seed this solve: the same delivered inputs must converge to
+            // the same state within solver tolerance whether or not a capacity
+            // solve populated the cache.
             self.apply_interior_exchange_core(u)?;
             if !self.config.interior_convection_surfaces.is_empty() {
                 self.apply_interior_convection_forcing_from_base_next(u)?;
@@ -817,7 +819,7 @@ impl ThermalSolver {
                 row_local,
                 correction_responses,
                 m,
-                false,
+                RowBlockLayout::RowMajor,
             )?;
             for surface_idx in 0..config.interior_exchange.radiation_surfaces.len() {
                 let out = &mut temperature_sensitivity[surface_idx * m..(surface_idx + 1) * m];
@@ -997,7 +999,7 @@ impl ThermalSolver {
                 row_local,
                 interior_convection_coupled_responses,
                 n_tarp,
-                false,
+                RowBlockLayout::ColumnMajor,
             )?;
             for j in 0..n_tarp {
                 let response_buf =

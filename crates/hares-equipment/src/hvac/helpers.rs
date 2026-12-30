@@ -446,6 +446,17 @@ pub fn update_heating_control(
     result
 }
 
+/// Whether a simple-heating unit's mode override forces a heating call
+/// (`Heating` or `On`). Any other override (`Standby`, `Off`, `Cooling`, ...)
+/// does not.
+#[must_use]
+pub fn simple_heating_mode_override_forces_heat(mode_override: Option<OperatingMode>) -> bool {
+    matches!(
+        mode_override,
+        Some(OperatingMode::Heating | OperatingMode::On)
+    )
+}
+
 /// Apply solver-driven ideal heating capacity for simple heating equipment.
 ///
 /// `capacity_w` is interpreted as post-DSE delivered heating capacity [W]. The
@@ -453,10 +464,12 @@ pub fn update_heating_control(
 /// unit must generate, then converts that to a duty-cycle fraction against the
 /// rated thermal capacity. Receipt also records the transient request so the
 /// control pass preserves the solver duty. A `forced_off` unit (a zero
-/// declared fraction, a forced mode override, a GridEmergency shed, a
+/// declared fraction, an `Off` override, a GridEmergency shed, a
 /// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
 /// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
-/// current-step controls forced it off.
+/// current-step controls forced it off. Only a heating-forcing mode override
+/// (`Heating`/`On`) keeps the forced full-duty fallback for an arrived zero or
+/// wrong-sign request; a non-heating override preserves that hold-off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
@@ -467,9 +480,12 @@ pub fn apply_simple_heating_ideal_capacity_control(
     if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
         let duty = if forced_off || rated_capacity_w <= 0.0 {
             0.0
-        } else if mode_override.is_some() && *capacity_w <= f64::EPSILON {
-            // A forced mode owns delivery: a zero or wrong-sign request means
-            // no solved request arrived, so keep the forced full-duty fallback.
+        } else if simple_heating_mode_override_forces_heat(mode_override)
+            && *capacity_w <= f64::EPSILON
+        {
+            // A forced heating mode owns delivery: a zero or wrong-sign request
+            // means no solved request arrived, so keep the forced full-duty
+            // fallback.
             hvac.runtime.duty_cycle
         } else {
             hvac.pre_dse_capacity_w(*capacity_w).max(0.0) / rated_capacity_w
@@ -513,10 +529,7 @@ pub fn simple_heating_forced_off(
     if zone.temperature_c > MAX_CONDITIONED_ZONE_TEMP_C {
         return true;
     }
-    if matches!(
-        mode_override,
-        Some(OperatingMode::Heating | OperatingMode::On)
-    ) {
+    if simple_heating_mode_override_forces_heat(mode_override) {
         return false;
     }
     if dr_level == hares_types::DRLevel::GridEmergency {
@@ -559,10 +572,7 @@ pub fn simple_heating_ideal_forced_off(
     if hvac.control_forced_off || matches!(mode_override, Some(OperatingMode::Off)) {
         return true;
     }
-    if matches!(
-        mode_override,
-        Some(OperatingMode::Heating | OperatingMode::On)
-    ) {
+    if simple_heating_mode_override_forces_heat(mode_override) {
         return false;
     }
     dr_level == hares_types::DRLevel::GridEmergency
@@ -601,10 +611,10 @@ impl SimpleHeatingPreviewInputs {
 /// `false`; otherwise the forced `Heating`/`On` override or thermostat's
 /// prepared mode decides. An arrived ideal request that authorizes no heat
 /// (zero, wrong-sign, or non-finite) returns `false` unless a forced
-/// `Heating`/`On` override re-arms full duty in the committing pass on a
-/// ductless unit. Otherwise a ductless unit calls at full duty, and dynamic
-/// ducts additionally require the committed forward model to deliver positive
-/// net heat; a missing or invalid duct context fails closed.
+/// `Heating`/`On` override re-arms full duty in the committing pass. Otherwise
+/// a ductless unit calls at full duty, and dynamic ducts additionally require
+/// the committed forward model to deliver positive net heat; a missing or
+/// invalid duct context fails closed.
 #[must_use]
 pub fn preview_simple_heating_call(
     hvac: &HvacEquipment,
@@ -634,10 +644,7 @@ pub fn preview_simple_heating_call(
     if conditioned_zone_over_safe_temp(hvac, env) {
         return false;
     }
-    let forced_heating = matches!(
-        mode_override,
-        Some(OperatingMode::Heating | OperatingMode::On)
-    );
+    let forced_heating = simple_heating_mode_override_forces_heat(mode_override);
     let called = if forced_heating {
         true
     } else if dr_level == hares_types::DRLevel::GridEmergency {
@@ -664,45 +671,70 @@ pub fn preview_simple_heating_call(
         // request that authorizes no heat leaves the committed duty at zero.
         return forced_heating || !request_holds_off;
     }
-    if request_holds_off {
+    if request_holds_off && !forced_heating {
         return false;
     }
     let full_on_sensible_w = rated_capacity_w + inputs.fan_power_w;
     if let Some(request_w) = request_w {
-        return simple_heating_dynamic_request_delivery(
-            hvac,
-            env,
-            full_on_sensible_w,
-            inputs.served_full_on_sensible_w,
-            request_w,
-            hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
-        )
-        .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
+        if !request_holds_off {
+            return simple_heating_dynamic_request_delivery(
+                hvac,
+                env,
+                full_on_sensible_w,
+                inputs.served_full_on_sensible_w,
+                request_w,
+                hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
+            )
+            .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
+        }
     }
+    simple_heating_full_on_dynamic_delivery_w(
+        hvac,
+        env,
+        rated_capacity_w,
+        full_on_sensible_w,
+        inputs.served_full_on_sensible_w,
+        hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
+    ) > 0.0
+}
+
+/// Net sensible heat [W] a dynamic-duct simple heating unit delivers at full
+/// duty (PLR 1.0), or `0.0` when the live duct context fails closed.
+fn simple_heating_full_on_dynamic_delivery_w(
+    hvac: &HvacEquipment,
+    env: &EnvironmentState,
+    rated_capacity_w: f64,
+    full_on_sensible_w: f64,
+    served_full_on_sensible_w: f64,
+    availability_fraction: f64,
+) -> f64 {
     if full_on_sensible_w <= 0.0 {
-        return false;
+        return 0.0;
     }
     let resolution = match hvac.resolve_dynamic_duct_at_capacity(env, rated_capacity_w) {
         Ok(resolution) => resolution,
-        Err(_) => return false,
+        Err(_) => return 0.0,
     };
     match resolution {
         DynamicDuctResolution::StaticFallback {
             served_fraction, ..
-        } => served_fraction > 0.0 && inputs.served_full_on_sensible_w > 0.0,
-        resolution @ DynamicDuctResolution::Dynamic { .. } => {
-            let total_sensible_w = inputs.served_full_on_sensible_w;
-            match evaluate_dynamic_step_delivery(
-                &resolution,
-                1.0,
-                hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
-                total_sensible_w,
-                0.0,
-            ) {
-                Ok(Some(delivery)) => !delivery.held_off && delivery.served_sensible_w > 0.0,
-                _ => false,
+        } => {
+            if served_fraction > 0.0 && served_full_on_sensible_w > 0.0 {
+                served_full_on_sensible_w * served_fraction
+            } else {
+                0.0
             }
         }
+        resolution @ DynamicDuctResolution::Dynamic { .. } => match evaluate_dynamic_step_delivery(
+            &resolution,
+            1.0,
+            availability_fraction,
+            served_full_on_sensible_w,
+            0.0,
+        ) {
+            Ok(Some(delivery)) if !delivery.held_off => delivery.served_sensible_w,
+            _ => 0.0,
+        },
     }
 }
 
@@ -711,27 +743,42 @@ pub fn preview_simple_heating_call(
 ///
 /// Heating capacity is positive; a solved capacity at or below 1.0 W, a zero
 /// space fraction, a non-positive rated capacity, or a forced-off unit
-/// delivers nothing.
+/// delivers nothing. A heating-forcing mode override at a zero solved capacity
+/// delivers the forced full-duty fallback, matching the committing path.
 #[must_use]
 pub fn simple_heating_ideal_capacity_has_delivery(
     hvac: &HvacEquipment,
     use_ideal: bool,
     rated_capacity_w: f64,
     solved_capacity_w: f64,
+    mode_override: Option<OperatingMode>,
 ) -> bool {
-    use_ideal
-        && solved_capacity_w > 1.0
-        && hvac.config.space_fraction > 0.0
-        && hvac.has_served_zone_delivery()
-        && rated_capacity_w > 0.0
-        && !hvac.control_forced_off
+    if !use_ideal
+        || hvac.config.space_fraction <= 0.0
+        || !hvac.has_served_zone_delivery()
+        || rated_capacity_w <= 0.0
+        || hvac.control_forced_off
+    {
+        return false;
+    }
+    if simple_heating_mode_override_forces_heat(mode_override) && solved_capacity_w <= f64::EPSILON
+    {
+        return true;
+    }
+    solved_capacity_w > 1.0
 }
 
 /// Dynamic-duct arm of the simple-heating delivery predicate: solve the live
 /// dynamic forward model against the request and report whether net delivery
 /// to the served zone is positive. A missing or invalid dynamic context fails
-/// closed to `false`.
+/// closed to `false`. A heating-forcing mode override at a zero solved
+/// capacity evaluates the full-on dynamic delivery instead, matching the
+/// forced committing path and preview.
 #[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "mirrors the simple-heating dynamic delivery query without allocating"
+)]
 pub fn simple_heating_dynamic_ideal_capacity_has_delivery(
     hvac: &HvacEquipment,
     env: &EnvironmentState,
@@ -740,7 +787,19 @@ pub fn simple_heating_dynamic_ideal_capacity_has_delivery(
     served_full_on_sensible_w: f64,
     solved_capacity_w: f64,
     availability_fraction: f64,
+    mode_override: Option<OperatingMode>,
 ) -> bool {
+    if simple_heating_mode_override_forces_heat(mode_override) && solved_capacity_w <= f64::EPSILON
+    {
+        return simple_heating_full_on_dynamic_delivery_w(
+            hvac,
+            env,
+            rated_capacity_w,
+            rated_capacity_w + fan_power_w,
+            served_full_on_sensible_w,
+            availability_fraction,
+        ) > 1.0;
+    }
     if solved_capacity_w <= 1.0 {
         return false;
     }
@@ -947,10 +1006,8 @@ pub fn apply_simple_mode_override_in_control(
     }
     // Forced heating takes priority over thermostat and DR control, not over
     // the conditioned-zone safety cutoff.
-    if matches!(
-        *mode_override,
-        Some(OperatingMode::Heating | OperatingMode::On)
-    ) && simple_heating_safety_cutoff(hvac, env, equipment_name)
+    if simple_heating_mode_override_forces_heat(*mode_override)
+        && simple_heating_safety_cutoff(hvac, env, equipment_name)
     {
         return Some(OperatingMode::Off);
     }
@@ -1324,7 +1381,10 @@ mod tests {
             false,
             Some(OperatingMode::Heating),
         );
-        assert!(forced_heating.runtime.ideal_capacity_signal_arrived);
+        assert_eq!(
+            forced_heating.runtime.ideal_capacity_request_w,
+            Some(-1_000.0)
+        );
         assert_eq!(
             forced_heating.runtime.duty_cycle, 0.9,
             "a forced heating mode keeps its full-duty fallback when no positive request arrived"
@@ -1343,30 +1403,30 @@ mod tests {
         hvac.config.space_fraction = 1.0;
         hvac.control_forced_off = false;
         assert!(simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 10_000.0, 5_000.0
+            &hvac, true, 10_000.0, 5_000.0, None
         ));
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, false, 10_000.0, 5_000.0
+            &hvac, false, 10_000.0, 5_000.0, None
         ));
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 0.0, 5_000.0
+            &hvac, true, 0.0, 5_000.0, None
         ));
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 10_000.0, 1.0
+            &hvac, true, 10_000.0, 1.0, None
         ));
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 10_000.0, -5_000.0
+            &hvac, true, 10_000.0, -5_000.0, None
         ));
 
         hvac.config.space_fraction = 0.0;
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 10_000.0, 5_000.0
+            &hvac, true, 10_000.0, 5_000.0, None
         ));
 
         hvac.config.space_fraction = 1.0;
         hvac.control_forced_off = true;
         assert!(!simple_heating_ideal_capacity_has_delivery(
-            &hvac, true, 10_000.0, 5_000.0
+            &hvac, true, 10_000.0, 5_000.0, None
         ));
     }
 

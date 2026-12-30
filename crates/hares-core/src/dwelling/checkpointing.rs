@@ -134,8 +134,12 @@ impl Dwelling {
     /// Refuses checkpoint save/load/prepare/restore for an experimental
     /// ScriptF dwelling: ScriptF is a residual-attribution construction with
     /// no persisted profile identity, so it must never serialize or restore a
-    /// checkpoint. Checked before every other validation, serialization, or
-    /// mutation path.
+    /// checkpoint. Checked before every checkpoint validation, serialization,
+    /// or mutation path. It does not guard
+    /// [`Self::save_runtime_state_checked`], which only calls
+    /// [`Self::ensure_checkpointable`], so an experimental ScriptF dwelling can
+    /// still serialize its runtime sidecar while every checkpoint consumer
+    /// refuses it.
     fn ensure_checkpointable_physics(&self) -> Result<()> {
         if self.resolved.physics.profile
             == crate::resolved::ResolvedPhysicsProfile::ExperimentalScriptF

@@ -22,13 +22,16 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `WarmupZoneResiduals` result class, and the `WarmupCheck` enum; the warning
   and residual reprs name the same diagnostics. The worst-temperature summary
   is retained, converged JSON records keep their previous shape, and the
-  checkpoint schema advances to version 44. Warm-up daily HVAC peaks now count
+  checkpoint schema advances from 43 to 44 (an intermediate unreleased schema;
+  the physics-profile change below then advances it to 45, the final release
+  `CHECKPOINT_VERSION`). Warm-up daily HVAC peaks now count
   total sensible delivery (convective plus long-wave radiant), with no numeric
   change for the current equipment catalogue.
 - Added: explicit physics fidelity profiles through
-  `SimulationConfig.physics_profile` (TOML `[simulation].physics_profile`,
-  Rust `hares_input::PhysicsProfile`, Python
-  `SimulationConfig(..., physics_profile="accurate")` with getter/setter,
+  `SimulationConfig.physics_profile` (top-level `physics_profile` in a
+  `SimulationConfig` TOML document, or `[simulation].physics_profile` inside a
+  dwelling/manifest `[simulation]` table; Rust `hares_input::PhysicsProfile`,
+  Python `SimulationConfig(..., physics_profile="accurate")` with getter/setter,
   `__repr__`, and `ValueError` naming both accepted labels). The accepted
   values are `"accurate"` (the default) and `"fast"`; an absent
   `SimulationConfig` key resolves to `"accurate"`, unknown tokens are rejected,
@@ -217,7 +220,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ExternalWeatherConfig` classes, `ParsedWeather.from_external`, and
   `ParsedWeather.is_external`. `DwellingCheckpoint` adds
   `last_external_weather` under `CHECKPOINT_VERSION` 44 (re-pinned schema;
-  version 43 and older checkpoints are rejected) so tick-driven restores rebuild `latest_env`
+  version 43 and older checkpoints are rejected; the physics-profile change
+  below advances the final release schema to 45) so tick-driven restores
+  rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
   is 4. Any one-shot weather tick, including a file-backed override,
@@ -290,8 +295,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
   (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
   fixture U-factor or SHGC, timestep, or schema version changed
-  (`CHECKPOINT_VERSION` 44, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
-  `ENVELOPE_VERSION` 4).
+  (`CHECKPOINT_VERSION` 44 at that measurement; later advanced to the final
+  release schema 45 by the physics-profile change above,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11, `ENVELOPE_VERSION` 4).
 
 - Added: the opt-in additive combination for unbalanced scheduled ventilation.
   A synthetic `[ventilation]` table accepts `combination = "quadrature"` (the
@@ -447,7 +453,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   mode, and cooling counts `ideal_capacity_unsolved_steps` instead of failing
   silently. An arrived zero or wrong-sign request is an authoritative off
   step, and heating engages from the thermostat deadband when an arrived
-  request needs it. The boiler circulation pump scales with the step's duty
+  request needs it. The one exception is a heating-forcing `ModeOverride`
+  (`Heating`/`On` for simple heating; `HeatingHP`/`HeatingER`/`HeatingHPAndER`
+  for heat pumps): a zero or wrong-sign request there means no solved request
+  arrived, so the forced full-duty fallback runs and the delivery predicate
+  and preview report it. Non-heating overrides do not create that exception:
+  an arrived zero or wrong-sign request still holds the unit off. The boiler
+  circulation pump scales with the step's duty
   cycle at every resolution instead of the former contactor-style full draw
   while firing below 300 s, and the solver feedback actor stops emitting dead
   `NonHvacZoneInput` signals to every cycling unit on every step (the 900 s

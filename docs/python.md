@@ -165,7 +165,10 @@ from the constructor, the setter, `SimulationConfig.from_toml`, and
 `Fleet.from_resstock`. The getter returns the configured token and `__repr__`
 includes `physics_profile='...'`. `SimulationConfig.to_toml()` always writes
 the key explicitly; a TOML config that omits it resolves to `"accurate"`.
-The TOML spelling is `[simulation] physics_profile = "accurate" | "fast"`.
+In a `SimulationConfig` TOML document (`SimulationConfig.from_toml()` /
+`to_toml()`) the key is top-level `physics_profile = "accurate" | "fast"`; a
+dwelling or manifest TOML wraps the same config under its `[simulation]`
+table, spelled `[simulation].physics_profile`.
 There is no environment-variable, CLI, feature-flag, HPXML, or override
 selector.
 
@@ -2838,6 +2841,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
   record, or resolved model changed; the digest tracks the defaults tree
   bytes, not numeric output.
 
+
+- 2026-12-30: Heating-forcing `ModeOverride`s (`Heating`/`On` for simple
+  heating; `HeatingHP`/`HeatingER`/`HeatingHPAndER` for heat pumps) own
+  delivery when an ideal request is absent, zero, or wrong-sign, so the
+  forced full-duty fallback runs (forced ER-only backup at its rated capacity,
+  with the delivery predicate and dynamic-duct preview agreeing). Non-heating
+  overrides do not create that exception: an arrived zero or wrong-sign request
+  still holds the unit off. The golden and parity pins are unchanged.
 - 2026-12-30: Warm-up diagnostics name every failing zone and check, and the
   daily peak HVAC load counts total sensible delivery (convective plus
   long-wave radiant). `WarmupResiduals` gains `failing_zones`, a list of
@@ -4444,8 +4455,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `get_hpxml_hvac_systems`, `hvac.rb:5482`), each is asked for its share
   of the remaining sensible load, an explicit zero or wrong-sign
   `IdealCapacity` request holds the member off instead of falling through
-  to the committed thermostat duty (and a zero declared fraction holds
-  `Standby` across `apply_control` and `refresh_ideal_capacity_staging`),
+  to the committed thermostat duty (except under a heating-forcing
+  `ModeOverride`, where it means no solved request arrived and the forced
+  full-duty fallback runs; non-heating overrides do not create that exception),
+  and a
+  zero declared fraction holds
+  `Standby` across `apply_control` and `refresh_ideal_capacity_staging`,
   and the unserved `1 - F` share is injected onto the dedicated
   `ResidualIdealHvac` category when the real systems deliver and at least
   one sits on an energized, non-islanded bus. At that change the residual

@@ -31,9 +31,10 @@ conservation laws are enforced at runtime via invariant checks.
 ## Physics Fidelity Profiles
 
 A run selects one physics fidelity profile through
-`SimulationConfig.physics_profile` (TOML `[simulation].physics_profile`,
-Rust `hares_input::PhysicsProfile`, Python
-`SimulationConfig(..., physics_profile=...)`). The default is `accurate`; an
+`SimulationConfig.physics_profile` (top-level `physics_profile` in a
+`SimulationConfig` TOML document, or `[simulation].physics_profile` inside a
+dwelling/manifest `[simulation]` table; Rust `hares_input::PhysicsProfile`,
+Python `SimulationConfig(..., physics_profile=...)`). The default is `accurate`; an
 absent key resolves to `accurate`, and an unknown token fails closed naming
 both accepted values. No environment variable, CLI flag, feature flag,
 HPXML element, override key, or global selector changes the profile. The
@@ -414,10 +415,11 @@ the B8 example bands beside them:
 A named limitation of the current shortwave model is the absent absorbed-zone
 solar split: transmitted solar is distributed across interior surfaces by
 area-weighted absorptance without a separate absorbed-zone partition, and
-`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. The current
-rows are Case 950 annual cooling 696.616 kWh (at or below the 707 kWh
-ceiling) and Case 900 July 14 RMSE 0.0760 kWh (below the 0.0967 limit), with
-Case 900 cooling 2,439.532 kWh inside the A3 [2,350, 2,600] range. The five
+`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. Case 950
+annual cooling is 696.616 kWh, inside its Annex B8 band [586, 707]
+(the Annex A3 Case 950 row is the Case 950 - Case 900 cooling difference); Case
+900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit), with Case 900 cooling
+2,439.532 kWh inside the A3 [2,350, 2,600] range. The five
 heating rows are: Case 600 4,434.272 kWh (inside [3,993, 4,504]), Case 640
 2,747.274 kWh energy (over 2,682 by +65.274), Case 900 1,768.077 kWh (inside
 [1,379, 1,814]), Case 920 3,411.801 kWh (inside [2,956, 3,607]), and Case

@@ -151,7 +151,8 @@ pub use weather::{
     DataPeriod, FirstHour, LazyHourlyWeather, PressureSource, RecordLabel, RecordLayout,
     RecordStamp, ResampledWeather, StampConvention, WEATHER_EAGER_LIMIT_BYTES, WeatherAddressing,
     WeatherBlockCache, WeatherDstDates, WeatherField, WeatherMeta, WeatherRow, WeatherTimeSeries,
-    WeatherYear, ceiling_fan_months_from_monthly_dry_bulb, mains_climate_from_dry_bulb,
+    WeatherTimezoneSource, WeatherYear, ceiling_fan_months_from_monthly_dry_bulb,
+    mains_climate_from_dry_bulb,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,

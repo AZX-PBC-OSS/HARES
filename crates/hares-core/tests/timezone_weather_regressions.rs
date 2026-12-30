@@ -183,6 +183,7 @@ fn sequential_weather(start_temp_c: f64, rows: usize, timezone_offset_h: f64) ->
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: hares_input::PressureSource::Explicit,
+            timezone_source: hares_input::WeatherTimezoneSource::Explicit,
         },
         design_conditions: None,
         stamps: Vec::new(),
@@ -1648,5 +1649,162 @@ fn environment_manager_rejects_base_offset_overflowing_under_fixed_date_dst() {
             }
         ),
         "expected InvalidCivilOffset(84_600 -> 88_200), got {err:?}"
+    );
+}
+
+/// A partial `[simulation.site_location]` override that omits `utc_offset_h`
+/// must let the site-location resolver fall through to coordinate timezone
+/// lookup rather than locking generated weather metadata to UTC-0.
+#[test]
+fn partial_site_override_generated_weather_resolves_utc_offset_by_timezone_lookup() {
+    let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-07-21T12:00:00-06:00"
+time_res = 3600
+duration = 3600
+warmup = "disabled"
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("partial-site-override.toml");
+    std::fs::write(&path, toml).expect("write temp TOML");
+    let mut dwelling =
+        Dwelling::from_toml_config(&path).expect("partial site override fixture builds");
+    let site = dwelling.resolved_model().site;
+    assert_eq!(
+        site.utc_offset_h, -6.0,
+        "partial site override must resolve UTC offset via coordinate timezone lookup"
+    );
+    assert_eq!(
+        site.utc_offset_source,
+        hares_input::FieldSource::TimezoneLookup,
+        "omitted utc_offset_h must come from TimezoneLookup, not synthetic UTC-0"
+    );
+    dwelling.step().expect("step succeeds");
+    let env = dwelling.latest_env();
+    assert!(
+        env.weather.solar_altitude_deg > 60.0,
+        "expected near-noon solar altitude at local noon (-6) for lon -86.81, got {}",
+        env.weather.solar_altitude_deg
+    );
+    assert!(
+        env.weather.ghi_w_m2 > 700.0,
+        "expected clear-sky noon GHI at local noon, got {}",
+        env.weather.ghi_w_m2
+    );
+}
+
+/// A fractional explicit offset still uses the same local standard-time solar
+/// clock when converting local noon crosses the preceding UTC date.
+#[test]
+fn fractional_generated_weather_timezone_aligns_local_noon_across_utc_date() {
+    let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-07-21T12:00:00+12:45"
+time_res = 3600
+duration = 3600
+warmup = "disabled"
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -168.75
+elevation_m = 0.0
+utc_offset_h = 12.75
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("fractional-offset-local-noon.toml");
+    std::fs::write(&path, toml).expect("write temp TOML");
+    let mut dwelling =
+        Dwelling::from_toml_config(&path).expect("fractional-offset generated fixture builds");
+    assert_eq!(
+        dwelling.resolved_model().site.utc_offset_source,
+        hares_input::FieldSource::CallerOverride
+    );
+    dwelling.step().expect("step succeeds");
+    let env = dwelling.latest_env();
+    assert!(
+        env.weather.solar_altitude_deg > 60.0,
+        "expected near-noon solar altitude at local noon (+12:45), got {}",
+        env.weather.solar_altitude_deg
+    );
+    assert!(
+        env.weather.ghi_w_m2 > 700.0,
+        "expected clear-sky noon GHI after the UTC-date crossing, got {}",
+        env.weather.ghi_w_m2
+    );
+}
+
+/// Generated clear-sky irradiance rows are addressed by local standard hour
+/// and must align with the solved solar position at non-UTC offsets.
+#[test]
+fn declared_generated_weather_timezone_aligns_irradiance_with_solar_position() {
+    let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-07-21T12:00:00-06:00"
+time_res = 3600
+duration = 3600
+warmup = "disabled"
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+utc_offset_h = -6.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("non-utc-local-noon.toml");
+    std::fs::write(&path, toml).expect("write temp TOML");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("non-UTC generated fixture builds");
+    dwelling.step().expect("step succeeds");
+    let env = dwelling.latest_env();
+    assert!(
+        env.weather.solar_altitude_deg > 60.0,
+        "expected near-noon solar altitude at local noon (-6) for lon -86.81, got {}",
+        env.weather.solar_altitude_deg
+    );
+    assert!(
+        env.weather.ghi_w_m2 > 700.0,
+        "expected clear-sky noon GHI at local noon, got {}",
+        env.weather.ghi_w_m2
     );
 }

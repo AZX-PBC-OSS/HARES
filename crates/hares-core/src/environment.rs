@@ -294,6 +294,7 @@ impl StepWeatherEvaluator {
             weather_meta.longitude = site_location.longitude_deg;
             weather_meta.elevation_m = site_location.elevation_m;
             weather_meta.timezone_offset_h = site_location.utc_offset_h;
+            weather_meta.timezone_source = hares_input::WeatherTimezoneSource::Explicit;
             weather_meta.has_embedded_location = true;
         }
         validate_resolved_weather_site(&weather_meta)?;
@@ -439,6 +440,7 @@ impl StepWeatherEvaluator {
         weather_meta.longitude = site_location.longitude_deg;
         weather_meta.elevation_m = site_location.elevation_m;
         weather_meta.timezone_offset_h = site_location.utc_offset_h;
+        weather_meta.timezone_source = hares_input::WeatherTimezoneSource::Explicit;
         weather_meta.has_embedded_location = true;
         validate_resolved_weather_site(&weather_meta)?;
 
@@ -4491,6 +4493,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -6382,6 +6385,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7441,6 +7445,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7510,6 +7515,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7591,6 +7597,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7675,6 +7682,7 @@ mod tests {
                     station_wmo: None,
                     dst_dates: WeatherDstDates::Absent,
                     pressure_source: hares_input::PressureSource::Explicit,
+                    timezone_source: hares_input::WeatherTimezoneSource::Explicit,
                 },
                 design_conditions: None,
                 stamps: Vec::new(),

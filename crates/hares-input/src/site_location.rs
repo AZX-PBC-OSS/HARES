@@ -49,7 +49,7 @@ use std::sync::OnceLock;
 use chrono::{NaiveDate, Offset, TimeZone};
 
 use crate::hpxml::Site;
-use crate::{PressureSource, WeatherDstDates, WeatherMeta};
+use crate::{PressureSource, WeatherDstDates, WeatherMeta, WeatherTimezoneSource};
 
 /// Process-wide [`tzf_rs::EmbeddedFinder`]. The embedded finder queries the
 /// bundled dataset in place instead of decoding polygons onto the heap, so
@@ -387,6 +387,7 @@ impl SiteLocation {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::Explicit,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -533,14 +534,17 @@ fn resolve_coord(
 /// cross-source disagreement and an `info!` announcing the final values and
 /// their provenance, through [`emit_site_diagnostics`].
 ///
-/// Whether the weather file's lat/lon/timezone are real or `0.0` placeholders
-/// is read from [`WeatherMeta::has_embedded_location`]: EPW/PSM3/TMY3 set it
-/// `true` (their headers carry location), ResStock CSV sets it `false` (its
-/// site-independent parse uses `0.0` placeholders). When `false` the zero
-/// placeholders are treated as absent so a genuine equator/prime-meridian/UTC
-/// site is never confused with
-/// a missing value. A direct ResStock parse's non-zero location fields remain
-/// lowest-precedence sources because the caller supplied them explicitly.
+/// Whether the weather file's latitude, longitude, and elevation are real or
+/// `0.0` placeholders is read from [`WeatherMeta::has_embedded_location`]:
+/// EPW/PSM3/TMY3 set it `true` (their headers carry location), ResStock CSV
+/// sets it `false` (its site-independent parse uses `0.0` placeholders). When
+/// `false` the zero placeholders are treated as absent so a genuine
+/// equator/prime-meridian/UTC site is never confused with a missing value. A
+/// direct ResStock parse's non-zero location fields remain lowest-precedence
+/// sources because the caller supplied them explicitly. The timezone also
+/// requires [`WeatherTimezoneSource::Explicit`], so generated weather's
+/// coordinate-derived solar-clock offset does not masquerade as a weather-file
+/// declaration.
 #[must_use]
 pub fn resolve_site_location(
     site: &Site,
@@ -572,8 +576,15 @@ pub fn resolve_site_location_with_diagnostics(
     let weather_lat = (has_location || weather.latitude != 0.0).then_some(weather.latitude);
     let weather_lon = (has_location || weather.longitude != 0.0).then_some(weather.longitude);
     let weather_elev = (has_location || weather.elevation_m != 0.0).then_some(weather.elevation_m);
-    let weather_tz =
-        (has_location || weather.timezone_offset_h != 0.0).then_some(weather.timezone_offset_h);
+    let weather_tz = match weather.timezone_source {
+        WeatherTimezoneSource::Explicit => {
+            (has_location || weather.timezone_offset_h != 0.0).then_some(weather.timezone_offset_h)
+        }
+        // A coordinate-derived offset only drives generated weather's own
+        // solar clock; site resolution must derive provenance from its own
+        // coordinates instead of labelling it as the weather file's.
+        WeatherTimezoneSource::CoordinateDerived => None,
+    };
 
     let mut diagnostics = Vec::new();
     let (latitude_deg, latitude_source) = resolve_coord(
@@ -791,6 +802,7 @@ mod tests {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::Explicit,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         }
     }
 
@@ -854,6 +866,27 @@ mod tests {
         // Alabama (33.5, -86.5) → America/Chicago → CST = UTC-6 (standard time).
         assert_eq!(loc.utc_offset_h, -6.0);
         assert_eq!(loc.utc_offset_source, FieldSource::TimezoneLookup);
+    }
+
+    /// A coordinate-derived weather timezone only drives generated weather's
+    /// own solar clock; the resolver ignores it and derives the offset (with
+    /// its own provenance) from the site coordinates instead of producing a
+    /// spurious weather-file disagreement.
+    #[test]
+    fn coordinate_derived_weather_timezone_falls_through_to_lookup() {
+        let s = site(Some(33.5), Some(-86.5), Some(100.0), None);
+        let mut w = weather_embedded(33.5, -86.5, 100.0, -6.0);
+        w.timezone_source = WeatherTimezoneSource::CoordinateDerived;
+        let (loc, diagnostics) =
+            resolve_site_location_with_diagnostics(&s, &w, &SiteLocationOverride::default());
+        assert_eq!(loc.utc_offset_h, -6.0);
+        assert_eq!(loc.utc_offset_source, FieldSource::TimezoneLookup);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|event| matches!(event, SiteDiagnostic::Disagreement { .. })),
+            "a coordinate-derived synthetic timezone must not disagree with the site: {diagnostics:?}"
+        );
     }
 
     /// A caller override wins over both HPXML and the weather file.

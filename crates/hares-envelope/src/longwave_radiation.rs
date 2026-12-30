@@ -475,44 +475,6 @@ impl ScriptFCoefficients {
         self.exact_correction_impl(area_emissivity, linear_h_area, t_surfaces_c, out);
     }
 
-    /// Exact-minus-linearised interior longwave correction and its analytic
-    /// Jacobian with respect to the surface temperatures, evaluated in one
-    /// pass over the enclosure. `jacobian` is written row-major
-    /// (`d correction_i / d temperature_j`); non-finite temperatures or
-    /// invalid shapes write zeros to both outputs.
-    #[cfg(test)]
-    pub(crate) fn exact_correction_and_jacobian_w_into_slice(
-        &self,
-        area_emissivity: &[f64],
-        linear_h_area: &[f64],
-        t_surfaces_c: &[f64],
-        out: &mut [f64],
-        jacobian: &mut [f64],
-    ) {
-        let n = self.e_sigma_a.len();
-        if n == 6
-            && area_emissivity.len() == 6
-            && linear_h_area.len() == 6
-            && t_surfaces_c.len() == 6
-            && out.len() == 6
-            && jacobian.len() == 36
-        {
-            let area = area_emissivity.try_into().expect("length checked above");
-            let linear = linear_h_area.try_into().expect("length checked above");
-            let temps = t_surfaces_c.try_into().expect("length checked above");
-            let out = out.try_into().expect("length checked above");
-            self.exact_correction_and_jacobian_fixed::<6>(area, linear, temps, out, jacobian);
-            return;
-        }
-        self.exact_correction_and_jacobian_impl(
-            area_emissivity,
-            linear_h_area,
-            t_surfaces_c,
-            out,
-            jacobian,
-        );
-    }
-
     /// Exact-minus-linearised correction with the per-surface derivative row
     /// factors: `jacobian[i][j] = diag[i] * delta_ij + weight[i] * d_total[j]
     ///   - linear[i] * ea_weight[j]`. The caller can project this rank-two
@@ -639,7 +601,6 @@ impl ScriptFCoefficients {
             let exact = total_out * weights[i] - out[i];
             let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
             out[i] = exact - linear;
-            let _ = diag[i];
         }
     }
 
@@ -700,116 +661,6 @@ impl ScriptFCoefficients {
     #[must_use]
     pub(crate) fn total_ea(&self) -> f64 {
         self.total_ea
-    }
-
-    #[cfg(test)]
-    fn exact_correction_and_jacobian_fixed<const N: usize>(
-        &self,
-        area_emissivity: &[f64; N],
-        linear_h_area: &[f64; N],
-        t_surfaces_c: &[f64; N],
-        out: &mut [f64; N],
-        jacobian: &mut [f64],
-    ) {
-        let esa: &[f64; N] = self
-            .e_sigma_a
-            .as_slice()
-            .try_into()
-            .expect("coefficient count matches enclosure");
-        let weights: &[f64; N] = self
-            .radiosity_weights
-            .as_slice()
-            .try_into()
-            .expect("weight count matches enclosure");
-        if self.total_ea <= 0.0 || t_surfaces_c.iter().any(|t| !t.is_finite()) {
-            out.fill(0.0);
-            jacobian[..N * N].fill(0.0);
-            return;
-        }
-        let mut total_out = 0.0_f64;
-        let mut weighted_temp = 0.0_f64;
-        for i in 0..N {
-            let t_c = t_surfaces_c[i];
-            let j_out = esa[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
-            out[i] = j_out;
-            total_out += j_out;
-            weighted_temp += area_emissivity[i] * t_c;
-        }
-        let t_mrt = weighted_temp / self.total_ea;
-        let inv_total_ea = 1.0 / self.total_ea;
-        for j in 0..N {
-            let t_k = t_surfaces_c[j] + CELSIUS_TO_KELVIN;
-            let t3 = t_k * t_k * t_k;
-            let d_total_j = 4.0 * esa[j] * t3;
-            let ea_weight = area_emissivity[j] * inv_total_ea;
-            for i in 0..N {
-                let mut derivative = d_total_j * weights[i] - linear_h_area[i] * ea_weight;
-                if i == j {
-                    derivative += linear_h_area[i] - 4.0 * esa[i] * t3;
-                }
-                jacobian[i * N + j] = derivative;
-            }
-        }
-        for i in 0..N {
-            let exact = total_out * weights[i] - out[i];
-            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
-            out[i] = exact - linear;
-        }
-    }
-
-    #[cfg(test)]
-    fn exact_correction_and_jacobian_impl(
-        &self,
-        area_emissivity: &[f64],
-        linear_h_area: &[f64],
-        t_surfaces_c: &[f64],
-        out: &mut [f64],
-        jacobian: &mut [f64],
-    ) {
-        let n = self.e_sigma_a.len();
-        let valid = n > 0
-            && area_emissivity.len() == n
-            && linear_h_area.len() == n
-            && t_surfaces_c.len() == n
-            && out.len() == n
-            && jacobian.len() == n * n
-            && self.total_ea > 0.0
-            && t_surfaces_c.iter().all(|t| t.is_finite());
-        if !valid {
-            out.fill(0.0);
-            jacobian.fill(0.0);
-            return;
-        }
-        let mut total_out = 0.0_f64;
-        let mut weighted_temp = 0.0_f64;
-        for i in 0..n {
-            let t_c = t_surfaces_c[i];
-            let j_out = self.e_sigma_a[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
-            out[i] = j_out;
-            total_out += j_out;
-            weighted_temp += area_emissivity[i] * t_c;
-        }
-        let t_mrt = weighted_temp / self.total_ea;
-        let inv_total_ea = 1.0 / self.total_ea;
-        for j in 0..n {
-            let t_k = t_surfaces_c[j] + CELSIUS_TO_KELVIN;
-            let t3 = t_k * t_k * t_k;
-            let d_total_j = 4.0 * self.e_sigma_a[j] * t3;
-            let ea_weight = area_emissivity[j] * inv_total_ea;
-            for i in 0..n {
-                let mut derivative =
-                    d_total_j * self.radiosity_weights[i] - linear_h_area[i] * ea_weight;
-                if i == j {
-                    derivative += linear_h_area[i] - 4.0 * self.e_sigma_a[i] * t3;
-                }
-                jacobian[i * n + j] = derivative;
-            }
-        }
-        for i in 0..n {
-            let exact = total_out * self.radiosity_weights[i] - out[i];
-            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
-            out[i] = exact - linear;
-        }
     }
 
     fn exact_correction_fixed<const N: usize>(

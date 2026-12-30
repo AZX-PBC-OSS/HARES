@@ -39,9 +39,10 @@ use super::{
         register_ebm_telemetry_keys, resolve_setpoints_for_control_shortcut, served_zone_ports,
         simple_heating_dynamic_ideal_capacity_has_delivery, simple_heating_forced_off,
         simple_heating_ideal_capacity_has_delivery, simple_heating_ideal_forced_off,
-        simple_heating_setpoint_state, simple_hvac_controller_snapshot, step_equivalent_battery,
-        unavailable_period_forces_off, update_heating_control,
-        validate_checkpointed_simple_heating_controller, write_ebm_telemetry,
+        simple_heating_mode_override_forces_heat, simple_heating_setpoint_state,
+        simple_hvac_controller_snapshot, step_equivalent_battery, unavailable_period_forces_off,
+        update_heating_control, validate_checkpointed_simple_heating_controller,
+        write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -546,7 +547,7 @@ impl Equipment for ElectricFurnace {
             && !control_forced_off;
         if dynamic_requested {
             if ideal_capacity_w <= f64::EPSILON {
-                if self.mode_override.is_none() {
+                if !simple_heating_mode_override_forces_heat(self.mode_override) {
                     duty = 0.0;
                 }
             } else if let Some(resolution) = dynamic_resolution.as_ref() {
@@ -1231,6 +1232,7 @@ impl Equipment for ElectricFurnace {
                     self.served_full_on_sensible_w(env),
                     solved_capacity_w,
                     BusAvailability::of(&env.grid, self.electrical_bus_id()).fraction(),
+                    self.mode_override,
                 );
         }
         simple_heating_ideal_capacity_has_delivery(
@@ -1238,6 +1240,7 @@ impl Equipment for ElectricFurnace {
             self.use_ideal,
             self.rated_capacity_w,
             solved_capacity_w,
+            self.mode_override,
         )
     }
 
@@ -1629,7 +1632,7 @@ impl Equipment for GasFurnace {
             && !control_forced_off;
         if dynamic_requested {
             if ideal_capacity_w <= f64::EPSILON {
-                if self.mode_override.is_none() {
+                if !simple_heating_mode_override_forces_heat(self.mode_override) {
                     duty = 0.0;
                 }
             } else if let Some(resolution) = dynamic_resolution.as_ref() {
@@ -2293,6 +2296,7 @@ impl Equipment for GasFurnace {
                     self.served_full_on_sensible_w(env),
                     solved_capacity_w,
                     BusAvailability::of(&env.grid, self.electrical_bus_id()).fraction(),
+                    self.mode_override,
                 );
         }
         simple_heating_ideal_capacity_has_delivery(
@@ -2300,6 +2304,7 @@ impl Equipment for GasFurnace {
             self.use_ideal,
             self.rated_capacity_w,
             solved_capacity_w,
+            self.mode_override,
         )
     }
 

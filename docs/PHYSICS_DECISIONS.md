@@ -287,9 +287,13 @@ their staging lockouts). Cooling counts these dispatch-starved steps in
 For non-forced ideal control, an arrived zero or wrong-sign request is an
 authoritative off step; during an active forced heating call only a strictly
 positive request is authoritative, and a zero or wrong-sign request takes the
-forced heat-pump full-duty fallback. Heating engages from inside the thermostat
-deadband when a request arrives, and cooling keeps its latch gate; both are
-intentional.
+forced full-duty fallback (with forced ER backup sized at rated capacity, the
+matching delivery predicate and dynamic-duct preview reporting it). The forced
+heating modes are `Heating`/`On` for simple heating and
+`HeatingHP`/`HeatingER`/`HeatingHPAndER` for heat pumps; a non-heating override
+does not create that exception, so an arrived zero or wrong-sign request still
+holds the unit off. Heating engages from inside the thermostat deadband when a
+request arrives, and cooling keeps its latch gate; both are intentional.
 
 OCHRE's own control law differs by resolution, and an earlier revision of
 this section cited it wrongly: OCHRE defaults `use_ideal_capacity` to true
@@ -7118,11 +7122,9 @@ singularity; the same dry-air mass flow carries water vapour.
 
 The conductance is frozen once at step start (a single pass, no Picard
 iteration). The thermal step composes the doorway exchange with the live
-full-column Woodbury operator, or with the experimental `PerStepTarp` diagonal
-operator when that path is selected, through the fixed operator's Green's
-response so infiltration-versus-doorway and conduction-versus-doorway splitting
-errors are eliminated and the committed sensible flows are pairwise equal and
-opposite. The humidity solver consumes those shared dry-air mass flows in a
+full-column Woodbury operator through the fixed operator's Green's response so
+infiltration-versus-doorway and conduction-versus-doorway splitting errors are
+eliminated and the committed sensible flows are pairwise equal and opposite. The humidity solver consumes those shared dry-air mass flows in a
 simultaneous symmetric positive-definite M-matrix solve with a preallocated
 flat Cholesky factor, publishes each exchange's moisture mass flow, and clamps
 zone humidity ratios to saturation only after the solve. The joint `K x K`
@@ -7610,84 +7612,6 @@ Pinning tests: `crates/hares-equipment/src/hvac/multi_head/tests.rs`,
 `crates/hares-equipment/src/hvac/multi_head/checkpoint.rs`, and
 `crates/hares-core/tests/multi_head_runtime.rs`.
 
-## The conformant Phase 3 BESTEST/A3 measurement gate and numeric pin reconciliation
-
-The live Phase 3 measurement ran on the conformant Section 7 tree after the
-unified two-sided StarMesh TARP interior convection, the raised-floor and
-site/material corrections, and the settled additive night ventilation. The
-A3 record prints every evaluated result as WITHIN its range; both groups
-still REFUSE a conformance claim because 26 low-mass and 21 high-mass range
-cases have no annual fixture. Case 900 July 14 RMSE is 0.0862 kWh against
-the 0.0967 limit, Case 900 February 1 RMSE is 0.1086 kWh against 0.3716,
-Case 600 July 14 RMSE is 0.0829 kWh against 0.1921, and Case 600 February 1
-RMSE is 0.1468 kWh against 0.4194. The five sensitivity rows are WITHIN:
-640-600 heating -1700.129 kWh and cooling -241.026 kWh, 650-600 cooling
--1087.395 kWh, 920-900 heating 1675.521 kWh and cooling 370.914 kWh, and
-950-900 cooling -1717.223 kWh.
-
-**Measured Phase 4 gate:** Case 950 annual cooling is 704.184762 kWh (at or
-below the 707 kWh ceiling), Case 900 July 14 RMSE is 0.0862 kWh (below the
-0.0967 limit), and Case 900 annual cooling is 2421.408002 kWh (inside the
-A3 [2350, 2600] hard guard). The measurement gate therefore skips the
-absorbed-zone solar split; `crates/hares-envelope/src/thermal_solver/solar.rs`
-is unchanged, and no Phase 4 conservation surface was added.
-
-**Measured heating rows for the open heating disposition:** Case 600
-4514.683196 kWh (over the 4504 ceiling), Case 640 heating energy
-2814.554242 kWh (over 2682), Case 900 1824.971037 kWh (over 1814), Case 920
-3500.492378 kWh (inside [2956, 3607]), and Case 195 4069.565270 kWh (inside
-[3951, 4217]). Three of the five rows remain outside B8, so the heating
-disposition stays open with these exact measurements; no constant, band, or
-timestep is tuned.
-
-**Annual timestep sweep (3600 -> 900 -> 300 s):** Case 600 heating
-4514.683196 -> 4513.223165 -> 4520.507990 kWh and cooling 5963.141700 ->
-5989.603390 -> 6012.622400 kWh; Case 900 heating 1824.971037 ->
-1799.167721 -> 1796.192461 kWh and cooling 2421.408002 -> 2413.398193 ->
-2420.838175 kWh; Case 650 cooling 4875.746403 -> 4852.602422 -> 4863.375061
-kWh; Case 950 cooling 704.184762 -> 693.763539 -> 694.149852 kWh; Case
-600FF peak 67.322688 -> 66.665816 -> 66.549651 C; Case 900FF peak
-44.826769 -> 44.573130 -> 44.520473 C. Every refinement stays within the
-unchanged 5 percent convergence bound.
-
-**Non-BESTEST pin reconciliation.** The settled interior TARP convection
-moves the OCHRE comparison pins; each moved anchor is re-measured, and the
-two gross-regression ballpark bounds are re-based on the measured known
-differences rather than weakening a physics assertion:
-
-- `tests/conditioned_oracle.rs`: the winter 48 h heating mean is 1823.97 W
-  against OCHRE's 2543.78 W (719.8 W; the compact-Kiva floor heat-gain
-  difference is 448.5 W against OCHRE's -724.8 W), so the gross-regression
-  ballpark bound moves from 600 W to 800 W as in the earlier 500 -> 600 W
-  Kiva re-pin. Ideal and dynamic winter, spring, and summer checks pass.
-- `tests/parity/metrics.rs`: the TARP-driven two-sided records move to the
-  live measured pairs: `cz6b_resistance_res_wh` HVAC 5.296925517 vs
-  6.383620372 kWh and total site 5.617285309 vs 6.703980164 kWh;
-  `cz4a_ashp_hpwh_active` attic MAE 1.749375905 C;
-  `resstock_bldg0112631_24h` HVAC actual 44.226860682 kWh with peak
-  0.920562882 kW and water-heating actual 12.484825831 kWh against the
-  unchanged OCHRE references; and `cz5a_minisplit_gas_wh` peak HVAC power
-  takes a two-sided 2 percent `RecordedDivergence` lock at 11.733299822 vs
-  14.809398647 kW because its raw 20.77 percent deviation now exceeds the
-  default 20 percent one-sided band. All 13 parity fixtures execute and
-  pass their 70 checks.
-- `tests/python/test_ochre_parity.py`: the 24 h HARES heating draw moves
-  24.0117 -> 22.3728 kWh and total 45.4191 -> 43.7803 kWh (the OCHRE side,
-  cooling, and water heating are unchanged).
-- `tests/python/test_thermal_trace.py`: the 48 h HARES heating draw moves
-  24.8884 -> 22.8180 kWh, worst-6 h divergence 2.1208 -> 2.2069 C, 48 h
-  mean 0.4492 -> 0.4503 C, overnight worst 1.1403 -> 1.1569 C, and
-  overnight mean 0.4315 -> 0.4523 C; the OCHRE side and window solar
-  records are unchanged.
-
-At that point the remaining out-of-band BESTEST rows stayed on their
-unchanged measured drift baselines: Case 600 heating, Case 640 heating
-energy, Case 900 heating, and Case 900FF minimum. The exact-T^4 interior
-longwave and dynamic ISO 15099 window convection decision below
-subsequently moved Case 600 heating, Case 900 heating, and Case 900FF
-minimum inside their bands; only Case 640 heating energy remains outside
-its band on the measured drift baseline.
-
 ## The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection
 
 The StarMesh A-matrix bakes interior radiation conductances linearised at
@@ -7776,9 +7700,10 @@ Case 900FF minimum enters [0.6, 2.2] C at 0.773108 C (+0.173108 K margin);
 Case 600 heating and Case 900 heating enter their B8 bands; Case 640
 heating energy is the only remaining B8 residual (2747.274 kWh, +65.274
 over 2682) and keeps the heating disposition open. All 15 evaluated A3 rows are WITHIN, both A3 groups remain REFUSED only for the unchanged
-incomplete fixture set, 900C 2439.532 is inside [2350, 2600], 950C
-696.616 <= 707, R900 0.0760 < 0.0967, R600 0.0797 < 0.1921, and every
-default timestep-sweep metric stays within the unchanged 5 percent bound.
+incomplete fixture set, 900C 2439.532 is inside [2350, 2600], R900 0.0760 <
+0.0967, R600 0.0797 < 0.1921, and every default timestep-sweep metric stays
+within the unchanged 5 percent bound. Case 950 annual cooling 696.616 <= 707
+is an Annex B8 band [586, 707], not an Annex A3 row.
 No BESTEST band, drift tolerance, fixture U/SHGC, schema, or golden file was
 changed.
 
@@ -7786,10 +7711,10 @@ A named limitation of the current shortwave model is the absent absorbed-zone
 solar split: transmitted solar is distributed across interior surfaces by
 area-weighted absorptance without a separate absorbed-zone partition, and
 `crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. The current
-rows remain within the Annex A3 ranges: Case 950 annual cooling 696.616 kWh
-is at or below the 707 kWh ceiling, Case 900 July 14 RMSE 0.0760 kWh is below
-the 0.0967 limit, and Case 900 annual cooling 2439.532 kWh is inside the A3
-[2350, 2600] range. All five heating rows are recorded: Case 600 4434.272 kWh
+Case 950 annual cooling 696.616 kWh sits inside its Annex B8 band [586, 707]
+(the Annex A3 Case 950 row is the Case 950 - Case 900 cooling difference),
+Case 900 July 14 RMSE 0.0760 kWh is below the 0.0967 limit, and Case 900
+annual cooling 2439.532 kWh is inside the A3 [2350, 2600] range. All five heating rows are recorded: Case 600 4434.272 kWh
 inside [3993, 4504], Case 640 2747.274 kWh energy over 2682, Case 900
 1768.077 kWh inside [1379, 1814], Case 920 3411.801 kWh inside [2956, 3607],
 and Case 195 4069.213 kWh inside [3951, 4217]; Case 640 alone remains outside

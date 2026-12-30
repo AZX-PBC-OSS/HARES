@@ -1986,14 +1986,17 @@ impl HeatPumpHeaterCore {
             return OperatingMode::Standby;
         }
 
-        // If a ModeOverride forces Off, short-circuit thermostat.
-        if matches!(self.ctrl_mode_override, Some(OperatingMode::Off))
+        // A non-heating override or load shed short-circuits thermostat.
+        if self
+            .ctrl_mode_override
+            .is_some_and(|mode| !self.forced_mode_has_call(mode))
             || self.dr_load_fraction <= 0.0
         {
             resolve_setpoints_for_control_shortcut(&mut self.hvac, env);
-            self.hvac.runtime.last_speed_index = 0;
-            self.hvac.runtime.last_speed_frac = 0.0;
-            self.hvac.runtime.duty_cycle = 0.0;
+            if self.er_was_on {
+                self.last_er_off_at = Some(env.current_time);
+            }
+            self.reset_staging();
             self.operating_mode = OperatingMode::Off;
             return OperatingMode::Off;
         }
@@ -5519,9 +5522,13 @@ impl HeatPumpHeaterCore {
     /// heating call, or a positive request whose DSE inversion fails closed
     /// to zero.
     fn ideal_request_holds_off(&self) -> bool {
-        // A forced mode owns the delivery decision: a zero request means no
-        // solved request arrived, so the full-duty forced fallback still runs.
-        if self.ctrl_mode_override.is_some() {
+        // A forced heating mode owns the delivery decision: a zero request
+        // means no solved request arrived, so the full-duty forced fallback
+        // still runs. A non-heating override holds off like any other step.
+        if self
+            .ctrl_mode_override
+            .is_some_and(|mode| self.forced_mode_has_call(mode))
+        {
             return false;
         }
         self.use_ideal
@@ -11831,6 +11838,46 @@ mod tests {
                 OperatingMode::HeatingER | OperatingMode::HeatingHPAndER
             ),
             "the first declining step must release the soft lockout, got {mode_release:?}"
+        );
+    }
+
+    #[test]
+    fn standby_override_releases_er_before_normal_control_resumes() {
+        let cfg = heater_config_with(|typed| {
+            typed.er_hard_lockout_time_s = Some(0.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.hp_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(1.6);
+        });
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &make_env(18.0, 0.0, 0)).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::HeatingER,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&make_env(18.0, 0.0, 0)),
+            OperatingMode::HeatingER
+        );
+
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Standby,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&make_env(20.0, 0.0, 60)),
+            OperatingMode::Off
+        );
+
+        // At 20 C the compressor is locked out and ER is above its 19.4 C
+        // turn-on threshold. Normal control can re-engage ER here only if
+        // Standby left the previous ER call latched.
+        eq.apply_control(&ControlSignal::ModeOverrideRelease)
+            .unwrap();
+        assert_eq!(
+            eq.update_control(&make_env(20.0, 0.0, 120)),
+            OperatingMode::Off,
+            "with the compressor locked out, normal control must not resurrect ER above its turn-on threshold"
         );
     }
 

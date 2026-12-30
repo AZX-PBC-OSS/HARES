@@ -546,9 +546,11 @@ Full implementation details — RC construction, discretization, per-timestep re
 (`Accurate`, the default, and `Fast`, the explicit provisional and
 unadvertised opt-in), carried on `SimulationConfig.physics_profile` beside
 `strict_envelope_lut`.
-It is spelled `[simulation].physics_profile` in TOML, defaults to `accurate`
-when absent, rejects unknown tokens naming both accepted labels, and always
-serializes explicitly. There is no environment, CLI, feature-flag, HPXML,
+In a `SimulationConfig` TOML document it is spelled top-level
+`physics_profile`; a dwelling or manifest TOML wraps it as
+`[simulation].physics_profile`. It defaults to `accurate` when absent, rejects
+unknown tokens naming both accepted labels, and always serializes explicitly.
+There is no environment, CLI, feature-flag, HPXML,
 override, or global selector. The profile travels as one identity through
 config, run provenance, replay exports, dwelling checkpoints, fleet
 snapshots, and golden manifests/headers; the input schema version is

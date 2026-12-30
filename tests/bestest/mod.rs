@@ -923,7 +923,7 @@ fn case_600ff_zone_air_balance_residual_bounded() {
 /// 44.823550 C, minimum 0.773108 C). Both bands remain the unchanged
 /// published oracles.
 #[test]
-fn case_900ff_free_float_extremes_match_b8_bands_or_measured_baselines() {
+fn case_900ff_free_float_extremes_match_b8_bands() {
     let case = core_cases()
         .into_iter()
         .find(|c| c.id == "900FF")
@@ -938,16 +938,7 @@ fn case_900ff_free_float_extremes_match_b8_bands_or_measured_baselines() {
     );
     let failures: Vec<String> = checks
         .iter()
-        .filter(|check| {
-            if check.passed {
-                return false;
-            }
-            let Some(base) = drift_baseline(check.case_id, check.metric) else {
-                return true;
-            };
-            let tol = 0.01 * base.abs().max(1e-9);
-            (check.value - base).abs() > tol
-        })
+        .filter(|check| !check.passed)
         .map(|check| {
             let distance = if check.value < check.min {
                 check.value - check.min
@@ -955,8 +946,7 @@ fn case_900ff_free_float_extremes_match_b8_bands_or_measured_baselines() {
                 check.value - check.max
             };
             format!(
-                "case 900FF {} = {:.4} C sits outside B8 band [{:.1}, {:.1}] C by {:+.4} C \
-                 and does not match its measured drift baseline",
+                "case 900FF {} = {:.4} C sits outside B8 band [{:.1}, {:.1}] C by {:+.4} C",
                 check.metric, check.value, check.min, check.max, distance
             )
         })

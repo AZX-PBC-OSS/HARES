@@ -243,8 +243,11 @@ glass-node input columns, keeps the baked 293.15 K linearized StarMesh
 conductances, and applies the static U-factor window interior film.
 
 The explicit `PerStepTarp` diagonal runtime path is retired: there is no
-`FilmCoefficientModel`, no diagonal convection injection, and no legacy
-identity-coupled stepping branch. `ThermalSnapshot::last_diag_coupling`
+`FilmCoefficientModel`, no diagonal convection injection, and the production
+runtime has no legacy identity-coupled stepping branch. The low-level public
+API `state_space.rs::solve_for_scalar_input_identity_coupled` remains
+available for direct state-space callers, but the production interior-exchange
+projection does not use it. `ThermalSnapshot::last_diag_coupling`
 remains in the v11 snapshot wire layout as an always-`None` field; a restored snapshot
 supplying `Some(_)` fails closed with a clear validation error.
 
@@ -954,7 +957,7 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |
 | `hares-envelope/src/state_space.rs` | ZOH discretization, full-column Woodbury coupling, matrix_exp, stepping |
-| `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized |
+| `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized matrix plus Accurate exact-T^4 correction/Jacobian row-factor kernels |
 | `hares-physics/src/infiltration.rs` | ASHRAE wind-stack, ELA, ACH, natural vent |
 | `hares-physics/src/kiva_2d.rs` | Compact 2D ground geometry, initialization, and Peaceman-Rachford ADI stepping |
 | `hares-physics/src/solar.rs` | EnergyPlus glazing curves, Perez tilted irradiance |

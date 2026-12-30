@@ -542,10 +542,23 @@ mod tests {
     }
     #[test]
     fn analytic_temperature_derivatives_match_finite_differences() {
-        let prepared = WindowInteriorConvectionPrepared::new(1.2192, 90.0);
+        // One case per TiltKind and per derivative sub-regime: LowTilt (5 deg),
+        // Vertical sub-/super-critical (90 deg), Steep low-clamped / interior /
+        // high-clamped (120 deg), and Downward / capped (180 deg).
+        let cases = [
+            ("low_tilt", 1.2192, 5.0, 15.0, 25.0),
+            ("vertical_subcritical", 1.2192, 90.0, 15.0, 25.0),
+            ("vertical_supercritical", 4.0, 90.0, 51.0, 21.0),
+            ("steep_low_clamped", 0.05, 120.0, 19.0, 20.0),
+            ("steep_interior", 2.0, 120.0, 10.0, 20.0),
+            ("steep_high_clamped", 5.0, 120.0, -9.0, 21.0),
+            ("downward", 1.2192, 180.0, 15.0, 25.0),
+            ("downward_capped", 5.0, 180.0, 0.0, 30.0),
+        ];
         let pressure = 101_325.0;
         let humidity = 0.008;
-        for (surface_c, air_c) in [(22.0, 18.0), (16.0, 22.0), (30.0, 28.5), (5.0, 21.0)] {
+        for (label, height, tilt, surface_c, air_c) in cases {
+            let prepared = WindowInteriorConvectionPrepared::new(height, tilt);
             let (h, dh_surface, dh_air) =
                 prepared.h_and_derivatives_w_m2_k(surface_c, air_c, pressure, humidity);
             let eps = 1.0e-5;
@@ -555,14 +568,17 @@ mod tests {
             let h_air_plus = prepared.h_w_m2_k(surface_c, air_c + eps, pressure, humidity);
             let h_air_minus = prepared.h_w_m2_k(surface_c, air_c - eps, pressure, humidity);
             let finite_air = (h_air_plus - h_air_minus) / (2.0 * eps);
-            assert!((h - prepared.h_w_m2_k(surface_c, air_c, pressure, humidity)).abs() < 1e-14);
+            assert!(
+                (h - prepared.h_w_m2_k(surface_c, air_c, pressure, humidity)).abs() < 1e-14,
+                "{label}: value/derivative evaluation mismatch"
+            );
             assert!(
                 (dh_surface - finite_surface).abs() < 1e-4 * dh_surface.abs().max(1.0),
-                "surface derivative at ({surface_c},{air_c}): analytic {dh_surface}, finite {finite_surface}, h {h}"
+                "{label}: surface derivative at ({surface_c},{air_c}): analytic {dh_surface}, finite {finite_surface}, h {h}"
             );
             assert!(
                 (dh_air - finite_air).abs() < 1e-4 * dh_air.abs().max(1.0),
-                "air derivative at ({surface_c},{air_c}): analytic {dh_air}, finite {finite_air}, h {h}"
+                "{label}: air derivative at ({surface_c},{air_c}): analytic {dh_air}, finite {finite_air}, h {h}"
             );
         }
     }

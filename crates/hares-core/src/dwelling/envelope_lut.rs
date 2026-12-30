@@ -2555,8 +2555,65 @@ mod tests {
         }
     }
 
-    /// A raised-floor boundary's exterior overrides zero the static
-    /// baseline wind factor and carry the Table 5-6 Rough texture and the
+    /// Invalid exterior optics and wind factors are rejected during boundary
+    /// conversion with the owning boundary and field named.
+    #[test]
+    fn invalid_boundary_exterior_override_optics_and_wind_factor_are_rejected() {
+        use hares_input::hpxml::BoundaryExteriorOverride;
+
+        let store = load_defaults_store();
+        for (field, value) in [
+            ("solar_absorptance", -0.1),
+            ("solar_absorptance", 1.1),
+            ("solar_absorptance", f64::NAN),
+            ("solar_absorptance", f64::INFINITY),
+            ("emittance", -0.1),
+            ("emittance", 1.1),
+            ("emittance", f64::NAN),
+            ("emittance", f64::INFINITY),
+            ("wind_factor", -1.0),
+            ("wind_factor", f64::NAN),
+            ("wind_factor", f64::INFINITY),
+        ] {
+            let mut bd = lut_wall("invalid-override", None);
+            bd.exterior = hares_types::ZoneRef::Outdoor;
+            let overrides = match field {
+                "solar_absorptance" => BoundaryExteriorOverride {
+                    solar_absorptance: Some(value),
+                    emittance: None,
+                    roughness: None,
+                    wind_factor: None,
+                },
+                "emittance" => BoundaryExteriorOverride {
+                    solar_absorptance: None,
+                    emittance: Some(value),
+                    roughness: None,
+                    wind_factor: None,
+                },
+                "wind_factor" => BoundaryExteriorOverride {
+                    solar_absorptance: None,
+                    emittance: None,
+                    roughness: None,
+                    wind_factor: Some(value),
+                },
+                _ => unreachable!("field table is exhaustive"),
+            };
+            bd.exterior_override = Some(overrides);
+            let err = convert_single(bd, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+                .expect_err("invalid boundary exterior override must be rejected")
+                .to_string();
+            assert!(
+                err.contains("invalid-override"),
+                "names the boundary: {err}"
+            );
+            assert!(err.contains(field), "names the field {field}: {err}");
+            assert!(
+                err.contains("must be finite"),
+                "names the finite boundary for {field}: {err}"
+            );
+        }
+    }
+
     /// separate exterior optics into the converted boundary input.
     #[test]
     fn raised_floor_exterior_override_zeroes_static_wind_and_sets_roughness() {

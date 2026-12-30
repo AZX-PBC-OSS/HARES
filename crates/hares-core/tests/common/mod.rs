@@ -45,7 +45,7 @@ pub fn synthetic_dwelling_toml(
         r#"building_id = {building_id}
 
 [simulation]
-start_time = "2024-06-15T12:00:00Z"
+start_time = "2024-06-15T12:00:00-07:00"
 time_res = 60
 duration = {duration_secs}
 output_chunk_size = 1000
@@ -479,7 +479,7 @@ pub fn synthetic_natural_ventilation_toml(
 building_id = 1
 
 [simulation]
-start_time = "2024-01-01T00:00:00Z"
+start_time = "2024-01-01T00:00:00-07:00"
 time_res = 3600
 duration = 172800
 {warmup}
