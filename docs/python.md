@@ -2803,8 +2803,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   EPW-backed synthetic site provenance reports the weather file, non-finite
   ground temperature overrides fail closed for both weather suppliers, and an
   inter-zone exterior solar absorptance override is rejected under StarMesh.
-  `CHECKPOINT_VERSION` (`42`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
-  `HARESFS\0 ENVELOPE_VERSION` (`3`), the ASHRAE bands, tolerances,
+  `CHECKPOINT_VERSION` (`43`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
+  `HARESFS\0 ENVELOPE_VERSION` (`4`), the ASHRAE bands, tolerances,
   `THRESHOLD_RATIO` (`1.20`), and `ACCEPTED_RATIOS` are unchanged.
 
 - 2026-12-28: Window heat-gain diagnostics now include the dynamic ISO 15099
@@ -2829,8 +2829,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `leap_year_february_900s` -43.778 => -40.698 kWh;
   `month_boundary_billing_3600s` -195.265 => -190.331 kWh; and
   `weather_wrap_900s` -68.096 => -66.932 kWh. Other thermal-state results,
-  the resolved equipment parameters, defaults digest, feature sets, and schema
-  versions are unchanged.
+  the resolved equipment parameters, feature sets, and schema versions are
+  unchanged (the defaults digest moves with the multi-head ZIP defaults).
 
 - 2026-12-28: The envelope now closes its exterior and interior surface balances
   with the corrected exterior longwave balance, exact-T^4 StarMesh interior
@@ -2845,8 +2845,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
   `leap_year_february_900s`, `month_boundary_billing_3600s`,
-  `resstock_2025_fleet`, and `weather_wrap_900s`). The defaults digest,
-  resolved equipment parameters, and feature sets are unchanged. Every
+  `resstock_2025_fleet`, and `weather_wrap_900s`). The defaults digest moves
+  with the multi-head ZIP defaults; resolved equipment parameters and feature sets are unchanged. Every
   manifest's changed product is listed below, and each listed movement is
   rounded to three decimals from the committed golden value: `consumer_shape_900s` moves gross consumption
   13813.583 => 13736.449 kWh, envelope heating 1994.590 => 1663.889 kWh,
@@ -2884,8 +2884,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `resstock_2025_fleet` carries no metrics rows and moves its aggregate product
   columns; and `weather_wrap_900s` moves gross 246.173 => 239.492 kWh,
   envelope heating 317.667 => 304.803 kWh, and duct loss 48.759 => 46.785 kWh
-  (frame columns). `CHECKPOINT_VERSION` (`42`),
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
+  (frame columns). `CHECKPOINT_VERSION` (`43`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`), `HARESFS\0 ENVELOPE_VERSION` (`4`),
   the ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and
   `ACCEPTED_RATIOS` are unchanged.
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve

@@ -215,8 +215,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
   (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
   fixture U-factor or SHGC, timestep, or schema version changed
-  (`CHECKPOINT_VERSION` 42, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
-  `ENVELOPE_VERSION` 3).
+  (`CHECKPOINT_VERSION` 43, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
+  `ENVELOPE_VERSION` 4).
 
 - Added: the opt-in additive combination for unbalanced scheduled ventilation.
   A synthetic `[ventilation]` table accepts `combination = "quadrature"` (the
