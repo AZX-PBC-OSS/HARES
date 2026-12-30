@@ -18,7 +18,10 @@ use thiserror::Error;
 use super::ActiveModelToken;
 use super::ThermalSolver;
 use super::config::InteriorConvectionSurface;
-use super::interior_exchange::{factor_dense_lu, solve_dense_lu_factored};
+use crate::flat_lu::{
+    factor_dense_lu, factor_unpivoted_contiguous, solve_dense_lu_factored,
+    solve_unpivoted_contiguous,
+};
 
 /// Maximum safeguarded-Newton iterations for one scalar interior convection
 /// balance. The balance is a strictly increasing quartic in the cube root of
@@ -430,61 +433,6 @@ fn tarp_balance_residual_norm(
     Some((max_residual, max_flux))
 }
 
-#[inline(always)]
-fn factor_diagonally_dominant<const N: usize>(jac: &mut [f64]) -> bool {
-    let n = N;
-    for k in 0..n {
-        let pivot_offset = k * n + k;
-        let pivot = jac[pivot_offset];
-        if !pivot.is_finite() || pivot.abs() < 1e-24 {
-            return false;
-        }
-        let inv_pivot = 1.0 / pivot;
-        let row_base = k * n;
-        for i in k + 1..n {
-            let row_offset = i * n;
-            let factor = jac[row_offset + k] * inv_pivot;
-            jac[row_offset + k] = factor;
-            if factor != 0.0 {
-                for j in k + 1..n {
-                    jac[row_offset + j] -= factor * jac[row_base + j];
-                }
-            }
-        }
-    }
-    true
-}
-
-#[inline(always)]
-fn solve_factored_lu<const N: usize>(jac: &[f64], rhs: &mut [f64]) -> bool {
-    let n = N;
-    for i in 0..n {
-        let row_offset = i * n;
-        let mut value = rhs[i];
-        for j in 0..i {
-            value -= jac[row_offset + j] * rhs[j];
-        }
-        rhs[i] = value;
-    }
-    for i in (0..n).rev() {
-        let row_offset = i * n;
-        let mut value = rhs[i];
-        for j in i + 1..n {
-            value -= jac[row_offset + j] * rhs[j];
-        }
-        let diag = jac[row_offset + i];
-        if !diag.is_finite() || diag == 0.0 {
-            return false;
-        }
-        let v = value / diag;
-        if !v.is_finite() {
-            return false;
-        }
-        rhs[i] = v;
-    }
-    true
-}
-
 /// Dense Newton solve of the coupled multi-surface TARP balance
 /// `x_i + sum_j R_port[i,j] * q_j(x_j) = x0_i`, carried in the signed
 /// cube-root coordinate `x_j = y_j^3` so every iteration is polynomial and
@@ -622,12 +570,21 @@ fn solve_coupled_tarp_newton<const N: usize>(
                 }
                 jac[row_offset + i] += 3.0 * y[i] * y[i];
             }
-            if !factor_diagonally_dominant::<N>(jac) {
+        }
+        {
+            let jac_rows: &mut [[f64; N]; N] = jac
+                .as_chunks_mut::<N>()
+                .0
+                .first_chunk_mut::<N>()
+                .expect("jacobian dimension checked above");
+            let rhs_arr: &mut [f64; N] = rhs
+                .first_chunk_mut::<N>()
+                .expect("rhs dimension checked above");
+            if !factor_unpivoted_contiguous::<N>(jac_rows, 1e-24)
+                || !solve_unpivoted_contiguous::<N>(jac_rows, rhs_arr)
+            {
                 return false;
             }
-        }
-        if !solve_factored_lu::<N>(jac, rhs) {
-            return false;
         }
         let mut max_step = 0.0_f64;
         let mut scale = 0.0_f64;
@@ -669,54 +626,6 @@ fn solve_coupled_tarp_newton<const N: usize>(
         }
     }
     false
-}
-
-#[inline(always)]
-fn factor_diagonally_dominant_six(jac: &mut [f64; 36]) -> bool {
-    for k in 0..6 {
-        let pivot = jac[k * 6 + k];
-        if !pivot.is_finite() || pivot.abs() < 1e-24 {
-            return false;
-        }
-        let inv_pivot = 1.0 / pivot;
-        for i in k + 1..6 {
-            let factor = jac[i * 6 + k] * inv_pivot;
-            jac[i * 6 + k] = factor;
-            if factor != 0.0 {
-                for j in k + 1..6 {
-                    jac[i * 6 + j] -= factor * jac[k * 6 + j];
-                }
-            }
-        }
-    }
-    true
-}
-
-#[inline(always)]
-fn solve_factored_lu_six(jac: &[f64; 36], rhs: &mut [f64; 6]) -> bool {
-    for i in 0..6 {
-        let mut value = rhs[i];
-        for j in 0..i {
-            value -= jac[i * 6 + j] * rhs[j];
-        }
-        rhs[i] = value;
-    }
-    for i in (0..6).rev() {
-        let mut value = rhs[i];
-        for j in i + 1..6 {
-            value -= jac[i * 6 + j] * rhs[j];
-        }
-        let diag = jac[i * 6 + i];
-        if !diag.is_finite() || diag == 0.0 {
-            return false;
-        }
-        let v = value / diag;
-        if !v.is_finite() {
-            return false;
-        }
-        rhs[i] = v;
-    }
-    true
 }
 
 /// Six-surface specialization of the coupled TARP Newton solve, kept in
@@ -868,12 +777,18 @@ fn solve_coupled_tarp_newton_six(
                 }
                 jac[row + i] += 3.0 * y[i] * y[i];
             }
-            if !factor_diagonally_dominant_six(jac) {
+        }
+        {
+            let jac_rows: &mut [[f64; 6]; 6] = jac
+                .as_chunks_mut::<6>()
+                .0
+                .first_chunk_mut::<6>()
+                .expect("jacobian dimension checked above");
+            if !factor_unpivoted_contiguous::<6>(jac_rows, 1e-24)
+                || !solve_unpivoted_contiguous::<6>(jac_rows, rhs)
+            {
                 return false;
             }
-        }
-        if !solve_factored_lu_six(jac, rhs) {
-            return false;
         }
         let mut max_step = 0.0_f64;
         let mut scale = 0.0_f64;

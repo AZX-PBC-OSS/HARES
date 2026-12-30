@@ -1,5 +1,8 @@
+use super::capacity_root::*;
 use super::*;
-use super::{capacity_root::*, linear_algebra::*};
+use crate::flat_lu::{
+    factor_tarp, factor_unpivoted_contiguous, solve_tarp, solve_unpivoted_pair_contiguous,
+};
 
 #[inline(always)]
 fn add_scaled_response_const<const M: usize>(out: &mut [f64], response: &[f64], scale: f64) {
@@ -881,7 +884,7 @@ impl ThermalSolver {
                 jyy[i][i] += 3.0 * yi * yi;
                 jzy[i] = zone_resp[i] * dqdy[i];
             }
-            if !factor_contiguous::<M>(&mut jdd) {
+            if !factor_unpivoted_contiguous::<M>(&mut jdd, 1e-30) {
                 return None;
             }
             if n_tarp > 0 && !Self::factor_stride_8(&mut jyy, n_tarp) {
@@ -891,7 +894,7 @@ impl ThermalSolver {
                 schur_d0[j] = -rd[j];
                 schur_d1[j] = -jdz[j];
             }
-            if !solve_contiguous_pair::<M>(&jdd, &mut schur_d0, &mut schur_d1) {
+            if !solve_unpivoted_pair_contiguous::<M>(&jdd, &mut schur_d0, &mut schur_d1) {
                 return None;
             }
             if n_tarp > 0 {

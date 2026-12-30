@@ -349,7 +349,6 @@ pub(super) struct InteriorExchangeState {
 
 mod capacity;
 mod capacity_root;
-mod linear_algebra;
 mod multi_zone;
 mod projection;
 mod response_basis;
@@ -358,5 +357,4 @@ mod state;
 mod tests;
 
 pub(super) use capacity_root::interior_exchange_target_is_physical;
-pub(super) use linear_algebra::{factor_dense_lu, solve_dense_lu_factored};
 pub(super) use response_basis::build_exchange_model_basis;

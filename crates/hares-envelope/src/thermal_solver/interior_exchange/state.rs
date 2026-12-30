@@ -1,5 +1,6 @@
+use super::response_basis::*;
 use super::*;
-use super::{linear_algebra::*, response_basis::*};
+use crate::flat_lu::{factor_dense_lu, solve_dense_lu_factored};
 
 #[inline(always)]
 fn fill_fixpoint_temps_const<const M: usize>(
