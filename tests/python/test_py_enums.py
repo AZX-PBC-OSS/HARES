@@ -26,6 +26,7 @@ from hares import (
     SimStatus,
     ThermalCategory,
     VehicleType,
+    WarmupCheck,
 )
 
 
@@ -427,14 +428,45 @@ class TestThermalCategory:
             ThermalCategory.from_str("solar_gain")
 
 
+class TestWarmupCheck:
+    def test_all_four_variants_accessible(self):
+        for variant in [
+            WarmupCheck.MaxTemperature,
+            WarmupCheck.MinTemperature,
+            WarmupCheck.HeatingLoad,
+            WarmupCheck.CoolingLoad,
+        ]:
+            assert variant is not None
+
+    def test_from_str_round_trip(self):
+        for variant in [
+            WarmupCheck.MaxTemperature,
+            WarmupCheck.MinTemperature,
+            WarmupCheck.HeatingLoad,
+            WarmupCheck.CoolingLoad,
+        ]:
+            assert WarmupCheck.from_str(str(variant)) == variant
+
+    def test_from_str_accepts_snake_case(self):
+        assert WarmupCheck.from_str("max_temperature") == WarmupCheck.MaxTemperature
+        assert WarmupCheck.from_str("min_temperature") == WarmupCheck.MinTemperature
+        assert WarmupCheck.from_str("heating_load") == WarmupCheck.HeatingLoad
+        assert WarmupCheck.from_str("cooling_load") == WarmupCheck.CoolingLoad
+
+    def test_from_str_unknown_raises(self):
+        with pytest.raises(ValueError):
+            WarmupCheck.from_str("humidity")
+
+
 @pytest.mark.parametrize(
     ("enum_type", "variant"),
     [
         (PortType, PortType.Thermal),
         (PortDirection, PortDirection.Source),
         (ThermalCategory, ThermalCategory.InternalGain),
+        (WarmupCheck, WarmupCheck.CoolingLoad),
     ],
-    ids=["port-type", "port-direction", "thermal-category"],
+    ids=["port-type", "port-direction", "thermal-category", "warmup-check"],
 )
 def test_declaration_enum_hash_matches_an_equal_variant(enum_type, variant):
     assert variant == enum_type.from_str(str(variant))

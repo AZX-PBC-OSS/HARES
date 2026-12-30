@@ -22,7 +22,8 @@ use hares_core::Dwelling;
 use hares_equipment::DerUpdate;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
-    BusId, ControlSignal, EvConnectionState, OperatingMode, PriceSignal, telemetry_keys as tk,
+    BusId, ControlSignal, EvConnectionState, OperatingMode, PriceSignal, ZoneId,
+    telemetry_keys as tk,
 };
 use serde_json::json;
 
@@ -232,8 +233,8 @@ fn commit_prepared_restore_with_post_update_der_state_allocates_nothing() {
     let names = multi_der_names(&source);
     update_all_ders(&mut source, &names);
     let checkpoint = source.save_checkpoint().expect("save the checkpoint");
-    assert_eq!(checkpoint.format_version, 43);
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 43);
+    assert_eq!(checkpoint.format_version, 44);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 44);
 
     let expected_resolved = resolved_der_metadata(&source);
     let expected_live = live_der_metadata(&source);
@@ -1052,9 +1053,44 @@ fn multi_zone_checkpoint_json_and_postcard_fit_their_reserved_tiers_in_one_alloc
     for _ in 0..2 {
         dwelling.step().expect("the multi-zone dwelling steps");
     }
-    let checkpoint = dwelling
+    let mut checkpoint = dwelling
         .save_checkpoint()
         .expect("the multi-zone checkpoint saves");
+    checkpoint.health.warmup = hares_core::health::WarmupOutcome::Ran {
+        days_run: 2,
+        converged: false,
+        residuals: Some(hares_core::health::WarmupResiduals {
+            worst_zone: ZoneId(1),
+            max_temperature_c: 0.1,
+            min_temperature_c: 0.2,
+            heating_load: 0.3,
+            cooling_load: 0.4,
+            failing_zones: vec![
+                hares_core::health::WarmupZoneResiduals {
+                    zone: ZoneId(1),
+                    max_temperature_c: 0.1,
+                    min_temperature_c: 0.2,
+                    heating_load: 0.3,
+                    cooling_load: 0.4,
+                    failed_checks: vec![
+                        hares_core::health::WarmupCheck::MaxTemperature,
+                        hares_core::health::WarmupCheck::HeatingLoad,
+                    ],
+                },
+                hares_core::health::WarmupZoneResiduals {
+                    zone: ZoneId(2),
+                    max_temperature_c: 0.5,
+                    min_temperature_c: 0.6,
+                    heating_load: 0.7,
+                    cooling_load: 0.8,
+                    failed_checks: vec![
+                        hares_core::health::WarmupCheck::MinTemperature,
+                        hares_core::health::WarmupCheck::CoolingLoad,
+                    ],
+                },
+            ],
+        }),
+    };
     assert!(
         !checkpoint.thermal.last_mixing.is_empty(),
         "precondition: the open doorway records mixing state"

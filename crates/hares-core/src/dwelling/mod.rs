@@ -2482,18 +2482,13 @@ pub struct Dwelling {
     /// Drives warm-up-specific accounting (e.g. daily peak accumulation for
     /// warm-up residuals); enforcement is NOT relaxed during warm-up.
     is_warming_up: bool,
-    /// HVAC delivery of the step just simulated, in delivered-energy
-    /// magnitudes (heating ≥ 0 W into zones, cooling ≥ 0 W removed). Updated
-    /// every step by `run_timestep`; the warm-up loop accumulates these into
-    /// daily peaks for `WarmupResiduals`.
-    step_hvac_heating_w: f64,
-    step_hvac_cooling_w: f64,
-    /// Per-zone HVAC delivery of the step just simulated, the per-zone
-    /// values behind the `HVAC Heating Delivered - {zone} (W)` and
-    /// `HVAC Cooling Delivered - {zone} (W)` columns (delivered-energy
-    /// magnitudes). Updated every step by `run_timestep` from the thermal
-    /// port accumulators before they zero; the warm-up loop accumulates
-    /// these into per-zone daily peaks for the load criteria.
+    /// Per-zone total sensible HVAC delivery of the step just simulated, in
+    /// delivered-energy magnitudes (heating ≥ 0 W into zones, cooling ≥ 0 W
+    /// removed): the convective sensible share plus the long-wave radiant
+    /// share of the zone's `HvacHeating`/`HvacCooling` port categories.
+    /// Updated every step by `run_timestep` from the thermal port
+    /// accumulators before they zero; the warm-up loop accumulates these
+    /// into per-zone daily peaks for the load criteria.
     step_hvac_heating_by_zone: Vec<(ZoneId, f64)>,
     step_hvac_cooling_by_zone: Vec<(ZoneId, f64)>,
     /// The completed step's total combustion fuel power (W), captured
@@ -4443,8 +4438,6 @@ fn assemble_from_blueprint_with_seed(
         invariant_infiltration_m_dot: HashMap::new(),
         invariant_infiltration_w_outdoor: HashMap::new(),
         is_warming_up: false,
-        step_hvac_heating_w: 0.0,
-        step_hvac_cooling_w: 0.0,
         step_hvac_heating_by_zone: Vec::new(),
         step_hvac_cooling_by_zone: Vec::new(),
         step_gas_power_w: 0.0,
@@ -7763,8 +7756,9 @@ impl Dwelling {
     /// - the daily maximum zone air temperature changed from the previous
     ///   warm-up day by at most `temperature_tolerance_c` delta C
     ///   (`:3330-3336`), and the daily minimum the same (`:3342-3348`);
-    /// - the daily peak HVAC heating delivered to the zone: when today's
-    ///   peak exceeds 1e-4 W, both days' peaks are floored at 100 W
+    /// - the daily peak HVAC heating delivered to the zone (the zone's total
+    ///   sensible heating delivery, convective plus long-wave radiant): when
+    ///   today's peak exceeds 1e-4 W, both days' peaks are floored at 100 W
     ///   (`MinLoad`, `:3320`) and the relative change must be at most
     ///   `loads_tolerance` (`:3350-3364`); a peak at or below 1e-4 W passes;
     /// - the daily peak HVAC cooling delivered to the zone, the same rule
@@ -7773,10 +7767,10 @@ impl Dwelling {
     /// Warm-up ends when every zone's four checks pass on a day at or after
     /// `min_days`, or when `max_days` days have run. At the maximum without
     /// convergence the run continues with the outcome recorded and a warning
-    /// naming the zones whose checks failed, EnergyPlus's `ShowSevereError`
-    /// per unconverged zone (`:3382-3424`). A day's recorded quantity that
-    /// is not finite is never a comparison result: it fails the run with
-    /// `NanDetected` naming the zone and the day.
+    /// naming each failing zone and its failed checks, EnergyPlus's
+    /// `ShowSevereError` per unconverged zone (`:3382-3424`). A day's
+    /// recorded quantity that is not finite is never a comparison result: it
+    /// fails the run with `NanDetected` naming the zone and the day.
     ///
     /// The outcome (days run, convergence, the final day's residuals) is
     /// recorded on [`Self::health`] at every return path once warm-up runs.
@@ -9214,7 +9208,7 @@ mod tests {
     use super::dispatcher::{ControlDispatcher, EndUseReach};
     use super::testing::TestEquipment;
     use super::warmup::warmup_test_hooks;
-    use crate::health::WarmupOutcome;
+    use crate::health::{WarmupCheck, WarmupOutcome};
 
     /// Compile-time witness: the control dispatcher's owner is the
     /// `dispatcher` sibling module. The referenced paths resolve only
@@ -24727,9 +24721,19 @@ latent_gain_fraction = 0.08
             } => {
                 assert_eq!(*days_run, 2);
                 assert!(!converged);
+                let residuals = residuals.as_ref().expect(
+                    "two warm-up days ran, so a predecessor existed and residuals were computed",
+                );
+                let failing_zone_2 = residuals
+                    .failing_zones
+                    .iter()
+                    .find(|zone| zone.zone == ZoneId(2))
+                    .expect("the recorded failing-zone row names the failing zone 2");
                 assert!(
-                    residuals.is_some(),
-                    "two warm-up days ran, so a predecessor existed and residuals were computed"
+                    failing_zone_2
+                        .failed_checks
+                        .contains(&WarmupCheck::MinTemperature),
+                    "the failing-zone row names the daily-min temperature check: {failing_zone_2:?}"
                 );
             }
             other => panic!("expected WarmupOutcome::Ran, got {other:?}"),
@@ -24748,10 +24752,96 @@ latent_gain_fraction = 0.08
             dwelling
                 .warnings
                 .iter()
-                .any(|w| w.message.contains("ZoneId(2)")),
-            "the warning names the zone whose daily-min residual failed: {:?}",
+                .any(|w| w.message.contains("ZoneId(2)")
+                    && w.message.contains("daily min temperature")),
+            "the warning names the zone and the check whose residual failed: {:?}",
             dwelling.warnings
         );
+    }
+
+    /// Radiant HVAC delivery counts in the warm-up daily peak: a radiant
+    /// heating or cooling delivery armed for day 2 pushes that zone's load
+    /// residual past the loads tolerance, and the recorded diagnostics and
+    /// warning name the zone and the failed load check while that zone's
+    /// temperature residuals stay inside the configured tolerance.
+    #[test]
+    fn warmup_peak_counts_radiant_hvac_delivery_naming_zone_and_check() {
+        let zone = ZoneId(1);
+        for (category, radiant_w, expected_check, check_label) in [
+            (
+                ThermalCategory::HvacCooling,
+                -50_000.0,
+                WarmupCheck::CoolingLoad,
+                "daily cooling load",
+            ),
+            (
+                ThermalCategory::HvacHeating,
+                50_000.0,
+                WarmupCheck::HeatingLoad,
+                "daily heating load",
+            ),
+        ] {
+            let config = parity_candidate(
+                "cz2a_gas_furnace_ac_res_wh",
+                "2023-01-01T00:00:00-07:00",
+                3600,
+                hares_input::Warmup::Disabled,
+            );
+            let mut dwelling = Dwelling::from_config(config).expect("the candidate builds");
+            assert!(
+                dwelling.latest_env.zones.iter().any(|z| z.id == zone),
+                "the fixture carries zone {zone:?}"
+            );
+            let _radiant_guard =
+                warmup_test_hooks::arm_radiant_hvac(2, zone.0, category, radiant_w);
+            let days = dwelling
+                .run_warmup_converged(&hares_input::WarmupConfig {
+                    temperature_tolerance_c: 0.5,
+                    loads_tolerance: 0.5,
+                    max_days: 2,
+                    ..hares_input::WarmupConfig::default()
+                })
+                .expect("warm-up runs to its day cap");
+
+            assert_eq!(days, 2);
+            let WarmupOutcome::Ran {
+                converged,
+                residuals: Some(residuals),
+                ..
+            } = &dwelling.health().warmup
+            else {
+                panic!(
+                    "expected a two-day Ran with residuals, got {:?}",
+                    dwelling.health().warmup
+                );
+            };
+            assert!(!converged);
+            let failing_zone = residuals
+                .failing_zones
+                .iter()
+                .find(|failing| failing.zone == zone)
+                .expect("the injected zone has a failing-zone row");
+            assert!(
+                failing_zone.failed_checks.contains(&expected_check),
+                "the failing-zone row names {zone:?} and {expected_check:?}: {:?}",
+                residuals.failing_zones
+            );
+            assert!(
+                failing_zone.failed_checks.iter().all(|check| {
+                    matches!(check, WarmupCheck::HeatingLoad | WarmupCheck::CoolingLoad)
+                }),
+                "the injected zone's temperature checks pass: {failing_zone:?}"
+            );
+            assert!(
+                dwelling.warnings.iter().any(|warning| {
+                    warning.message.contains("warm-up failed to converge")
+                        && warning.message.contains(&format!("{zone:?}"))
+                        && warning.message.contains(check_label)
+                }),
+                "the warning names {zone:?} failing the {check_label}: {:?}",
+                dwelling.warnings
+            );
+        }
     }
 
     /// The post-build warm-up entry refuses loudly when the dwelling's own

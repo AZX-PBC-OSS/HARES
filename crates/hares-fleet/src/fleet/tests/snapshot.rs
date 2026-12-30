@@ -1819,6 +1819,9 @@ fn fleet_envelope_and_sidecar_schema() -> String {
         .trace_simple_type::<hares_core::WarmupOutcome>()
         .expect("trace WarmupOutcome");
     payload_tracer
+        .trace_simple_type::<hares_core::WarmupCheck>()
+        .expect("trace WarmupCheck");
+    payload_tracer
         .trace_simple_type::<hares_types::ElectricPower>()
         .expect("trace ElectricPower");
     payload_tracer

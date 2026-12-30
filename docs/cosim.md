@@ -102,7 +102,7 @@ omitted means clear sky (`0`)). Supplied `dew_point_c` is the
   mutation is for a same-epoch retry or restore.
 - **Continuity:** a checkpoint or fleet snapshot taken after a tick-driven step
   records the committed historical tick (`last_external_weather`,
-  `CHECKPOINT_VERSION` 43) so restore rebuilds the prior environment bitwise,
+  `CHECKPOINT_VERSION` 44) so restore rebuilds the prior environment bitwise,
   yet the next external step still requires a fresh tick; `restore_building_state`
   resets to the step-0 baseline and clears it. Counterfactual snapshot/restore
   reproduces the subsequent trajectory bitwise with fresh ticks or file-backed

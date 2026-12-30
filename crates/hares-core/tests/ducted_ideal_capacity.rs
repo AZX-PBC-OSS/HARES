@@ -742,11 +742,11 @@ fn dynamic_step_snapshot(dwelling: &Dwelling, name: &str) -> Vec<u64> {
 }
 
 /// Dynamic heating checkpoints resume bitwise on the first post-restore step,
-/// with the global checkpoint version unchanged and the furnace's duct-state
+/// with the current global checkpoint version and the furnace's duct-state
 /// version advanced.
 #[test]
 fn dynamic_ducted_heating_checkpoints_resume_bitwise() {
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 43);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 44);
     assert_eq!(
         <hares_equipment::hvac::furnace::ElectricFurnace as Equipment>::checkpoint_version(),
         6
@@ -1035,10 +1035,10 @@ fn synthetic_hpxml_dynamic_duct_summer_multi_stage_cooling_runs() {
 
 /// Synthetic HPXML dynamic-duct dwellings checkpoint and resume bitwise on the
 /// first post-restore step for both duct geometries and both seasons, with the
-/// global checkpoint version unchanged.
+/// current global checkpoint version.
 #[test]
 fn synthetic_hpxml_dynamic_duct_checkpoint_parity() {
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 43);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 44);
     for geometry in DuctGeometry::all() {
         for (label, plant, outdoor_c, name) in [
             (

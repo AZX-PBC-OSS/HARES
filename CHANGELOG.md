@@ -13,6 +13,15 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: warm-up non-convergence diagnostics identify every failing zone and
+  its failed checks through `WarmupResiduals.failing_zones`, the frozen
+  `WarmupZoneResiduals` result class, and the `WarmupCheck` enum; the warning
+  and residual reprs name the same diagnostics. The worst-temperature summary
+  is retained, converged JSON records keep their previous shape, and the
+  checkpoint schema advances to version 44. Warm-up daily HVAC peaks now count
+  total sensible delivery (convective plus long-wave radiant), with no numeric
+  change for the current equipment catalogue.
+
 - Added: multi-head mini-split support with one shared variable-speed outdoor
   condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML
   `<HeatPump><extension><MultiHeadMiniSplit>`, `ZoneManifest` and synthetic

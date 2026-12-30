@@ -86,7 +86,8 @@ pub use hares_types::{
 #[cfg(feature = "profiling")]
 pub use health::{ActorTiming, ActorTimings};
 pub use health::{
-    ClosureRow, EnergyClosureReport, RunHealth, WarmupOutcome, WarmupResiduals, ZoneClosureRow,
+    ClosureRow, EnergyClosureReport, RunHealth, WarmupCheck, WarmupOutcome, WarmupResiduals,
+    WarmupZoneResiduals, ZoneClosureRow,
 };
 pub use input_schema::input_schema;
 pub use model_metadata::{

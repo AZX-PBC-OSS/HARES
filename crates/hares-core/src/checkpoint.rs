@@ -291,7 +291,14 @@ use serde::{Deserialize, Serialize};
 /// `hvac_electric_j`, `unmet_heating_j`, and `unmet_cooling_j` for the
 /// multi-head zone metrics. Checkpoints written by v42 and older builds are
 /// rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 43;
+///
+/// v44: the checkpointed run health's warm-up residuals carry
+/// `failing_zones`, each failing zone's own four residuals and the
+/// `WarmupCheck` values it failed, so a restored run reports the same
+/// failing-zone diagnostics the run recorded. The new field and nested
+/// `WarmupZoneResiduals`/`WarmupCheck` types change the schema. Checkpoints
+/// written by v43 and older builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 44;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1107,6 +1114,19 @@ impl DwellingCheckpoint {
             ] {
                 check_finite_lazy!(value, "health.warmup.residuals.{field}");
             }
+            for (zone_index, zone) in residuals.failing_zones.iter().enumerate() {
+                for (field, value) in [
+                    ("max_temperature_c", zone.max_temperature_c),
+                    ("min_temperature_c", zone.min_temperature_c),
+                    ("heating_load", zone.heating_load),
+                    ("cooling_load", zone.cooling_load),
+                ] {
+                    check_finite_lazy!(
+                        value,
+                        "health.warmup.residuals.failing_zones[{zone_index}].{field}"
+                    );
+                }
+            }
         }
         for (field, value) in [
             (
@@ -1406,6 +1426,17 @@ impl DwellingCheckpoint {
                 );
             }
         }
+        let warmup_failing_zone_bytes = match &self.health.warmup {
+            crate::health::WarmupOutcome::Ran {
+                residuals: Some(residuals),
+                ..
+            } => residuals.failing_zones.iter().fold(0usize, |total, zone| {
+                total.saturating_add(
+                    224usize.saturating_add(zone.failed_checks.len().saturating_mul(20)),
+                )
+            }),
+            _ => 0,
+        };
         estimate = estimate
             .add(
                 self.health
@@ -1415,6 +1446,7 @@ impl DwellingCheckpoint {
                     .saturating_mul(40)
                     .saturating_add(640),
             )
+            .add(warmup_failing_zone_bytes)
             .add(
                 self.electrical
                     .buses
@@ -1610,6 +1642,17 @@ impl DwellingCheckpoint {
                 );
             }
         }
+        let warmup_failing_zone_bytes = match &self.health.warmup {
+            crate::health::WarmupOutcome::Ran {
+                residuals: Some(residuals),
+                ..
+            } => residuals.failing_zones.iter().fold(0usize, |total, zone| {
+                total.saturating_add(
+                    64usize.saturating_add(zone.failed_checks.len().saturating_mul(2)),
+                )
+            }),
+            _ => 0,
+        };
         estimate = estimate
             .add(
                 self.health
@@ -1619,6 +1662,7 @@ impl DwellingCheckpoint {
                     .saturating_mul(20)
                     .saturating_add(100),
             )
+            .add(warmup_failing_zone_bytes)
             .add(
                 self.electrical
                     .buses
@@ -2254,9 +2298,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 43;
+    const PINNED_VERSION: u32 = 44;
     const PINNED_SCHEMA_SHA256: &str =
-        "5feb7b02dd5f09a60e31774c5890d37d47d06c63e2a64ffb5ee0477a6f879e08";
+        "2ebf0795482f166918d01739671574900bdecba8e76ebdf05b6e431b46b9a6ad";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -2269,6 +2313,9 @@ mod tests {
         let schema = type_schema_with(|tracer| {
             tracer
                 .trace_simple_type::<crate::health::WarmupOutcome>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<crate::health::WarmupCheck>()
                 .map(|_| ())?;
             // The actor-facing environment maps' nested enums: the
             // equipment telemetry's and core outputs' power, fuel and
@@ -3086,6 +3133,45 @@ mod tests {
         assert_eq!(decoded.thermal.x[1].to_bits(), 0.0_f64.to_bits());
     }
 
+    /// Converged and unconverged warm-up health both survive the positional
+    /// binary codec: an empty failing-zone list still has a binary presence,
+    /// while JSON omits it for compatibility.
+    #[test]
+    fn postcard_payload_round_trips_converged_and_unconverged_warmup_health() {
+        for failing_zones in [
+            vec![],
+            vec![crate::health::WarmupZoneResiduals {
+                zone: ZoneId(1),
+                max_temperature_c: 0.1,
+                min_temperature_c: 0.2,
+                heating_load: 0.3,
+                cooling_load: 0.4,
+                failed_checks: vec![crate::health::WarmupCheck::CoolingLoad],
+            }],
+        ] {
+            let converged = failing_zones.is_empty();
+            let mut cp = populated_checkpoint();
+            cp.health.warmup = crate::health::WarmupOutcome::Ran {
+                days_run: 2,
+                converged,
+                residuals: Some(crate::health::WarmupResiduals {
+                    worst_zone: ZoneId(1),
+                    max_temperature_c: 0.1,
+                    min_temperature_c: 0.2,
+                    heating_load: 0.3,
+                    cooling_load: 0.4,
+                    failing_zones,
+                }),
+            };
+
+            let bytes = cp.to_postcard_payload().expect("encode warm-up health");
+            let decoded =
+                DwellingCheckpoint::from_postcard_payload(&bytes).expect("decode warm-up health");
+
+            assert_eq!(decoded, cp);
+        }
+    }
+
     /// The ground state's compact JSON representation must not leak into the
     /// binary checkpoint wire: postcard keeps the original plain `Vec<f64>`
     /// field encoding and decodes payloads written by that representation.
@@ -3140,6 +3226,36 @@ mod tests {
         );
     }
 
+    fn set_non_finite_failing_zone_residual(cp: &mut DwellingCheckpoint, field: usize) {
+        let mut zone = crate::health::WarmupZoneResiduals {
+            zone: ZoneId(1),
+            max_temperature_c: 0.1,
+            min_temperature_c: 0.2,
+            heating_load: 0.3,
+            cooling_load: 0.4,
+            failed_checks: vec![crate::health::WarmupCheck::MaxTemperature],
+        };
+        match field {
+            0 => zone.max_temperature_c = f64::NAN,
+            1 => zone.min_temperature_c = f64::NAN,
+            2 => zone.heating_load = f64::NAN,
+            3 => zone.cooling_load = f64::NAN,
+            _ => unreachable!("the case table names four residual fields"),
+        }
+        cp.health.warmup = crate::health::WarmupOutcome::Ran {
+            days_run: 2,
+            converged: false,
+            residuals: Some(crate::health::WarmupResiduals {
+                worst_zone: ZoneId(1),
+                max_temperature_c: 0.1,
+                min_temperature_c: 0.2,
+                heating_load: 0.3,
+                cooling_load: 0.4,
+                failing_zones: vec![zone],
+            }),
+        };
+    }
+
     /// Non-finite sections are refused on encode and on decode: the binary
     /// codec runs the same finite-value validation the JSON path does, so a
     /// NaN the JSON path would reject cannot slip through as a valid
@@ -3147,7 +3263,7 @@ mod tests {
     #[test]
     fn postcard_payload_rejects_non_finite_sections_on_encode_and_decode() {
         type Mutator = fn(&mut DwellingCheckpoint);
-        let cases: [(Mutator, &str); 7] = [
+        let cases: [(Mutator, &str); 11] = [
             (
                 |cp| cp.electrical.net_active_w = f64::NAN,
                 "electrical.net_active_w",
@@ -3189,6 +3305,22 @@ mod tests {
             (
                 |cp| cp.health.discarded_state_energy_wh = f64::NAN,
                 "health.discarded_state_energy_wh",
+            ),
+            (
+                |cp| set_non_finite_failing_zone_residual(cp, 0),
+                "health.warmup.residuals.failing_zones[0].max_temperature_c",
+            ),
+            (
+                |cp| set_non_finite_failing_zone_residual(cp, 1),
+                "health.warmup.residuals.failing_zones[0].min_temperature_c",
+            ),
+            (
+                |cp| set_non_finite_failing_zone_residual(cp, 2),
+                "health.warmup.residuals.failing_zones[0].heating_load",
+            ),
+            (
+                |cp| set_non_finite_failing_zone_residual(cp, 3),
+                "health.warmup.residuals.failing_zones[0].cooling_load",
             ),
             (
                 |cp| cp.billing_summaries[0].net_bill_usd = f64::NAN,
@@ -3979,6 +4111,32 @@ occupancy = 0.0
                 ..hares_output::ZoneMetricAccumulatorSnapshot::default()
             },
         ];
+        checkpoint.health.warmup = crate::health::WarmupOutcome::Ran {
+            days_run: 2,
+            converged: false,
+            residuals: Some(crate::health::WarmupResiduals {
+                worst_zone: ZoneId(1),
+                max_temperature_c: 0.1,
+                min_temperature_c: 0.2,
+                heating_load: 0.3,
+                cooling_load: 0.4,
+                failing_zones: (0u16..256)
+                    .map(|index| crate::health::WarmupZoneResiduals {
+                        zone: ZoneId(index + 1),
+                        max_temperature_c: 0.1,
+                        min_temperature_c: 0.2,
+                        heating_load: 0.3,
+                        cooling_load: 0.4,
+                        failed_checks: vec![
+                            crate::health::WarmupCheck::MaxTemperature,
+                            crate::health::WarmupCheck::MinTemperature,
+                            crate::health::WarmupCheck::HeatingLoad,
+                            crate::health::WarmupCheck::CoolingLoad,
+                        ],
+                    })
+                    .collect(),
+            }),
+        };
 
         let json = serde_json::to_vec(&checkpoint).expect("the checkpoint serializes to JSON");
         let postcard = postcard::to_allocvec(&checkpoint)
