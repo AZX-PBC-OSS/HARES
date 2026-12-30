@@ -35,7 +35,7 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// equipment runs inside a step, and a restore lands between steps.
 ///
 /// v4: the pre-projection input vector the next ideal-capacity solve reads
-/// when interior convection surfaces are configured. The solve folds the
+/// when nonlinear interior exchange is configured. The solve folds the
 /// nonlinear interior convection transfer in against that raw vector, and the first post-restore solve
 /// runs before the next prepare rebuilds it, so it must travel with the
 /// snapshot rather than be reconstructed from the corrected `last_u`.
@@ -520,8 +520,8 @@ impl ThermalSolver {
         check_finite("x", &snap.x)?;
         check_len("last_u", snap.last_u.len(), self.last_u.len())?;
         check_finite("last_u", &snap.last_u)?;
-        // The pre-projection background is either absent (no convection
-        // surfaces) or the full input vector. A legacy snapshot from before
+        // The pre-projection background is either absent (no nonlinear interior
+        // exchange) or the full input vector. A legacy snapshot from before
         // the unified projection may carry an empty vector when the old model
         // had no floor-buoyancy surface; its `last_u` is already the raw
         // background because that model applied no projection. Any non-empty

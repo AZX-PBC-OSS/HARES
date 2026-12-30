@@ -5,6 +5,11 @@
 //! for unit tests (`cfg(test)`) and the `profiling` feature.
 
 use super::*;
+use crate::{
+    InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
+    WindowInteriorConvectionSurface,
+};
+use hares_types::THERMAL;
 
 fn prepared_single_zone(
     env: &EnvironmentState,
@@ -541,6 +546,163 @@ fn joint_mixed_active_and_inactive_requests_run_the_full_sensitivity_solve() {
     let counters = solver.ideal_capacity_counters();
     assert_eq!(counters.joint_early_returns, 0);
     assert_eq!(counters.joint_sensitivity_responses, 2);
+}
+
+fn window_exchange_config(
+    multi_zone: bool,
+    zone_input_col: usize,
+    surface_input_col: usize,
+) -> ThermalSolverConfig {
+    ThermalSolverConfig {
+        indoor_zone_id: ZoneId(1),
+        multi_zone,
+        interior_exchange: InteriorExchangeConfig {
+            radiation_surfaces: vec![InteriorRadiationSurface {
+                input_col: surface_input_col,
+                area_m2: 10.0,
+                emissivity: 0.9,
+                r_th_k_w: 0.01,
+                temp_from_state: vec![(0, 2.0)],
+                temp_from_ext: Vec::new(),
+                cross_surface_inputs: Vec::new(),
+            }],
+            radiation_enclosures: vec![InteriorRadiationEnclosure {
+                surface_start: 0,
+                surface_len: 1,
+            }],
+            window_surfaces: vec![WindowInteriorConvectionSurface {
+                zone_id: ZoneId(1),
+                zone_state_row: 0,
+                zone_input_col,
+                surface_input_col,
+                radiation_surface_index: 0,
+                diagnostic_index: None,
+                area_m2: 10.0,
+                tilt_deg: 90.0,
+                height_m: 1.2,
+                h_static_w_m2_k: 0.1,
+            }],
+        },
+        ..ThermalSolverConfig::new(ZoneId(1))
+    }
+}
+
+fn single_zone_window_exchange_solver(env: &EnvironmentState) -> ThermalSolver {
+    let model = StateSpaceModel::from_discrete(
+        DMatrix::from_row_slice(1, 1, &[0.5]),
+        DMatrix::from_row_slice(1, 2, &[0.003, 0.0]),
+        DMatrix::from_row_slice(1, 1, &[1.0]),
+        DMatrix::zeros(1, 2),
+    )
+    .unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+        zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
+        ..StateSpaceWiring::default()
+    };
+    let mut solver = ThermalSolver::new(
+        model,
+        wiring,
+        window_exchange_config(false, 0, 1),
+        60.0,
+        env,
+        20.0,
+    )
+    .unwrap();
+    solver.x = DVector::from_vec(vec![20.0]);
+    solver
+}
+
+fn two_zone_window_exchange_solver(env: &EnvironmentState) -> ThermalSolver {
+    let model = StateSpaceModel::from_discrete(
+        DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+        DMatrix::from_row_slice(2, 4, &[0.0, 0.003, 0.0, 0.0, 0.0, 0.0, 0.003, 0.0]),
+        DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]),
+        DMatrix::zeros(2, 4),
+    )
+    .unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+        zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+        zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+        ..StateSpaceWiring::default()
+    };
+    let mut solver = ThermalSolver::new(
+        model,
+        wiring,
+        window_exchange_config(true, 1, 3),
+        60.0,
+        env,
+        20.0,
+    )
+    .unwrap();
+    solver.x = DVector::from_vec(vec![20.0, 20.0]);
+    solver
+}
+
+#[test]
+fn joint_inactive_shortcut_accounts_for_dynamic_window_exchange() {
+    let env = env_for_temp(20.0, 10.0);
+    let mut ports = two_zone_ports();
+    let mut solver = two_zone_window_exchange_solver(&env);
+    solver.prepare_inputs(&ports, &env).unwrap();
+
+    // The linearized free response is 10 C, inside this band. The warmer
+    // glass transfers heat into the zone and takes the exact response above
+    // its cooling bound, so the all-inactive shortcut must not return zero.
+    let requests = [crate::IdealCapacityRequest::band(ZoneId(1), 9.5, 10.5)];
+    let mut caps = Vec::new();
+    solver
+        .solve_ideal_capacities_for_targets(&requests, &mut caps)
+        .unwrap();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        caps[0].1 < 0.0,
+        "the exact window exchange requires cooling, got {:?}",
+        caps[0]
+    );
+
+    ports.thermal[0].add(caps[0].1, 0.0, 0.0, ThermalCategory::HvacCooling);
+    let mut update = DomainUpdate::empty(THERMAL);
+    solver.integrate(&ports, &env, &mut update).unwrap();
+    let actual_c = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(zone, _)| *zone == ZoneId(1))
+        .map(|(_, temp)| *temp)
+        .unwrap();
+    assert!(
+        (actual_c - 10.5).abs() < 2e-9,
+        "the joint exact solve must land on the cooling bound, got {actual_c} C"
+    );
+}
+
+#[test]
+fn directed_band_accounts_for_dynamic_window_exchange() {
+    let env = env_for_temp(20.0, 10.0);
+    let ports = empty_single_zone_ports();
+    let mut solver = single_zone_window_exchange_solver(&env);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let mut reference = solver.clone();
+    let expected = reference.solve_ideal_capacity_for_target(ZoneId(1), 10.5);
+    assert!(
+        expected < 0.0,
+        "the full exact solve must require cooling, got {expected}"
+    );
+
+    let actual = solver.solve_ideal_capacity_for_target_directed(
+        ZoneId(1),
+        crate::IdealCapacityTarget::Band {
+            heating_c: 9.5,
+            cooling_c: 10.5,
+        },
+    );
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "the directed band must not skip the exact window-cooling root"
+    );
 }
 
 #[test]

@@ -402,8 +402,8 @@ default sharp-edged discharge coefficient `0.60`. The sensible conductance
 temperature difference, so equal zone temperatures yield exact zero flow and
 conductance. The frozen conductances and the fixed operator's Green's vectors
 form an `E x E` doorway system (`thermal_solver/doorway.rs`) that composes
-simultaneously with both the full-column Woodbury step and the experimental
-`PerStepTarp` diagonal step. Thermal steps publish typed `InterzoneExchange`
+simultaneously with the full-column Woodbury step. Thermal steps publish typed
+`InterzoneExchange`
 records with committed sensible flows; `HumiditySolver` consumes those shared
 dry-air mass flows in a simultaneous SPD M-matrix moisture solve with
 post-solve saturation clamping. Single-zone runs with no doorway connections
@@ -851,7 +851,7 @@ before the next prepare nets the gains already present in that background.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
-background (`interior_convection_pre_u` when interior convection is
+background (`interior_convection_pre_u` when nonlinear interior exchange is
 configured, `last_u` otherwise), the step's `last_coupling`, and the cached
 Woodbury factorization; without a prepare phase it falls back to the previous
 step's inputs. Every solve runs on the preallocated `SolveScratch` and

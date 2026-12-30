@@ -979,8 +979,8 @@ impl ThermalSolver {
 
     /// Estimate the ideal HVAC capacity needed to reach an explicit target temperature.
     ///
-    /// Uses the pre-projection input vector when interior convection surfaces
-    /// are configured and `last_u` otherwise; a non-empty `last_coupling`
+    /// Uses the pre-projection input vector when nonlinear interior exchange
+    /// is configured and `last_u` otherwise; a non-empty `last_coupling`
     /// selects the full-column Woodbury tail.
     /// When `prepare_inputs()` has been called first (two-phase path), these
     /// contain current-step weather/solar/infiltration data.
@@ -1070,9 +1070,9 @@ impl ThermalSolver {
     ///
     /// `Fixed` always resolves the existing full scalar root unchanged.
     /// `Heating` and `Cooling` skip a root whose exact pre-fold HVAC share is
-    /// non-positive (heating) or non-negative (cooling) when no
-    /// interior convection surface can fold the share back into delivery; a
-    /// delivering root resolves through the same full netting, interior convection fold,
+    /// non-positive (heating) or non-negative (cooling) when no nonlinear
+    /// interior exchange can fold the share back into delivery; a delivering
+    /// root resolves through the same full netting, interior convection fold,
     /// and accounting as [`Self::solve_ideal_capacity_for_target`]. A
     /// malformed or non-finite band, doorway mixing, or any free-tail
     /// validation, coupling, or zero-gain error falls back to the existing
@@ -1121,7 +1121,7 @@ impl ThermalSolver {
                 }) else {
                     return self.solve_directed_legacy_fallback(zone, target);
                 };
-                if !self.interior_convection_affects_zone(zone)
+                if !self.nonlinear_interior_exchange_affects_zone(zone)
                     && self.net_scalar_zone_share(zone, input_idx, total) <= 0.0
                 {
                     return self.record_directed_scalar_skip(zone);
@@ -1146,7 +1146,7 @@ impl ThermalSolver {
                     return self.solve_directed_legacy_fallback(zone, target);
                 };
                 let pre_fold_share = self.net_scalar_zone_share(zone, input_idx, total);
-                if !self.interior_convection_affects_zone(zone) && pre_fold_share >= 0.0 {
+                if !self.nonlinear_interior_exchange_affects_zone(zone) && pre_fold_share >= 0.0 {
                     return self.record_directed_scalar_skip(zone);
                 }
                 let (prior_failure_count, prior_warned, prior_degraded_warned) =
@@ -1180,7 +1180,7 @@ impl ThermalSolver {
                 };
                 let heating_share = self.net_scalar_zone_share(zone, input_idx, total_heat);
                 let cooling_share = self.net_scalar_zone_share(zone, input_idx, total_cool);
-                if heating_share > 0.0 || self.interior_convection_affects_zone(zone) {
+                if heating_share > 0.0 || self.nonlinear_interior_exchange_affects_zone(zone) {
                     let (prior_failure_count, prior_warned, prior_degraded_warned) =
                         self.scalar_accounting_state(zone);
                     let q_heat = self.resolve_scalar_root_from_projection(
@@ -1196,7 +1196,7 @@ impl ThermalSolver {
                 } else {
                     self.record_directed_scalar_skip(zone);
                 }
-                if !self.interior_convection_affects_zone(zone) && cooling_share >= 0.0 {
+                if !self.nonlinear_interior_exchange_affects_zone(zone) && cooling_share >= 0.0 {
                     self.record_directed_scalar_skip(zone);
                     return 0.0;
                 }
@@ -1306,11 +1306,11 @@ impl ThermalSolver {
         } else {
             None
         };
-        // The solve's background is the pre-projection vector when interior
-        // convection surfaces are active: the absolute zone-column result is
+        // The solve's background is the pre-projection vector when nonlinear
+        // interior exchange is active: the absolute zone-column result is
         // then the pre-transfer value the integration projects, so the
-        // nonlinear transfer is not counted twice. Without convection
-        // surfaces it is `last_u`.
+        // nonlinear transfer is not counted twice. Without nonlinear interior
+        // exchange it is `last_u`.
         let mut late_delta_applied = false;
         {
             let base_background = if !self.config.has_nonlinear_interior_exchange() {
@@ -1529,10 +1529,15 @@ impl ThermalSolver {
         zone_input - non_port_w - non_hvac_w
     }
 
-    /// Whether any configured interior-convection surface can fold this
-    /// zone's pre-transfer input; a surface belonging to another zone leaves
-    /// this zone's fold the identity.
-    fn interior_convection_affects_zone(&self, zone: ZoneId) -> bool {
+    /// Whether nonlinear interior exchange can fold this zone's pre-transfer
+    /// input. Exact longwave/window exchange is solved over the whole
+    /// operator, so its presence conservatively disables the scalar skip for
+    /// every zone; with convection alone, another zone's surface leaves this
+    /// zone's fold the identity.
+    fn nonlinear_interior_exchange_affects_zone(&self, zone: ZoneId) -> bool {
+        if self.config.interior_exchange.is_active() {
+            return true;
+        }
         if self.config.interior_convection_surfaces.is_empty() {
             return false;
         }

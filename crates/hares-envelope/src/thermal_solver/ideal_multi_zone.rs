@@ -551,13 +551,13 @@ impl ThermalSolver {
 
         let convection_surface_count = self.config.interior_convection_surfaces.len();
         // Zero-extra-work all-inactive shortcut: with no fixed request, no
-        // interior-convection surface, exactly-zero neutral buffers (bitwise), and
-        // every base temperature already inside its one-sided or band
+        // nonlinear interior exchange, exactly-zero neutral buffers (bitwise),
+        // and every base temperature already inside its one-sided or band
         // inactive region, the full active set starts empty, the first
         // system solve returns the neutral buffers unchanged, and the success
         // loop publishes zero for every request. Return that same result
         // before paying for sensitivity responses or the active-set loop.
-        let all_inactive = convection_surface_count == 0
+        let all_inactive = !self.config.has_nonlinear_interior_exchange()
             && (0..request_count).all(|pos| self.ideal_neutral_buf[pos].to_bits() == 0)
             && (0..request_count).all(|pos| {
                 let base_temp = self.ideal_base_temps[pos];
