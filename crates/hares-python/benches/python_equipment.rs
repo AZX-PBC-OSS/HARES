@@ -147,6 +147,7 @@ fn build_dwelling(
         "typical",
         None,
         false,
+        hares_input::PhysicsProfile::DEFAULT_LABEL,
         None,
     )?;
     let mut dwelling = PyDwelling::from_hpxml(

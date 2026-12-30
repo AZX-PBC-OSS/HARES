@@ -13,6 +13,8 @@ from hares._hares import Dwelling, DwellingBlueprint, SimulationConfig
 if TYPE_CHECKING:
     import polars as pl
 
+    from hares._hares_types import PhysicsProfileName
+
 
 def _noop(_bp: DwellingBlueprint) -> None:
     """No-op setup callback for SimulationSegment default."""
@@ -36,6 +38,14 @@ class SimulationSegment:
 
 
 class SimulationPlan:
+    """Multi-segment dwelling simulation sharing one simulation config.
+
+    Every segment is assembled from the same simulation-level configuration,
+    including its ``physics_profile``; only the segment span and the
+    first-segment-only warm-up differ, so the cross-segment checkpoint is
+    restored under that one profile.
+    """
+
     def __init__(
         self,
         hpxml: str,
@@ -47,6 +57,7 @@ class SimulationPlan:
         time_res_s: int = 300,
         verbosity: int = 0,
         master_seed: int = 42,
+        physics_profile: PhysicsProfileName = "accurate",
         **extra_kwargs: Any,
     ):
         self.hpxml = hpxml
@@ -60,6 +71,7 @@ class SimulationPlan:
         self._sim_kwargs: dict[str, Any] = {
             "time_res": time_res_s,
             "master_seed": master_seed,
+            "physics_profile": physics_profile,
             **extra_kwargs,
         }
         if "reports" not in self._sim_kwargs:

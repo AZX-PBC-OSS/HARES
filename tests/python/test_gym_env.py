@@ -34,6 +34,7 @@ from hares import Actor
 from hares._hares import Dwelling as PyDwelling
 from hares._hares import HaresConfigError, HaresEquipmentError
 from hares._hares import batch_step as extension_batch_step
+from hares._hares_types import PhysicsProfileName
 from hares.rl.gym_env import (
     DwellingGymEnv,
     GymDwellingConfig,
@@ -85,7 +86,11 @@ def _make_env(episode_length: timedelta = timedelta(minutes=5)) -> DwellingGymEn
     )
 
 
-def _make_dwelling(seed: int = 0, duration_s: int = 600) -> PyDwelling:
+def _make_dwelling(
+    seed: int = 0,
+    duration_s: int = 600,
+    physics_profile: PhysicsProfileName = "accurate",
+) -> PyDwelling:
     return PyDwelling.from_hpxml(
         hpxml=HPXML,
         schedule=SCHEDULE,
@@ -96,6 +101,7 @@ def _make_dwelling(seed: int = 0, duration_s: int = 600) -> PyDwelling:
             duration=duration_s,
             time_res=60,
             master_seed=seed,
+            physics_profile=physics_profile,
         ),
     )
 
@@ -789,6 +795,37 @@ def test_vec_gym_step_batch_shape():
         assert "obs_outdoor_temp_high" in info
         assert np.isfinite(info["obs_total_power_w_low"])
         assert np.isfinite(info["obs_total_power_w_high"])
+
+
+def test_vec_env_permits_mixed_physics_profiles():
+    """VecDwellingGymEnv is exempt from fleet profile homogeneity: its envs
+    are independent instances whose results are not aggregated into one
+    result, so accurate and fast dwellings step together."""
+    dwellings = [
+        _make_dwelling(seed=0, physics_profile="accurate"),
+        _make_dwelling(seed=1, physics_profile="fast"),
+    ]
+    env = VecDwellingGymEnv(
+        dwellings=dwellings,
+        observation_fields=_OBS_FIELDS,
+        action_space_config=_ACTION_CONFIG,
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(minutes=5),
+    )
+    assert [
+        dwelling.resolved_model()["physics"]["profile"] for dwelling in env.envs
+    ] == ["accurate", "fast"]
+
+    obs, rewards, dones, truncs, infos = env.step(
+        np.full((2, 1), 21.0, dtype=np.float64)
+    )
+
+    assert obs.shape == (2, len(_OBS_FIELDS))
+    assert np.all(np.isfinite(obs))
+    assert rewards.shape == (2,)
+    assert dones.shape == (2,)
+    assert truncs.shape == (2,)
+    assert len(infos) == 2
 
 
 def test_vec_gym_reset_seed_batch_shape():

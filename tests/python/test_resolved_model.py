@@ -14,10 +14,12 @@ import pytest
 from conftest import (
     HARES_DEFAULTS,
     HPXML,
+    MULTI_HEAD_HPXML,
     ROOT,
     SCHEDULE,
     WEATHER,
     make_dwelling,
+    multi_head_manifest,
     multizone_hpxml,
     multizone_manifest,
 )
@@ -25,12 +27,14 @@ from conftest import (
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
 from hares._hares_types import (
+    PhysicsProfileName,
     ResolvedDer1547Dict,
     ResolvedElectricalServiceDict,
     ResolvedEquipmentDict,
     ResolvedHvacControllerDict,
     ResolvedOverhangDict,
     ResolvedParameterDict,
+    ResolvedPhysicsDict,
     ResolvedZoneDict,
     TelemetryZoneDict,
     VoltVarCurveDict,
@@ -197,6 +201,76 @@ def test_resolved_model_is_a_dict_of_si_floats_and_strings():
     site = model["site"]
     for key in ("latitude_deg", "longitude_deg", "elevation_m", "utc_offset_h"):
         assert isinstance(site[key], float)
+
+
+def test_resolved_model_reports_the_built_physics_for_both_profiles():
+    """The nested ``physics`` read-back names the effective profile and
+    interior-exchange models the built solver runs, for both the exact
+    default and the explicit fast profile, with no duplicate top-level
+    ``physics_profile`` key."""
+    expected_keys = set(get_type_hints(ResolvedPhysicsDict))
+    expected: dict[PhysicsProfileName, dict[str, str]] = {
+        "accurate": {
+            "profile": "accurate",
+            "interior_longwave": "star_mesh_exact_t4",
+            "interior_convection": "tarp_per_step",
+            "window_interior_convection": "iso_15099",
+        },
+        "fast": {
+            "profile": "fast",
+            "interior_longwave": "star_mesh_linearized_293k",
+            "interior_convection": "ashrae_simple_frozen",
+            "window_interior_convection": "static_u_factor_film",
+        },
+    }
+    for profile, physics in expected.items():
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                physics_profile=profile,
+            ),
+            defaults=str(HARES_DEFAULTS),
+        )
+        model = dwelling.resolved_model()
+        assert "physics_profile" not in model, (
+            "the profile is read only through the nested physics dict"
+        )
+        assert set(model["physics"]) == expected_keys
+        assert model["physics"] == physics
+
+
+def test_resolved_model_zero_eligible_window_category_reports_static_film():
+    """A dwelling with no exterior windows has no eligible dynamic-window
+    category, so both profiles truthfully report the effective static
+    U-factor film."""
+    for profile in ("accurate", "fast"):
+        dwelling = Dwelling.from_hpxml(
+            str(MULTI_HEAD_HPXML),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            zone_manifest=multi_head_manifest(),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                physics_profile=profile,
+            ),
+        )
+        physics = dwelling.resolved_model()["physics"]
+        assert physics["profile"] == profile
+        assert physics["window_interior_convection"] == "static_u_factor_film"
+        assert physics["interior_convection"] == (
+            "tarp_per_step" if profile == "accurate" else "ashrae_simple_frozen"
+        )
+        assert physics["interior_longwave"] == (
+            "star_mesh_exact_t4" if profile == "accurate" else "star_mesh_linearized_293k"
+        )
 
 
 def test_resolved_model_weather_file_site_provenance(tmp_path: Path) -> None:

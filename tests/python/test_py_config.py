@@ -185,6 +185,71 @@ class TestSimulationConfig:
         assert "3600" in r
         assert "master_seed=42" in r
         assert "strict_envelope_lut=true" in r
+        assert "physics_profile='accurate'" in r
+
+    def test_physics_profile_defaults_accurate_and_round_trips(self):
+        """The profile defaults to accurate on both construction paths,
+        accepts fast explicitly, round-trips through the getter, setter,
+        repr and TOML, and absent TOML means accurate."""
+        cfg = SimulationConfig(**required_kwargs())
+        assert cfg.physics_profile == "accurate"
+        assert "physics_profile='accurate'" in repr(cfg)
+
+        fast = SimulationConfig(**required_kwargs(), physics_profile="fast")
+        assert fast.physics_profile == "fast"
+        assert "physics_profile='fast'" in repr(fast)
+        assert 'physics_profile = "fast"' in fast.to_toml()
+        assert SimulationConfig.from_toml(fast.to_toml()).physics_profile == "fast"
+
+        explicit = SimulationConfig(
+            **required_kwargs(), physics_profile="accurate"
+        )
+        assert explicit.physics_profile == "accurate"
+        assert (
+            SimulationConfig.from_toml(explicit.to_toml()).to_toml()
+            == explicit.to_toml()
+        )
+
+        parsed = SimulationConfig.from_toml(
+            f'start_time = "{START}"\nduration = 3600\nphysics_profile = "fast"\n'
+        )
+        assert parsed.physics_profile == "fast"
+        absent = SimulationConfig.from_toml(
+            f'start_time = "{START}"\nduration = 3600\n'
+        )
+        assert absent.physics_profile == "accurate"
+
+        cfg.physics_profile = "fast"
+        assert cfg.physics_profile == "fast"
+        cfg.physics_profile = "accurate"
+        assert cfg.physics_profile == "accurate"
+
+    @pytest.mark.parametrize(
+        "token", ["provisional", "Accurate", "", "script_f"], ids=repr
+    )
+    def test_physics_profile_rejects_invalid_tokens_naming_both(self, token):
+        """An unknown profile fails closed at the constructor, the setter,
+        and the TOML parser, naming both accepted labels; a refused setter
+        leaves the config unchanged."""
+        with pytest.raises(ValueError) as exc:
+            SimulationConfig(**required_kwargs(), physics_profile=token)
+        message = str(exc.value)
+        assert "accurate" in message and "fast" in message
+
+        cfg = SimulationConfig(**required_kwargs())
+        with pytest.raises(ValueError) as set_exc:
+            cfg.physics_profile = token
+        set_message = str(set_exc.value)
+        assert "accurate" in set_message and "fast" in set_message
+        assert cfg.physics_profile == "accurate"
+
+        with pytest.raises(ValueError) as toml_exc:
+            SimulationConfig.from_toml(
+                f'start_time = "{START}"\nduration = 3600\n'
+                f'physics_profile = "{token}"\n'
+            )
+        toml_message = str(toml_exc.value)
+        assert "accurate" in toml_message and "fast" in toml_message
 
     def test_invalid_start_time_string_raises_value_error(self):
         with pytest.raises(ValueError, match="invalid start_time format"):

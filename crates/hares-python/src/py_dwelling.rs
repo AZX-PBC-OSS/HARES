@@ -1878,8 +1878,10 @@ impl PyDwelling {
     /// layers, the assembled
     /// zones' identity, classification, volume and floor area, the resolved
     /// windows, the infiltration inputs, the resolved AFN natural-ventilation
-    /// openings and their geometry provenance, the site, the clock, the live
-    /// ``electrical_service`` (the uniform seven-key
+    /// openings and their geometry provenance, the built solver's effective
+    /// ``physics`` read-back (profile and interior-exchange models, with no
+    /// duplicate top-level ``physics_profile`` key), the site, the clock, the
+    /// live ``electrical_service`` (the uniform seven-key
     /// ``ResolvedElectricalServiceDict``, refreshed by ``upgrade_panel`` and
     /// ``set_electrical_service``) and the assembly's construction-time
     /// warnings (one `"{source}: {message}"` string each, as
@@ -6060,6 +6062,7 @@ mod profiling_summary_tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 None,
             )
             .expect("the sim config builds");
@@ -6208,6 +6211,7 @@ mod profiling_summary_tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 None,
             )
             .expect("the sim config builds");
@@ -6333,6 +6337,7 @@ mod construction_gil_tests {
             "typical",
             None,
             false,
+            hares_input::PhysicsProfile::DEFAULT_LABEL,
             None,
         )
         .expect("the sim config builds")
@@ -6556,6 +6561,7 @@ mod construction_gil_tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 None,
             )
             .expect("the sim config builds");
@@ -6807,6 +6813,7 @@ mod blueprint_readback_tests {
             "typical",
             None,
             false,
+            hares_input::PhysicsProfile::DEFAULT_LABEL,
             None,
         )
         .expect("the sim config builds")
@@ -7146,6 +7153,7 @@ mod blueprint_readback_tests {
             "typical",
             None,
             false,
+            hares_input::PhysicsProfile::DEFAULT_LABEL,
             None,
         )
         .expect("the sim config builds");
@@ -7260,6 +7268,7 @@ mod blueprint_readback_tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 None,
             )
             .expect("the sim config builds");

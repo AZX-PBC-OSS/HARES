@@ -33,6 +33,7 @@ from hares import (
     SimulationConfig,
     SteppableFleet,
 )
+from hares._hares_types import PhysicsProfileName
 
 _TWO_HOMES = [str(BEOPT_HPXML), str(BEOPT_HPXML)]
 
@@ -483,6 +484,47 @@ def test_from_hpxml_batch_uses_a_supplied_config_verbatim() -> None:
     assert fleet.time_res_s() == 300.0
     assert fleet.total_steps() == 12
     assert step_keys(fleet) == step_keys(reference)
+
+
+def test_from_hpxml_batch_broadcasts_one_physics_profile() -> None:
+    """The batch constructor takes one SimulationConfig, so one profile
+    reaches every built home: the fast batch matches a fast per-home build
+    and differs from an accurate batch of the same homes."""
+
+    def config(profile: PhysicsProfileName) -> SimulationConfig:
+        return SimulationConfig(
+            start_time=BATCH_START,
+            duration=900,
+            time_res=900,
+            master_seed=42,
+            schedule_diversity="off",
+            warmup=None,
+            physics_profile=profile,
+        )
+
+    fast = SteppableFleet.from_hpxml_batch(
+        _TWO_HOMES, str(DENVER_EPW), config=config("fast")
+    )
+    fast_reference = SteppableFleet.from_configs(
+        [
+            DwellingConfig(
+                hpxml=str(BEOPT_HPXML),
+                schedule=None,
+                weather=str(DENVER_EPW),
+                config=config("fast"),
+                bldg_id=bldg_id,
+            )
+            for bldg_id in (0, 1)
+        ],
+        n_threads=0,
+    )
+    accurate = SteppableFleet.from_hpxml_batch(
+        _TWO_HOMES, str(DENVER_EPW), config=config("accurate")
+    )
+
+    fast_steps = step_keys(fast)
+    assert fast_steps == step_keys(fast_reference)
+    assert fast_steps != step_keys(accurate)
 
 
 def test_from_hpxml_batch_requires_the_span_without_a_config() -> None:

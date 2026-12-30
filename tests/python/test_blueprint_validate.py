@@ -31,7 +31,11 @@ from hares import (
     SimulationConfig,
 )
 from hares._hares import HaresEquipmentError
-from hares._hares_types import ResolvedElectricalServiceDict
+from hares._hares_types import (
+    PhysicsProfileName,
+    ResolvedElectricalServiceDict,
+    ResolvedPhysicsDict,
+)
 
 
 def _blueprint(
@@ -96,6 +100,46 @@ def test_validate_returns_the_resolved_model_dict():
         }
         for layer in boundary["layers"]:
             assert set(layer) == {"r_m2k_w", "c_j_m2k"}
+
+
+def test_validate_reports_the_effective_physics_for_both_profiles():
+    """`validate()` carries the built physics read-back under `"physics"`
+    for both profiles, matches the built dwelling's read-back, and keeps no
+    duplicate top-level `"physics_profile"` key."""
+    expected_keys = set(get_type_hints(ResolvedPhysicsDict))
+    expected: dict[PhysicsProfileName, dict[str, str]] = {
+        "accurate": {
+            "profile": "accurate",
+            "interior_longwave": "star_mesh_exact_t4",
+            "interior_convection": "tarp_per_step",
+            "window_interior_convection": "iso_15099",
+        },
+        "fast": {
+            "profile": "fast",
+            "interior_longwave": "star_mesh_linearized_293k",
+            "interior_convection": "ashrae_simple_frozen",
+            "window_interior_convection": "static_u_factor_film",
+        },
+    }
+    for profile, physics in expected.items():
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=1,
+            config=SimulationConfig(
+                start_time="2023-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                physics_profile=profile,
+            ),
+        )
+        model = blueprint.validate()
+        assert "physics_profile" not in model
+        assert set(model["physics"]) == expected_keys
+        assert model["physics"] == physics
+        assert blueprint.build().resolved_model()["physics"] == physics
 
 
 def test_validate_exposes_lut_provenance_with_pascal_case_kind():

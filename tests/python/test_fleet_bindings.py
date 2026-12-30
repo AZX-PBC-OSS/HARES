@@ -1,10 +1,12 @@
 from pathlib import Path
+from typing import Any, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from hares import Fleet
+from hares._hares_types import PhysicsProfileName
 
 ROOT = Path(__file__).resolve().parents[2]
 SHARED_DENVER_EPW = ROOT / "data" / "examples" / "USA_CO_Denver.epw"
@@ -73,6 +75,51 @@ def test_fleet_from_resstock_accepts_2024_2(tmp_path: Path) -> None:
 
     assert isinstance(fleet, Fleet)
     assert len(fleet) >= 1, f"Fleet should have at least 1 building, got {len(fleet)}"
+
+
+@pytest.mark.parametrize("physics_profile", [None, "accurate", "fast"])
+def test_fleet_from_resstock_accepts_physics_profiles(
+    tmp_path: Path, physics_profile: PhysicsProfileName | None
+) -> None:
+    metadata = tmp_path / "metadata.parquet"
+    _write_resstock_2024_2_metadata(metadata)
+    _write_extracted_building(tmp_path, 12345)
+    weather_dir = tmp_path / "weather"
+    weather_dir.mkdir()
+    (weather_dir / "G0900090.epw").write_bytes(SHARED_DENVER_EPW.read_bytes())
+
+    if physics_profile is None:
+        fleet = Fleet.from_resstock(
+            str(metadata),
+            str(tmp_path),
+            str(weather_dir),
+            resstock_version="2024.2",
+            typical_year=2018,
+        )
+    else:
+        fleet = Fleet.from_resstock(
+            str(metadata),
+            str(tmp_path),
+            str(weather_dir),
+            resstock_version="2024.2",
+            typical_year=2018,
+            physics_profile=physics_profile,
+        )
+
+    assert len(fleet) >= 1
+
+
+def test_fleet_from_resstock_rejects_invalid_physics_profile(tmp_path: Path) -> None:
+    with pytest.raises(ValueError) as exc:
+        Fleet.from_resstock(
+            str(tmp_path / "metadata.parquet"),
+            str(tmp_path),
+            str(tmp_path),
+            physics_profile=cast("Any", "provisional"),
+        )
+    message = str(exc.value)
+    assert "accurate" in message and "fast" in message
+    assert "provisional" in message
 
 
 def test_fleet_from_resstock_rejects_invalid_version(tmp_path: Path) -> None:
