@@ -524,7 +524,7 @@ The `ThermalSolver::resolve()` method builds the input vector `u[k]` from multip
 1. **Outdoor boundary conditions** -- dry-bulb temperature, ground temperature
 2. **Exterior solar gains** -- per-surface absorbed solar (Perez tilted irradiance x absorptance x area)
 3. **Exterior longwave radiation** -- live DOE-2 convection and an allocation-free safeguarded-Newton exterior skin solve in the signed cube-root coordinate, with zero-at-fixed-point semi-implicit damping of the state-dependent exterior skin flux
-4. **Interior longwave radiation** -- linearized radiative exchange: `h_r = 4·epsilon·sigma·T_avg³`
+4. **Interior longwave radiation** -- under the default `accurate` profile, the exact-minus-linear T^4 StarMesh correction and dynamic ISO 15099 window interior convection run from populated interior-exchange metadata; under the provisional `fast` profile, baked 293.15 K linearized StarMesh conductances and the static U-factor window film run with empty exact metadata
 5. **Window transmitted solar** -- beam + diffuse with EnergyPlus IAM correction per glazing
 6. **Infiltration & ventilation** -- ASHRAE wind-stack model, ELA, or ACH method; HRV/ERV recovery
 7. **Equipment sensible contributions** -- from `PortSlots` thermal accumulators
@@ -537,6 +537,104 @@ Full implementation details — RC construction, discretization, per-timestep re
 | Topic | Document |
 |-------|----------|
 | Thermal solver implementation, input application, planned Crank-Nicolson migration | [Thermal Envelope Solver](thermal-envelope-solver.md) |
+
+---
+
+## Physics Fidelity Profiles
+
+`hares_input::PhysicsProfile` is the closed two-variant profile enum
+(`Accurate`, the default, and `Fast`, the explicit provisional and
+unadvertised opt-in), carried on `SimulationConfig.physics_profile` beside
+`strict_envelope_lut`.
+It is spelled `[simulation].physics_profile` in TOML, defaults to `accurate`
+when absent, rejects unknown tokens naming both accepted labels, and always
+serializes explicitly. There is no environment, CLI, feature-flag, HPXML,
+override, or global selector. The profile travels as one identity through
+config, run provenance, replay exports, dwelling checkpoints, fleet
+snapshots, and golden manifests/headers; the input schema version is
+unchanged.
+
+### The single `PhysicsPlan` seam
+
+One private `PhysicsPlan` in `hares-core` (beside `SolverInputs` and
+`build_default_solvers`) maps the requested profile and experimental
+interior-longwave method to explicit solver wiring once at assembly. It owns
+Schur target selection, outer adjacent-face maps, window glass-node columns,
+exact metadata population, fail-closed post-build validation, and the
+effective `ResolvedPhysics` read-back. The solver hot path stays
+profile-agnostic and branches only on metadata emptiness or active flags
+(`has_nonlinear_interior_exchange()`, `interior_exchange.is_active()`); there
+is one solver and no duplicated Fast/Accurate implementation. Accurate
+populates all eligible exact metadata and fails closed on missing wiring;
+Fast explicitly keeps the slab-only primary-interior Schur/Norton targets, no
+outer Schur maps, no window glass-node columns, empty interior-exchange
+metadata, frozen ASHRAE Simple orientation films, baked 293.15 K linearized
+StarMesh longwave, and a static U-factor window film, and fails closed if
+exact metadata appears under Fast. Exact-only construction vectors, response
+bases, and scratch are trimmed when no nonlinear interior exchange is active,
+so Fast performs no per-step exact work and no steady-state allocation beyond
+the base plumbing. `ResolvedModel.physics` reads the built solver's effective
+models from metadata after validation; zero-eligible categories report their
+effective linearized/frozen/static fallback while keeping the requested
+profile token, and the experimental ScriptF arm reports readback-only
+`experimental_script_f` / `script_f_experimental` and refuses checkpointing.
+The full equations, Fast simplification scope/limitations, and the
+pre-registered validation plan live in
+[`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) and
+[`docs/validation.md`](validation.md).
+
+### Checkpoint v44 profile identity and raw snapshot asymmetry
+
+`DwellingCheckpoint` carries a required top-level `physics_profile` with no
+serde default, populated from the saving dwelling's `SimulationConfig`.
+Validation runs the format-version check and then the profile check
+immediately, before thermal validation or any mutation, on load, prepare,
+restore, segmented continuation, Python restore, and fleet snapshot restore.
+A cross-profile restore fails closed with `HaresError::InvalidState` naming
+the building, both profiles, and the remediation; a same-profile full
+checkpoint restore stays bitwise and re-saves the same checkpoint.
+`CHECKPOINT_VERSION` is `44`,
+while `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `11`, the fleet frame
+`ENVELOPE_VERSION` stays `4`, and the runtime sidecar stays `2`. Experimental
+ScriptF refuses checkpoint save/load/prepare/restore earlier with
+`InvalidState`. The raw schema-11 `ThermalSnapshot` window-column migration
+is intentionally asymmetric (a Fast raw snapshot into Accurate is zero-filled
+and accepted as legacy; an Accurate raw snapshot into Fast fails on input
+length), not a bidirectional cross-profile rejection; the checkpoint's
+profile gate is the compatibility boundary and no legacy checkpoint
+compatibility across profile layouts is claimed.
+
+### Fleet homogeneity
+
+One aggregating fleet carries one physics profile. `Fleet::from_buildings`,
+`SteppableFleet::from_configs`, `from_parsed_inputs`, and `try_from_prepared`
+run a deterministic two-phase check that scans profiles before partial
+preparation errors and reports the first differing pair with typed
+`FleetError::HeterogeneousPhysicsProfiles` naming both homes and both
+profiles (Python `ValueError`). Python wrappers and multi-dwelling gym/vector
+runtimes that aggregate one result follow the same rule; `VecDwellingGymEnv`
+is explicitly exempt because its independent env instances are not
+aggregated, and mixed-profile rule sets can never be silently filtered. Separate
+fleets may use different profiles. `Fleet::from_resstock` accepts an optional
+`PhysicsProfile` (`None` resolves to the default) and threads it through
+`resstock_sim_config` to every built home, including the golden adapter;
+every home's live mutation, warm-up, and design-day inherits that one
+profile, and `SimulationPlan` carries one config/profile across segments.
+
+### Golden manifest and header contract
+
+`GoldenDoc` (`tools/frame_golden`) requires an explicit `physics_profile`
+with no serde default and no golden format version field. Dwelling and fleet
+manifests require the raw `[simulation].physics_profile` key (rejecting a
+top-level key), while `resstock_fleet` requires the top-level key (rejecting
+`[simulation]`); `SIMULATION_KEYS` mirrors the `SimulationConfig` field list
+and a no-default accessor returns the validated profile. Compare, Delta,
+`compare_all_one`, and `capture::materialize` check the golden header's
+profile against the manifest's before any simulation, frame digest, or file
+write, failing with typed `FrameGoldenError::PhysicsProfileMismatch` naming
+the golden path, header profile, and manifest profile. All committed
+manifests and golden headers explicitly declare `accurate`; Fast golden
+manifests are deferred to the validation landing.
 
 ---
 
@@ -612,6 +710,17 @@ graph TD
 
 Each dwelling's simulation state is independent and no dwelling mutates another's state, enabling parallel scaling with Rayon thread pools. Parsed inputs and bounded weather/forcing caches may be shared across dwellings through synchronized single-flight caches, which deduplicate parsing and block materialization without introducing order-dependent simulation state.
 
+A fleet aggregates one physics profile: mixed-profile configs are rejected
+before any home builds and before partial preparation errors are returned,
+with `FleetError::HeterogeneousPhysicsProfiles` (Python `ValueError`) naming
+the first differing pair of homes and profiles.
+`Fleet::from_resstock(..., physics_profile: Option<PhysicsProfile>)` resolves
+`None` to the default and threads the single profile into every home's
+simulation config; separate fleets may carry different profiles, and
+`SimulationPlan` keeps one profile across its segments. The full homogeneity
+contract and the `VecDwellingGymEnv` exemption are described under
+"Physics Fidelity Profiles" above.
+
 ---
 
 ## Python Interface
@@ -646,11 +755,13 @@ graph TD
 
 | Method | Description |
 |--------|-------------|
+| `SimulationConfig(..., physics_profile="accurate")` | Select the physics fidelity profile (`"accurate"` default or provisional `"fast"`); carried in TOML, provenance, replay, pickle, and checkpoint identity |
 | `PyDwelling.from_hpxml(hpxml, schedule, weather, **kwargs)` | Construct dwelling from HPXML, schedule, and weather inputs |
+| `PyDwelling.resolved_model()` | Read back the built model including `physics` as a `ResolvedPhysicsDict` (`profile`, `interior_longwave`, `interior_convection`, `window_interior_convection`) |
 | `PyDwelling.simulate()` | Run full simulation horizon, return the run's `RunResult` (read the frame off `result.reports[i].table()`) |
 | `PyDwelling.step()` | Advance one timestep, return telemetry dict |
 | `PyDwelling.apply_control(name, signal)` | Queue control signal for next step |
-| `PyFleet.from_resstock(metadata, buildings_dir, weather_dir)` | Load building portfolio |
+| `PyFleet.from_resstock(metadata, buildings_dir, weather_dir, physics_profile="accurate")` | Load building portfolio under one explicit profile |
 | `PyFleet.simulate(report, n_threads, chunk_size)` | Chunked parallel simulation, the streaming ordered fold into `FleetResult` |
 
 ---
@@ -856,6 +967,11 @@ heap allocations and never rebuilds the A-matrix.
 | Solar irradiance | surface list and projection plan at init | 0 in steady state (buffer swap) |
 | Config index maps | HashMaps at init | 0 (read-only) |
 
+Exact-only interior-exchange vectors, response bases, and scratch are sized
+only when `has_nonlinear_interior_exchange()` is active; under the
+provisional `fast` profile those allocations are zero-length or skipped, and
+the per-step path still allocates nothing in steady state.
+
 ---
 
 ## Key Design Principles
@@ -868,4 +984,5 @@ heap allocations and never rebuilds the A-matrix.
 6. **Zero steady-state hot-path allocation** -- Pre-allocated buffer swap, fixed-size stack arrays, column-major indexed lookup, lazy per-surface computation
 7. **Deterministic & checkpointable** -- ChaCha8 RNG seeding, postcard-serializable equipment state, full checkpoint/restore support
 8. **Extensible solvers** -- Custom `DomainSolver` implementations can be registered at runtime without modifying core
-9. **Fleet parallelism** -- Dwelling simulation state is independent; Rayon enables parallel scaling across cores. Parsed inputs and bounded weather/forcing caches may be shared across dwellings and are synchronized
+9. **One profile-to-metadata seam** -- `PhysicsPlan` resolves the requested `PhysicsProfile` into explicit solver metadata at assembly; the hot path stays profile-agnostic and branches only on metadata emptiness/active flags
+10. **Fleet parallelism** -- Dwelling simulation state is independent; Rayon enables parallel scaling across cores. Parsed inputs and bounded weather/forcing caches may be shared across dwellings and are synchronized

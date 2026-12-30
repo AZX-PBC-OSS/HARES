@@ -104,7 +104,9 @@ the references' differing scopes.
   ASHRAE Simple film remains the frozen linearization baseline; ScriptF,
   unconditioned-zone, and massless non-ground boundaries keep the static
   film. The earlier per-boundary net-convection diagnostic and injection
-  path is retired.
+  path is retired. The default `accurate` profile runs this unified
+  projection; the provisional `fast` profile keeps the frozen ASHRAE Simple
+  orientation films with no per-step projection (see D-072).
 - **Justification:** EnergyPlus ERM 26.1 ("Inside Heat Balance"): Interior
   Convection. The unified projection carries the physical TARP convection on
   the surface-to-zone transfer for both enhanced and reduced branches.
@@ -1541,7 +1543,10 @@ the references' differing scopes.
   difference on every conditioned interior RC surface; the frozen ASHRAE
   Simple values remain the A-matrix baseline. The experimental
   `PerStepTarp` enum, diagonal injection records, and legacy sandwich
-  operator are retired.
+  operator are retired. Both profiles keep the frozen ASHRAE Simple values in
+  the A-matrix; `accurate` corrects `delta_h = h_live - h_static` per step
+  while the provisional `fast` profile keeps the frozen values as its entire
+  interior convection model (see D-072).
 - **Justification:** on vertical surfaces the two frozen forms agree
   (3.076 against TARP's 1.31·12.9^(1/3) = 3.0723, 0.12%), so the choice
   of baseline is invisible there. On horizontal and tilted surfaces the
@@ -2681,7 +2686,14 @@ the references' differing scopes.
   ideal-capacity fold against a scratch solver. The current implementation
   generalizes that projection to every conditioned interior RC surface and
   both signs of `delta_h` through the unified two-sided StarMesh TARP decision
-  recorded in `docs/PHYSICS_DECISIONS.md`.
+  recorded in `docs/PHYSICS_DECISIONS.md`. The default `accurate` profile
+  generalizes the exact Schur/Norton injection to every eligible conditioned
+  interior RC surface and both adjacent indoor partition faces; the
+  provisional `fast` profile keeps slab-only primary-interior Schur/Norton
+  injection and the base-style two-path divider and omits outer partition-face
+  maps (see D-072). Neither profile runs the retired slab floor-buoyancy
+  projection, so Fast makes no pre-exact bitwise compatibility promise on slab
+  homes.
 - **Justification:** class (b) with a class (a) component. The omitted
   radiation path and the never-engaged upward convection were HARES defects;
   the deeper upstream reference is EnergyPlus's full surface convection
@@ -4251,7 +4263,14 @@ the references' differing scopes.
   StarMesh edge. The combined nonlinear response is folded into the ideal
   capacity solve; all scratch is construction-sized and the pipeline
   defers projection from prepare to integrate. No BESTEST-only branch,
-  fixture U/SHGC change, schema change, or mixed-emissivity path exists.
+  fixture U/SHGC change, schema change, or mixed-emissivity path exists. This
+  exact-T^4 and dynamic ISO 15099 path is the default `accurate` profile;
+  the provisional `fast` profile leaves the baked 293.15 K linearized
+  StarMesh conductances and static U-factor window interior film as its full
+  interior longwave/window model with no dedicated glass-node columns (see
+  D-072). Accurate is EnergyPlus-aligned interior exchange, not complete
+  EnergyPlus parity: the detailed double-pane cavity, glass-absorbed
+  shortwave warming, and absorbed-zone shortwave split remain named limits.
 - **Justification:** class (b) physics fidelity with a class (a) modelling
   choice. The exact T^4 radiosity and ISO 15099 glazing correlation are
   the EnergyPlus-side formulations, and the StarMesh Schur topology
@@ -4284,3 +4303,67 @@ the references' differing scopes.
   `tests/bestest_strict_b8/residual_arms.rs`,
   `crates/hares-core/tests/checkpoint_restore_alloc.rs`, and
   `crates/hares-core/tests/whole_step_allocation.rs`.
+
+## D-072: Explicit physics profiles: Accurate is the exact default and Fast is a provisional simplified opt-in
+
+- **Quantity:** which interior-exchange model runs, and whether the user can
+  choose the legacy simplified wiring without a hidden downgrade or a second
+  solver.
+- **Reference behavior:** OCHRE freezes its interior films in the A-matrix and
+  linearizes interior radiation at a fixed reference temperature; the
+  pre-profile HARES wiring used the same classes of simplification while
+  retaining slab-only Schur injection and a slab floor-buoyancy projection.
+  EnergyPlus evolves TARP convection, full T^4 interior radiation, and ISO
+  15099 window convection per step.
+- **HARES behavior:** `SimulationConfig.physics_profile` is a closed
+  two-value enum (`accurate` default, `fast` explicit opt-in), persisted in
+  config, provenance, replay, checkpoint, fleet snapshot, and golden
+  manifest/header identity, with no environment/CLI/feature/override selector
+  and one homogeneous profile per aggregating fleet. `accurate` runs the
+  unified two-sided StarMesh TARP projection, exact-minus-linear T^4 StarMesh
+  longwave, dynamic ISO 15099 window convection, and the exact
+  Schur/Norton/injection wiring; `fast` runs the legacy simplified wiring in
+  the same solver: frozen ASHRAE Simple orientation films, baked 293.15 K
+  linearized StarMesh longwave, static U-factor window film with no glass-node
+  columns, slab-only primary-interior Schur/Norton injection with base-style
+  two-path divider, no per-step projection, and the retired slab floor-
+  buoyancy projection omitted. A single private `PhysicsPlan` maps profile to
+  metadata and fails closed on missing or unexpected wiring; the hot path
+  branches only on metadata emptiness/active flags. Effective built models are
+  read back through `ResolvedModel.physics` (and the Python `physics` dict),
+  with zero-eligible categories reporting their effective fallback model.
+- **Justification:** class (c), an explicit user-facing fidelity contract,
+  with a class (a) physical-fidelity component for Accurate. Accurate is the
+  first-class correctness default aligned with EnergyPlus interior exchange
+  (not complete EnergyPlus parity); Fast is a coherent simplified profile for
+  callers who explicitly accept its documented approximations, with no silent
+  reduced physics and no hidden cost paid by either profile. The Fast slab floor-buoyancy omission
+  is deliberate: the retired projection is not restored, and no pre-exact
+  bitwise compatibility promise is made.
+- **Class:** (c) architecture/product contract with (a) physical fidelity.
+- **Measured impact:** Accurate is the default; all twelve committed golden
+  manifests and headers explicitly declare `accurate` and compare bitwise
+  identical under both default and `-F dst` lanes. Existing benchmark criterion
+  IDs stay byte-for-byte stable on the Fast arm, with final-segment `/accurate`
+  variants only for the bounded profile-sensitive workloads; the benchmark
+  threshold (`1.20`) and accepted-ratio list are unchanged. In this release
+  `fast` is provisional and unadvertised with no measured validation envelope
+  or performance claim; no committed Fast golden manifests exist, and its
+  pre-registered validation plan and ceilings are in `docs/validation.md`.
+  `CHECKPOINT_VERSION` advances from `43` to `44` for the required checkpoint
+  profile identity with same-profile restore bitwise and cross-profile restore
+  failing before mutation; raw schema-11 snapshot migration remains
+  asymmetric and is not a bidirectional raw cross-profile rejection.
+- **Pinning tests:** `crates/hares-input/src/config.rs`,
+  `crates/hares-core/src/dwelling/physics_plan.rs`,
+  `crates/hares-core/tests/wiring_properties.rs`,
+  `crates/hares-core/tests/checkpoint_regressions.rs`,
+  `crates/hares-core/tests/whole_step_allocation.rs`,
+  `crates/hares-core/tests/physics_profile_e2e.rs`,
+  `crates/hares-envelope/src/thermal_solver/snapshot.rs`,
+  `crates/hares-envelope/tests/interior_exchange.rs`,
+  `crates/hares-fleet/src/fleet/tests/construction.rs`,
+  `crates/hares-fleet/src/fleet/tests/snapshot.rs`,
+  `crates/hares-fleet/tests/physics_profile_e2e.rs`,
+  `tools/frame_golden/tests/` and
+  `tests/python/test_physics_profile_e2e.py`.

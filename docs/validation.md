@@ -28,6 +28,152 @@ conservation laws are enforced at runtime via invariant checks.
 
 ---
 
+## Physics Fidelity Profiles
+
+A run selects one physics fidelity profile through
+`SimulationConfig.physics_profile` (TOML `[simulation].physics_profile`,
+Rust `hares_input::PhysicsProfile`, Python
+`SimulationConfig(..., physics_profile=...)`). The default is `accurate`; an
+absent key resolves to `accurate`, and an unknown token fails closed naming
+both accepted values. No environment variable, CLI flag, feature flag,
+HPXML element, override key, or global selector changes the profile. The
+profile is carried explicitly in config, run provenance, replay exports,
+dwelling checkpoints, fleet snapshots, and golden manifests and headers;
+one fleet aggregates one profile.
+
+`fast` is an explicit typed opt-in that restores the legacy simplified
+interior-exchange wiring inside the same solver. **In this release `fast` is
+provisional and unadvertised: no measured Fast validation envelope is
+published or claimed, and `fast` makes no BESTEST, A3, EnergyPlus-parity, or
+performance claim.** Accurate remains the correctness default; Fast is for
+callers who explicitly accept its documented simplifications and is accepted
+publicly only after the pre-registered validation plan below lands green.
+
+### Profile matrix
+
+| Area | `accurate` (default) | `fast` (provisional, unadvertised) |
+|------|----------------------|-------------------------------------|
+| Interior convection | Unified two-sided TARP per-step projection on every conditioned interior RC surface, with exact Schur/Norton surface reconstruction | Frozen ASHRAE Simple orientation films in the A-matrix; no per-step projection |
+| Interior longwave | Exact-minus-linear T^4 StarMesh radiosity correction over an emitted multi-face enclosure | Baked 293.15 K linearized StarMesh conductances only |
+| Window interior convection | Dynamic ISO 15099 interior natural convection per exterior glass node | Static U-factor decomposition interior film; no dedicated glass-node columns or exchange metadata |
+| Interior-exchange wiring | Exact Schur/Norton injection and metadata on every eligible conditioned surface and adjacent indoor partition face; fails closed on missing wiring | Slab-only primary-interior Schur/Norton injection, no outer adjacent-face maps, two-path convection/radiation divider elsewhere |
+| Floor-buoyancy projection | Retired as a separate mechanism; the unified two-sided TARP projection covers every conditioned interior surface and both signs of `delta_h` | Omitted; neither the retired slab floor-buoyancy projection nor the unified TARP projection runs |
+| Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
+| Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
+| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | No committed Fast golden manifests in this release |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; no measured envelope claims in this release |
+
+`accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
+parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
+and the absorbed-zone shortwave split remain named model limitations, and the
+BESTEST Case 640 heating-energy residual recorded in
+[`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) stays open on its
+unchanged measured baseline.
+
+### Pre-registered Fast-vs-Accurate validation plan
+
+The validation landing compares both profiles on identical inputs (same
+release binary, inputs, weather, start, duration, resolution, warm-up,
+reports, and seeds) across four corpora:
+
+- **Corpus A:** the ten active BESTEST fixtures with their unchanged B8
+  bands, strict witnesses, A3 Section 7 checks, and ETNA empirical cases,
+  plus the three live timestep convergence suites below.
+- **Corpus B:** the NZERTF measured homes (Year 1 and Year 2), recorded
+  without a silent re-baseline; the open NZERTF gaps keep their own owner.
+- **Corpus C:** the ResStock 2025.1 Tier 1B 42-home corpus, with Tier 2
+  when scheduled, under pinned EnergyPlus/OpenStudio-HPXML versions and
+  published wall/RSS context.
+- **Corpus D:** invariants, profile/scope checks, fail-closed wiring,
+  determinism, zero steady-state allocation, and checkpoint/fleet behaviour.
+
+All Fast-vs-Accurate metrics use the same complete comparison window and
+timestamp-aligned hour bins on both profiles. Partial first/last bins are
+allowed and use their actual simulated duration `w_ih` seconds; short windows
+are never annualized. `A_ich` and `F_ich` are the nonnegative delivered HVAC
+energy in kWh for channel `c` (`heating`, and `cooling` as a magnitude),
+integrated from each profile's step power over exact step duration.
+`Amean_izh` and `Fmean_izh` are duration-weighted hourly mean zone
+temperatures, while free-float peak and minimum use every step sample. `S_i`
+is gross site energy in kWh over the comparison window
+(`gross_consumption_kwh + gas_energy.total_kwh_equivalent`, with absent gas
+zero and PV not subtracted); only synthetic IdealHVAC fixtures with no
+electric or gas meter columns use `S_i = E_heat_delivered +
+E_cool_delivered` at COP = 1, and a present-but-zero meter column is not
+treated as absent. The universal ratio rule is:
+
+```text
+ratio(n, d) = n / d       when d > 0
+ratio(n, d) = 0.0         when n == 0 and d == 0
+ratio(n, d) = +infinity   otherwise (n != 0 and d == 0), which fails
+```
+
+Empty required corpora or sample sets and non-finite inputs fail closed.
+The pre-registered ceilings, fixed before measurement, are:
+
+1. **A/B conditioned hourly load MBE per channel:** with
+   `N_ic = sum_h (F_ich - A_ich)` (all simulated hours, including Fast
+   energy in Accurate-zero hours) and `D_ic = max(sum_h max(A_ich, 0), 0.01
+   * S_i)`, require `|ratio(N_ic, D_ic)| <= 0.10`. Metrics 1 and 4 are N/A
+   only for the zero-HVAC free-float fixtures 600FF and 900FF, where both
+   profiles must report exactly zero heating and cooling energy in every
+   bin; metrics 2 and 3 still apply.
+2. **A/B hourly zone-temperature RMSE per zone:** with `RMSE_iz = sqrt(
+   sum_h w_ih * (Fmean_izh - Amean_izh)^2 / sum_h w_ih )`, require
+   `RMSE_iz <= 0.5 K`.
+3. **A/B free-float peak/min:** per zone over all step samples, require
+   `|max(F_iz) - max(A_iz)| <= 1.5 K` and `|min(F_iz) - min(A_iz)| <= 1.5 K`.
+4. **A/B conditioned per-end-use delivered HVAC energy:** for channel
+   comparison-window energies `E_ic = sum_h A_ich` and `G_ic = sum_h F_ich`,
+   require `ratio(|G_ic - E_ic|, max(E_ic, 0.10 * S_i)) <= 0.10` for every
+   conditioned fixture, home, and channel, and require the median over
+   channels with `E_ic > 0 || G_ic > 0` to be `<= 0.05`. The per-channel
+   gate includes identically-zero inactive channels; the median excludes
+   only channels where both profiles are zero, so an Accurate-zero /
+   Fast-nonzero channel stays in the median.
+5. **Corpus C per-home annual delivered HVAC energy:** with `E_i = sum_c
+   E_ic` and `G_i = sum_c G_ic`, require
+   `ratio(|G_i - E_i|, max(E_i, 0.01 * S_i))` to have corpus median
+   `<= 0.10` and nearest-rank 95th percentile `<= 0.25`.
+6. **Corpus C per-home annual gross site energy:** require
+   `ratio(|S_fast_i - S_i|, S_i)` to have corpus median `<= 0.05`.
+7. **Corpus C pooled indoor-temperature RMSE:** over all 42 homes, zones,
+   and bins, with `w_izh` the duration weight,
+   `RMSE_pool = sqrt( sum_izh w_izh * (Fmean_izh - Amean_izh)^2 / sum_izh
+   w_izh )`, require `RMSE_pool <= 1.0 C`; per-home RMSE and nearest-rank
+   p95 are published diagnostics. Corpus-C hourly load MBE/RMSE and
+   near-zero end-use diagnostics are non-blocking and use the same ratio
+   rule.
+
+Median of an even-sized set is the mean of the two central sorted values;
+nearest-rank p95 selects `sorted[ceil(0.95 * N) - 1]` (zero-based). Corpus C
+contains exactly 42 homes. The declared envelope pins the maximum absolute
+observed error per metric (including `|MBE|`, never a signed maximum),
+with the corpus fingerprint, profile-contract version, build identity, and
+date; a later movement fails tests and requires an explicit decision/docs
+update.
+
+### Live timestep convergence suites
+
+Every applicable Fast failure on these three suites blocks public Fast
+acceptance; Accurate vectors and thresholds do not change.
+
+| Suite | Vector/reference | Fast gate |
+|-------|------------------|-----------|
+| Routine free-float BESTEST fortnights (`600FF`, `900FF`) | `3600 -> 900 -> 300 -> 60 s`, reference `60 s` | Existing 5% `assert_converges` bound on peak/min/mean with finite and non-vacuity checks |
+| Routine conditioned BESTEST fortnights and annual BESTEST provenance | `3600 -> 900 -> 300 s`, reference `300 s` | Existing 5% bound and `min_fine_abs = 1.0 kWh`; annual cases run in the annual validation gate |
+| Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
+
+The profile validation test suite, metric kernel, declared-envelope artifact,
+and dedicated CI job land with the upcoming validation landing. This release
+records the pre-registered plan and ceilings only; it makes no measured Fast
+envelope claim. A Fast failure narrows Fast's documented scope or prevents
+public Fast acceptance; measured ceilings are never widened after measurement,
+and the existing Accurate bands, tolerances, golden fixtures, and benchmark
+gate remain unchanged.
+
+---
+
 ## OCHRE Parity Tests
 
 OCHRE ([Blonsky et al. 2021](https://doi.org/10.1016/j.apenergy.2021.116732),

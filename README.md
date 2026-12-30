@@ -82,6 +82,16 @@ uv run maturin develop             # build + install into venv (debug)
 uv run maturin develop --release   # build + install into venv (release)
 ```
 
+## Physics fidelity
+
+The default `accurate` profile runs the exact interior-exchange model
+(unified two-sided TARP interior convection, exact-minus-linear T^4 StarMesh
+longwave, and dynamic ISO 15099 window interior convection). Profile
+configuration, resolved-model read-back, and validation status are documented
+in [docs/python.md](docs/python.md), [docs/validation.md](docs/validation.md),
+and [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md). Non-default
+profiles are provisional and unadvertised in this release.
+
 ## ResStock and weather data
 
 HARES fetches building models (HPXML + schedules) and weather files from

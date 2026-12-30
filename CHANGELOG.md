@@ -25,6 +25,81 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   checkpoint schema advances to version 44. Warm-up daily HVAC peaks now count
   total sensible delivery (convective plus long-wave radiant), with no numeric
   change for the current equipment catalogue.
+- Added: explicit physics fidelity profiles through
+  `SimulationConfig.physics_profile` (TOML `[simulation].physics_profile`,
+  Rust `hares_input::PhysicsProfile`, Python
+  `SimulationConfig(..., physics_profile="accurate")` with getter/setter,
+  `__repr__`, and `ValueError` naming both accepted labels). The accepted
+  values are `"accurate"` (the default) and `"fast"`; an absent
+  `SimulationConfig` key resolves to `"accurate"`, unknown tokens are rejected,
+  and the value always serializes explicitly. It travels through provenance, replay exports,
+  checkpoints, fleet snapshots, and golden manifests/headers; no HPXML
+  element, override key, environment variable, CLI flag, feature flag, or
+  global selector changes it. `DescribeFields`/input-schema metadata document
+  the field without an input schema version change.
+- Added: effective physics read-back on `ResolvedModel.physics` and the
+  Python `Dwelling.resolved_model()["physics"]` /
+  `DwellingBlueprint.validate()["physics"]` dict (`ResolvedPhysicsDict`) with
+  the built solver's effective `profile`, `interior_longwave`,
+  `interior_convection`, and `window_interior_convection` tokens, plus
+  zero-eligible fallbacks and readback-only experimental ScriptF labels. There
+  is no duplicate top-level `physics_profile` field or key.
+- Added: `Fleet::from_resstock(..., physics_profile: Option<PhysicsProfile>)`
+  and Python `Fleet.from_resstock(..., physics_profile="accurate")`, threaded
+  through `resstock_sim_config` to every built home. Fleet construction
+  enforces one profile per aggregating fleet: `Fleet::from_buildings`,
+  `SteppableFleet` constructors, Python wrappers, and multi-dwelling
+  gym/vector runtimes reject mixed profiles with typed
+  `FleetError::HeterogeneousPhysicsProfiles` / Python `ValueError` naming both
+  homes and both profiles before partial preparation errors are returned.
+  `VecDwellingGymEnv` is explicitly exempt because its environments are
+  independent instances;
+  separate fleets may use different profiles; `SimulationPlan` keeps one
+  profile across segments.
+- Changed (migration): a simulation configuration or replay export that omits
+  `physics_profile` now resolves to the default `accurate` profile, which
+  runs the exact interior-exchange physics (unified two-sided TARP convection,
+  exact-minus-linear T^4 StarMesh longwave, dynamic ISO 15099 window
+  convection). Users needing the legacy simplified interior wiring must opt in
+  explicitly with `physics_profile = "fast"`. In this release `fast` is a
+  provisional, unadvertised opt-in with no measured validation-envelope,
+  BESTEST/A3/EnergyPlus-parity, or performance claim; no committed Fast golden
+  manifests exist yet.
+- Changed (migration): there is no pre-exact bitwise compatibility promise.
+  `fast` omits the retired slab floor-buoyancy projection and does not promise
+  bitwise identity with pre-profile builds on slab homes or any eligible exact
+  interior-exchange case; consumers needing old-engine bits must pin an old
+  engine build. Old replay exports without `physics_profile` default to
+  `accurate` and are not guaranteed exact under a newer engine.
+- Changed (breaking): `CHECKPOINT_VERSION` advances from `44` to `45`.
+  `DwellingCheckpoint` gains a required top-level `physics_profile` with no
+  serde default; checkpoints written at version 44 or earlier are rejected
+  with a version-mismatch error, and there is no checkpoint-level legacy
+  compatibility claim across profile layouts. A same-profile full checkpoint
+  restore continues bitwise and re-saves the same checkpoint bytes; a
+  cross-profile restore fails before thermal validation or mutation, with
+  `HaresSimulationError` for
+  a dwelling (including pickle rebuild) and `ValueError` for a
+  `SteppableFleet` snapshot restore. Experimental ScriptF refuses checkpoint
+  save/load/prepare/restore with `InvalidState`. Raw `ThermalSnapshot` schema
+  11 `migrate_legacy_window_inputs` remains asymmetric (a Fast raw snapshot
+  restored into Accurate is zero-filled and accepted as legacy; an Accurate
+  raw snapshot into Fast fails on input length) and is not a bidirectional raw
+  cross-profile rejection. `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
+  `HARESFS\0 ENVELOPE_VERSION` (`4`), and `RUNTIME_STATE_VERSION` (`2`) are
+  unchanged.
+- Changed: `frame_golden` now requires an explicit, validated
+  `physics_profile` on `GoldenDoc` and every manifest (no serde default; no
+  golden format version field). Dwelling/fleet manifests require
+  `[simulation].physics_profile` and reject a top-level key; `resstock_fleet`
+  requires the top-level key and rejects `[simulation]`. A header/manifest
+  mismatch fails with typed `FrameGoldenError::PhysicsProfileMismatch` naming
+  the golden path, header profile, and manifest profile before any run,
+  digest, or frame write in Compare, Delta, `compare_all_one`, and materialize;
+  the ResStock adapter passes the manifest profile to `Fleet::from_resstock`.
+  All twelve committed manifests now declare explicit `"accurate"` profiles,
+  and their golden documents were re-captured cleanly with matching headers;
+  payload digests are unchanged.
 
 - Added: multi-head mini-split support with one shared variable-speed outdoor
   condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML
@@ -141,8 +216,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `WeatherTick`, `WeatherBatch`, `AnnualClimateSummary`, and
   `ExternalWeatherConfig` classes, `ParsedWeather.from_external`, and
   `ParsedWeather.is_external`. `DwellingCheckpoint` adds
-  `last_external_weather` under `CHECKPOINT_VERSION` 43 (re-pinned schema;
-  v42 and older checkpoints are rejected) so tick-driven restores rebuild `latest_env`
+  `last_external_weather` under `CHECKPOINT_VERSION` 44 (re-pinned schema;
+  version 43 and older checkpoints are rejected) so tick-driven restores rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
   is 4. Any one-shot weather tick, including a file-backed override,
@@ -215,7 +290,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
   (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
   fixture U-factor or SHGC, timestep, or schema version changed
-  (`CHECKPOINT_VERSION` 43, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
+  (`CHECKPOINT_VERSION` 44, `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
   `ENVELOPE_VERSION` 4).
 
 - Added: the opt-in additive combination for unbalanced scheduled ventilation.

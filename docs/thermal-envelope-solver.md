@@ -191,6 +191,11 @@ every positive `h_live`, so both `h_live > h_static` and `h_live < h_static`
 are unconditionally stable at any timestep and the root preserves the sign of
 `x0`.
 
+This projection is the `accurate` profile's interior convection. The
+provisional `fast` profile leaves `interior_convection_surfaces` empty and
+keeps the frozen ASHRAE Simple orientation films as its full interior
+convection model; see "PhysicsPlan and profile wiring" below.
+
 For zero-allocation uncoupled solves, the per-model-variant
 `N_surf x N_surf` port interaction response `R_port` (the reconstructed
 surface-air response of each surface to each unit surface-to-zone transfer)
@@ -232,13 +237,87 @@ resets those runtime caches, failed prepare/integrate rolls back the captured
 window environment, and `restore_state_with_environment` supplies the
 checkpoint pressure and humidity for an immediate post-restore capacity
 solve. All scratch is construction-sized, so the runtime projection remains
-allocation-free.
+allocation-free. This exact-longwave and dynamic-window path is the
+`accurate` profile's: `fast` leaves `interior_exchange` empty, adds no
+glass-node input columns, keeps the baked 293.15 K linearized StarMesh
+conductances, and applies the static U-factor window interior film.
 
 The explicit `PerStepTarp` diagonal runtime path is retired: there is no
 `FilmCoefficientModel`, no diagonal convection injection, and no legacy
 identity-coupled stepping branch. `ThermalSnapshot::last_diag_coupling`
 remains in the v11 snapshot wire layout as an always-`None` field; a restored snapshot
 supplying `Some(_)` fails closed with a clear validation error.
+
+### PhysicsPlan and profile wiring
+
+A private `PhysicsPlan` in `hares-core` (`dwelling/physics_plan.rs`, beside
+`SolverInputs`/`build_default_solvers`) is the single profile-to-metadata seam.
+It resolves once at assembly from `SimulationConfig.physics_profile` and the
+experimental `InteriorLwrMethod`. The solver hot path stays profile-agnostic:
+it branches only on whether metadata is empty or active
+(`config.has_nonlinear_interior_exchange()`, `config.interior_exchange.is_active()`),
+never on `PhysicsProfile`.
+
+| Wiring choice | `accurate` (default) | `fast` (provisional, unadvertised) |
+|---------------|----------------------|-----------------------|
+| Primary interior Schur targets | Every eligible area-positive indoor (including floating unconditioned indoor), ground, slab, and fenestration surface, plus adjacent indoor partition faces | `Slab` surfaces only (plus massless ground-coupled foundation walls for Kiva reconstruction); `outer_schur_boundary_indices = None` |
+| Window glass-node columns | One dedicated input column and Schur map per eligible conditioned exterior window | Forced empty: no glass-node columns, maps, or exchange metadata |
+| Exact interior metadata | `interior_convection_surfaces` and `interior_exchange` (`radiation_surfaces`, `radiation_enclosures`, `window_surfaces`) populated for eligible surfaces/windows; `interior_lwr_zones` stays empty | All empty/inactive; fails closed if any exact metadata, enclosure, or extra window column appears |
+| Surface injection | Exact Schur/Norton injection with `radiation_frac = 1.0` on every eligible conditioned interior RC surface | Slab-linear Schur/Norton injection with `radiation_frac = 1.0` on slabs only; all other surfaces keep the two-path convection/radiation divider |
+| Per-step projection | Unified two-sided TARP `delta_h` projection, exact-minus-linear T^4 longwave, dynamic ISO 15099 window film, and fused ideal-capacity fold | None; frozen ASHRAE Simple films, baked 293.15 K linearized StarMesh, and static U-factor window film |
+
+Accurate post-build validation fails closed with a typed construction error
+naming the profile and broken wiring if an eligible surface or window is
+missing its metadata, input column, Schur map, or enclosure coverage. Fast
+post-build validation rejects any exact metadata or window glass-node column
+that appears under its plan. Neither profile falls back to the other.
+
+Fast construction trims exact-only work: exact-only `ThermalSolver::new`
+vectors and response bases are zero-length/skipped when
+`!has_nonlinear_interior_exchange()`, `InteriorExchangeState::new` returns
+before allocating row/needed-row tables when inactive, and the dynamic-window
+diagnostic, restore, design-day, and ideal-capacity call sites gate on active
+metadata, so Fast performs no per-step exact work and no steady-state
+allocation beyond the base plumbing. Both profiles remain bitwise
+deterministic, allocation-free in steady state, and covered by the same
+closure and invariant checks.
+
+### Effective physics read-back and raw snapshot policy
+
+After plan validation, `PhysicsPlan::resolved_physics` populates
+`ResolvedModel.physics` from the built solver metadata rather than the
+requested flag alone: `profile` is `accurate`, `fast`, or the readback-only
+`experimental_script_f`; `interior_longwave` is `star_mesh_exact_t4`,
+`star_mesh_linearized_293k`, or `script_f_experimental`;
+`interior_convection` is `tarp_per_step` or `ashrae_simple_frozen`; and
+`window_interior_convection` is `iso_15099` or `static_u_factor_film`. A
+zero-eligible category reports its effective fallback model while retaining
+the requested profile token, so a dwelling with no eligible exterior windows
+reports `static_u_factor_film` under both profiles. The experimental ScriptF
+construction reports `experimental_script_f` / `script_f_experimental` with
+truthful effective convection/window fields; it refuses checkpoint
+save/load/prepare/restore with a typed `InvalidState` before serialization or
+mutation because it has no persisted profile identity.
+
+The raw `ThermalSnapshot` schema-11 migration in
+`thermal_solver/snapshot.rs::migrate_legacy_window_inputs` is deliberately
+narrow and asymmetric. A raw snapshot carries no profile identity, and the
+migration only knows the pre-window-column legacy layout:
+
+- A **Fast** raw snapshot (no window columns) restored directly into an
+  **Accurate** solver is zero-filled at the new window input columns, shifts
+  later zone-coupling indices, and is accepted as legacy.
+- An **Accurate** raw snapshot (with window columns) restored directly into a
+  **Fast** solver does not migrate (`window_count == 0`) and fails validation
+  on the input-vector length.
+
+This is not bidirectional raw cross-profile rejection. Profile compatibility
+belongs to the dwelling-checkpoint boundary, where the required top-level
+`physics_profile` gate rejects a cross-profile checkpoint (including a Fast
+checkpoint into an Accurate dwelling) immediately after the format-version
+check, before thermal validation or mutation, and there is no checkpoint-level
+legacy compatibility claim across profile layouts. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+stays `11`; the dwelling checkpoint version is `44`.
 
 ### Discretization Fallback: Van Loan
 
@@ -336,7 +415,10 @@ keep the untouched scalar paths bit-for-bit.
 `stepping.rs`. The resolve is split into two stages: input vector construction
 (`build_input_vector()` in `mod.rs`) and ZOH stepping with full-column
 Woodbury coupling (`resolve_internal()` in `stepping.rs`). All buffers are
-pre-allocated: zero per-step heap allocation.
+pre-allocated: zero per-step heap allocation. The resolve is profile-agnostic:
+profile-specific metadata is populated or empty at construction, so the hot
+path branches only on active metadata (`has_nonlinear_interior_exchange()` /
+`interior_exchange.is_active()`), not on `PhysicsProfile`.
 
 A fixture declaring a scheduled ventilation flow
 (`[ventilation] flow_schedule_m3_s`) additionally gets one discretized model
@@ -552,9 +634,13 @@ only. For each zone with at least two interior surfaces:
 5. Inject each Q_i to u at the surface's input index
 
 The production StarMesh path does not run this per-step ScriptF injection.
-StarMesh bakes the linearized conductances into the A-matrix and applies the
-exact-T^4 radiosity correction described in "Exact Interior Longwave and
-Window Convection" above (see also `docs/PHYSICS_DECISIONS.md` D-070).
+Accurate StarMesh bakes the linearized conductances into the A-matrix and
+applies the exact-T^4 radiosity correction described in "Exact Interior
+Longwave and Window Convection" above (see also `docs/PHYSICS_DECISIONS.md`
+D-071); Fast leaves the baked linearized conductances as its full interior
+longwave model. The experimental ScriptF construction reports its readback-only
+`experimental_script_f` / `script_f_experimental` identity and refuses
+checkpoint save/load/prepare/restore before serialization or mutation.
 
 ### Equipment Sensible Gains
 
@@ -847,7 +933,7 @@ Accessible via `solver.component_gains()`.
 | File | Purpose |
 |------|---------|
 | `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
-| `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
+| `hares-envelope/src/thermal_solver/config.rs` | `ThermalSolverConfig`, `InteriorExchangeConfig::is_active`, `has_nonlinear_interior_exchange`, `EnvelopeComponentGains`, wiring |
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
 | `hares-envelope/src/thermal_solver/doorway.rs` | Doorway mixing operator, combined balance terms, exchange publication |
 | `hares-envelope/src/thermal_solver/ideal_multi_zone.rs` | Coupled K x K ideal-HVAC back-solve and comfort-band active set |
@@ -859,6 +945,10 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
 | `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
+| `hares-envelope/src/thermal_solver/snapshot.rs` | `ThermalSnapshot` schema 11 and `migrate_legacy_window_inputs` |
+| `hares-envelope/src/thermal_solver/interior_exchange/` | Exact-T^4 longwave and dynamic ISO 15099 window projection state/scratch |
+| `hares-core/src/dwelling/physics_plan.rs` | Single profile-to-metadata seam, fail-closed wiring validation, effective physics read-back |
+| `hares-core/src/resolved.rs` | `ResolvedModel.physics` and the readback model enums |
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |
 | `hares-envelope/src/state_space.rs` | ZOH discretization, full-column Woodbury coupling, matrix_exp, stepping |

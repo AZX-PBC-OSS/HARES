@@ -156,6 +156,94 @@ HPXML schedule fractions takes its default profile from the tree. A
 schedule generated from the HPXML (`schedule=None`) always reads the
 tree's profiles.
 
+## Physics profiles
+
+`SimulationConfig(..., physics_profile="accurate")` selects the physics
+fidelity profile. The accepted values are `"accurate"` (the default) and
+`"fast"`; an unknown token raises `ValueError` naming both accepted labels,
+from the constructor, the setter, `SimulationConfig.from_toml`, and
+`Fleet.from_resstock`. The getter returns the configured token and `__repr__`
+includes `physics_profile='...'`. `SimulationConfig.to_toml()` always writes
+the key explicitly; a TOML config that omits it resolves to `"accurate"`.
+The TOML spelling is `[simulation] physics_profile = "accurate" | "fast"`.
+There is no environment-variable, CLI, feature-flag, HPXML, or override
+selector.
+
+`"fast"` is an explicit typed opt-in that restores the legacy simplified
+interior-exchange wiring inside the same solver. **In this release it is
+provisional and unadvertised: it makes no measured validation-envelope,
+BESTEST/A3/EnergyPlus-parity, or performance claim.** `"accurate"` remains
+the correctness default. See [docs/validation.md](validation.md) for the
+profile matrix and pre-registered validation plan, and
+[docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md) for the exact interior
+exchange and each Fast simplification's equation, rationale, and limits.
+
+`Dwelling.resolved_model()["physics"]` and
+`DwellingBlueprint.validate()["physics"]` return the built solver's effective
+read-back as a `ResolvedPhysicsDict` with exactly four string keys:
+
+| Key | Values |
+|-----|--------|
+| `profile` | `"accurate"`, `"fast"`, or the readback-only `"experimental_script_f"` |
+| `interior_longwave` | `"star_mesh_exact_t4"`, `"star_mesh_linearized_293k"`, or the readback-only `"script_f_experimental"` |
+| `interior_convection` | `"tarp_per_step"` or `"ashrae_simple_frozen"` |
+| `window_interior_convection` | `"iso_15099"` or `"static_u_factor_film"` |
+
+The nested dict is populated from the built solver metadata after plan
+validation, not from the requested flag alone: a zero-eligible category (for
+example, a dwelling with no exterior windows) reports its effective
+`"star_mesh_linearized_293k"`, `"ashrae_simple_frozen"`, or
+`"static_u_factor_film"` fallback while `profile` stays the requested token.
+There is no duplicate top-level `physics_profile` key on the read-back. The
+experimental ScriptF construction (not a persisted profile) reports its
+readback-only identity and refuses checkpoint/restore.
+
+`Fleet.from_resstock` accepts a keyword-only `physics_profile="accurate"`,
+parsed through the same `PhysicsProfile` parser and threaded to every built
+home; an unknown token raises `ValueError` naming both labels. Every
+aggregating fleet is homogeneous: `Fleet.from_buildings`,
+`SteppableFleet.from_configs`, and the Python wrappers/runtimes that combine
+one result reject mixed profiles with `ValueError` naming the first differing
+pair of homes and profiles, before partial preparation errors are returned.
+`VecDwellingGymEnv` is
+explicitly exempt because its environments are independent instances that are
+not aggregated. Separate fleets may carry different profiles; a fleet never
+silently filters homes, and `SimulationPlan` carries one `SimulationConfig`
+(and therefore one profile) across all segments.
+
+**Provenance, replay, and pickle:** the profile travels solely through
+`SimulationConfig` (no duplicate `physics_profile` field on `RunResult` or
+`Provenance`). `result.provenance.config.physics_profile` reports it,
+`result.export_replay(...)` writes it explicitly in `replay.toml`, and
+pickling a dwelling preserves it through the same config. An older replay
+export whose `replay.toml` has no `physics_profile` key replays under the
+`"accurate"` default; such old exports are documented as not guaranteed exact
+under a newer engine. `SimulationPlan(..., physics_profile=...)` preserves
+one profile across its segments and rejects an invalid token with
+`ValueError`.
+
+**Checkpoint and fleet-snapshot exceptions:** a checkpoint carries
+`format_version = 44` and a required top-level `physics_profile`. A
+same-profile full restore through `load_state`, `load_state_with_runtime`,
+or `restore_state` continues bitwise and re-saves the same checkpoint bytes;
+`restore_building_state` is the segment-continuation contract (keeping the
+target's live equipment and resetting the clock) and applies the same profile
+gate before mutation. A cross-profile restore through any of those paths or a
+pickle rebuild raises `HaresSimulationError` naming the building, both
+profiles, and the remediation before any mutation. `SteppableFleet.restore_state` from a snapshot captured
+under another profile raises `ValueError` before any dwelling or the fleet
+clock changes, and its snapshot bytes carry the source profile. An invalid
+profile token raises `ValueError` on `SimulationConfig`, `Fleet.from_resstock`,
+and `SimulationPlan`. Raw `ThermalSnapshot` schema-11 migration is
+asymmetric and is not a bidirectional cross-profile rejection: a Fast raw
+snapshot restored directly into an Accurate solver is zero-filled at the new
+window columns and accepted as legacy, while an Accurate raw snapshot into a
+Fast solver fails on input length; the checkpoint's top-level profile gate is
+the compatibility boundary, and no checkpoint-level legacy compatibility
+across profile layouts is claimed. `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays
+`11`, `HARESFS\0 ENVELOPE_VERSION` stays `4`, and the runtime sidecar stays
+`2`.
+
 ## DC-coupled hybrid PV and battery
 
 A battery can carry a DC-coupled PV array behind its own shared AC inverter.
@@ -2416,9 +2504,14 @@ atomically restores both. The HELICS dwelling federate's `save_checkpoint()` /
 `restore_checkpoint()` use this pair inside a versioned envelope; the fleet
 snapshot frame already carries each dwelling's runtime sidecar.
 
-A full restore requires the same equipment roster and report/metrics layout;
-restored equipment may extend the live thermal and humidity port layout to
-match its checkpointed declarations. Reports must use memory destinations. The
+A full restore requires the same equipment roster, report/metrics layout, and
+physics profile: the checkpoint's required top-level `physics_profile` is
+checked before thermal validation or mutation, so a same-profile restore is
+bitwise while a cross-profile restore raises `HaresSimulationError` naming the
+building, both profiles, and the remediation without changing the target
+(details under "Physics profiles"). Restored equipment may extend the live
+thermal and humidity port layout to match its checkpointed declarations.
+Reports must use memory destinations. The
 prior-segment `restore_building_state` keeps live equipment state and resets
 the clock to step 0 and is not a resume contract; on a started or finished
 target it reinstalls the target's current declared ventilation roster (rated
@@ -2433,8 +2526,13 @@ an external-weather dwelling still requires a fresh tick for the next step.
 ## SteppableFleet
 
 `SteppableFleet` steps a fleet of dwellings together one step at a time.
-`snapshot_state(indices=None)` captures the selected dwellings as a
-`bytes` frame and `restore_state(state, seed=None)` restores one. A
+Every fleet is constructed from one physics profile: `from_configs` rejects
+mixed-profile configs with `ValueError` naming both homes/profiles, while
+`from_hpxml_batch` broadcasts its one shared config to every home
+(a mixed-profile batch is therefore unrepresentable). `snapshot_state(indices=None)`
+captures the selected dwellings as a `bytes` frame and
+`restore_state(state, seed=None)` restores one; a snapshot from another
+profile raises `ValueError` before mutation. A
 capture with no `indices` frames the whole fleet, and restoring it rewinds
 the fleet's clock to the snapshot's step; a capture of an explicit
 `Sequence[int]` frames only those dwellings, and restoring it restores
@@ -2758,6 +2856,28 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `health.warmup.residuals.failing_zones` (zone 1 failing the daily cooling
   load check); its frame digests, metrics and resolved product are
   unchanged.
+- 2026-12-30: Explicit physics profiles (`accurate` default, `fast` explicit
+  provisional opt-in) and the explicit-profile golden recapture. All twelve committed
+  manifests now declare `physics_profile = "accurate"`, and their golden documents
+  were re-captured cleanly with matching headers (their payload digests are unchanged;
+  only the header `physics_profile` and `git_head` provenance moved):
+  `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. `CHECKPOINT_VERSION`
+  advances from `44` to `45` so `DwellingCheckpoint` carries the required
+  top-level `physics_profile` (with the pinned schema digest re-pinned and
+  fuzz seeds refreshed); `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
+  `HARESFS\0 ENVELOPE_VERSION` (`4`), `RUNTIME_STATE_VERSION` (`2`), the
+  ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and `ACCEPTED_RATIOS`
+  are unchanged. `accurate` remains the default and exact interior-exchange
+  profile; `fast` is provisional and unadvertised with no measured envelope
+  claim in this release, and no committed Fast golden manifests exist yet.
+  A config whose `physics_profile` is absent now resolves to `accurate`;
+  consumers needing the legacy simplified wiring opt in explicitly with
+  `fast`, with no pre-exact bitwise compatibility promise (the retired slab
+  floor-buoyancy projection is omitted).
 
 - 2026-12-26: Multi-zone conditioned spaces and floating unconditioned indoor
   rooms. HPXML v4.2 `<Zones>/<Spaces>` and the canonical `ZoneManifest` sidecar
