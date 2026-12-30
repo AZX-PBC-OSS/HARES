@@ -334,6 +334,31 @@ jobs:
           name: nextest-results-${{ matrix.features }}
           path: target/nextest/ci/junit-*.xml
 
+  # The experimental-scriptf feature is non-default and no matrix arm above
+  # enables it, so its gated tests need their own standing lane. The lane
+  # targets the four hares-core test targets that carry those tests (the lib
+  # unit tests and three integration binaries) instead of rebuilding the whole
+  # workspace with the feature on; `make test-scriptf` is the same command
+  # contributors run locally, and it fails if the feature adds no collected
+  # tests.
+  test-scriptf:
+    name: "cargo nextest run (experimental-scriptf)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      RUSTFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Init OCHRE submodule
+        run: git submodule update --init vendors/OCHRE
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: test-scriptf
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-nextest
+      - run: make test-scriptf
+
   panic-hook-gate:
     name: "panic hook gate (feature matrix)"
     runs-on: ubuntu-latest

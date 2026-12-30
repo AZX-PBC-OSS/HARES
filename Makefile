@@ -6,7 +6,7 @@
 
 .DEFAULT_GOAL := check
 
-.PHONY: check install dev lint test test-rust test-py fmt check-version bench \
+.PHONY: check install dev lint test test-rust test-scriptf test-py fmt check-version bench \
         check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
         check-workspace-lints check-numeric-changes deny fuzz-quick fuzz
 
@@ -104,6 +104,12 @@ test: test-rust test-py
 test-rust:
 	$(CARGO_TEST) --workspace --locked
 	cargo test --doc --workspace --locked
+
+# The experimental-scriptf feature stays off in `test` and `test-rust`; this
+# lane runs the hares-core targets that carry its gated tests and fails if the
+# feature adds no collected tests.
+test-scriptf:
+	CARGO_TEST="$(CARGO_TEST)" bash scripts/test-scriptf.sh
 
 # Depends on `dev` so pytest imports the extension built from the current tree,
 # never a stale wheel.
