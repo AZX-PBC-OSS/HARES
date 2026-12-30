@@ -6164,7 +6164,7 @@ mod tests {
         );
     }
 
-    fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
+    pub(super) fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
         EnvironmentState {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
             zones: vec![ZoneState {

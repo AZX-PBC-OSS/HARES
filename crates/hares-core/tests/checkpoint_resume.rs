@@ -1202,7 +1202,7 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
         let checkpoint = continuous
             .save_checkpoint()
             .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
-        assert_eq!(checkpoint.format_version, 44, "{kind}: checkpoint version");
+        assert_eq!(checkpoint.format_version, 45, "{kind}: checkpoint version");
         assert_eq!(
             checkpoint.thermal.schema_version, 11,
             "{kind}: snapshot schema"
@@ -1320,7 +1320,7 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=44"),
+            && message.contains("expected=45"),
         "the refusal names both versions: {message}"
     );
     assert_eq!(
@@ -1339,7 +1339,7 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=44"),
+            && message.contains("expected=45"),
         "the JSON gate names both versions: {message}"
     );
 }

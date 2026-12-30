@@ -421,6 +421,25 @@ impl ThermalSolver {
     /// coupling indices need the corresponding shift. Returns `None` for the
     /// current layout and for malformed shapes that must fail validation
     /// rather than be mistaken for a legacy payload.
+    ///
+    /// Schema 11 carries no layout tag, so the helper decides purely from the
+    /// solver's configured window-surface count and the snapshot vector
+    /// lengths. Its policy is deliberately narrow and asymmetric:
+    ///
+    /// - A Fast raw snapshot (no dedicated window columns) restored directly
+    ///   into an Accurate solver is indistinguishable from a pre-window
+    ///   legacy payload: the window slots are zero-filled, zone coupling
+    ///   indices shift, and the snapshot is accepted as legacy.
+    /// - An Accurate raw snapshot (window columns present) restored directly
+    ///   into a Fast solver does not migrate (`window_count == 0`) and fails
+    ///   validation on the input-vector length.
+    ///
+    /// This is not bidirectional raw cross-profile rejection. Profile
+    /// compatibility belongs to the dwelling-checkpoint boundary, where the
+    /// persisted `physics_profile` gate rejects a cross-profile checkpoint
+    /// before any thermal validation or mutation; raw snapshots carry no
+    /// such identity, and checkpoints make no legacy compatibility claim
+    /// across profile layouts.
     fn migrate_legacy_window_inputs(&self, snap: &ThermalSnapshot) -> Option<ThermalSnapshot> {
         let window_count = self.config.interior_exchange.window_surfaces.len();
         let zone_count = self.wiring.zone_sensible_input_indices.len();
@@ -1031,10 +1050,12 @@ impl ThermalSolver {
     /// port input vector, the late-arrival delta, and the input phase are all
     /// restored from the snapshot. A pre-window-column payload is migrated by
     /// zero-filling those new input slots and shifting later zone coupling
-    /// indices before validation. The pressure and zone-humidity inputs of
-    /// the dynamic window correlation are not part of the snapshot and reset
-    /// to their construction-time values; callers that solve ideal capacity
-    /// before the next prepare restore through
+    /// indices before validation; that migration is one-way into a solver
+    /// with configured window surfaces, so a windowed snapshot offered to a
+    /// windowless solver fails on the input-vector length instead. The
+    /// pressure and zone-humidity inputs of the dynamic window correlation are
+    /// not part of the snapshot and reset to their construction-time values;
+    /// callers that solve ideal capacity before the next prepare restore through
     /// [`Self::restore_state_with_environment`] instead.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         validate_recovery_efficiencies(
@@ -1163,5 +1184,161 @@ impl ThermalSolver {
         // sized for the restored per-zone flow count.
         self.ensure_restore_scratch_capacities();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use hares_types::ZoneId;
+    use nalgebra::DMatrix;
+
+    use crate::ThermalInputPhase;
+    use crate::state_space::{ColumnCoupling, StateSpaceModel};
+    use crate::thermal_solver::tests::env_for_temp;
+    use crate::thermal_solver::{
+        InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
+        StateSpaceWiring, ThermalSolverConfig, WindowInteriorConvectionSurface,
+    };
+
+    use super::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot, ThermalSolver};
+
+    const ZONE: ZoneId = ZoneId(1);
+
+    /// Builds a minimal one-zone solver in one of the two schema-11 input
+    /// layouts: with one dedicated window-glass column (`windowed = true`,
+    /// the Accurate layout) or without it (`windowed = false`, the Fast
+    /// layout).
+    fn solver_with_layout(windowed: bool) -> ThermalSolver {
+        let input_dim = if windowed { 3 } else { 2 };
+        let zone_input_col = input_dim - 1;
+        let mut b_d = DMatrix::<f64>::zeros(1, input_dim);
+        b_d[(0, 0)] = 1.0e-4;
+        if windowed {
+            b_d[(0, 1)] = 1.0e-5;
+        }
+        b_d[(0, zone_input_col)] = 1.0e-3;
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(1, 1, &[0.99]),
+            b_d,
+            DMatrix::from_row_slice(1, 1, &[1.0]),
+            DMatrix::zeros(1, input_dim),
+        )
+        .expect("the minimal state-space model builds");
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZONE, 0)]),
+            zone_output_indices: HashMap::from([(ZONE, 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZONE, zone_input_col)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let mut config = ThermalSolverConfig::new(ZONE);
+        if windowed {
+            config.interior_exchange = InteriorExchangeConfig {
+                radiation_surfaces: vec![InteriorRadiationSurface {
+                    input_col: 1,
+                    area_m2: 1.0,
+                    emissivity: 0.9,
+                    r_th_k_w: 0.5,
+                    temp_from_state: vec![(0, 1.0)],
+                    temp_from_ext: vec![],
+                    cross_surface_inputs: vec![],
+                }],
+                radiation_enclosures: vec![InteriorRadiationEnclosure {
+                    surface_start: 0,
+                    surface_len: 1,
+                }],
+                window_surfaces: vec![WindowInteriorConvectionSurface {
+                    zone_id: ZONE,
+                    zone_state_row: 0,
+                    zone_input_col: 2,
+                    surface_input_col: 1,
+                    radiation_surface_index: 0,
+                    diagnostic_index: None,
+                    area_m2: 1.0,
+                    tilt_deg: 90.0,
+                    height_m: 1.5,
+                    h_static_w_m2_k: 2.0,
+                }],
+            };
+        }
+        ThermalSolver::new(model, wiring, config, 60.0, &env_for_temp(20.0, 0.0), 20.0)
+            .expect("the minimal one-zone solver builds")
+    }
+
+    /// Schema-11 raw migration is asymmetric between layouts: a Fast snapshot
+    /// restored directly into an Accurate solver is zero-filled and accepted
+    /// as legacy, while an Accurate snapshot restored directly into a Fast
+    /// solver fails on the input-vector length.
+    #[test]
+    fn raw_snapshot_window_layout_migration_is_asymmetric() {
+        let mut fast = solver_with_layout(false);
+        let mut accurate = solver_with_layout(true);
+
+        // Fast raw snapshot (no window columns) into the Accurate solver:
+        // zero-filled at the window column and zone-coupling indices shifted.
+        let mut fast_snapshot = fast.snapshot_state();
+        assert_eq!(
+            fast_snapshot.schema_version,
+            THERMAL_SNAPSHOT_SCHEMA_VERSION
+        );
+        fast_snapshot.input_phase = ThermalInputPhase::Integrated;
+        fast_snapshot.last_u = vec![11.0, 22.0];
+        fast_snapshot.non_hvac_port_input_w = vec![3.0, 4.0];
+        fast_snapshot.late_non_hvac_port_input_delta = vec![5.0, 6.0];
+        fast_snapshot.last_coupling = vec![ColumnCoupling {
+            state_idx: 0,
+            input_col: 1,
+            conductance_w_k: 0.25,
+            driving_temp_c: 5.0,
+        }];
+        accurate
+            .validate_snapshot(&fast_snapshot)
+            .expect("a Fast raw snapshot is accepted as legacy by an Accurate solver");
+        accurate
+            .restore_state(&fast_snapshot)
+            .expect("a Fast raw snapshot restores into an Accurate solver as legacy");
+        let restored = accurate.snapshot_state();
+        assert_eq!(
+            restored.last_u,
+            vec![11.0, 0.0, 22.0],
+            "the window column is zero-filled between the exterior and zone columns"
+        );
+        assert_eq!(restored.non_hvac_port_input_w, vec![3.0, 0.0, 4.0]);
+        assert_eq!(restored.late_non_hvac_port_input_delta, vec![5.0, 0.0, 6.0]);
+        assert_eq!(restored.last_coupling.len(), 1);
+        assert_eq!(
+            restored.last_coupling[0].input_col, 2,
+            "the legacy zone-column coupling shifts past the inserted window column"
+        );
+
+        // Accurate raw snapshot (window column present) into the Fast solver:
+        // no migration is attempted and validation reports the length mismatch.
+        let accurate_snapshot: ThermalSnapshot = solver_with_layout(true).snapshot_state();
+        assert_eq!(
+            accurate_snapshot.schema_version,
+            THERMAL_SNAPSHOT_SCHEMA_VERSION
+        );
+        let before = fast.snapshot_state();
+        let err = fast
+            .validate_snapshot(&accurate_snapshot)
+            .expect_err("an Accurate raw snapshot must fail on a Fast solver");
+        assert!(
+            err.to_string().contains("last_u length: got 3, expected 2"),
+            "the refusal names the input-vector length mismatch, got: {err}"
+        );
+        let err = fast
+            .restore_state(&accurate_snapshot)
+            .expect_err("an Accurate raw snapshot must not restore onto a Fast solver");
+        assert!(
+            err.to_string().contains("last_u length: got 3, expected 2"),
+            "the restore refusal names the input-vector length mismatch, got: {err}"
+        );
+        assert_eq!(
+            fast.snapshot_state(),
+            before,
+            "the rejected restore leaves the Fast solver unchanged"
+        );
     }
 }

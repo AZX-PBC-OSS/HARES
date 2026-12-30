@@ -42,6 +42,22 @@ fn build_fleet_with_overrides(
     n_threads: usize,
     overrides: Option<serde_json::Value>,
 ) -> SteppableFleet {
+    build_fleet_with_profile_and_overrides(
+        dir,
+        count,
+        n_threads,
+        hares_input::PhysicsProfile::default(),
+        overrides,
+    )
+}
+
+fn build_fleet_with_profile_and_overrides(
+    dir: &Path,
+    count: usize,
+    n_threads: usize,
+    physics_profile: hares_input::PhysicsProfile,
+    overrides: Option<serde_json::Value>,
+) -> SteppableFleet {
     let mut configs = build_valid_configs(dir, count);
     // A checkpoint carries no file or callback state, so the fixture's
     // reports restore only from memory destinations.
@@ -49,6 +65,7 @@ fn build_fleet_with_overrides(
         for report in &mut config.settings.sim_config.reports {
             report.destination = hares_input::Destination::Memory;
         }
+        config.settings.sim_config.physics_profile = physics_profile;
         config.settings.overrides = overrides.clone();
     }
     let (fleet, errors) =
@@ -1741,6 +1758,213 @@ fn typed_restore_rejects_incompatible_targets_without_mutation() {
     ));
 }
 
+/// A fleet snapshot captured under one physics profile is refused by a fleet
+/// configured with the other profile before any dwelling mutates, through
+/// both the typed snapshot restore and the frame-byte restore.
+#[test]
+fn cross_profile_fleet_snapshot_restore_is_rejected_without_mutating_the_fleet() {
+    use hares_input::PhysicsProfile;
+
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    for (source_profile, target_profile) in [
+        (PhysicsProfile::Fast, PhysicsProfile::Accurate),
+        (PhysicsProfile::Accurate, PhysicsProfile::Fast),
+    ] {
+        let label = format!("{source_profile}->{target_profile}");
+        let mut source =
+            build_fleet_with_profile_and_overrides(dir.path(), 2, 1, source_profile, None);
+        let mut target =
+            build_fleet_with_profile_and_overrides(dir.path(), 2, 1, target_profile, None);
+        source.step().expect("source fleet steps");
+        target.step().expect("target fleet steps");
+
+        let snapshot = source.snapshot(None).expect("source fleet snapshots");
+        assert!(
+            snapshot
+                .entries
+                .iter()
+                .all(|entry| entry.checkpoint.physics_profile == source_profile),
+            "{label}: the snapshot carries the source profile"
+        );
+        let bytes = source
+            .snapshot_state(None)
+            .expect("source snapshot encodes");
+        let before = target
+            .snapshot_state(None)
+            .expect("target snapshot before refusals");
+        let before_step = target.current_step();
+
+        let assert_profile_refusal = |err: FleetError, bldg_id: i64, path: &str| {
+            let FleetError::RestoreFailed {
+                index,
+                bldg_id: failed_bldg_id,
+                source,
+            } = err
+            else {
+                panic!("{label}/{path}: expected RestoreFailed, got: {err:?}");
+            };
+            assert_eq!(index, 0, "{label}/{path}: lowest-index refusal");
+            assert_eq!(
+                failed_bldg_id, bldg_id,
+                "{label}/{path}: refusal names the dwelling's bldg_id"
+            );
+            let HaresError::InvalidState(message) = source else {
+                panic!("{label}/{path}: expected InvalidState, got: {source:?}");
+            };
+            assert!(
+                message.contains(&format!("bldg_id {bldg_id}"))
+                    && message.contains(&format!("'{source_profile}'"))
+                    && message.contains(&format!("'{target_profile}'"))
+                    && message.contains("save a new checkpoint"),
+                "{label}/{path}: refusal must name bldg_id, both profiles, and remediation; \
+                     got: {message}"
+            );
+        };
+
+        let first_bldg_id = snapshot.entries[0].bldg_id;
+        let err = target
+            .restore_state(&bytes, None)
+            .expect_err("cross-profile frame restore must fail");
+        assert_profile_refusal(err, first_bldg_id, "restore_state");
+        assert_eq!(
+            target.current_step(),
+            before_step,
+            "{label}/restore_state: refused restore leaves the fleet clock unchanged"
+        );
+        assert_eq!(
+            target
+                .snapshot_state(None)
+                .expect("target snapshot after restore_state refusal"),
+            before,
+            "{label}/restore_state: refused restore leaves every home unchanged"
+        );
+
+        let err = target
+            .restore(snapshot, None)
+            .expect_err("cross-profile typed restore must fail");
+        assert_profile_refusal(err, first_bldg_id, "restore");
+        assert_eq!(
+            target.current_step(),
+            before_step,
+            "{label}/restore: refused restore leaves the fleet clock unchanged"
+        );
+        assert_eq!(
+            target
+                .snapshot_state(None)
+                .expect("target snapshot after restore refusal"),
+            before,
+            "{label}/restore: refused restore leaves every home unchanged"
+        );
+
+        // The profile gate remains first when the same foreign payload also
+        // carries invalid thermal and runtime state, including through the
+        // frame decoder.
+        let mut invalid_snapshot = source.snapshot(None).expect("foreign snapshot captures");
+        invalid_snapshot.entries[0]
+            .checkpoint
+            .thermal
+            .ground_domains
+            .push(hares_envelope::GroundDomainSnapshot {
+                domain_index: 0,
+                faces: Vec::new(),
+                state: hares_physics::kiva_2d::GroundDomainState {
+                    cell_temperatures_c: vec![f64::NAN],
+                    pending_interface_temperatures_c: Vec::new(),
+                },
+            });
+        invalid_snapshot.entries[0]
+            .runtime
+            .published_grid
+            .voltage_pu = f64::NAN;
+        let invalid_bytes = invalid_snapshot
+            .to_bytes()
+            .expect("the invalid checkpoint and runtime payloads still have a valid frame");
+        let err = target
+            .restore_state(&invalid_bytes, None)
+            .expect_err("profile refusal precedes frame-payload validation");
+        assert_profile_refusal(
+            err,
+            first_bldg_id,
+            "restore_state with invalid payload state",
+        );
+        let err = target
+            .restore(invalid_snapshot, None)
+            .expect_err("profile refusal precedes typed-payload validation");
+        assert_profile_refusal(err, first_bldg_id, "restore with invalid payload state");
+        assert_eq!(
+            target
+                .snapshot_state(None)
+                .expect("target snapshot after invalid-payload refusals"),
+            before,
+            "{label}: combined profile/payload failures leave every home unchanged"
+        );
+    }
+}
+
+/// Same-profile frames with invalid nested checkpoint or runtime state remain
+/// malformed-frame errors, and each failed restore leaves the target unchanged.
+#[test]
+fn restore_state_rejects_invalid_payloads_without_mutating_the_fleet() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut source = build_fleet(dir.path(), 1, 1);
+    let mut target = build_fleet(dir.path(), 1, 1);
+    source.step().expect("source fleet steps");
+    target.step().expect("target fleet steps");
+    let before = target.snapshot_state(None).expect("target snapshot before");
+
+    let mut invalid = source.snapshot(None).expect("source snapshot captures");
+    invalid.entries[0].checkpoint.thermal.ground_domains.push(
+        hares_envelope::GroundDomainSnapshot {
+            domain_index: 0,
+            faces: Vec::new(),
+            state: hares_physics::kiva_2d::GroundDomainState {
+                cell_temperatures_c: vec![f64::NAN],
+                pending_interface_temperatures_c: Vec::new(),
+            },
+        },
+    );
+    let bytes = invalid.to_bytes().expect("the invalid payload frames");
+
+    let err = target
+        .restore_state(&bytes, None)
+        .expect_err("invalid nested checkpoint state must be rejected");
+    let FleetError::MalformedSnapshot { message } = err else {
+        panic!("expected MalformedSnapshot, got: {err:?}");
+    };
+    assert!(
+        message.contains("checkpoint validation failed") && message.contains("cell_temperatures_c"),
+        "the malformed-payload error names the invalid thermal field: {message}"
+    );
+    assert_eq!(
+        target.snapshot_state(None).expect("target snapshot after"),
+        before,
+        "the rejected payload leaves the fleet unchanged"
+    );
+
+    let mut invalid_runtime = source.snapshot(None).expect("source snapshot captures");
+    invalid_runtime.entries[0].runtime.published_grid.voltage_pu = f64::NAN;
+    let bytes = invalid_runtime
+        .to_bytes()
+        .expect("the invalid runtime payload frames");
+    let err = target
+        .restore_state(&bytes, None)
+        .expect_err("invalid nested runtime state must be rejected");
+    let FleetError::MalformedSnapshot { message } = err else {
+        panic!("expected MalformedSnapshot, got: {err:?}");
+    };
+    assert!(
+        message.contains("runtime state validation failed") && message.contains("voltage_pu"),
+        "the malformed-payload error names the invalid runtime field: {message}"
+    );
+    assert_eq!(
+        target.snapshot_state(None).expect("target snapshot after"),
+        before,
+        "the rejected runtime payload leaves the fleet unchanged"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Sidecar and envelope schema fingerprint tripwire tied to `ENVELOPE_VERSION`.
 // ---------------------------------------------------------------------------
@@ -1827,6 +2051,11 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     payload_tracer
         .trace_simple_type::<hares_types::FuelType>()
         .expect("trace FuelType");
+    // The payload wraps the full checkpoint, whose physics profile field
+    // nests the persisted two-variant profile enum.
+    payload_tracer
+        .trace_simple_type::<hares_input::PhysicsProfile>()
+        .expect("trace PhysicsProfile");
     // The payload wraps the full checkpoint, whose electrical service nests
     // these classification enums; the tracer needs their variants to complete
     // the registry even though only the payload container is hashed below.

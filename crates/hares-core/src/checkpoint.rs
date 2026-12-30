@@ -26,6 +26,7 @@ use crate::checksum;
 use crate::telemetry::ObservationWarnOnce;
 use hares_control::{DispatchRequest, DispatchTarget};
 use hares_envelope::ThermalSnapshot;
+use hares_input::PhysicsProfile;
 use hares_types::{
     BusId, BusbarRule, ElectricalService, ElectricalStandard, ElectricalSummary, EquipmentId,
     GridState, HaresError, OperatingMode, PriceSignal, ReplayBlocker, ServicePhase,
@@ -298,7 +299,15 @@ use serde::{Deserialize, Serialize};
 /// failing-zone diagnostics the run recorded. The new field and nested
 /// `WarmupZoneResiduals`/`WarmupCheck` types change the schema. Checkpoints
 /// written by v43 and older builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 44;
+///
+/// v45: the checkpoint records the run's top-level `physics_profile`
+/// (`accurate` or `fast`), and restore validates it against the restoring
+/// dwelling's configured profile before thermal validation or mutation.
+/// Checkpoints written by v44 and older builds are rejected by the version
+/// gate; a checkpoint whose profile is absent or unknown fails full
+/// deserialization, and a checkpoint for another profile is refused with a
+/// typed profile-mismatch error.
+pub const CHECKPOINT_VERSION: u32 = 45;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -355,6 +364,12 @@ pub struct ActorStateCheckpoint {
 pub struct DwellingCheckpoint {
     pub format_version: u32,
     pub bldg_id: i64,
+    /// The physics profile that wrote this checkpoint. Required on
+    /// deserialization (no default): a restore validates it against the
+    /// restoring dwelling's configured profile before thermal validation or
+    /// any state mutation, so cross-profile restores fail closed instead of
+    /// reaching length or legacy-migration paths.
+    pub physics_profile: PhysicsProfile,
     pub timestep_index: u64,
     /// The environment's actor-facing equipment snapshots: the previous
     /// step's telemetry and typed core outputs the actors read. Rebuilding
@@ -1990,7 +2005,7 @@ mod tests {
     use super::{
         ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, ElectricalCheckpoint,
         ElectricalServiceCheckpoint, EquipmentStateCheckpoint, FleetDwellingRuntimeState,
-        GridStateCheckpoint, ObservationWarnOnce, PriceSignal, ReportSection,
+        GridStateCheckpoint, ObservationWarnOnce, PhysicsProfile, PriceSignal, ReportSection,
     };
     use hares_envelope::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
     use hares_types::{BusId, ElectricalSummary, GridState, SubBusGridState, ZoneId};
@@ -2044,6 +2059,7 @@ mod tests {
         DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 7,
+            physics_profile: PhysicsProfile::Fast,
             timestep_index: 12,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -2301,9 +2317,8 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 44;
-    const PINNED_SCHEMA_SHA256: &str =
-        "2ebf0795482f166918d01739671574900bdecba8e76ebdf05b6e431b46b9a6ad";
+    const PINNED_VERSION: u32 = 45;
+    const PINNED_SCHEMA_SHA256: &str = "REPLACE_SCHEMA_SHA";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -2320,6 +2335,8 @@ mod tests {
             tracer
                 .trace_simple_type::<crate::health::WarmupCheck>()
                 .map(|_| ())?;
+            // The persisted two-variant physics profile.
+            tracer.trace_simple_type::<PhysicsProfile>().map(|_| ())?;
             // The actor-facing environment maps' nested enums: the
             // equipment telemetry's and core outputs' power, fuel and
             // operating-mode records.
@@ -2677,6 +2694,7 @@ mod tests {
         let cp = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 42,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 100,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -2726,6 +2744,7 @@ mod tests {
         let cp = DwellingCheckpoint {
             format_version: 1, // intentionally wrong — older than CHECKPOINT_VERSION
             bldg_id: 1,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 0,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -2954,10 +2973,58 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_profile_is_top_level_required_and_strictly_parsed() {
+        let mut cp = populated_checkpoint();
+        cp.physics_profile = PhysicsProfile::Fast;
+        let value = serde_json::to_value(&cp).expect("serialize the checkpoint");
+        assert_eq!(
+            value["physics_profile"],
+            serde_json::json!("fast"),
+            "physics_profile must serialize as a top-level checkpoint field"
+        );
+        let bytes = serde_json::to_vec(&value).expect("serialize the checkpoint");
+        let decoded =
+            DwellingCheckpoint::deserialize_gated(&bytes).expect("the checkpoint decodes");
+        assert_eq!(
+            decoded.physics_profile,
+            PhysicsProfile::Fast,
+            "the persisted profile round-trips"
+        );
+
+        let mut missing = value.clone();
+        missing
+            .as_object_mut()
+            .expect("the checkpoint is an object")
+            .remove("physics_profile");
+        let err = DwellingCheckpoint::deserialize_gated(
+            &serde_json::to_vec(&missing).expect("serialize the profile-less checkpoint"),
+        )
+        .expect_err("a checkpoint without physics_profile must not deserialize");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checkpoint parse failed") && msg.contains("physics_profile"),
+            "an absent physics_profile must fail the full parse naming the field; got: {msg}"
+        );
+
+        let mut unknown = value;
+        unknown["physics_profile"] = serde_json::json!("turbo");
+        let err = DwellingCheckpoint::deserialize_gated(
+            &serde_json::to_vec(&unknown).expect("serialize the unknown-profile checkpoint"),
+        )
+        .expect_err("an unknown physics_profile token must not deserialize");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("checkpoint parse failed") && msg.contains("turbo"),
+            "an unknown physics_profile must fail the full parse naming the token; got: {msg}"
+        );
+    }
+
+    #[test]
     fn sha256_corruption_rejected() {
         let cp = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 1,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 0,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -3026,6 +3093,7 @@ mod tests {
         let cp = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 7,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 12,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -3940,6 +4008,7 @@ occupancy = 0.0
         let cp = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 1,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 30,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),
@@ -3995,6 +4064,7 @@ occupancy = 0.0
         let cp = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: 1,
+            physics_profile: PhysicsProfile::Accurate,
             timestep_index: 0,
             env_equipment_telemetry: std::collections::HashMap::new(),
             env_equipment_core: std::collections::HashMap::new(),

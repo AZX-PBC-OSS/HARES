@@ -131,6 +131,26 @@ pub struct PreparedDwellingRestore {
 type Result<T> = std::result::Result<T, HaresError>;
 
 impl Dwelling {
+    /// Refuses checkpoint save/load/prepare/restore for an experimental
+    /// ScriptF dwelling: ScriptF is a residual-attribution construction with
+    /// no persisted profile identity, so it must never serialize or restore a
+    /// checkpoint. Checked before every other validation, serialization, or
+    /// mutation path.
+    fn ensure_checkpointable_physics(&self) -> Result<()> {
+        if self.resolved.physics.profile
+            == crate::resolved::ResolvedPhysicsProfile::ExperimentalScriptF
+        {
+            return Err(HaresError::InvalidState(format!(
+                "bldg_id {} uses experimental ScriptF interior longwave, which is not \
+                 checkpointable: ScriptF is experiment-only and has no persisted physics \
+                 profile; rebuild without the experimental ScriptF method to save or restore \
+                 a checkpoint",
+                self.bldg_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Refuses a checkpoint export once a failure has latched the run's
     /// terminal error, naming the latched cause.
     fn ensure_checkpointable(&self) -> Result<()> {
@@ -145,6 +165,7 @@ impl Dwelling {
 
     /// Snapshot current simulation state to an in-memory checkpoint struct.
     pub fn save_checkpoint(&self) -> Result<DwellingCheckpoint> {
+        self.ensure_checkpointable_physics()?;
         self.ensure_checkpointable()?;
         // humidity_ratios is a HashMap; sort by zone so serialized checkpoints
         // of identical state are byte-identical (restore is order-insensitive).
@@ -224,6 +245,7 @@ impl Dwelling {
         let checkpoint = DwellingCheckpoint {
             format_version: CHECKPOINT_VERSION,
             bldg_id: self.bldg_id,
+            physics_profile: self.sim_config.physics_profile,
             timestep_index: self.clock.current_step(),
             env_equipment_telemetry,
             env_equipment_core: self.latest_env.equipment_core.clone(),
@@ -351,6 +373,7 @@ impl Dwelling {
     /// and reconciled with the checkpointed outage, and the price and
     /// electrical views cleared.
     pub fn load_checkpoint(&mut self, cp: DwellingCheckpoint) -> Result<()> {
+        self.ensure_checkpointable_physics()?;
         // The stage-rank scratch needs no invalidation here: the restore
         // validates the checkpoint's equipment against this dwelling's
         // live roster (`matched_equipment_states`) and never rebuilds the
@@ -494,9 +517,11 @@ impl Dwelling {
         runtime: &FleetDwellingRuntimeState,
         seed: Option<u64>,
     ) -> Result<PreparedDwellingRestore> {
+        self.ensure_checkpointable_physics()?;
         if let Some(err @ HaresError::DwellingCorrupted(_)) = &self.terminal_error {
             return Err(err.clone());
         }
+        self.validate_checkpoint_version_and_profile(cp)?;
         runtime.validate()?;
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
@@ -1080,6 +1105,7 @@ impl Dwelling {
     /// is half-stepped and this restore keeps it (`load_checkpoint` resumes
     /// such a run).
     pub fn restore_building_state(&mut self, cp: &DwellingCheckpoint) -> Result<()> {
+        self.ensure_checkpointable_physics()?;
         // The stage-rank scratch needs no invalidation here: the equipment
         // set is untouched by this restore, the buffer is not checkpoint state,
         // and the next step's equipment phase clears it before its first
@@ -1090,6 +1116,7 @@ impl Dwelling {
                  restore the whole checkpoint with load_checkpoint: {ended}"
             )));
         }
+        self.validate_checkpoint_version_and_profile(cp)?;
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
         // A later segment has its own start epoch. The donor's historical
@@ -1513,16 +1540,37 @@ impl Dwelling {
         Ok(())
     }
 
-    /// Checks the format version and the building physics part of `cp`
-    /// (thermal snapshot, a finite non-negative humidity ratio for every
-    /// zone, fluid payload) against this dwelling without changing it.
-    fn validate_building_state(&self, cp: &DwellingCheckpoint) -> Result<()> {
+    /// Checks the format version and profile before any payload or thermal
+    /// validation, so a foreign checkpoint always gets the actionable
+    /// compatibility error rather than a nested state error.
+    fn validate_checkpoint_version_and_profile(&self, cp: &DwellingCheckpoint) -> Result<()> {
         if cp.format_version != CHECKPOINT_VERSION {
             return Err(HaresError::Io(format!(
                 "checkpoint version mismatch: file={}, expected={}",
                 cp.format_version, CHECKPOINT_VERSION
             )));
         }
+        let configured_profile = self.sim_config.physics_profile;
+        if cp.physics_profile != configured_profile {
+            return Err(HaresError::InvalidState(format!(
+                "checkpoint physics profile mismatch for bldg_id {}: checkpoint profile '{}' \
+                 does not match configured dwelling profile '{}'; restore the checkpoint into a \
+                 dwelling configured with '{}' or save a new checkpoint with profile '{}'",
+                cp.bldg_id,
+                cp.physics_profile,
+                configured_profile,
+                cp.physics_profile,
+                configured_profile
+            )));
+        }
+        Ok(())
+    }
+
+    /// Checks the format version and the building physics part of `cp`
+    /// (thermal snapshot, a finite non-negative humidity ratio for every
+    /// zone, fluid payload) against this dwelling without changing it.
+    fn validate_building_state(&self, cp: &DwellingCheckpoint) -> Result<()> {
+        self.validate_checkpoint_version_and_profile(cp)?;
         self.thermal_solver
             .validate_snapshot(&cp.thermal)
             .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;

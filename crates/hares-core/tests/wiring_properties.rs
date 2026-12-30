@@ -716,73 +716,107 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
     );
 }
 
-/// A persisted ScriptF dwelling restores the enlarged input vector and every
-/// enclosed zone's radiation warm start, so its continuation is bitwise the
-/// uninterrupted run's rather than merely accepted by the version gate.
+/// An experimental ScriptF dwelling refuses checkpoint save, load, prepare,
+/// and building-state restore with a typed `InvalidState` naming ScriptF,
+/// before any serialization or state mutation. The refusal precedes the
+/// persisted-profile mismatch check, so even a valid Accurate checkpoint is
+/// refused for the ScriptF target's own identity.
 #[cfg(feature = "experimental-scriptf")]
 #[test]
-fn scriptf_checkpoint_restores_enclosed_zone_radiation_state() {
+fn scriptf_checkpoint_entry_points_refuse_for_scriptf_dwellings_without_mutation() {
     use hares_envelope::InteriorLwrMethod;
 
     let (_inputs, schedule_path, weather_path) = write_inputs();
-    let build = || {
+    let garage_config = || garage_dwelling_config(schedule_path.clone(), weather_path.clone());
+    let build_scriptf = || {
         hares_core::Dwelling::from_config_with_interior_lwr_method(
-            garage_dwelling_config(schedule_path.clone(), weather_path.clone()),
+            garage_config(),
             InteriorLwrMethod::ScriptF,
         )
         .expect("the multi-zone ScriptF dwelling builds")
     };
-    let mut continuous = build();
-    for _ in 0..5 {
-        continuous.step().expect("the continuous dwelling steps");
-    }
 
-    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
-    assert!(
-        checkpoint.thermal.interior_surface_temps.len() >= 3,
-        "the checkpoint must carry the conditioned, attic, and garage warm starts"
+    let mut donor = hares_core::Dwelling::from_config(garage_config())
+        .expect("the matching StarMesh donor builds");
+    for _ in 0..2 {
+        donor.step().expect("the donor steps");
+    }
+    let checkpoint = donor.save_checkpoint().expect("the donor checkpoint saves");
+    let runtime = donor.save_runtime_state();
+
+    let mut target = build_scriptf();
+    for _ in 0..2 {
+        target.step().expect("the ScriptF target steps");
+    }
+    assert_eq!(
+        target.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::ExperimentalScriptF,
+        "precondition: the target is an actual experimental ScriptF dwelling"
     );
-    let json = checkpoint.to_json_bytes().expect("checkpoint serializes");
-    let persisted = hares_core::DwellingCheckpoint::deserialize_gated(&json)
-        .expect("the persisted checkpoint passes its gates");
-    let mut restored = build();
-    restored
-        .load_checkpoint(persisted)
-        .expect("the ScriptF checkpoint restores");
+    let before_snapshot = target.thermal_solver().snapshot_state();
+    let before_runtime = target.save_runtime_state();
+    let before_env = target.latest_env().clone();
+    let before_step = target.clock.current_step();
 
-    for _ in 0..5 {
-        let expected = continuous.step().expect("the continuous dwelling steps");
-        let actual = restored.step().expect("the restored dwelling steps");
-        assert_eq!(
-            actual.zone_temperatures_c.len(),
-            expected.zone_temperatures_c.len(),
-            "the restored run keeps every thermal zone"
+    let assert_scriptf_refusal = |err: hares_types::HaresError, entry: &str| {
+        let hares_types::HaresError::InvalidState(message) = err else {
+            panic!("{entry}: expected HaresError::InvalidState, got: {err:?}");
+        };
+        assert!(
+            message.contains("ScriptF")
+                && message.contains("not checkpointable")
+                && !message.contains("physics profile mismatch"),
+            "{entry}: ScriptF refusal must name ScriptF and precede profile mismatch; got: \
+             {message}"
         );
-        for (zone_id, expected_temp) in expected.zone_temperatures_c {
-            let actual_temp = actual
-                .zone_temperatures_c
-                .iter()
-                .find(|(id, _)| *id == zone_id)
-                .map(|(_, temp)| *temp)
-                .expect("the restored run keeps the continuous run's zone id");
-            assert_eq!(
-                actual_temp.to_bits(),
-                expected_temp.to_bits(),
-                "zone {zone_id:?} diverged after the ScriptF checkpoint restore"
-            );
-        }
+    };
+    let assert_unchanged = |target: &hares_core::Dwelling, entry: &str| {
+        assert_eq!(
+            target.thermal_solver().snapshot_state(),
+            before_snapshot,
+            "{entry}: refused ScriptF checkpoint entry must not mutate thermal state"
+        );
+        assert_eq!(
+            target.save_runtime_state(),
+            before_runtime,
+            "{entry}: refused ScriptF checkpoint entry must not mutate runtime state"
+        );
+        assert_eq!(
+            target.latest_env(),
+            &before_env,
+            "{entry}: refused ScriptF checkpoint entry must not mutate the environment"
+        );
+        assert_eq!(
+            target.clock.current_step(),
+            before_step,
+            "{entry}: refused ScriptF checkpoint entry must not move the clock"
+        );
+    };
 
-        let expected_u = continuous.thermal_solver().last_u_debug();
-        let actual_u = restored.thermal_solver().last_u_debug();
-        assert_eq!(actual_u.len(), expected_u.len());
-        for (idx, (&actual, &expected)) in actual_u.iter().zip(expected_u).enumerate() {
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
-                "thermal input {idx} diverged after the ScriptF checkpoint restore"
-            );
-        }
-    }
+    let err = target
+        .save_checkpoint()
+        .expect_err("ScriptF must refuse checkpoint save");
+    assert_scriptf_refusal(err, "save_checkpoint");
+    assert_unchanged(&target, "save_checkpoint");
+
+    let err = target
+        .load_checkpoint(checkpoint.clone())
+        .expect_err("ScriptF must refuse checkpoint load");
+    assert_scriptf_refusal(err, "load_checkpoint");
+    assert_unchanged(&target, "load_checkpoint");
+
+    let err = target
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .map(|_| ())
+        .expect_err("ScriptF must refuse checkpoint prepare");
+    assert_scriptf_refusal(err, "prepare_checkpoint_restore");
+    assert_unchanged(&target, "prepare_checkpoint_restore");
+
+    let err = target
+        .restore_building_state(&checkpoint)
+        .expect_err("ScriptF must refuse building-state restore");
+    assert_scriptf_refusal(err, "restore_building_state");
+    assert_unchanged(&target, "restore_building_state");
 }
 
 /// A minimal synthetic dwelling TOML at 60 s steps for one hour with the
