@@ -93,7 +93,7 @@ use py_enums::{
     PyEvDriverMode, PyExecutionStage, PyExtrapolationStrategy, PyFluidType, PyFuelType,
     PyGridExportRule, PyIdealCapacityMode, PyInverterPriority, PyIslandTransfer, PyLutType,
     PyPlugInPolicy, PyPortDirection, PyPortType, PyResStockVersion, PySimStatus,
-    PyStormWatchTrigger, PyThermalCategory, PyVehicleId, PyVehicleType,
+    PyStormWatchTrigger, PyThermalCategory, PyVehicleId, PyVehicleType, PyWarmupCheck,
 };
 use py_equipment::{
     PyBattery, PyCoreOutput, PyEquipment, PyEquipmentDescriptor, PyEv, PyPortDeclaration,
@@ -185,6 +185,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyPortType>()?;
     m.add_class::<PyPortDirection>()?;
     m.add_class::<PyThermalCategory>()?;
+    m.add_class::<PyWarmupCheck>()?;
     m.add_class::<PyCoreCapabilities>()?;
     m.add_class::<PyCustomEquipment>()?;
     m.add_class::<PyEnvironmentView>()?;
@@ -253,6 +254,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_result::PyZoneClosureRow>()?;
     m.add_class::<py_result::PyWarmupOutcome>()?;
     m.add_class::<py_result::PyWarmupResiduals>()?;
+    m.add_class::<py_result::PyWarmupZoneResiduals>()?;
     m.add_class::<py_result::PyWarning>()?;
     m.add_class::<py_result::PyBuildInfo>()?;
     m.add_class::<py_result::PyProvenance>()?;

@@ -789,6 +789,41 @@ unconditioned included):
 - the daily peak HVAC cooling delivered to the zone, the same rule
   (`:3366-3380`).
 
+The daily peak HVAC load is the zone's total sensible HVAC delivery:
+the convective (air-side) sensible share plus the long-wave radiant
+share of the `HvacHeating` or `HvacCooling` port category. EnergyPlus's
+load criterion is not a pure air-side quantity for every system: a zone
+system credited through `NonAirSystemResponse` puts its whole sensible
+output into `SNLoad` and therefore into `airSysHeatRate` /
+`airSysCoolRate` (`ZoneTempPredictorCorrector.cc:4104`,
+`DataZoneEnergyDemands.cc:326-331`), including the radiant-convective
+baseboards and the radiant cooling panel
+(`ZoneEquipmentManager.cc:3908`, `:3921`, `:3959`, `:4066`), while the
+high-temperature and low-temperature radiant systems reach only the
+surfaces' radiant balance and are not credited through `SNLoad`
+(`ZoneEquipmentManager.cc:3964`, `:3975-3992`). HARES counts the whole
+sensible HVAC delivery (convective plus radiant) for every HVAC class:
+it matches EnergyPlus's credited total for the radiant-convective
+systems above, and is deliberately more inclusive than `SNLoad` for
+the surface-only radiant systems EnergyPlus does not credit there, so
+a future HVAC class that reports `radiant_gain_w` is not under-counted.
+No shipped HVAC class reports a non-zero radiant HVAC gain today, so
+the criterion's numbers on the current catalogue are unchanged. The
+100 W floor and the 1e-4 W pass-through threshold are applied to that
+total exactly as before.
+
+The recorded final-day residuals keep the worst-temperature summary
+(`worst_zone`, the zone with the largest daily-maximum temperature
+residual, and its own four residuals) and also carry `failing_zones`:
+every zone that failed at least one check on the final warm-up day,
+with its own four residuals and `failed_checks` naming which of the
+daily max temperature, daily min temperature, daily heating load and
+daily cooling load checks it failed. The summary row can name a
+different zone than a failing one (a zone whose temperature residual
+is largest may still pass while another zone fails a load check). The
+non-convergence warning names each failing zone with its failed checks;
+a converged day's `failing_zones` is empty.
+
 The defaults are EnergyPlus's: the temperature tolerance 0.4 delta C,
 the loads tolerance 0.04 (a fraction; the IDD gives the field
 `\units W` at `Energy+.idd.in:542` but the code uses it as a
@@ -797,8 +832,9 @@ maximum is a configuration error in HARES; EnergyPlus silently resets
 the maximum to the minimum with a warning
 (`HeatBalanceManager.cc:686-697`). At the maximum without convergence
 the run continues: the outcome is recorded on the run health, a
-warning names the zones whose checks failed, and a health policy may
-escalate the non-convergence to a run failure. EnergyPlus reports its
+warning names each failing zone and its failed checks, and a health
+policy may escalate the non-convergence to a run failure. EnergyPlus
+reports its
 `ShowSevereError` per unconverged zone and continues
 (`:3382-3424`). A non-finite residual is never a comparison result:
 it fails the run with `NanDetected` naming the zone and the day.
@@ -6728,7 +6764,7 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-11 and `CHECKPOINT_VERSION` is 43 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
+11 and `CHECKPOINT_VERSION` is 44 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are

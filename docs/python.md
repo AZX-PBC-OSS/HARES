@@ -353,7 +353,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 43).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 44).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -770,7 +770,7 @@ temperature; non-annual weather history takes an
 explicitly labeled approximate harmonic fallback and emits one structured
 `WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
 persist soil temperatures and pending interface state under
-`CHECKPOINT_VERSION` 43 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
+`CHECKPOINT_VERSION` 44 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
@@ -1413,7 +1413,7 @@ last-step dynamics), resets the building shell state, and clears the transient
 non-addressable count. The per-equipment HVAC checkpoint versions persist the
 controller and band fields, including the multi-head composite's version 2 blob
 (carrying its controller metadata and every head's configured switching band);
-the current global `CHECKPOINT_VERSION` is `43`.
+the current global `CHECKPOINT_VERSION` is `44`.
 
 ```python
 dw.queue_end_use_control(
@@ -2172,7 +2172,10 @@ maximum and minimum zone air temperature against
 `temperature_tolerance_c` (0.4 delta C) and the daily peak HVAC
 heating and cooling delivered against `loads_tolerance` (0.04, with
 the 100 W floor), for every zone, with at least `min_days` (1) and at
-most `max_days` (25) warm-up days.
+most `max_days` (25) warm-up days. The daily peak HVAC delivery is the
+zone's total sensible delivery, convective plus long-wave radiant, so
+a radiant HVAC class is not under-counted; see
+`docs/PHYSICS_DECISIONS.md` for the EnergyPlus equivalent.
 
 The `warmup` keyword on `SimulationConfig` has three cases: an omitted
 keyword runs the convergence loop with the Rust defaults; an explicit `warmup=None`
@@ -2180,7 +2183,16 @@ disables the warm-up (the run starts from the construction's initial
 state, the outcome reads `disabled`); a `WarmupConfig(...)` sets the
 criteria. The outcome is read from `RunResult.health.warmup` (or
 `dwelling.health().warmup` before the run): `days_run`, `converged`
-and the last day's residuals.
+and the last day's residuals. The residuals keep the worst-temperature
+summary (`worst_zone`, `max_temperature_c`, `min_temperature_c`,
+`heating_load`, `cooling_load` of the zone with the largest daily
+maximum temperature residual) and carry `failing_zones`, a list of
+`WarmupZoneResiduals` for every zone that failed a check on the final
+warm-up day: each names its `zone`, its four residuals, and
+`failed_checks`, a list of `WarmupCheck` values (`MaxTemperature`,
+`MinTemperature`, `HeatingLoad`, `CoolingLoad`). A converged day's
+`failing_zones` is empty, and the non-convergence warning names every
+failing zone and its failed checks.
 
 ```python
 from hares import Dwelling, SimulationConfig, WarmupConfig
@@ -2409,7 +2421,7 @@ flows and declared shared physics, including live equipment changes), not the
 prior run's last-step dynamic flows. A checkpoint written after
 a tick-driven or external-weather step records the committed historical tick
 (`last_external_weather`, with authoritative optional fields such as
-`dew_point_c`, under `CHECKPOINT_VERSION` 43) so restore rebuilds
+`dew_point_c`, under `CHECKPOINT_VERSION` 44) so restore rebuilds
 `latest_env` bitwise; it is never reused as the next step's runtime input, and
 an external-weather dwelling still requires a fresh tick for the next step.
 
@@ -2709,6 +2721,25 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-30: Warm-up diagnostics name every failing zone and check, and the
+  daily peak HVAC load counts total sensible delivery (convective plus
+  long-wave radiant). `WarmupResiduals` gains `failing_zones`, a list of
+  `WarmupZoneResiduals` (`zone`, the four residuals, `failed_checks` as
+  `WarmupCheck` values); it is serialized in JSON only when non-empty and
+  defaults to empty when absent, so converged health records keep their JSON
+  shape.
+  The non-convergence warning names each failing zone with its failed
+  checks. No warm-up criterion, tolerance, 100 W floor, pass/fail decision
+  or physics changes: no shipped HVAC class reports a non-zero radiant HVAC
+  gain, so the frames, metrics and resolved products of every golden are
+  unchanged. The checkpointed `RunHealth.warmup` shape changes, so
+  `CHECKPOINT_VERSION` advances from `43` to `44` with the pinned schema
+  digest re-pinned and the fuzz checkpoint seeds refreshed. Only the
+  unconverged golden `der_pv_battery_ev_900s` gains
+  `health.warmup.residuals.failing_zones` (zone 1 failing the daily cooling
+  load check); its frame digests, metrics and resolved product are
+  unchanged.
 
 - 2026-12-26: Multi-zone conditioned spaces and floating unconditioned indoor
   rooms. HPXML v4.2 `<Zones>/<Spaces>` and the canonical `ZoneManifest` sidecar

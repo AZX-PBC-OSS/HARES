@@ -1200,7 +1200,7 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
         let checkpoint = continuous
             .save_checkpoint()
             .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
-        assert_eq!(checkpoint.format_version, 43, "{kind}: checkpoint version");
+        assert_eq!(checkpoint.format_version, 44, "{kind}: checkpoint version");
         assert_eq!(
             checkpoint.thermal.schema_version, 11,
             "{kind}: snapshot schema"
@@ -1318,7 +1318,7 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=43"),
+            && message.contains("expected=44"),
         "the refusal names both versions: {message}"
     );
     assert_eq!(
@@ -1337,9 +1337,41 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=43"),
+            && message.contains("expected=44"),
         "the JSON gate names both versions: {message}"
     );
+}
+
+/// A checkpoint taken after the public warm-up entry preserves its converged
+/// health through the positional binary codec, including the empty
+/// failing-zone list omitted from human-readable JSON.
+#[test]
+fn warmed_checkpoint_postcard_round_trip_preserves_warmup_health() {
+    let mut dwelling = dwelling();
+    dwelling
+        .run_warmup_converged(&hares_input::WarmupConfig::default())
+        .expect("the public warm-up entry converges");
+    {
+        let hares_core::WarmupOutcome::Ran {
+            converged,
+            residuals: Some(residuals),
+            ..
+        } = &dwelling.health().warmup
+        else {
+            panic!("expected converged warm-up residuals");
+        };
+        assert!(converged);
+        assert!(residuals.failing_zones.is_empty());
+    }
+
+    let checkpoint = dwelling.save_checkpoint().expect("checkpoint saves");
+    let bytes = checkpoint
+        .to_postcard_payload()
+        .expect("warmed checkpoint encodes");
+    let decoded = hares_core::DwellingCheckpoint::from_postcard_payload(&bytes)
+        .expect("warmed checkpoint decodes");
+
+    assert_eq!(decoded, checkpoint);
 }
 
 /// A multi-zone open-doorway synthetic TOML with metrics and a memory report.

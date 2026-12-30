@@ -5,6 +5,7 @@
 
 use std::hash::{Hash, Hasher};
 
+use hares_core::WarmupCheck as RustWarmupCheck;
 use hares_equipment::battery::catalog::BatteryProductId as RustBatteryProductId;
 use hares_equipment::ev::catalog::{
     EvArchetypeId as RustEvArchetypeId, VehicleId as RustVehicleId,
@@ -3369,6 +3370,55 @@ impl From<PyIslandTransfer> for RustIslandTransfer {
 impl From<RustIslandTransfer> for PyIslandTransfer {
     fn from(inner: RustIslandTransfer) -> Self {
         Self { inner }
+    }
+}
+
+#[pyclass(name = "WarmupCheck", from_py_object)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PyWarmupCheck {
+    MaxTemperature,
+    MinTemperature,
+    HeatingLoad,
+    CoolingLoad,
+}
+
+#[pymethods]
+impl PyWarmupCheck {
+    #[staticmethod]
+    fn from_str(name: &str) -> PyResult<Self> {
+        match name.to_lowercase().as_str() {
+            "maxtemperature" | "max_temperature" => Ok(PyWarmupCheck::MaxTemperature),
+            "mintemperature" | "min_temperature" => Ok(PyWarmupCheck::MinTemperature),
+            "heatingload" | "heating_load" => Ok(PyWarmupCheck::HeatingLoad),
+            "coolingload" | "cooling_load" => Ok(PyWarmupCheck::CoolingLoad),
+            _ => Err(PyErr::new::<pyo3::exceptions::PyValueError, _>(format!(
+                "invalid WarmupCheck variant: {name}"
+            ))),
+        }
+    }
+
+    pub(crate) fn __repr__(&self) -> String {
+        format!("WarmupCheck.{:?}", self)
+    }
+
+    fn __str__(&self) -> String {
+        match self {
+            PyWarmupCheck::MaxTemperature => "MaxTemperature".to_string(),
+            PyWarmupCheck::MinTemperature => "MinTemperature".to_string(),
+            PyWarmupCheck::HeatingLoad => "HeatingLoad".to_string(),
+            PyWarmupCheck::CoolingLoad => "CoolingLoad".to_string(),
+        }
+    }
+}
+
+impl From<RustWarmupCheck> for PyWarmupCheck {
+    fn from(check: RustWarmupCheck) -> Self {
+        match check {
+            RustWarmupCheck::MaxTemperature => PyWarmupCheck::MaxTemperature,
+            RustWarmupCheck::MinTemperature => PyWarmupCheck::MinTemperature,
+            RustWarmupCheck::HeatingLoad => PyWarmupCheck::HeatingLoad,
+            RustWarmupCheck::CoolingLoad => PyWarmupCheck::CoolingLoad,
+        }
     }
 }
 

@@ -499,19 +499,73 @@ pub enum WarmupOutcome {
     },
 }
 
+/// One of the four per-zone EnergyPlus warm-up convergence checks a zone
+/// failed on the final warm-up day
+/// (`vendors/EnergyPlus/src/EnergyPlus/HeatBalanceManager.cc:3330-3380`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WarmupCheck {
+    /// The daily maximum zone air temperature changed by more than the
+    /// temperature tolerance.
+    MaxTemperature,
+    /// The daily minimum zone air temperature changed by more than the
+    /// temperature tolerance.
+    MinTemperature,
+    /// The daily peak HVAC heating delivered changed by more than the loads
+    /// tolerance (100 W floor applied).
+    HeatingLoad,
+    /// The daily peak HVAC cooling delivered changed by more than the loads
+    /// tolerance (100 W floor applied).
+    CoolingLoad,
+}
+
+impl std::fmt::Display for WarmupCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::MaxTemperature => "daily max temperature",
+            Self::MinTemperature => "daily min temperature",
+            Self::HeatingLoad => "daily heating load",
+            Self::CoolingLoad => "daily cooling load",
+        })
+    }
+}
+
+/// One zone's day-over-day residuals on the final warm-up day, with the
+/// checks that zone failed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WarmupZoneResiduals {
+    /// The zone whose checks failed.
+    pub zone: ZoneId,
+    /// |Δ daily max temperature| of [`Self::zone`] [°C].
+    pub max_temperature_c: f64,
+    /// |Δ daily min temperature| of [`Self::zone`] [°C].
+    pub min_temperature_c: f64,
+    /// Relative change of [`Self::zone`]'s daily peak heating delivered
+    /// (fraction, EnergyPlus's 100 W floor and 1e-4 W pass-through
+    /// applied).
+    pub heating_load: f64,
+    /// Relative change of [`Self::zone`]'s daily peak cooling delivered
+    /// (fraction, EnergyPlus's 100 W floor and 1e-4 W pass-through
+    /// applied).
+    pub cooling_load: f64,
+    /// The checks [`Self::zone`] failed, in the fixed order maximum
+    /// temperature, minimum temperature, heating load, cooling load.
+    pub failed_checks: Vec<WarmupCheck>,
+}
+
 /// Day-over-day residuals of the final warm-up day, by the EnergyPlus
 /// warm-up convergence criteria
 /// (`vendors/EnergyPlus/src/EnergyPlus/HeatBalanceManager.cc:3309-3430`).
 ///
-/// The recorded row is the worst zone's: the zone with the largest
+/// The summary row is the worst zone's: the zone with the largest
 /// day-over-day daily-maximum temperature residual, with its own daily-min
 /// temperature residual and its own daily-peak HVAC heating and cooling
 /// relative changes beside it. The comparison checks every zone's four
-/// residuals (all zones, unconditioned included, as EnergyPlus does); a
-/// converged run's recorded row can still name a zone whose own residuals
-/// were not the binding ones, and the non-convergence warning names every
-/// zone failing a check.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// residuals (all zones, unconditioned included, as EnergyPlus does), so
+/// [`Self::failing_zones`] names every zone that failed a check and which
+/// of the four checks it failed; the summary row's zone need not be one of
+/// them (a zone can carry the largest temperature residual while still
+/// passing, while another zone fails a load check).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 pub struct WarmupResiduals {
     /// Zone with the largest day-over-day daily-maximum temperature
     /// residual; the row's other residuals are this zone's own.
@@ -528,11 +582,47 @@ pub struct WarmupResiduals {
     /// delivered (fraction, EnergyPlus's 100 W floor and 1e-4 W
     /// pass-through applied).
     pub cooling_load: f64,
+    /// Every zone that failed at least one check on the final warm-up day,
+    /// with its own residuals and failed checks; empty when the final day
+    /// passed every check. Omitted from human-readable serialized output
+    /// when empty, and defaulted to empty when absent, so a converged run's
+    /// record keeps its previous JSON shape.
+    #[serde(default)]
+    pub failing_zones: Vec<WarmupZoneResiduals>,
+}
+
+impl Serialize for WarmupResiduals {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+
+        // Positional formats cannot omit a trailing field: their decoder
+        // still expects it and would consume the enclosing record's next
+        // bytes. Keep the binary schema fixed while preserving the additive
+        // JSON shape for converged runs.
+        let write_failing_zones = !self.failing_zones.is_empty() || !serializer.is_human_readable();
+        let mut record = serializer
+            .serialize_struct("WarmupResiduals", if write_failing_zones { 6 } else { 5 })?;
+        record.serialize_field("worst_zone", &self.worst_zone)?;
+        record.serialize_field("max_temperature_c", &self.max_temperature_c)?;
+        record.serialize_field("min_temperature_c", &self.min_temperature_c)?;
+        record.serialize_field("heating_load", &self.heating_load)?;
+        record.serialize_field("cooling_load", &self.cooling_load)?;
+        if write_failing_zones {
+            record.serialize_field("failing_zones", &self.failing_zones)?;
+        }
+        record.end()
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ClosureRow, EnergyClosureReport, RunHealth, WarmupOutcome, WarmupResiduals};
+    use super::{
+        ClosureRow, EnergyClosureReport, RunHealth, WarmupCheck, WarmupOutcome, WarmupResiduals,
+        WarmupZoneResiduals,
+    };
     use hares_types::{ThermalAccumulator, ZoneId};
     #[test]
     fn run_health_defaults_to_disabled_warmup_and_zero_counters() {
@@ -571,6 +661,14 @@ mod tests {
                     min_temperature_c: 0.2,
                     heating_load: 0.05,
                     cooling_load: 0.0,
+                    failing_zones: vec![WarmupZoneResiduals {
+                        zone: ZoneId(1),
+                        max_temperature_c: 0.01,
+                        min_temperature_c: 0.02,
+                        heating_load: 0.05,
+                        cooling_load: 0.0,
+                        failed_checks: vec![WarmupCheck::HeatingLoad],
+                    }],
                 }),
             },
             energy_closure: EnergyClosureReport {
@@ -590,6 +688,29 @@ mod tests {
         let json = serde_json::to_string(&health).expect("serialize RunHealth");
         let decoded: RunHealth = serde_json::from_str(&json).expect("deserialize RunHealth");
         assert_eq!(decoded, health);
+    }
+
+    /// A converged run's residuals serialize without `failing_zones`, and a
+    /// record written before the field existed deserializes with an empty
+    /// failing-zone list: the addition is backward compatible in both
+    /// directions.
+    #[test]
+    fn warmup_residuals_without_failing_zones_round_trip_compatibly() {
+        let legacy = serde_json::json!({
+            "worst_zone": 2,
+            "max_temperature_c": 0.1,
+            "min_temperature_c": 0.2,
+            "heating_load": 0.0,
+            "cooling_load": 0.0,
+        });
+        let decoded: WarmupResiduals =
+            serde_json::from_value(legacy).expect("a legacy residual record decodes");
+        assert!(decoded.failing_zones.is_empty());
+        let encoded = serde_json::to_value(&decoded).expect("serialize the residuals");
+        assert!(
+            encoded.get("failing_zones").is_none(),
+            "an empty failing-zone list stays out of the serialized record: {encoded}"
+        );
     }
 
     /// The closure row integrates a steady balance exactly: 1000 W of

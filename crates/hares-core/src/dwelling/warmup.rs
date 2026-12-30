@@ -8,7 +8,7 @@ use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
 use super::{Dwelling, Result, StepResult, steps_per_day_exact};
-use crate::health::{WarmupOutcome, WarmupResiduals};
+use crate::health::{WarmupCheck, WarmupOutcome, WarmupResiduals, WarmupZoneResiduals};
 
 /// The dwelling's warm-up convergence runner.
 ///
@@ -251,11 +251,10 @@ impl WarmupRunner {
         // `MaxCoolLoadZone` and their `PrevDay` pairs,
         // `HeatBalanceManager.cc:3237-3247`, `:2888-2890`).
         let mut prev_day: Option<WarmupDayRecord> = None;
-        // Residuals of the final day (recorded on health at the return paths)
-        // and the zones whose final-day comparison failed any of the four
-        // checks (named in the non-convergence warning).
+        // Residuals of the final day (recorded on health at the return paths
+        // and naming every failing zone and check in the non-convergence
+        // warning).
         let mut final_residuals: Option<WarmupResiduals> = None;
-        let mut failing_zones: Vec<ZoneId> = Vec::new();
 
         // One step result for the whole warm-up: the loop drops each
         // step's result unread (the convergence reads the dwelling's own
@@ -268,6 +267,8 @@ impl WarmupRunner {
             // Record the day: per-zone daily extremes and daily peak HVAC
             // delivery, accumulated per step below.
             let mut record = WarmupDayRecord::new(&dwelling.latest_env.zones);
+            #[cfg(test)]
+            warmup_test_hooks::begin_day(day);
 
             // Reset clock to start of first day for weather replay.
             // Thermal state carries forward from previous iteration:
@@ -337,10 +338,8 @@ impl WarmupRunner {
                 let DayComparison {
                     converged,
                     residuals,
-                    failing,
                 } = comparison;
                 final_residuals = Some(residuals);
-                failing_zones = failing;
                 // EnergyPlus's per-day trace: the four residuals of every
                 // zone.
                 if tracing::enabled!(tracing::Level::DEBUG) {
@@ -383,27 +382,39 @@ impl WarmupRunner {
 
         // Honest warning surface: the run proceeded without a converged
         // initial state, so the non-convergence is counted in health AND
-        // pushed as a run warning naming the zones whose checks failed
-        // (the worst-residual zone when none individually fails).
+        // pushed as a run warning naming every failing zone and the checks
+        // it failed (the worst-residual zone when none individually fails).
         dwelling.health.warmup = WarmupOutcome::Ran {
             days_run: warmup.max_days,
             converged: false,
             residuals: final_residuals.clone(),
         };
-        let warned_zones = if failing_zones.is_empty() {
-            final_residuals
-                .as_ref()
-                .map(|r| vec![r.worst_zone])
-                .unwrap_or_default()
-        } else {
-            failing_zones
+        let failing_summary = match final_residuals.as_ref() {
+            Some(residuals) if residuals.failing_zones.is_empty() => {
+                format!("{:?}", residuals.worst_zone)
+            }
+            Some(residuals) => residuals
+                .failing_zones
+                .iter()
+                .map(|zone| {
+                    let checks = zone
+                        .failed_checks
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{:?} ({checks})", zone.zone)
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+            None => String::new(),
         };
         dwelling.warnings.push_from(
             "warmup",
             format!(
                 "warm-up failed to converge within {} days by the EnergyPlus criteria \
                  (temperature tolerance {} delta C, loads tolerance {}); proceeding with \
-                 current thermal state; zones failing a check: {warned_zones:?}",
+                 current thermal state; zones failing a check: [{failing_summary}]",
                 warmup.max_days, warmup.temperature_tolerance_c, warmup.loads_tolerance
             ),
         );
@@ -443,11 +454,9 @@ const WARMUP_MIN_LOAD_W: f64 = 100.0;
 const WARMUP_LOAD_FLOOR_W: f64 = 1e-4;
 
 /// One warm-up day's per-zone record: the daily maximum and minimum zone
-/// air temperature and the daily peak HVAC heating and cooling delivered
-/// to the zone, the per-zone values behind the run's
-/// `HVAC Heating Delivered - {zone} (W)` and `HVAC Cooling Delivered -
-/// {zone} (W)` columns. Indexed with `latest_env.zones`; `zone_ids` is
-/// captured alongside for the per-zone lookup by id.
+/// air temperature and the daily peak total sensible HVAC heating and
+/// cooling delivered to the zone. Indexed with `latest_env.zones`;
+/// `zone_ids` is captured alongside for the per-zone lookup by id.
 pub(crate) struct WarmupDayRecord {
     max_t: Vec<f64>,
     min_t: Vec<f64>,
@@ -487,13 +496,31 @@ fn warmup_load_residual(today_w: f64, yesterday_w: f64) -> f64 {
     }
 }
 
-/// One day's four zone checks: whether every zone's checks pass, the
-/// recorded residuals of the worst zone (largest daily-max temperature
-/// residual, its own loads beside it), and the zones failing a check.
+/// The zone's total sensible HVAC delivery for the warm-up load criterion:
+/// the convective (air-side) sensible share plus the long-wave radiant
+/// share for `category`, in the category's sign convention (heating
+/// positive into the zone, cooling negative). EnergyPlus's warm-up load
+/// criterion reads the zone system's total sensible output: `SNLoad`
+/// includes `NonAirSystemResponse` (`ZoneTempPredictorCorrector.cc:4104`),
+/// where the radiant-convective baseboards and the radiant cooling panel
+/// report their whole output (`ZoneEquipmentManager.cc:3908`, `:3921`,
+/// `:3959`, `:4066`), while surface-only radiant systems are not credited
+/// there. HARES counts the whole sensible delivery for every HVAC class so
+/// a class reporting `radiant_gain_w` is not under-counted; no shipped
+/// class reports a non-zero radiant HVAC gain today.
+pub(super) fn warmup_hvac_delivery_w(
+    thermal: &hares_types::ThermalAccumulator,
+    category: hares_types::ThermalCategory,
+) -> f64 {
+    thermal.sensible_for_category(category) + thermal.radiant_for_category(category)
+}
+
+/// One day's four zone checks: whether every zone's checks pass and the
+/// day's residuals (the worst-temperature summary row plus every failing
+/// zone with its failed checks).
 struct DayComparison {
     converged: bool,
     residuals: WarmupResiduals,
-    failing: Vec<ZoneId>,
 }
 
 /// Compares two warm-up days' records by the EnergyPlus criteria, every
@@ -511,10 +538,10 @@ fn compare_warmup_days(
     warmup: &hares_input::WarmupConfig,
 ) -> Result<DayComparison> {
     let mut converged = true;
-    let mut failing = Vec::new();
+    let mut failing_zones = Vec::new();
     let mut worst_index = 0usize;
     let mut worst_max_t = f64::MIN;
-    let mut residuals_of_worst: Option<WarmupResiduals> = None;
+    let mut worst_zone: Option<WarmupZoneResiduals> = None;
 
     for (i, zone_id) in zone_ids.enumerate() {
         let d_max = (today.max_t[i] - prev.max_t[i]).abs();
@@ -537,31 +564,62 @@ fn compare_warmup_days(
                 value_name: format!("warm-up day {day} daily peak HVAC delivery"),
             });
         }
-        let zone_converged = d_max <= warmup.temperature_tolerance_c
-            && d_min <= warmup.temperature_tolerance_c
-            && heating <= warmup.loads_tolerance
-            && cooling <= warmup.loads_tolerance;
-        if !zone_converged {
-            converged = false;
-            failing.push(zone_id);
+        // Keep the original `<=` pass predicates: `>` would let a direct
+        // caller's non-finite tolerance silently pass every comparison.
+        let max_temperature_passed = d_max <= warmup.temperature_tolerance_c;
+        let min_temperature_passed = d_min <= warmup.temperature_tolerance_c;
+        let heating_passed = heating <= warmup.loads_tolerance;
+        let cooling_passed = cooling <= warmup.loads_tolerance;
+        let mut failed_checks = Vec::new();
+        if !max_temperature_passed {
+            failed_checks.push(WarmupCheck::MaxTemperature);
         }
-        if d_max > worst_max_t {
-            worst_max_t = d_max;
-            worst_index = i;
-            residuals_of_worst = Some(WarmupResiduals {
-                worst_zone: zone_id,
+        if !min_temperature_passed {
+            failed_checks.push(WarmupCheck::MinTemperature);
+        }
+        if !heating_passed {
+            failed_checks.push(WarmupCheck::HeatingLoad);
+        }
+        if !cooling_passed {
+            failed_checks.push(WarmupCheck::CoolingLoad);
+        }
+        if !failed_checks.is_empty() {
+            converged = false;
+            failing_zones.push(WarmupZoneResiduals {
+                zone: zone_id,
                 max_temperature_c: d_max,
                 min_temperature_c: d_min,
                 heating_load: heating,
                 cooling_load: cooling,
+                failed_checks,
+            });
+        }
+        if d_max > worst_max_t {
+            worst_max_t = d_max;
+            worst_index = i;
+            worst_zone = Some(WarmupZoneResiduals {
+                zone: zone_id,
+                max_temperature_c: d_max,
+                min_temperature_c: d_min,
+                heating_load: heating,
+                cooling_load: cooling,
+                failed_checks: Vec::new(),
             });
         }
     }
 
-    let residuals = residuals_of_worst.unwrap_or_else(|| {
-        // No zones: nothing to compare; the record names zone 0 with zero
-        // residuals so the outcome still carries the type's invariants.
-        WarmupResiduals {
+    let residuals = match worst_zone {
+        Some(worst) => WarmupResiduals {
+            worst_zone: worst.zone,
+            max_temperature_c: worst.max_temperature_c,
+            min_temperature_c: worst.min_temperature_c,
+            heating_load: worst.heating_load,
+            cooling_load: worst.cooling_load,
+            failing_zones,
+        },
+        None => WarmupResiduals {
+            // No zones: nothing to compare; the record names zone 0 with zero
+            // residuals so the outcome still carries the type's invariants.
             worst_zone: today
                 .zone_ids
                 .first()
@@ -571,20 +629,22 @@ fn compare_warmup_days(
             min_temperature_c: 0.0,
             heating_load: 0.0,
             cooling_load: 0.0,
-        }
-    });
+            failing_zones,
+        },
+    };
     Ok(DayComparison {
         converged,
         residuals,
-        failing,
     })
 }
 
-/// The warm-up tests' injection hook: a recorded day quantity overwritten
+/// The warm-up tests' injection hooks: a recorded day quantity overwritten
 /// with NaN while the zone's own state stays finite, so the day-over-day
-/// comparison (not the per-step NaN check) meets the non-finite residual.
-/// The state is thread-local: a dwelling's warm-up runs on its building
-/// thread, and two tests' warm-ups must never share an arming.
+/// comparison (not the per-step NaN check) meets the non-finite residual,
+/// and an armed synthetic radiant HVAC delivery the per-step capture reads
+/// while no shipped HVAC class reports a non-zero radiant gain. The state
+/// is thread-local: a dwelling's warm-up runs on its building thread, and
+/// two tests' warm-ups must never share an arming.
 #[cfg(test)]
 pub(crate) mod warmup_test_hooks {
     use std::cell::Cell;
@@ -592,6 +652,12 @@ pub(crate) mod warmup_test_hooks {
     thread_local! {
         static NAN_MAX_DAY: Cell<u32> = const { Cell::new(0) };
         static NAN_MAX_ZONE: Cell<u32> = const { Cell::new(u32::MAX) };
+        /// The warm-up day in progress, set by the runner before each day.
+        static CURRENT_DAY: Cell<u32> = const { Cell::new(0) };
+        static RADIANT_DAY: Cell<u32> = const { Cell::new(0) };
+        static RADIANT_ZONE: Cell<u32> = const { Cell::new(u32::MAX) };
+        static RADIANT_CATEGORY: Cell<usize> = const { Cell::new(usize::MAX) };
+        static RADIANT_WATTS: Cell<f64> = const { Cell::new(0.0) };
     }
 
     /// Arms the hook: on warm-up day `day`, the named zone's recorded daily
@@ -611,5 +677,265 @@ pub(crate) mod warmup_test_hooks {
             }
             NAN_MAX_DAY.with(|cell| cell.set(0));
         }
+    }
+
+    /// Records the warm-up day in progress for [`inject_radiant_hvac`].
+    pub(crate) fn begin_day(day: u32) {
+        CURRENT_DAY.with(|cell| cell.set(day));
+        let armed = RADIANT_DAY.with(Cell::get);
+        if armed != 0 && day > armed {
+            RADIANT_DAY.with(|cell| cell.set(0));
+        }
+    }
+
+    /// Clears its radiant arming on drop, including test panic unwinding.
+    pub(crate) struct RadiantHvacGuard;
+
+    impl Drop for RadiantHvacGuard {
+        fn drop(&mut self) {
+            RADIANT_DAY.with(|cell| cell.set(0));
+        }
+    }
+
+    /// Arms the hook: on warm-up day `day`, every step's thermal port for
+    /// `zone` receives `radiant_w` of long-wave radiant gain in `category`
+    /// (signed like a port contribution: cooling negative), ahead of the
+    /// warm-up daily peak capture.
+    pub(crate) fn arm_radiant_hvac(
+        day: u32,
+        zone: u16,
+        category: hares_types::ThermalCategory,
+        radiant_w: f64,
+    ) -> RadiantHvacGuard {
+        RADIANT_DAY.with(|cell| cell.set(day));
+        RADIANT_ZONE.with(|cell| cell.set(u32::from(zone)));
+        RADIANT_CATEGORY.with(|cell| cell.set(category.index()));
+        RADIANT_WATTS.with(|cell| cell.set(radiant_w));
+        RadiantHvacGuard
+    }
+
+    /// The capture hook: adds the armed radiant HVAC delivery to the step's
+    /// thermal port accumulators before the per-zone warm-up peak reads
+    /// them, after the solver has already consumed the ports so the
+    /// fixture's physics stays unchanged.
+    pub(crate) fn inject_radiant_hvac(ports: &mut hares_types::PortSlots) {
+        let armed_day = RADIANT_DAY.with(Cell::get);
+        if armed_day == 0 || armed_day != CURRENT_DAY.with(Cell::get) {
+            return;
+        }
+        let zone = RADIANT_ZONE.with(Cell::get);
+        let category = RADIANT_CATEGORY.with(Cell::get);
+        let watts = RADIANT_WATTS.with(Cell::get);
+        if category >= hares_types::ports::THERMAL_CATEGORY_COUNT {
+            return;
+        }
+        if let Some(thermal) = ports
+            .thermal
+            .iter_mut()
+            .find(|thermal| u32::from(thermal.zone.0) == zone)
+        {
+            thermal.radiant_by_category[category] += watts;
+            thermal.radiant_gain_w += watts;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WarmupDayRecord, compare_warmup_days, warmup_hvac_delivery_w};
+    use crate::health::WarmupCheck;
+    use hares_input::WarmupConfig;
+    use hares_types::{ThermalAccumulator, ThermalCategory, ZoneId};
+
+    fn day(
+        zones: &[u16],
+        max_t: &[f64],
+        min_t: &[f64],
+        peak_heating_w: &[f64],
+        peak_cooling_w: &[f64],
+    ) -> WarmupDayRecord {
+        WarmupDayRecord {
+            max_t: max_t.to_vec(),
+            min_t: min_t.to_vec(),
+            peak_heating_w: peak_heating_w.to_vec(),
+            peak_cooling_w: peak_cooling_w.to_vec(),
+            zone_ids: zones.iter().copied().map(ZoneId).collect(),
+        }
+    }
+
+    /// Temperature passes in every zone while zone 1 fails the daily
+    /// cooling load check: the failing-zone diagnostic names zone 1 and the
+    /// cooling check, while the worst-zone summary still names zone 3,
+    /// whose daily-maximum temperature residual is the largest (though
+    /// within tolerance).
+    #[test]
+    fn failing_load_names_zone_and_check_while_worst_zone_summary_stays() {
+        let zones = [1, 2, 3];
+        let prev = day(
+            &zones,
+            &[20.0, 20.0, 20.0],
+            &[18.0, 18.0, 18.0],
+            &[1000.0, 1000.0, 1000.0],
+            &[1000.0, 1000.0, 1000.0],
+        );
+        let today = day(
+            &zones,
+            &[20.001, 20.005, 20.018],
+            &[18.001, 18.002, 18.002],
+            &[1000.0, 1000.0, 1000.0],
+            &[4000.0, 1000.0, 1000.0],
+        );
+        let config = WarmupConfig::default();
+        let comparison =
+            compare_warmup_days(&prev, &today, zones.into_iter().map(ZoneId), 2, &config)
+                .expect("finite residuals compare");
+
+        assert!(!comparison.converged);
+        assert_eq!(comparison.residuals.worst_zone, ZoneId(3));
+        assert!((comparison.residuals.max_temperature_c - 0.018).abs() < 1e-12);
+        assert_eq!(comparison.residuals.failing_zones.len(), 1);
+        let failing = &comparison.residuals.failing_zones[0];
+        assert_eq!(failing.zone, ZoneId(1));
+        assert_eq!(failing.failed_checks, vec![WarmupCheck::CoolingLoad]);
+        assert!((failing.cooling_load - 0.75).abs() < 1e-12);
+        assert!(failing.max_temperature_c <= config.temperature_tolerance_c);
+    }
+
+    /// One zone failing all four checks names all four in the fixed order;
+    /// a passing zone is absent from the failing list.
+    #[test]
+    fn every_failed_check_is_named_in_order() {
+        let zones = [1, 2];
+        let prev = day(
+            &zones,
+            &[20.0, 20.0],
+            &[10.0, 10.0],
+            &[1000.0, 1000.0],
+            &[1000.0, 1000.0],
+        );
+        let today = day(
+            &zones,
+            &[21.0, 20.01],
+            &[11.0, 10.01],
+            &[2000.0, 1000.0],
+            &[2000.0, 1000.0],
+        );
+        let comparison = compare_warmup_days(
+            &prev,
+            &today,
+            zones.into_iter().map(ZoneId),
+            2,
+            &WarmupConfig::default(),
+        )
+        .expect("finite residuals compare");
+
+        assert!(!comparison.converged);
+        assert_eq!(comparison.residuals.failing_zones.len(), 1);
+        let failing = &comparison.residuals.failing_zones[0];
+        assert_eq!(failing.zone, ZoneId(1));
+        assert_eq!(
+            failing.failed_checks,
+            vec![
+                WarmupCheck::MaxTemperature,
+                WarmupCheck::MinTemperature,
+                WarmupCheck::HeatingLoad,
+                WarmupCheck::CoolingLoad,
+            ]
+        );
+    }
+
+    /// A converged day carries no failing zones and keeps the worst-zone
+    /// summary row.
+    #[test]
+    fn converged_day_has_no_failing_zones() {
+        let zones = [1, 2];
+        let prev = day(
+            &zones,
+            &[20.0, 20.0],
+            &[10.0, 10.0],
+            &[1000.0, 1000.0],
+            &[1000.0, 1000.0],
+        );
+        let today = day(
+            &zones,
+            &[20.01, 20.02],
+            &[10.01, 10.02],
+            &[1000.0, 1000.0],
+            &[1000.0, 1000.0],
+        );
+        let comparison = compare_warmup_days(
+            &prev,
+            &today,
+            zones.into_iter().map(ZoneId),
+            2,
+            &WarmupConfig::default(),
+        )
+        .expect("finite residuals compare");
+
+        assert!(comparison.converged);
+        assert!(comparison.residuals.failing_zones.is_empty());
+        assert_eq!(comparison.residuals.worst_zone, ZoneId(2));
+    }
+
+    /// A direct caller's non-finite tolerance fails its affected checks
+    /// instead of turning an invalid comparison into a converged day.
+    #[test]
+    fn non_finite_tolerances_do_not_pass_a_day() {
+        let zones = [1];
+        let prev = day(&zones, &[20.0], &[10.0], &[1000.0], &[1000.0]);
+        let today = day(&zones, &[20.0], &[10.0], &[1000.0], &[1000.0]);
+        for (temperature_tolerance_c, loads_tolerance, expected) in [
+            (
+                f64::NAN,
+                0.04,
+                vec![WarmupCheck::MaxTemperature, WarmupCheck::MinTemperature],
+            ),
+            (
+                0.4,
+                f64::NAN,
+                vec![WarmupCheck::HeatingLoad, WarmupCheck::CoolingLoad],
+            ),
+        ] {
+            let comparison = compare_warmup_days(
+                &prev,
+                &today,
+                zones.into_iter().map(ZoneId),
+                2,
+                &WarmupConfig {
+                    temperature_tolerance_c,
+                    loads_tolerance,
+                    ..WarmupConfig::default()
+                },
+            )
+            .expect("finite day records compare");
+
+            assert!(!comparison.converged);
+            assert_eq!(comparison.residuals.failing_zones.len(), 1);
+            assert_eq!(
+                comparison.residuals.failing_zones[0].failed_checks,
+                expected
+            );
+        }
+    }
+
+    /// The warm-up load criterion counts the zone's total sensible HVAC
+    /// delivery: the convective share plus the long-wave radiant share, in
+    /// each category's sign convention.
+    #[test]
+    fn hvac_delivery_includes_the_radiant_share() {
+        let mut thermal = ThermalAccumulator::new(ZoneId(1));
+        let heating = ThermalCategory::HvacHeating.index();
+        thermal.sensible_by_category[heating] = 300.0;
+        thermal.radiant_by_category[heating] = 200.0;
+        let cooling = ThermalCategory::HvacCooling.index();
+        thermal.sensible_by_category[cooling] = -100.0;
+        thermal.radiant_by_category[cooling] = -400.0;
+
+        assert!(
+            (warmup_hvac_delivery_w(&thermal, ThermalCategory::HvacHeating) - 500.0).abs() < 1e-12
+        );
+        assert!(
+            (warmup_hvac_delivery_w(&thermal, ThermalCategory::HvacCooling) + 500.0).abs() < 1e-12
+        );
     }
 }

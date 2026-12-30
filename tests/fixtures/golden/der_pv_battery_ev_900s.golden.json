@@ -1472,6 +1472,18 @@
         "days_run": 25,
         "residuals": {
           "cooling_load": 0.10819193823913675,
+          "failing_zones": [
+            {
+              "cooling_load": 0.10819193823913675,
+              "failed_checks": [
+                "CoolingLoad"
+              ],
+              "heating_load": 0.0,
+              "max_temperature_c": 0.09499108580298099,
+              "min_temperature_c": 0.03809962854705162,
+              "zone": 1
+            }
+          ],
           "heating_load": 0.0,
           "max_temperature_c": 0.09499108580298099,
           "min_temperature_c": 0.03809962854705162,

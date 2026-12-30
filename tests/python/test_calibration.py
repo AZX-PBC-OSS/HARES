@@ -34,7 +34,7 @@ import pyarrow.ipc as pa_ipc
 import pytest
 from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
 
-from hares import CalibrationDwelling, Dwelling, SimulationConfig, WarmupConfig
+from hares import CalibrationDwelling, Dwelling, SimulationConfig, WarmupCheck, WarmupConfig
 from hares._hares import (
     HaresCallbackError,
     HaresConfigError,
@@ -557,8 +557,50 @@ class TestWarmupResiduals:
             assert outcomes[0] == run.results[0].health.warmup
             assert engine.outcome == "ran"
             assert engine.converged is converged
-            if not converged:
-                assert engine.days_run == 2
+            residuals = engine.residuals
+            assert residuals is not None
+            serialized = json.loads(schema_metadata(run)["hares:warmup"])[0]["Ran"]
+            assert serialized["days_run"] == engine.days_run
+            assert serialized["converged"] is converged
+            serialized_residuals = serialized["residuals"]
+            assert serialized_residuals is not None
+            assert serialized_residuals["worst_zone"] == residuals.worst_zone
+            if converged:
+                assert "failing_zones" not in serialized_residuals
+                continue
+
+            assert engine.days_run == 2
+            assert residuals.failing_zones
+            serialized_zones = serialized_residuals["failing_zones"]
+            for failing, serialized_zone in zip(
+                residuals.failing_zones, serialized_zones, strict=True
+            ):
+                assert failing.failed_checks
+                assert all(
+                    isinstance(check, WarmupCheck) for check in failing.failed_checks
+                )
+                assert serialized_zone["zone"] == failing.zone
+                for field in (
+                    "max_temperature_c",
+                    "min_temperature_c",
+                    "heating_load",
+                    "cooling_load",
+                ):
+                    assert serialized_zone[field] == getattr(failing, field)
+                assert serialized_zone["failed_checks"] == [
+                    str(check) for check in failing.failed_checks
+                ]
+                assert all(
+                    repr(check) in repr(failing) for check in failing.failed_checks
+                )
+            assert any(
+                WarmupCheck.MaxTemperature in failing.failed_checks
+                or WarmupCheck.MinTemperature in failing.failed_checks
+                for failing in residuals.failing_zones
+            )
+            assert "failing_zones=[" in repr(residuals)
+            assert "WarmupZoneResiduals(" in repr(residuals)
+            assert "failed_checks=[" in repr(residuals.failing_zones[0])
 
     def test_warmup_disabled_reports_disabled(self):
         """A warm-up-disabled evaluation reports ``disabled``: no warm-up

@@ -18,7 +18,8 @@ use hares_core::{
     ModelCorrectionValidity as RustModelCorrectionValidity, ModelValidity as RustModelValidity,
     Provenance as RustProvenance, ReportOutput, ReportResult as RustReportResult,
     RunResult as RustRunResult, WarmupOutcome as RustWarmupOutcome,
-    WarmupResiduals as RustWarmupResiduals, ZoneClosureRow as RustZoneClosureRow,
+    WarmupResiduals as RustWarmupResiduals, WarmupZoneResiduals as RustWarmupZoneResiduals,
+    ZoneClosureRow as RustZoneClosureRow,
 };
 use hares_input::InputRecord as RustInputRecord;
 use hares_input::InputRecordSource as RustInputRecordSource;
@@ -26,6 +27,7 @@ use hares_types::Warning as RustWarning;
 
 use crate::py_config::PySimulationConfig;
 use crate::py_dwelling::{HaresSimulationError, to_py_err};
+use crate::py_enums::PyWarmupCheck;
 use crate::py_metrics::PyRunMetrics;
 use crate::py_report::PyFrequency;
 
@@ -643,6 +645,27 @@ pub struct PyWarmupResiduals {
     inner: RustWarmupResiduals,
 }
 
+/// One zone's final warm-up day residuals and failed checks, formatted
+/// for both warm-up residual types' `__repr__`.
+fn warmup_zone_residuals_repr(zone: &RustWarmupZoneResiduals) -> String {
+    let failed_checks = zone
+        .failed_checks
+        .iter()
+        .map(|check| PyWarmupCheck::from(*check).__repr__())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "WarmupZoneResiduals(zone={}, failed_checks=[{failed_checks}], \
+         max_temperature_c={:.3}, min_temperature_c={:.3}, heating_load={:.3}, \
+         cooling_load={:.3})",
+        zone.zone.0,
+        zone.max_temperature_c,
+        zone.min_temperature_c,
+        zone.heating_load,
+        zone.cooling_load,
+    )
+}
+
 #[pymethods]
 impl PyWarmupResiduals {
     #[getter]
@@ -670,11 +693,85 @@ impl PyWarmupResiduals {
         self.inner.cooling_load
     }
 
+    /// Every zone that failed at least one warm-up convergence check on the
+    /// final warm-up day, in zone order; empty for a converged day.
+    #[getter]
+    fn failing_zones(&self) -> Vec<PyWarmupZoneResiduals> {
+        self.inner
+            .failing_zones
+            .iter()
+            .map(|zone| PyWarmupZoneResiduals {
+                inner: zone.clone(),
+            })
+            .collect()
+    }
+
     fn __repr__(&self) -> String {
+        let failing_zones = self
+            .inner
+            .failing_zones
+            .iter()
+            .map(warmup_zone_residuals_repr)
+            .collect::<Vec<_>>()
+            .join(", ");
         format!(
-            "WarmupResiduals(worst_zone={}, max_temperature_c={:.3}, min_temperature_c={:.3})",
+            "WarmupResiduals(worst_zone={}, max_temperature_c={:.3}, \
+             min_temperature_c={:.3}, failing_zones=[{failing_zones}])",
             self.inner.worst_zone.0, self.inner.max_temperature_c, self.inner.min_temperature_c,
         )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// One zone's final warm-up day residuals and the checks it failed.
+#[pyclass(frozen, name = "WarmupZoneResiduals")]
+pub struct PyWarmupZoneResiduals {
+    inner: RustWarmupZoneResiduals,
+}
+
+#[pymethods]
+impl PyWarmupZoneResiduals {
+    #[getter]
+    fn zone(&self) -> u16 {
+        self.inner.zone.0
+    }
+
+    #[getter]
+    fn max_temperature_c(&self) -> f64 {
+        self.inner.max_temperature_c
+    }
+
+    #[getter]
+    fn min_temperature_c(&self) -> f64 {
+        self.inner.min_temperature_c
+    }
+
+    #[getter]
+    fn heating_load(&self) -> f64 {
+        self.inner.heating_load
+    }
+
+    #[getter]
+    fn cooling_load(&self) -> f64 {
+        self.inner.cooling_load
+    }
+
+    /// The checks this zone failed, in the fixed order maximum temperature,
+    /// minimum temperature, heating load, cooling load.
+    #[getter]
+    fn failed_checks(&self) -> Vec<PyWarmupCheck> {
+        self.inner
+            .failed_checks
+            .iter()
+            .map(|check| PyWarmupCheck::from(*check))
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        warmup_zone_residuals_repr(&self.inner)
     }
 
     fn __eq__(&self, other: &Self) -> bool {

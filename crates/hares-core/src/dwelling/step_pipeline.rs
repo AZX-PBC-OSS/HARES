@@ -3837,21 +3837,23 @@ impl StepPipeline {
         let gains = d.thermal_solver.component_gains();
         let hvac_heating_w = gains.hvac_heating_w;
         let hvac_cooling_w = gains.hvac_cooling_w.abs();
-        // Stash the step's HVAC delivery (delivered-energy magnitudes) for
-        // the warm-up loop's daily peaks; see `step_hvac_heating_w`.
-        d.step_hvac_heating_w = hvac_heating_w;
-        d.step_hvac_cooling_w = hvac_cooling_w;
-        // The per-zone delivery, the per-zone columns' own values: the
-        // thermal port accumulators still hold the step's equipment
-        // contributions (ports.zero() runs after record_step). The
-        // vectors are reused: `clear` keeps their capacity, so a
-        // steady-state step allocates nothing here.
+        // The warm-up load criterion's per-zone daily peaks: the step's
+        // total sensible HVAC delivery to each zone (the convective
+        // air-side share plus the long-wave radiant share) from the thermal
+        // port accumulators, which still hold the step's equipment
+        // contributions (ports.zero() runs after record_step). The vectors
+        // are reused: `clear` keeps their capacity, so a steady-state step
+        // allocates nothing here.
+        #[cfg(test)]
+        if d.is_warming_up {
+            super::warmup::warmup_test_hooks::inject_radiant_hvac(&mut d.ports);
+        }
         d.step_hvac_heating_by_zone.clear();
         d.step_hvac_heating_by_zone
             .extend(d.ports.thermal.iter().map(|thermal| {
                 (
                     thermal.zone,
-                    thermal.sensible_for_category(ThermalCategory::HvacHeating),
+                    super::warmup::warmup_hvac_delivery_w(thermal, ThermalCategory::HvacHeating),
                 )
             }));
         d.step_hvac_cooling_by_zone.clear();
@@ -3859,8 +3861,7 @@ impl StepPipeline {
             .extend(d.ports.thermal.iter().map(|thermal| {
                 (
                     thermal.zone,
-                    thermal
-                        .sensible_for_category(ThermalCategory::HvacCooling)
+                    super::warmup::warmup_hvac_delivery_w(thermal, ThermalCategory::HvacCooling)
                         .abs(),
                 )
             }));
