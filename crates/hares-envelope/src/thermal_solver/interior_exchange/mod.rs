@@ -37,7 +37,7 @@ use super::ThermalSolver;
 use super::config::{InteriorExchangeConfig, ThermalSolverConfig, ThermalSolverError};
 use super::exact_bits_eq;
 use super::interior_convection::{
-    INTERIOR_CONVECTION_FLUX_REL_TOLERANCE, tarp_flux_and_derivative_y,
+    INTERIOR_CONVECTION_FLUX_REL_TOLERANCE, tarp_flux_and_derivative_y, tarp_flux_value_y,
 };
 use crate::state_space::StateSpaceModel;
 
@@ -70,6 +70,94 @@ const INTERIOR_EXCHANGE_CAPACITY_INITIAL_STEP_W: f64 = 1.0;
 const STAR_MESH_REFERENCE_TEMP_C: f64 = 20.0;
 
 const FIXPOINT_MEMO_ENTRIES: usize = 4;
+
+/// Adds one sensitivity row times a correction vector, preserving the
+/// per-row left-to-right accumulation order while sharing the vector loads
+/// across two rows for the compiler's two-lane vector codegen.
+#[inline(always)]
+pub(super) fn pair_dot_const<const M: usize>(
+    base0: f64,
+    row0: &[f64; M],
+    base1: f64,
+    row1: &[f64; M],
+    d: &[f64; M],
+) -> (f64, f64) {
+    let mut t0 = base0;
+    let mut t1 = base1;
+    for j in 0..M {
+        let dj = d[j];
+        t0 += row0[j] * dj;
+        t1 += row1[j] * dj;
+    }
+    (t0, t1)
+}
+
+#[inline(always)]
+pub(super) fn fill_window_tzones_const<const M: usize>(
+    base: &[f64],
+    sensitivity: &[f64],
+    d: &[f64],
+    out: &mut [f64],
+) {
+    let d_arr: &[f64; M] = d[..M].try_into().expect("fixed point dimension");
+    let rows = sensitivity.as_chunks::<M>().0;
+    let n = base.len().min(rows.len()).min(out.len());
+    let (base_pairs, base_tail) = base[..n].as_chunks::<2>();
+    let (row_pairs, row_tail) = rows[..n].as_chunks::<2>();
+    let (out_pairs, out_tail) = out[..n].as_chunks_mut::<2>();
+    for ((&base_pair, row_pair), out_pair) in base_pairs
+        .iter()
+        .zip(row_pairs.iter())
+        .zip(out_pairs.iter_mut())
+    {
+        let (t0, t1) = pair_dot_const(
+            base_pair[0],
+            &row_pair[0],
+            base_pair[1],
+            &row_pair[1],
+            d_arr,
+        );
+        out_pair[0] = t0;
+        out_pair[1] = t1;
+    }
+    if let (Some(&base_value), Some(row), Some(slot)) =
+        (base_tail.first(), row_tail.first(), out_tail.first_mut())
+    {
+        let mut t = base_value;
+        for j in 0..M {
+            t += row[j] * d_arr[j];
+        }
+        *slot = t;
+    }
+}
+
+#[inline(always)]
+pub(super) fn fill_window_tzones(
+    base: &[f64],
+    sensitivity: &[f64],
+    d: &[f64],
+    out: &mut [f64],
+    m: usize,
+) {
+    match m {
+        14 => fill_window_tzones_const::<14>(base, sensitivity, d, out),
+        6 => fill_window_tzones_const::<6>(base, sensitivity, d, out),
+        _ => {
+            if m == 0 {
+                return;
+            }
+            let n = base.len().min(out.len()).min(sensitivity.len() / m);
+            for slot in 0..n {
+                let offset = slot * m;
+                let mut t = base[slot];
+                for j in 0..m {
+                    t += sensitivity[offset + j] * d[j];
+                }
+                out[slot] = t;
+            }
+        }
+    }
+}
 
 /// One exact-input memo entry for the combined longwave/window fixed point.
 /// A hit replays the converged correction bitwise; the key covers every input
@@ -163,7 +251,11 @@ pub(super) struct InteriorExchangeState {
     step_base_state: DVector<f64>,
     prepared_window_convection: Vec<WindowInteriorConvectionPrepared>,
     window_humidity: Vec<f64>,
+    window_specific_heat: Vec<f64>,
+    window_humidity_factor: Vec<f64>,
     initial_window_humidity: Vec<f64>,
+    initial_window_specific_heat: Vec<f64>,
+    initial_window_humidity_factor: Vec<f64>,
     /// Committed environment saved before a prepare/integrate build so a
     /// rejected step cannot leak its pressure or humidity into the next solve.
     environment_save_window_humidity: Vec<f64>,
@@ -194,10 +286,21 @@ pub(super) struct InteriorExchangeState {
     /// `needed_rows` inverse map indexed by state row; `usize::MAX` for rows the
     /// interior projection never reads.
     row_local: Vec<usize>,
+    /// Local basis indices of the zone state rows, the only rows of the
+    /// coupled TARP responses read by the zone response accessors.
+    zone_local_rows: Vec<usize>,
     /// Per-radiation-surface state terms mapped to `needed_rows` local indices.
     radiation_state_terms: Vec<Vec<(usize, f64)>>,
     /// Per-TARP-surface state terms mapped to `needed_rows` local indices.
     convection_state_terms: Vec<Vec<(usize, f64)>>,
+    /// Static direct input weights for every radiation surface and input column.
+    radiation_direct_weights: Vec<f64>,
+    /// Static direct input weights for every TARP surface and input column.
+    convection_direct_weights: Vec<f64>,
+    /// Non-state direct input terms (external then cross-surface) per radiation surface.
+    radiation_direct_terms: Vec<Vec<(usize, f64)>>,
+    /// Non-state direct input terms (external then cross-surface) per TARP surface.
+    convection_direct_terms: Vec<Vec<(usize, f64)>>,
     /// Per-window zone state row mapped to its local row index.
     window_zone_local: Vec<usize>,
     /// Precomputed direct input weights for each TARP surface and correction column.

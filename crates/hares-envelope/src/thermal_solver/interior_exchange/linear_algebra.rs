@@ -16,7 +16,32 @@ pub(in crate::thermal_solver) fn factor_contiguous<const N: usize>(a: &mut [[f64
             }
             a[i][k] = factor;
             if factor != 0.0 {
-                for j in (k + 1)..N {
+                let mut j = k + 1;
+                while j + 3 < N {
+                    let p0 = a[k][j];
+                    let p1 = a[k][j + 1];
+                    let p2 = a[k][j + 2];
+                    let p3 = a[k][j + 3];
+                    let v0 = a[i][j] - factor * p0;
+                    let v1 = a[i][j + 1] - factor * p1;
+                    let v2 = a[i][j + 2] - factor * p2;
+                    let v3 = a[i][j + 3] - factor * p3;
+                    a[i][j] = v0;
+                    a[i][j + 1] = v1;
+                    a[i][j + 2] = v2;
+                    a[i][j + 3] = v3;
+                    j += 4;
+                }
+                while j + 1 < N {
+                    let p0 = a[k][j];
+                    let p1 = a[k][j + 1];
+                    let v0 = a[i][j] - factor * p0;
+                    let v1 = a[i][j + 1] - factor * p1;
+                    a[i][j] = v0;
+                    a[i][j + 1] = v1;
+                    j += 2;
+                }
+                if j < N {
                     a[i][j] -= factor * a[k][j];
                 }
             }
@@ -25,31 +50,62 @@ pub(in crate::thermal_solver) fn factor_contiguous<const N: usize>(a: &mut [[f64
     true
 }
 
-pub(in crate::thermal_solver) fn solve_contiguous<const N: usize>(
+pub(in crate::thermal_solver) fn solve_contiguous_pair<const N: usize>(
     a: &[[f64; N]; N],
-    b: &mut [f64; N],
+    b0: &mut [f64; N],
+    b1: &mut [f64; N],
 ) -> bool {
     for i in 0..N {
-        let mut value = b[i];
-        for j in 0..i {
-            value -= a[i][j] * b[j];
+        let mut value0 = b0[i];
+        let mut value1 = b1[i];
+        let mut j = 0usize;
+        while j + 1 < i {
+            let c0 = a[i][j];
+            let c1 = a[i][j + 1];
+            value0 -= c0 * b0[j];
+            value1 -= c0 * b1[j];
+            value0 -= c1 * b0[j + 1];
+            value1 -= c1 * b1[j + 1];
+            j += 2;
         }
-        b[i] = value;
+        while j < i {
+            let coefficient = a[i][j];
+            value0 -= coefficient * b0[j];
+            value1 -= coefficient * b1[j];
+            j += 1;
+        }
+        b0[i] = value0;
+        b1[i] = value1;
     }
     for i in (0..N).rev() {
-        let mut value = b[i];
-        for j in (i + 1)..N {
-            value -= a[i][j] * b[j];
+        let mut value0 = b0[i];
+        let mut value1 = b1[i];
+        let mut j = i + 1;
+        while j + 1 < N {
+            let c0 = a[i][j];
+            let c1 = a[i][j + 1];
+            value0 -= c0 * b0[j];
+            value1 -= c0 * b1[j];
+            value0 -= c1 * b0[j + 1];
+            value1 -= c1 * b1[j + 1];
+            j += 2;
+        }
+        if j < N {
+            let coefficient = a[i][j];
+            value0 -= coefficient * b0[j];
+            value1 -= coefficient * b1[j];
         }
         let diag = a[i][i];
         if !diag.is_finite() || diag == 0.0 {
             return false;
         }
-        let value = value / diag;
-        if !value.is_finite() {
+        let value0 = value0 / diag;
+        let value1 = value1 / diag;
+        if !value0.is_finite() || !value1.is_finite() {
             return false;
         }
-        b[i] = value;
+        b0[i] = value0;
+        b1[i] = value1;
     }
     true
 }
@@ -309,7 +365,17 @@ pub(in crate::thermal_solver) fn factor_tarp<const N: usize>(a: &mut [[f64; 8]; 
             }
             a[i][k] = factor;
             if factor != 0.0 {
-                for j in (k + 1)..N {
+                let mut j = k + 1;
+                while j + 1 < N {
+                    let p0 = a[k][j];
+                    let p1 = a[k][j + 1];
+                    let v0 = a[i][j] - factor * p0;
+                    let v1 = a[i][j + 1] - factor * p1;
+                    a[i][j] = v0;
+                    a[i][j + 1] = v1;
+                    j += 2;
+                }
+                if j < N {
                     a[i][j] -= factor * a[k][j];
                 }
             }

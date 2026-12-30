@@ -1,6 +1,49 @@
 use super::*;
 use super::{linear_algebra::*, response_basis::*};
 
+#[inline(always)]
+fn fill_fixpoint_temps_const<const M: usize>(
+    base: &[f64],
+    sensitivity: &[f64],
+    d: &[f64],
+    temps: &mut [f64],
+) -> bool {
+    let d_arr: &[f64; M] = d[..M].try_into().expect("fixed point dimension");
+    let rows = sensitivity.as_chunks::<M>().0;
+    let n = base.len().min(rows.len()).min(temps.len());
+    let mut finite = true;
+    let (base_pairs, base_tail) = base[..n].as_chunks::<2>();
+    let (row_pairs, row_tail) = rows[..n].as_chunks::<2>();
+    let (temp_pairs, temp_tail) = temps[..n].as_chunks_mut::<2>();
+    for ((&base_pair, row_pair), temp_pair) in base_pairs
+        .iter()
+        .zip(row_pairs.iter())
+        .zip(temp_pairs.iter_mut())
+    {
+        let (t0, t1) = pair_dot_const(
+            base_pair[0],
+            &row_pair[0],
+            base_pair[1],
+            &row_pair[1],
+            d_arr,
+        );
+        temp_pair[0] = t0;
+        temp_pair[1] = t1;
+        finite &= t0.is_finite() & t1.is_finite();
+    }
+    if let (Some(&base_value), Some(row), Some(slot)) =
+        (base_tail.first(), row_tail.first(), temp_tail.first_mut())
+    {
+        let mut t = base_value;
+        for j in 0..M {
+            t += row[j] * d_arr[j];
+        }
+        *slot = t;
+        finite &= t.is_finite();
+    }
+    finite
+}
+
 impl InteriorExchangeState {
     pub(in crate::thermal_solver) fn invalidate_operator_cache(&mut self) {
         self.operator_valid = false;
@@ -55,6 +98,10 @@ impl InteriorExchangeState {
                 window_surface_corr_index: Vec::new(),
                 window_zone_corr_index: Vec::new(),
                 surface_direct_weight: Vec::new(),
+                radiation_direct_weights: Vec::new(),
+                convection_direct_weights: Vec::new(),
+                radiation_direct_terms: Vec::new(),
+                convection_direct_terms: Vec::new(),
                 correction_responses: Vec::new(),
                 temperature_sensitivity: Vec::new(),
                 window_zone_sensitivity: Vec::new(),
@@ -81,7 +128,11 @@ impl InteriorExchangeState {
                 step_base_state: DVector::zeros(0),
                 prepared_window_convection: Vec::new(),
                 window_humidity: Vec::new(),
+                window_specific_heat: Vec::new(),
+                window_humidity_factor: Vec::new(),
                 initial_window_humidity: Vec::new(),
+                initial_window_specific_heat: Vec::new(),
+                initial_window_humidity_factor: Vec::new(),
                 environment_save_window_humidity: Vec::new(),
                 window_live_h_buf: Vec::new(),
                 window_dh_surface_buf: Vec::new(),
@@ -105,6 +156,7 @@ impl InteriorExchangeState {
                 correction_dq_buf: Vec::new(),
                 needed_rows,
                 row_local,
+                zone_local_rows: Vec::new(),
                 radiation_state_terms: Vec::new(),
                 convection_state_terms: Vec::new(),
                 window_zone_local: Vec::new(),
@@ -188,6 +240,15 @@ impl InteriorExchangeState {
         let m = correction_columns.len();
         let n_surface = exchange.radiation_surfaces.len();
         let row_count = needed_rows.len();
+        let mut seen_zone_locals = vec![false; row_count];
+        let mut zone_local_rows = Vec::with_capacity(zone_state_rows.len());
+        for &row in zone_state_rows {
+            let local = row_local.get(row).copied().unwrap_or(usize::MAX);
+            if local != usize::MAX && !seen_zone_locals[local] {
+                seen_zone_locals[local] = true;
+                zone_local_rows.push(local);
+            }
+        }
         let mut surface_direct_weight = vec![0.0_f64; n_surface * m];
         for (i, surface) in exchange.radiation_surfaces.iter().enumerate() {
             for (j, &col) in correction_columns.iter().enumerate() {
@@ -288,6 +349,11 @@ impl InteriorExchangeState {
                     })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        let (initial_window_specific_heat, initial_window_humidity_factor): (Vec<f64>, Vec<f64>) =
+            initial_window_humidity
+                .iter()
+                .map(|&humidity| WindowInteriorConvectionPrepared::runtime_constants(humidity))
+                .unzip();
         let radiation_state_terms: Vec<Vec<(usize, f64)>> = exchange
             .radiation_surfaces
             .iter()
@@ -323,12 +389,56 @@ impl InteriorExchangeState {
                     convection_direct_input_weight(surface, correction_columns[j]);
             }
         }
+        let mut radiation_direct_weights =
+            vec![0.0_f64; exchange.radiation_surfaces.len() * n_inputs];
+        for (i, surface) in exchange.radiation_surfaces.iter().enumerate() {
+            for col in 0..n_inputs {
+                radiation_direct_weights[i * n_inputs + col] =
+                    radiation_direct_input_weight(surface, col);
+            }
+        }
+        let mut convection_direct_weights =
+            vec![0.0_f64; config.interior_convection_surfaces.len() * n_inputs];
+        for (i, surface) in config.interior_convection_surfaces.iter().enumerate() {
+            for col in 0..n_inputs {
+                convection_direct_weights[i * n_inputs + col] =
+                    convection_direct_input_weight(surface, col);
+            }
+        }
+        let radiation_direct_terms: Vec<Vec<(usize, f64)>> = exchange
+            .radiation_surfaces
+            .iter()
+            .map(|surface| {
+                surface
+                    .temp_from_ext
+                    .iter()
+                    .chain(&surface.cross_surface_inputs)
+                    .copied()
+                    .collect()
+            })
+            .collect();
+        let convection_direct_terms: Vec<Vec<(usize, f64)>> = config
+            .interior_convection_surfaces
+            .iter()
+            .map(|surface| {
+                surface
+                    .temp_from_ext
+                    .iter()
+                    .chain(&surface.cross_surface_inputs)
+                    .copied()
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             correction_columns,
             radiation_corr_index,
             window_surface_corr_index,
             window_zone_corr_index,
             surface_direct_weight,
+            radiation_direct_weights,
+            convection_direct_weights,
+            radiation_direct_terms,
+            convection_direct_terms,
             correction_responses: vec![0.0; m * row_count],
             temperature_sensitivity: vec![0.0; n_surface * m],
             window_zone_sensitivity: vec![0.0; n_window * m],
@@ -355,6 +465,10 @@ impl InteriorExchangeState {
             step_base_state: DVector::zeros(row_count),
             prepared_window_convection,
             window_humidity: initial_window_humidity.clone(),
+            window_specific_heat: initial_window_specific_heat.clone(),
+            window_humidity_factor: initial_window_humidity_factor.clone(),
+            initial_window_specific_heat,
+            initial_window_humidity_factor,
             initial_window_humidity: initial_window_humidity.clone(),
             environment_save_window_humidity: initial_window_humidity,
             window_live_h_buf: vec![0.0; n_window],
@@ -393,6 +507,7 @@ impl InteriorExchangeState {
             ],
             needed_rows,
             row_local,
+            zone_local_rows,
             radiation_state_terms,
             convection_state_terms,
             window_zone_local,
@@ -462,6 +577,7 @@ impl InteriorExchangeState {
     pub(in crate::thermal_solver) fn restore_initial_window_humidity(&mut self) {
         self.window_humidity
             .copy_from_slice(&self.initial_window_humidity);
+        self.refresh_window_constants();
     }
 
     pub(in crate::thermal_solver) fn window_environment(&self) -> (f64, &[f64]) {
@@ -475,6 +591,7 @@ impl InteriorExchangeState {
     ) {
         self.pressure_pa = pressure_pa;
         self.window_humidity.copy_from_slice(window_humidity);
+        self.refresh_window_constants();
     }
 
     pub(in crate::thermal_solver) fn save_environment(&mut self) {
@@ -487,6 +604,16 @@ impl InteriorExchangeState {
         self.pressure_pa = self.environment_save_pressure_pa;
         self.window_humidity
             .copy_from_slice(&self.environment_save_window_humidity);
+        self.refresh_window_constants();
+    }
+
+    fn refresh_window_constants(&mut self) {
+        for slot in 0..self.window_humidity.len() {
+            let (specific_heat, humidity_factor) =
+                WindowInteriorConvectionPrepared::runtime_constants(self.window_humidity[slot]);
+            self.window_specific_heat[slot] = specific_heat;
+            self.window_humidity_factor[slot] = humidity_factor;
+        }
     }
 
     pub(in crate::thermal_solver) fn reset(&mut self) {
@@ -496,6 +623,10 @@ impl InteriorExchangeState {
             .copy_from_slice(&self.initial_window_humidity);
         self.environment_save_window_humidity
             .copy_from_slice(&self.initial_window_humidity);
+        self.window_specific_heat
+            .copy_from_slice(&self.initial_window_specific_heat);
+        self.window_humidity_factor
+            .copy_from_slice(&self.initial_window_humidity_factor);
         self.correction_d.fill(0.0);
         self.correction_next_d.fill(0.0);
         self.correction_prev_d.fill(0.0);
@@ -710,6 +841,8 @@ impl InteriorExchangeState {
             window_zone_corr_index,
             prepared_window_convection,
             window_humidity,
+            window_specific_heat,
+            window_humidity_factor,
             window_live_h_buf,
             window_dh_surface_buf,
             window_dh_air_buf,
@@ -829,7 +962,14 @@ impl InteriorExchangeState {
                 }
                 let t_glass = radiation_temps_buf[window.radiation_surface_index];
                 let (h_live, dh_dt_glass, dh_dt_zone) = prepared_window_convection[slot]
-                    .h_and_derivatives_w_m2_k(t_glass, t_zone, pressure_pa, window_humidity[slot]);
+                    .h_and_derivatives_w_m2_k_prepared(
+                        t_glass,
+                        t_zone,
+                        pressure_pa,
+                        window_humidity[slot],
+                        window_specific_heat[slot],
+                        window_humidity_factor[slot],
+                    );
                 window_live_h_buf[slot] = h_live;
                 window_dh_surface_buf[slot] = dh_dt_glass;
                 window_dh_air_buf[slot] = dh_dt_zone;
@@ -1151,6 +1291,9 @@ impl InteriorExchangeState {
                 window_zone_corr_index,
                 prepared_window_convection,
                 window_humidity,
+                window_specific_heat,
+                window_humidity_factor,
+                window_live_h_buf,
                 pressure_pa,
                 fixpoint_rhs_buf,
                 fixpoint_step_buf,
@@ -1162,17 +1305,37 @@ impl InteriorExchangeState {
             let mut converged = false;
             for _iteration in 0..INTERIOR_EXCHANGE_MAX_ITERATIONS {
                 let d_slice = &d[..m];
-                let mut temps_finite = true;
-                let n_surfaces = radiation_temps_buf.len();
-                for surface in 0..n_surfaces {
-                    let mut t = base_surface_temps[surface];
-                    let sensitivity_offset = surface * m;
-                    for j in 0..m {
-                        t += temperature_sensitivity[sensitivity_offset + j] * d_slice[j];
+                let temps_finite = if m == 14 {
+                    fill_fixpoint_temps_const::<14>(
+                        base_surface_temps,
+                        temperature_sensitivity,
+                        d_slice,
+                        radiation_temps_buf,
+                    )
+                } else if m == 6 {
+                    fill_fixpoint_temps_const::<6>(
+                        base_surface_temps,
+                        temperature_sensitivity,
+                        d_slice,
+                        radiation_temps_buf,
+                    )
+                } else {
+                    let mut temps_finite = true;
+                    let n_surfaces = radiation_temps_buf.len();
+                    for ((base, sensitivity_row), temp_slot) in base_surface_temps
+                        .iter()
+                        .zip(temperature_sensitivity[..n_surfaces * m].chunks_exact(m))
+                        .zip(radiation_temps_buf.iter_mut())
+                    {
+                        let mut t = *base;
+                        for (&sensitivity, &delta) in sensitivity_row.iter().zip(d_slice.iter()) {
+                            t += sensitivity * delta;
+                        }
+                        *temp_slot = t;
+                        temps_finite &= t.is_finite();
                     }
-                    radiation_temps_buf[surface] = t;
-                    temps_finite &= t.is_finite();
-                }
+                    temps_finite
+                };
                 if !temps_finite {
                     break;
                 }
@@ -1190,22 +1353,35 @@ impl InteriorExchangeState {
                         temps,
                         correction,
                     );
-                    for offset in 0..len {
-                        next_d[radiation_corr_index[start + offset]] = correction[offset];
+                    for (&index, &value) in radiation_corr_index[start..end]
+                        .iter()
+                        .zip(correction.iter())
+                    {
+                        next_d[index] = value;
                     }
                 }
-                for (slot, window) in exchange.window_surfaces.iter().enumerate() {
-                    let sensitivity_offset = slot * m;
-                    let mut t_zone = base_window_zone_temps[slot];
-                    for j in 0..m {
-                        t_zone += window_zone_sensitivity[sensitivity_offset + j] * d[j];
-                    }
+                fill_window_tzones(
+                    base_window_zone_temps,
+                    window_zone_sensitivity,
+                    d_slice,
+                    window_live_h_buf,
+                    m,
+                );
+                for (slot, (window, prepared_window)) in exchange
+                    .window_surfaces
+                    .iter()
+                    .zip(prepared_window_convection.iter())
+                    .enumerate()
+                {
+                    let t_zone = window_live_h_buf[slot];
                     let t_glass = radiation_temps_buf[window.radiation_surface_index];
-                    let h_live = prepared_window_convection[slot].h_w_m2_k(
+                    let h_live = prepared_window.h_w_m2_k_prepared(
                         t_glass,
                         t_zone,
                         *pressure_pa,
                         window_humidity[slot],
+                        window_specific_heat[slot],
+                        window_humidity_factor[slot],
                     );
                     let q_w =
                         (h_live - window.h_static_w_m2_k) * window.area_m2 * (t_glass - t_zone);
@@ -1217,9 +1393,13 @@ impl InteriorExchangeState {
                 }
                 let mut max_delta = 0.0_f64;
                 let mut f_norm_sq = 0.0_f64;
-                for j in 0..m {
-                    let residual = next_d[j] - d[j];
-                    fixpoint_rhs_buf[j] = residual;
+                for ((residual_slot, &next), &current) in fixpoint_rhs_buf[..m]
+                    .iter_mut()
+                    .zip(next_d[..m].iter())
+                    .zip(d_slice.iter())
+                {
+                    let residual = next - current;
+                    *residual_slot = residual;
                     f_norm_sq += residual * residual;
                     let delta = residual.abs();
                     if delta > max_delta {
@@ -1235,9 +1415,9 @@ impl InteriorExchangeState {
                 if have_prev_iterate && f_norm_sq > 0.0 {
                     let mut dot = 0.0_f64;
                     let mut norm_sq = 0.0_f64;
-                    for j in 0..m {
-                        let df = fixpoint_rhs_buf[j] - prev_f[j];
-                        dot += fixpoint_rhs_buf[j] * df;
+                    for (&residual, &previous) in fixpoint_rhs_buf[..m].iter().zip(prev_f.iter()) {
+                        let df = residual - previous;
+                        dot += residual * df;
                         norm_sq += df * df;
                     }
                     if norm_sq.is_finite() && norm_sq > 1e-300 && dot.is_finite() {
@@ -1245,20 +1425,29 @@ impl InteriorExchangeState {
                         if alpha.is_finite() {
                             let alpha0 = 1.0 - alpha;
                             let mut ok = true;
-                            for j in 0..m {
-                                let g_prev = prev_d[j] + prev_f[j];
-                                let candidate = alpha0 * next_d[j] + alpha * g_prev;
+                            for (step_slot, ((&prev_d_value, &prev_f_value), &next)) in
+                                fixpoint_step_buf[..m].iter_mut().zip(
+                                    prev_d[..m]
+                                        .iter()
+                                        .zip(prev_f[..m].iter())
+                                        .zip(next_d[..m].iter()),
+                                )
+                            {
+                                let g_prev = prev_d_value + prev_f_value;
+                                let candidate = alpha0 * next + alpha * g_prev;
                                 if !candidate.is_finite() {
                                     ok = false;
                                     break;
                                 }
-                                fixpoint_step_buf[j] = candidate;
+                                *step_slot = candidate;
                             }
                             if ok {
                                 let limit = max_delta.max(1e-9) * 100.0;
                                 let mut bounded = true;
-                                for j in 0..m {
-                                    if (fixpoint_step_buf[j] - next_d[j]).abs() > limit {
+                                for (&step, &next) in
+                                    fixpoint_step_buf[..m].iter().zip(next_d[..m].iter())
+                                {
+                                    if (step - next).abs() > limit {
                                         bounded = false;
                                         break;
                                     }

@@ -425,6 +425,7 @@ impl ScriptFCoefficients {
     /// computes the exact T^4 flux and its linearised reference in one
     /// allocation-free pass. Invalid shapes or non-finite temperatures write
     /// zeros.
+    #[inline(always)]
     pub(crate) fn exact_correction_w_into_slice(
         &self,
         area_emissivity: &[f64],
@@ -443,6 +444,32 @@ impl ScriptFCoefficients {
             let temps = t_surfaces_c.try_into().expect("length checked above");
             let out = out.try_into().expect("length checked above");
             self.exact_correction_fixed::<6>(area, linear, temps, out);
+            return;
+        }
+        if self.e_sigma_a.len() == 13
+            && area_emissivity.len() == 13
+            && linear_h_area.len() == 13
+            && t_surfaces_c.len() == 13
+            && out.len() == 13
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            self.exact_correction_fixed::<13>(area, linear, temps, out);
+            return;
+        }
+        if self.e_sigma_a.len() == 14
+            && area_emissivity.len() == 14
+            && linear_h_area.len() == 14
+            && t_surfaces_c.len() == 14
+            && out.len() == 14
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            self.exact_correction_fixed::<14>(area, linear, temps, out);
             return;
         }
         self.exact_correction_impl(area_emissivity, linear_h_area, t_surfaces_c, out);
@@ -490,6 +517,7 @@ impl ScriptFCoefficients {
     /// factors: `jacobian[i][j] = diag[i] * delta_ij + weight[i] * d_total[j]
     ///   - linear[i] * ea_weight[j]`. The caller can project this rank-two
     ///     Jacobian onto a response basis without materialising the full matrix.
+    #[inline(always)]
     pub(crate) fn exact_correction_and_row_factors_w_into_slice(
         &self,
         area_emissivity: &[f64],
@@ -515,6 +543,44 @@ impl ScriptFCoefficients {
             let diag = diag.try_into().expect("length checked above");
             let d_total = d_total.try_into().expect("length checked above");
             self.exact_correction_and_row_factors_fixed::<6>(
+                area, linear, temps, out, diag, d_total,
+            );
+            return;
+        }
+        if n == 13
+            && area_emissivity.len() == 13
+            && linear_h_area.len() == 13
+            && t_surfaces_c.len() == 13
+            && out.len() == 13
+            && diag.len() == 13
+            && d_total.len() == 13
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            let diag = diag.try_into().expect("length checked above");
+            let d_total = d_total.try_into().expect("length checked above");
+            self.exact_correction_and_row_factors_fixed::<13>(
+                area, linear, temps, out, diag, d_total,
+            );
+            return;
+        }
+        if n == 14
+            && area_emissivity.len() == 14
+            && linear_h_area.len() == 14
+            && t_surfaces_c.len() == 14
+            && out.len() == 14
+            && diag.len() == 14
+            && d_total.len() == 14
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            let diag = diag.try_into().expect("length checked above");
+            let d_total = d_total.try_into().expect("length checked above");
+            self.exact_correction_and_row_factors_fixed::<14>(
                 area, linear, temps, out, diag, d_total,
             );
             return;

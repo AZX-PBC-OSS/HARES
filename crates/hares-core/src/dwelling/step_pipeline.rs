@@ -1029,12 +1029,13 @@ impl StepPipeline {
             // for this step; the lightweight preview only delivered the
             // context the call decision read. Both calling and idle steps
             // deliver the committing prepare's final context.
-            d.thermal_solver.prepare_inputs_with_control_and_duct_flow(
-                &d.ports,
-                &d.latest_env,
-                commit_control,
-                duct_flow_m3_s,
-            )?;
+            d.thermal_solver
+                .prepare_inputs_with_control_and_duct_flow_deferring_projection(
+                    &d.ports,
+                    &d.latest_env,
+                    commit_control,
+                    duct_flow_m3_s,
+                )?;
             deliver_duct_step_context(
                 &mut d.equipment,
                 d.thermal_solver.last_prepared_duct_step_context(),
@@ -1115,18 +1116,13 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    // When the predictive interlock already closed the windows
-                    // the early solve runs before dispatch; otherwise the solve
-                    // is deferred to the pre-thermal refresh so it runs once
-                    // against the current non-HVAC ports. The refresh also owns
-                    // the open-window delivery latch, so it can close the windows
-                    // and re-solve before thermal delivery.
-                    let interlock_consumes_solve = nv_closes && close_windows;
-                    if interlock_consumes_solve {
-                        d.solver_feedback_actor
-                            .collect_and_solve(&d.equipment, &mut d.thermal_solver)?;
-                    }
-                    self.ideal_capacity_solve_deferred = !interlock_consumes_solve;
+                    // The solve is deferred to the pre-thermal refresh so it
+                    // runs once against the current non-HVAC ports instead of
+                    // being repeated after independent equipment steps. The
+                    // refresh also owns the open-window delivery latch, so it
+                    // can close the windows and re-solve before thermal
+                    // delivery.
+                    self.ideal_capacity_solve_deferred = true;
                     // Step 1f: decide and queue solver feedback signals. The
                     // open-window delivery latch lives in the pre-thermal
                     // refresh, after the deferred solve has read the current

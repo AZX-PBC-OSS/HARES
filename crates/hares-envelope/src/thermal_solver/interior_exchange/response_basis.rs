@@ -61,41 +61,6 @@ pub(in crate::thermal_solver) fn convection_direct_input_weight(
     weight
 }
 
-#[inline]
-pub(in crate::thermal_solver) fn convection_direct_temperature_from_input(
-    surface: &super::super::config::InteriorConvectionSurface,
-    u_slice: &[f64],
-) -> f64 {
-    let mut t = surface.r_th_k_w * u_slice[surface.surface_input_col];
-    for &(col, weight) in &surface.temp_from_ext {
-        t += weight * u_slice[col];
-    }
-    for &(col, weight) in &surface.cross_surface_inputs {
-        t += weight * u_slice[col];
-    }
-    t
-}
-
-pub(in crate::thermal_solver) fn reconstruct_surface_temp_rows(
-    surface: &super::super::config::InteriorRadiationSurface,
-    base_state_rows: &[f64],
-    row_local: &[usize],
-    u: &DVector<f64>,
-) -> f64 {
-    let u_slice = u.as_slice();
-    let mut t = surface.r_th_k_w * u_slice[surface.input_col];
-    for entry in &surface.temp_from_state {
-        t += entry.1 * base_state_rows[row_local[entry.0]];
-    }
-    for entry in &surface.temp_from_ext {
-        t += entry.1 * u_slice[entry.0];
-    }
-    for entry in &surface.cross_surface_inputs {
-        t += entry.1 * u_slice[entry.0];
-    }
-    t
-}
-
 /// Builds the static projection basis for one model variant from its
 /// effective input matrix and precomputed TARP surface transfer responses.
 pub(in crate::thermal_solver) fn build_exchange_model_basis(

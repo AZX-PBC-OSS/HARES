@@ -502,24 +502,28 @@ impl InteriorConvectionPrepared {
 
     /// Whether the surface uses the vertical TARP branch.
     #[must_use]
+    #[inline(always)]
     pub fn is_vertical(&self) -> bool {
         self.vertical
     }
 
     /// Slope [W/(m^2*K^(4/3))] for a surface warmer than the zone air.
     #[must_use]
+    #[inline(always)]
     pub fn surface_warmer_slope_w_m2_k43(&self) -> f64 {
         self.surface_warmer_slope_w_m2_k43
     }
 
     /// Slope [W/(m^2*K^(4/3))] for a surface cooler than the zone air.
     #[must_use]
+    #[inline(always)]
     pub fn surface_cooler_slope_w_m2_k43(&self) -> f64 {
         self.surface_cooler_slope_w_m2_k43
     }
 
     /// Slope [W/(m^2*K^(4/3))] selected by the signed surface-air difference.
     #[must_use]
+    #[inline(always)]
     pub fn slope_for_delta_t(&self, delta_t_k: f64) -> f64 {
         if self.vertical {
             TARP_VERTICAL_COEFF
@@ -1025,7 +1029,7 @@ impl ExteriorConvectionPrepared {
     /// Natural-convection coefficient and signed derivative with respect to
     /// the signed cube-root coordinate.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     fn natural_terms(&self, delta_cuberoot_c: f64) -> (f64, f64) {
         if delta_cuberoot_c > 0.0 {
             let slope = self.natural_slope_pos;

@@ -2191,7 +2191,15 @@ impl GroundDomain2D {
             let (above_rows, current) = temperatures.split_at_mut(iz * nx);
             let current_row = &mut current[..nx];
             let above_row = &above_rows[(iz - 1) * nx..iz * nx];
-            for ix in ix_p..nx {
+            let mut ix = ix_p;
+            while ix + 1 < nx {
+                let v0 = current_row[ix] - e * above_row[ix];
+                let v1 = current_row[ix + 1] - e * above_row[ix + 1];
+                current_row[ix] = v0;
+                current_row[ix + 1] = v1;
+                ix += 2;
+            }
+            if ix < nx {
                 current_row[ix] -= e * above_row[ix];
             }
         }
@@ -2200,7 +2208,15 @@ impl GroundDomain2D {
             let (above_rows, current) = temperatures.split_at_mut(iz * nx);
             let current_row = &mut current[..nx];
             let above_row = &above_rows[(iz - 1) * nx..iz * nx];
-            for ix in 0..ix_p {
+            let mut ix = 0usize;
+            while ix + 1 < ix_p {
+                let v0 = current_row[ix] - e * above_row[ix];
+                let v1 = current_row[ix + 1] - e * above_row[ix + 1];
+                current_row[ix] = v0;
+                current_row[ix + 1] = v1;
+                ix += 2;
+            }
+            if ix < ix_p {
                 current_row[ix] -= e * above_row[ix];
             }
         }
@@ -2208,8 +2224,16 @@ impl GroundDomain2D {
             let start = geometry.active_ix_start(iz);
             let active_row = &mut temperatures[iz * nx + start..(iz + 1) * nx];
             let star_active = &scratch_star[iz * nx + start..(iz + 1) * nx];
-            for (slot, &t_star) in active_row.iter_mut().zip(star_active.iter()) {
-                *slot += t_star;
+            let mut i = 0usize;
+            while i + 1 < active_row.len() {
+                let v0 = active_row[i] + star_active[i];
+                let v1 = active_row[i + 1] + star_active[i + 1];
+                active_row[i] = v0;
+                active_row[i + 1] = v1;
+                i += 2;
+            }
+            if i < active_row.len() {
+                active_row[i] += star_active[i];
             }
         }
 

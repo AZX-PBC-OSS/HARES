@@ -348,7 +348,24 @@ pub(super) fn build_interior_convection_r_port(
     r_port
 }
 
-#[inline]
+#[inline(always)]
+pub(super) fn tarp_flux_value_y(
+    prepared: &InteriorConvectionPrepared,
+    h_static: f64,
+    area: f64,
+    y: f64,
+) -> f64 {
+    let abs_y = y.abs();
+    let slope = prepared.slope_for_delta_t(y);
+    let raw_h = slope * abs_y;
+    let h = raw_h.max(TARP_LOW_H_CONV_LIMIT_W_M2_K);
+    let delta_h = h - h_static;
+    let y2 = y * y;
+    let x = y2 * y;
+    area * delta_h * x
+}
+
+#[inline(always)]
 pub(super) fn tarp_flux_and_derivative_y(
     prepared: &InteriorConvectionPrepared,
     h_static: f64,

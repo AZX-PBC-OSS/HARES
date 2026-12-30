@@ -1,4 +1,3 @@
-use super::response_basis::*;
 use super::*;
 
 pub(super) fn validate_window_pressure(pressure_pa: f64) -> Result<(), HaresError> {
@@ -21,6 +20,186 @@ pub(super) fn validate_window_humidity(
         )));
     }
     Ok(())
+}
+
+#[inline(always)]
+fn fill_two_weighted_const<const M: usize>(
+    out: &mut [f64],
+    raw: &[f64],
+    dq0: &[f64],
+    dq1: &[f64],
+    u0: f64,
+    u1: f64,
+) {
+    let out_arr: &mut [f64; M] = (&mut out[..M]).try_into().expect("correction dimension");
+    let raw_arr: &[f64; M] = raw[..M].try_into().expect("correction dimension");
+    let dq0_arr: &[f64; M] = dq0[..M].try_into().expect("correction dimension");
+    let dq1_arr: &[f64; M] = dq1[..M].try_into().expect("correction dimension");
+    let mut j = 0usize;
+    while j + 1 < M {
+        let mut v0 = raw_arr[j];
+        v0 += dq0_arr[j] * u0;
+        v0 += dq1_arr[j] * u1;
+        let mut v1 = raw_arr[j + 1];
+        v1 += dq0_arr[j + 1] * u0;
+        v1 += dq1_arr[j + 1] * u1;
+        out_arr[j] = v0;
+        out_arr[j + 1] = v1;
+        j += 2;
+    }
+    if j < M {
+        let mut value = raw_arr[j];
+        value += dq0_arr[j] * u0;
+        value += dq1_arr[j] * u1;
+        out_arr[j] = value;
+    }
+}
+
+#[inline(always)]
+fn fill_two_weighted(
+    out: &mut [f64],
+    raw: &[f64],
+    dq0: &[f64],
+    dq1: &[f64],
+    u0: f64,
+    u1: f64,
+    m: usize,
+) {
+    match m {
+        14 => fill_two_weighted_const::<14>(out, raw, dq0, dq1, u0, u1),
+        6 => fill_two_weighted_const::<6>(out, raw, dq0, dq1, u0, u1),
+        _ => {
+            for j in 0..m {
+                let mut value = raw[j];
+                value += dq0[j] * u0;
+                value += dq1[j] * u1;
+                out[j] = value;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_one_weighted_const<const M: usize>(out: &mut [f64], raw: &[f64], dq: &[f64], u: f64) {
+    let out_arr: &mut [f64; M] = (&mut out[..M]).try_into().expect("correction dimension");
+    let raw_arr: &[f64; M] = raw[..M].try_into().expect("correction dimension");
+    let dq_arr: &[f64; M] = dq[..M].try_into().expect("correction dimension");
+    let mut j = 0usize;
+    while j + 1 < M {
+        let v0 = raw_arr[j] + dq_arr[j] * u;
+        let v1 = raw_arr[j + 1] + dq_arr[j + 1] * u;
+        out_arr[j] = v0;
+        out_arr[j + 1] = v1;
+        j += 2;
+    }
+    if j < M {
+        out_arr[j] = raw_arr[j] + dq_arr[j] * u;
+    }
+}
+
+#[inline(always)]
+fn fill_one_weighted(out: &mut [f64], raw: &[f64], dq: &[f64], u: f64, m: usize) {
+    match m {
+        14 => fill_one_weighted_const::<14>(out, raw, dq, u),
+        6 => fill_one_weighted_const::<6>(out, raw, dq, u),
+        _ => {
+            for j in 0..m {
+                out[j] = raw[j] + dq[j] * u;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn ea_projection_const<const M: usize>(
+    ea_weight: &[f64],
+    sensitivity: &[f64],
+    len: usize,
+    out: &mut [f64],
+) {
+    let rows = sensitivity[..len * M].as_chunks::<M>().0;
+    let out_arr: &mut [f64; M] = (&mut out[..M]).try_into().expect("correction dimension");
+    let mut j = 0usize;
+    while j + 1 < M {
+        let mut v0 = 0.0_f64;
+        let mut v1 = 0.0_f64;
+        for l in 0..len {
+            let weight = ea_weight[l];
+            let row = &rows[l];
+            v0 += weight * row[j];
+            v1 += weight * row[j + 1];
+        }
+        out_arr[j] = v0;
+        out_arr[j + 1] = v1;
+        j += 2;
+    }
+    if j < M {
+        let mut value = 0.0_f64;
+        for l in 0..len {
+            value += ea_weight[l] * rows[l][j];
+        }
+        out_arr[j] = value;
+    }
+}
+
+#[inline(always)]
+fn ea_projection(ea_weight: &[f64], sensitivity: &[f64], len: usize, out: &mut [f64], m: usize) {
+    match m {
+        14 => ea_projection_const::<14>(ea_weight, sensitivity, len, out),
+        6 => ea_projection_const::<6>(ea_weight, sensitivity, len, out),
+        _ => {
+            for j in 0..m {
+                let mut value = 0.0_f64;
+                for l in 0..len {
+                    value += ea_weight[l] * sensitivity[l * m + j];
+                }
+                out[j] = value;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_linear_grad_const<const M: usize>(
+    linear: &[f64],
+    rhs: &[f64],
+    out: &mut [f64],
+    len: usize,
+) {
+    let rows = out[..len * M].as_chunks_mut::<M>().0;
+    let rhs_arr: &[f64; M] = rhs[..M].try_into().expect("correction dimension");
+    for i in 0..len {
+        let weight = linear[i];
+        let row = &mut rows[i];
+        let mut j = 0usize;
+        while j + 1 < M {
+            let v0 = -weight * rhs_arr[j];
+            let v1 = -weight * rhs_arr[j + 1];
+            row[j] = v0;
+            row[j + 1] = v1;
+            j += 2;
+        }
+        if j < M {
+            row[j] = -weight * rhs_arr[j];
+        }
+    }
+}
+
+#[inline(always)]
+fn fill_linear_grad(linear: &[f64], rhs: &[f64], out: &mut [f64], len: usize, m: usize) {
+    match m {
+        14 => fill_linear_grad_const::<14>(linear, rhs, out, len),
+        6 => fill_linear_grad_const::<6>(linear, rhs, out, len),
+        _ => {
+            for i in 0..len {
+                let weight = linear[i];
+                let offset = i * m;
+                for j in 0..m {
+                    out[offset + j] = -weight * rhs[j];
+                }
+            }
+        }
+    }
 }
 
 impl ThermalSolver {
@@ -84,6 +263,10 @@ impl ThermalSolver {
                 })?;
             validate_window_humidity(window.zone_id, zone.humidity_ratio)?;
             self.interior_exchange_state.window_humidity[slot] = zone.humidity_ratio;
+            let (specific_heat, humidity_factor) =
+                WindowInteriorConvectionPrepared::runtime_constants(zone.humidity_ratio);
+            self.interior_exchange_state.window_specific_heat[slot] = specific_heat;
+            self.interior_exchange_state.window_humidity_factor[slot] = humidity_factor;
         }
         Ok(())
     }
@@ -146,10 +329,7 @@ impl ThermalSolver {
             for &(row, weight) in &surface.temp_from_state {
                 temperature += weight * x[row];
             }
-            for &(col, weight) in &surface.temp_from_ext {
-                temperature += weight * u_slice[col];
-            }
-            for &(col, weight) in &surface.cross_surface_inputs {
+            for &(col, weight) in &state.radiation_direct_terms[surface_idx] {
                 temperature += weight * u_slice[col];
             }
             state.radiation_temps_buf[surface_idx] = temperature;
@@ -189,11 +369,13 @@ impl ThermalSolver {
                 };
                 let glass_c = state.radiation_temps_buf[window.radiation_surface_index];
                 let zone_c = x[window.zone_state_row];
-                let h_live = state.prepared_window_convection[slot].h_w_m2_k(
+                let h_live = state.prepared_window_convection[slot].h_w_m2_k_prepared(
                     glass_c,
                     zone_c,
                     state.pressure_pa,
                     state.window_humidity[slot],
+                    state.window_specific_heat[slot],
+                    state.window_humidity_factor[slot],
                 );
                 let convection_w =
                     (h_live - window.h_static_w_m2_k) * window.area_m2 * (glass_c - zone_c);
@@ -315,7 +497,10 @@ impl ThermalSolver {
             self.predict_linear_step_rows_into(u, &mut base_state, "interior exchange prediction")?;
             self.apply_doorway_operator_to_needed_rows(base_state.as_mut_slice())?;
             {
-                let row_local = self.interior_exchange_state.row_local_basis();
+                let state = &self.interior_exchange_state;
+                let row_local = state.row_local_basis();
+                let base_state_slice = base_state.as_slice();
+                let u_slice = u.as_slice();
                 for (i, surface) in self
                     .config
                     .interior_exchange
@@ -323,8 +508,13 @@ impl ThermalSolver {
                     .iter()
                     .enumerate()
                 {
-                    let t =
-                        reconstruct_surface_temp_rows(surface, base_state.as_slice(), row_local, u);
+                    let mut t = surface.r_th_k_w * u_slice[surface.input_col];
+                    for &(local, weight) in &state.radiation_state_terms[i] {
+                        t += weight * base_state_slice[local];
+                    }
+                    for &(col, weight) in &state.radiation_direct_terms[i] {
+                        t += weight * u_slice[col];
+                    }
                     if !t.is_finite() {
                         return Err(HaresError::Envelope(format!(
                             "interior radiation surface {i} reconstructed a non-finite temperature {t}"
@@ -339,7 +529,7 @@ impl ThermalSolver {
                     .iter()
                     .enumerate()
                 {
-                    base_window_temps[slot] = base_state[row_local[window.zone_state_row]];
+                    base_window_temps[slot] = base_state_slice[row_local[window.zone_state_row]];
                 }
             }
             self.build_interior_exchange_operator()?;
@@ -441,6 +631,7 @@ impl ThermalSolver {
             coupling_input_cols_buf,
             correction_dq_buf,
             row_local,
+            zone_local_rows,
             surface_direct_weight,
             radiation_state_terms,
             window_zone_local,
@@ -473,51 +664,134 @@ impl ThermalSolver {
                 }
             }
         }
-        if coupled && m_c > 0 {
-            for j in 0..m {
-                let col = correction_columns[j];
-                for (k, &state_idx) in woodbury_scratch.coupling_state_indices().iter().enumerate()
-                {
-                    coupling_raw_states_buf[k] = b_slice[col * nrows + state_idx];
-                }
-                woodbury_scratch
-                    .solve_coupling_response_into(
-                        &coupling_raw_states_buf[..m_c],
-                        &mut correction_dq_buf[j * m_c..(j + 1) * m_c],
+        if coupled && m_c == 2 && woodbury_scratch.coupling_is_closed_two() {
+            let states = woodbury_scratch.coupling_state_indices();
+            let state0 = states[0];
+            let state1 = states[1];
+            let input_col0 = coupling_input_cols_buf[0];
+            let input_col1 = coupling_input_cols_buf[1];
+            for (j, &col) in correction_columns.iter().enumerate() {
+                let offset = col * nrows;
+                let (dq0, dq1) = woodbury_scratch
+                    .solve_closed_two_coupling_response(
+                        b_slice[offset + state0],
+                        b_slice[offset + state1],
                     )
                     .map_err(|err| {
                         HaresError::Envelope(format!("interior exchange response failed: {err}"))
                     })?;
+                correction_dq_buf[j] = dq0;
+                correction_dq_buf[m + j] = dq1;
+            }
+            let dq0 = &correction_dq_buf[..m];
+            let dq1 = &correction_dq_buf[m..2 * m];
+            for local in 0..row_count {
+                let out = &mut correction_responses[local * m..(local + 1) * m];
+                let raw = &basis.correction_raw[local * m..(local + 1) * m];
+                let u0 = coupling_u_rows_buf[local];
+                let u1 = coupling_u_rows_buf[row_count + local];
+                fill_two_weighted(out, raw, dq0, dq1, u0, u1, m);
+            }
+            for surface_idx in 0..config.interior_exchange.radiation_surfaces.len() {
+                let out = &mut temperature_sensitivity[surface_idx * m..(surface_idx + 1) * m];
+                let raw = &basis.temp_sens_raw[surface_idx * m..(surface_idx + 1) * m];
+                let base = surface_idx * n_inputs;
+                let coefficient0 = basis.temp_sens_u[base + input_col0];
+                let coefficient1 = basis.temp_sens_u[base + input_col1];
+                fill_two_weighted(out, raw, dq0, dq1, coefficient0, coefficient1, m);
+            }
+            for slot in 0..config.interior_exchange.window_surfaces.len() {
+                let out = &mut window_zone_sensitivity[slot * m..(slot + 1) * m];
+                let raw = &basis.window_sens_raw[slot * m..(slot + 1) * m];
+                let base = slot * n_inputs;
+                let coefficient0 = basis.window_sens_u[base + input_col0];
+                let coefficient1 = basis.window_sens_u[base + input_col1];
+                fill_two_weighted(out, raw, dq0, dq1, coefficient0, coefficient1, m);
+            }
+        } else if coupled && m_c == 1 {
+            let state_idx = woodbury_scratch.coupling_state_indices()[0];
+            let input_col = coupling_input_cols_buf[0];
+            for (j, &col) in correction_columns.iter().enumerate() {
+                let raw = b_slice[col * nrows + state_idx];
+                let dq = woodbury_scratch
+                    .solve_scalar_coupling_response(raw)
+                    .map_err(|err| {
+                        HaresError::Envelope(format!("interior exchange response failed: {err}"))
+                    })?;
+                correction_dq_buf[j] = dq;
+            }
+            let dq_row = &correction_dq_buf[..m];
+            for local in 0..row_count {
+                let out = &mut correction_responses[local * m..(local + 1) * m];
+                let raw = &basis.correction_raw[local * m..(local + 1) * m];
+                let u = coupling_u_rows_buf[local];
+                fill_one_weighted(out, raw, dq_row, u, m);
+            }
+            for surface_idx in 0..config.interior_exchange.radiation_surfaces.len() {
+                let out = &mut temperature_sensitivity[surface_idx * m..(surface_idx + 1) * m];
+                let raw = &basis.temp_sens_raw[surface_idx * m..(surface_idx + 1) * m];
+                let coefficient = basis.temp_sens_u[surface_idx * n_inputs + input_col];
+                fill_one_weighted(out, raw, dq_row, coefficient, m);
+            }
+            for slot in 0..config.interior_exchange.window_surfaces.len() {
+                let out = &mut window_zone_sensitivity[slot * m..(slot + 1) * m];
+                let raw = &basis.window_sens_raw[slot * m..(slot + 1) * m];
+                let coefficient = basis.window_sens_u[slot * n_inputs + input_col];
+                fill_one_weighted(out, raw, dq_row, coefficient, m);
+            }
+        } else if coupled && m_c > 0 {
+            for (j, &col) in correction_columns.iter().enumerate() {
+                for (raw_slot, &state_idx) in coupling_raw_states_buf[..m_c]
+                    .iter_mut()
+                    .zip(woodbury_scratch.coupling_state_indices().iter())
+                {
+                    *raw_slot = b_slice[col * nrows + state_idx];
+                }
+                woodbury_scratch
+                    .solve_coupling_response_into(
+                        &coupling_raw_states_buf[..m_c],
+                        &mut coupling_dq_buf[..m_c],
+                    )
+                    .map_err(|err| {
+                        HaresError::Envelope(format!("interior exchange response failed: {err}"))
+                    })?;
+                for k in 0..m_c {
+                    correction_dq_buf[k * m + j] = coupling_dq_buf[k];
+                }
             }
             for local in 0..row_count {
                 let out = &mut correction_responses[local * m..(local + 1) * m];
                 out.copy_from_slice(&basis.correction_raw[local * m..(local + 1) * m]);
                 for k in 0..m_c {
                     let u = coupling_u_rows_buf[k * row_count + local];
-                    for j in 0..m {
-                        out[j] += correction_dq_buf[j * m_c + k] * u;
+                    let dq_row = &correction_dq_buf[k * m..(k + 1) * m];
+                    for (out_slot, &dq) in out.iter_mut().zip(dq_row.iter()) {
+                        *out_slot += dq * u;
                     }
                 }
             }
             for surface_idx in 0..config.interior_exchange.radiation_surfaces.len() {
                 let out = &mut temperature_sensitivity[surface_idx * m..(surface_idx + 1) * m];
                 out.copy_from_slice(&basis.temp_sens_raw[surface_idx * m..(surface_idx + 1) * m]);
+                let coefficients =
+                    &basis.temp_sens_u[surface_idx * n_inputs..(surface_idx + 1) * n_inputs];
                 for k in 0..m_c {
-                    let coefficient =
-                        basis.temp_sens_u[surface_idx * n_inputs + coupling_input_cols_buf[k]];
-                    for j in 0..m {
-                        out[j] += correction_dq_buf[j * m_c + k] * coefficient;
+                    let coefficient = coefficients[coupling_input_cols_buf[k]];
+                    let dq_row = &correction_dq_buf[k * m..(k + 1) * m];
+                    for (out_slot, &dq) in out.iter_mut().zip(dq_row.iter()) {
+                        *out_slot += dq * coefficient;
                     }
                 }
             }
             for slot in 0..config.interior_exchange.window_surfaces.len() {
                 let out = &mut window_zone_sensitivity[slot * m..(slot + 1) * m];
                 out.copy_from_slice(&basis.window_sens_raw[slot * m..(slot + 1) * m]);
+                let coefficients = &basis.window_sens_u[slot * n_inputs..(slot + 1) * n_inputs];
                 for k in 0..m_c {
-                    let coefficient =
-                        basis.window_sens_u[slot * n_inputs + coupling_input_cols_buf[k]];
-                    for j in 0..m {
-                        out[j] += correction_dq_buf[j * m_c + k] * coefficient;
+                    let coefficient = coefficients[coupling_input_cols_buf[k]];
+                    let dq_row = &correction_dq_buf[k * m..(k + 1) * m];
+                    for (out_slot, &dq) in out.iter_mut().zip(dq_row.iter()) {
+                        *out_slot += dq * coefficient;
                     }
                 }
             }
@@ -561,24 +835,93 @@ impl ThermalSolver {
         for enclosure in config.interior_exchange.radiation_enclosures.iter() {
             let start = enclosure.surface_start;
             let len = enclosure.surface_len;
-            for j in 0..m {
-                let mut ea_projection = 0.0_f64;
-                for l in 0..len {
-                    ea_projection += radiation_ea_weight[start + l]
-                        * temperature_sensitivity[(start + l) * m + j];
-                }
-                fixpoint_rhs_buf[j] = ea_projection;
-            }
-            for i in 0..len {
-                let linear = radiation_linear_h_area[start + i];
-                let offset = (start + i) * m;
-                for j in 0..m {
-                    radiation_linear_grad[offset + j] = -linear * fixpoint_rhs_buf[j];
-                }
-            }
+            ea_projection(
+                &radiation_ea_weight[start..start + len],
+                &temperature_sensitivity[start * m..(start + len) * m],
+                len,
+                fixpoint_rhs_buf,
+                m,
+            );
+            fill_linear_grad(
+                &radiation_linear_h_area[start..start + len],
+                fixpoint_rhs_buf,
+                &mut radiation_linear_grad[start * m..(start + len) * m],
+                len,
+                m,
+            );
         }
         let n_tarp = config.interior_convection_surfaces.len();
-        if coupled && m_c > 0 {
+        if coupled && m_c == 2 && woodbury_scratch.coupling_is_closed_two() {
+            let states = woodbury_scratch.coupling_state_indices();
+            let state0 = states[0];
+            let state1 = states[1];
+            let input_col0 = coupling_input_cols_buf[0];
+            let input_col1 = coupling_input_cols_buf[1];
+            for j in 0..n_tarp {
+                let response_raw = model_response.d[j].as_slice();
+                let (dq0, dq1) = woodbury_scratch
+                    .solve_closed_two_coupling_response(response_raw[state0], response_raw[state1])
+                    .map_err(|err| {
+                        HaresError::Envelope(format!("interior convection response failed: {err}"))
+                    })?;
+                let out =
+                    &mut interior_convection_coupled_responses[j * row_count..(j + 1) * row_count];
+                if *doorway_operator_active {
+                    for (local, slot) in out.iter_mut().enumerate() {
+                        let mut value = basis.tarp_raw_rows[local * n_tarp + j];
+                        value += dq0 * coupling_u_rows_buf[local];
+                        value += dq1 * coupling_u_rows_buf[row_count + local];
+                        *slot = value;
+                    }
+                } else {
+                    for &local in zone_local_rows.iter() {
+                        let mut value = basis.tarp_raw_rows[local * n_tarp + j];
+                        value += dq0 * coupling_u_rows_buf[local];
+                        value += dq1 * coupling_u_rows_buf[row_count + local];
+                        out[local] = value;
+                    }
+                }
+                for i in 0..n_tarp {
+                    let base = i * n_inputs;
+                    let mut value = -interior_convection_r_port_const[i * n_tarp + j]
+                        + basis.r_port_raw[i * n_tarp + j];
+                    value += dq0 * basis.r_port_u[base + input_col0];
+                    value += dq1 * basis.r_port_u[base + input_col1];
+                    interior_convection_r_port_buf[i * n_tarp + j] = value;
+                }
+            }
+        } else if coupled && m_c == 1 {
+            let state_idx = woodbury_scratch.coupling_state_indices()[0];
+            let input_col = coupling_input_cols_buf[0];
+            for j in 0..n_tarp {
+                let response_raw = model_response.d[j].as_slice();
+                let raw = response_raw[state_idx];
+                let dq = woodbury_scratch
+                    .solve_scalar_coupling_response(raw)
+                    .map_err(|err| {
+                        HaresError::Envelope(format!("interior convection response failed: {err}"))
+                    })?;
+                let out =
+                    &mut interior_convection_coupled_responses[j * row_count..(j + 1) * row_count];
+                if *doorway_operator_active {
+                    for (local, slot) in out.iter_mut().enumerate() {
+                        *slot = basis.tarp_raw_rows[local * n_tarp + j]
+                            + dq * coupling_u_rows_buf[local];
+                    }
+                } else {
+                    for &local in zone_local_rows.iter() {
+                        out[local] = basis.tarp_raw_rows[local * n_tarp + j]
+                            + dq * coupling_u_rows_buf[local];
+                    }
+                }
+                for i in 0..n_tarp {
+                    let mut value = -interior_convection_r_port_const[i * n_tarp + j]
+                        + basis.r_port_raw[i * n_tarp + j];
+                    value += dq * basis.r_port_u[i * n_inputs + input_col];
+                    interior_convection_r_port_buf[i * n_tarp + j] = value;
+                }
+            }
+        } else if coupled && m_c > 0 {
             for j in 0..n_tarp {
                 let response_raw = model_response.d[j].as_slice();
                 for (k, &state_idx) in woodbury_scratch.coupling_state_indices().iter().enumerate()
@@ -593,19 +936,35 @@ impl ThermalSolver {
                     .map_err(|err| {
                         HaresError::Envelope(format!("interior convection response failed: {err}"))
                     })?;
-                for local in 0..row_count {
-                    let mut value = basis.tarp_raw_rows[local * n_tarp + j];
-                    for k in 0..m_c {
-                        value += coupling_dq_buf[k] * coupling_u_rows_buf[k * row_count + local];
+                let out =
+                    &mut interior_convection_coupled_responses[j * row_count..(j + 1) * row_count];
+                if *doorway_operator_active {
+                    for (local, slot) in out.iter_mut().enumerate() {
+                        *slot = basis.tarp_raw_rows[local * n_tarp + j];
                     }
-                    interior_convection_coupled_responses[j * row_count + local] = value;
+                    for k in 0..m_c {
+                        let weight = coupling_dq_buf[k];
+                        let u_row = &coupling_u_rows_buf[k * row_count..(k + 1) * row_count];
+                        for (slot, &u) in out.iter_mut().zip(u_row.iter()) {
+                            *slot += weight * u;
+                        }
+                    }
+                } else {
+                    for &local in zone_local_rows.iter() {
+                        let mut value = basis.tarp_raw_rows[local * n_tarp + j];
+                        for k in 0..m_c {
+                            value +=
+                                coupling_dq_buf[k] * coupling_u_rows_buf[k * row_count + local];
+                        }
+                        out[local] = value;
+                    }
                 }
                 for i in 0..n_tarp {
                     let mut value = -interior_convection_r_port_const[i * n_tarp + j]
                         + basis.r_port_raw[i * n_tarp + j];
-                    for k in 0..m_c {
-                        value += coupling_dq_buf[k]
-                            * basis.r_port_u[i * n_inputs + coupling_input_cols_buf[k]];
+                    let port_u = &basis.r_port_u[i * n_inputs..(i + 1) * n_inputs];
+                    for (k, &dq) in coupling_dq_buf[..m_c].iter().enumerate() {
+                        value += dq * port_u[coupling_input_cols_buf[k]];
                     }
                     interior_convection_r_port_buf[i * n_tarp + j] = value;
                 }

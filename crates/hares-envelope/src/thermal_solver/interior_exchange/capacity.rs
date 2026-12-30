@@ -1,5 +1,138 @@
 use super::*;
-use super::{capacity_root::*, linear_algebra::*, response_basis::*};
+use super::{capacity_root::*, linear_algebra::*};
+
+#[inline(always)]
+fn add_scaled_response_const<const M: usize>(out: &mut [f64], response: &[f64], scale: f64) {
+    let out_arr: &mut [f64; M] = (&mut out[..M]).try_into().expect("correction dimension");
+    let response_arr: &[f64; M] = response[..M].try_into().expect("correction dimension");
+    let mut j = 0usize;
+    while j + 1 < M {
+        let y0 = out_arr[j] + scale * response_arr[j];
+        let y1 = out_arr[j + 1] + scale * response_arr[j + 1];
+        out_arr[j] = y0;
+        out_arr[j + 1] = y1;
+        j += 2;
+    }
+    if j < M {
+        out_arr[j] += scale * response_arr[j];
+    }
+}
+
+#[inline(always)]
+fn add_scaled_response(out: &mut [f64], response: &[f64], scale: f64, m: usize) {
+    match m {
+        14 => add_scaled_response_const::<14>(out, response, scale),
+        6 => add_scaled_response_const::<6>(out, response, scale),
+        _ => {
+            for j in 0..m {
+                out[j] += scale * response[j];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn subtract_response_const<const M: usize>(out: &mut [f64], response: &[f64]) {
+    let out_arr: &mut [f64; M] = (&mut out[..M]).try_into().expect("correction dimension");
+    let response_arr: &[f64; M] = response[..M].try_into().expect("correction dimension");
+    let mut j = 0usize;
+    while j + 1 < M {
+        let y0 = out_arr[j] - response_arr[j];
+        let y1 = out_arr[j + 1] - response_arr[j + 1];
+        out_arr[j] = y0;
+        out_arr[j + 1] = y1;
+        j += 2;
+    }
+    if j < M {
+        out_arr[j] -= response_arr[j];
+    }
+}
+
+#[inline(always)]
+fn subtract_response(out: &mut [f64], response: &[f64], m: usize) {
+    match m {
+        14 => subtract_response_const::<14>(out, response),
+        6 => subtract_response_const::<6>(out, response),
+        _ => {
+            for j in 0..m {
+                out[j] -= response[j];
+            }
+        }
+    }
+}
+
+#[inline(always)]
+fn add_scaled_fixed<const M: usize>(out: &mut [f64; M], scale: f64, src: &[f64; M]) {
+    let mut j = 0usize;
+    while j + 1 < M {
+        let y0 = out[j] + scale * src[j];
+        let y1 = out[j + 1] + scale * src[j + 1];
+        out[j] = y0;
+        out[j + 1] = y1;
+        j += 2;
+    }
+    if j < M {
+        out[j] += scale * src[j];
+    }
+}
+
+#[inline(always)]
+fn update_jdd_row<const M: usize>(
+    jrow: &mut [f64; M],
+    diag: f64,
+    srow: &[f64; M],
+    weight: f64,
+    jac: &[f64; M],
+    lrow: &[f64; M],
+) {
+    let mut j = 0usize;
+    while j + 1 < M {
+        let s0 = srow[j];
+        let s1 = srow[j + 1];
+        let j0 = jac[j];
+        let j1 = jac[j + 1];
+        let l0 = lrow[j];
+        let l1 = lrow[j + 1];
+        let y0 = jrow[j] + (diag * s0 + weight * j0 + l0);
+        let y1 = jrow[j + 1] + (diag * s1 + weight * j1 + l1);
+        jrow[j] = y0;
+        jrow[j + 1] = y1;
+        j += 2;
+    }
+    if j < M {
+        jrow[j] += diag * srow[j] + weight * jac[j] + lrow[j];
+    }
+}
+
+#[inline(always)]
+fn update_window_jdd_rows<const M: usize>(
+    surface_row: &mut [f64; M],
+    zone_row: &mut [f64; M],
+    dq_glass: f64,
+    glass: &[f64; M],
+    dq_zone: f64,
+    zone_sensitivity: &[f64],
+) {
+    let mut j = 0usize;
+    while j + 1 < M {
+        let dq0 = dq_glass * glass[j] + dq_zone * zone_sensitivity[j];
+        let dq1 = dq_glass * glass[j + 1] + dq_zone * zone_sensitivity[j + 1];
+        let s0 = surface_row[j] - dq0;
+        let s1 = surface_row[j + 1] - dq1;
+        let z0 = zone_row[j] + dq0;
+        let z1 = zone_row[j + 1] + dq1;
+        surface_row[j] = s0;
+        surface_row[j + 1] = s1;
+        zone_row[j] = z0;
+        zone_row[j + 1] = z1;
+        j += 2;
+    }
+    if j < M {
+        let dq = dq_glass * glass[j] + dq_zone * zone_sensitivity[j];
+        surface_row[j] -= dq;
+        zone_row[j] += dq;
+    }
+}
 
 impl ThermalSolver {
     fn factor_stride_8(a: &mut [[f64; 8]; 8], n: usize) -> bool {
@@ -122,6 +255,7 @@ impl ThermalSolver {
         let surfaces = &config.interior_convection_surfaces;
         let n_tarp = surfaces.len();
         let n_rad = state.radiation_reference_temps.len();
+        let window_count = exchange.window_surfaces.len();
         if state.correction_columns.len() != M || n_tarp > 8 || n_rad > 16 {
             return None;
         }
@@ -151,6 +285,12 @@ impl ThermalSolver {
         let mut x0_const = [0.0_f64; 8];
         let mut x0_z = [0.0_f64; 8];
         let mut x0_d = [[0.0_f64; M]; 8];
+        let mut tarp_theta = [0.0_f64; 8];
+        let mut tarp_theta_valid = [false; 8];
+        let mut tarp_b_warmer = [0.0_f64; 8];
+        let mut tarp_b_cooler = [0.0_f64; 8];
+        let mut tarp_b_warmer_valid = [false; 8];
+        let mut tarp_b_cooler_valid = [false; 8];
         let mut zone_resp = [0.0_f64; 8];
         let mut schur_d0 = [0.0_f64; M];
         let mut schur_d1 = [0.0_f64; M];
@@ -167,7 +307,19 @@ impl ThermalSolver {
                 *slot = -*slot;
             }
             jyz[i] = -x0_z[i];
+            let area = surfaces[i].area_m2;
+            let r_area = r_port[i][i] * area;
+            let theta = 1.0 - r_area * surfaces[i].h_static_w_m2_k;
+            tarp_theta[i] = theta;
+            tarp_theta_valid[i] = theta.is_finite() && theta > 0.0;
+            let b_warmer = r_area * prepared_interior_convection[i].surface_warmer_slope_w_m2_k43();
+            let b_cooler = r_area * prepared_interior_convection[i].surface_cooler_slope_w_m2_k43();
+            tarp_b_warmer[i] = b_warmer;
+            tarp_b_cooler[i] = b_cooler;
+            tarp_b_warmer_valid[i] = b_warmer.is_finite() && b_warmer >= 0.0;
+            tarp_b_cooler_valid[i] = b_cooler.is_finite() && b_cooler >= 0.0;
         }
+        let mut t_zone_work = [0.0_f64; 8];
         {
             let response = match *active_flow_model {
                 None => &interior_convection_responses.base,
@@ -199,17 +351,16 @@ impl ThermalSolver {
         let mut z = total;
         for i in 0..n_tarp {
             let x0_i = x0_const[i] + x0_z[i] * z;
-            let surface = &surfaces[i];
-            let area = surface.area_m2;
-            let h_static = surface.h_static_w_m2_k;
-            let r_diag = r_port[i][i];
             let abs_x = x0_i.abs();
             let mut y_abs = libm::cbrt(abs_x);
             if abs_x > 0.0 {
-                let slope = prepared_interior_convection[i].slope_for_delta_t(x0_i);
-                let theta = 1.0 - r_diag * area * h_static;
-                let b = r_diag * area * slope;
-                if theta.is_finite() && theta > 0.0 && b.is_finite() && b >= 0.0 {
+                let theta = tarp_theta[i];
+                let (b, b_valid) = if x0_i < 0.0 {
+                    (tarp_b_cooler[i], tarp_b_cooler_valid[i])
+                } else {
+                    (tarp_b_warmer[i], tarp_b_warmer_valid[i])
+                };
+                if tarp_theta_valid[i] && b_valid {
                     let y2 = y_abs * y_abs;
                     let residual = y2 * y_abs * (theta + b * y_abs) - abs_x;
                     let derivative = y2 * (3.0 * theta + 4.0 * b * y_abs);
@@ -227,7 +378,7 @@ impl ThermalSolver {
             let mut q_seed = [0.0_f64; 8];
             for i in 0..n_tarp {
                 let surface = &surfaces[i];
-                let (_, value, _) = tarp_flux_and_derivative_y(
+                let value = tarp_flux_value_y(
                     &prepared_interior_convection[i],
                     surface.h_static_w_m2_k,
                     surface.area_m2,
@@ -265,7 +416,7 @@ impl ThermalSolver {
             let radiation_delta_buf = &mut state.radiation_delta_buf;
             let radiation_diag_buf = &mut state.radiation_diag_buf;
             let radiation_total_deriv_buf = &mut state.radiation_total_deriv_buf;
-            let mut colsum = [0.0_f64; 16];
+            let mut colsum = [0.0_f64; M];
             for (enclosure_idx, enclosure) in exchange.radiation_enclosures.iter().enumerate() {
                 let start = enclosure.surface_start;
                 let len = enclosure.surface_len;
@@ -283,16 +434,14 @@ impl ThermalSolver {
                     rd_init[state.radiation_corr_index[start + offset]] =
                         radiation_delta_buf[offset];
                 }
-                colsum[..M].fill(0.0);
+                colsum.fill(0.0);
+                let sensitivity_rows = state.temperature_sensitivity.as_chunks::<M>().0;
                 for k in 0..len {
                     let derivative = radiation_total_deriv_buf[k];
                     if derivative == 0.0 {
                         continue;
                     }
-                    let offset = (start + k) * M;
-                    for j in 0..M {
-                        colsum[j] += derivative * state.temperature_sensitivity[offset + j];
-                    }
+                    add_scaled_fixed::<M>(&mut colsum, derivative, &sensitivity_rows[start + k]);
                 }
                 let weight_slice = &state.radiation_radiosity_weight[start..end];
                 let corr_index_slice = &state.radiation_corr_index[start..end];
@@ -305,22 +454,37 @@ impl ThermalSolver {
                         + state.radiation_linear_grad[offset + row];
                 }
             }
+            if window_count <= t_zone_work.len() {
+                fill_window_tzones_const::<M>(
+                    &base_window_temps[..window_count],
+                    &state.window_zone_sensitivity,
+                    &d,
+                    &mut t_zone_work[..window_count],
+                );
+            }
             for (slot, window) in exchange.window_surfaces.iter().enumerate() {
                 let sensitivity_offset = slot * M;
                 let zone_sensitivity =
                     &state.window_zone_sensitivity[sensitivity_offset..sensitivity_offset + M];
-                let mut t_zone = base_window_temps[slot];
-                for j in 0..M {
-                    t_zone += zone_sensitivity[j] * d[j];
-                }
+                let t_zone = if window_count <= t_zone_work.len() {
+                    t_zone_work[slot]
+                } else {
+                    let mut t_zone = base_window_temps[slot];
+                    for j in 0..M {
+                        t_zone += zone_sensitivity[j] * d[j];
+                    }
+                    t_zone
+                };
                 let t_glass = radiation_temps_buf[window.radiation_surface_index];
                 let delta_t = t_glass - t_zone;
                 let (h_live, dh_dt_glass, dh_dt_zone) = state.prepared_window_convection[slot]
-                    .h_and_derivatives_w_m2_k(
+                    .h_and_derivatives_w_m2_k_prepared(
                         t_glass,
                         t_zone,
                         pressure_pa,
                         state.window_humidity[slot],
+                        state.window_specific_heat[slot],
+                        state.window_humidity_factor[slot],
                     );
                 let q_w = (h_live - window.h_static_w_m2_k) * window.area_m2 * delta_t;
                 rd_init[state.window_surface_corr_index[slot]] -= q_w;
@@ -355,20 +519,19 @@ impl ThermalSolver {
             }
             for i in 0..n_tarp {
                 let mut x0_i = x0_const[i] + x0_z[i] * z;
-                for (&x0d, &dj) in x0_d[i][..M].iter().zip(&d[..M]) {
-                    x0_i += x0d * dj;
+                for j in 0..M {
+                    x0_i += x0_d[i][j] * d[j];
                 }
-                let surface = &surfaces[i];
-                let area = surface.area_m2;
-                let h_static = surface.h_static_w_m2_k;
-                let r_diag = r_port[i][i];
                 let abs_x = x0_i.abs();
                 let mut y_abs = libm::cbrt(abs_x);
                 if abs_x > 0.0 {
-                    let slope = prepared_interior_convection[i].slope_for_delta_t(x0_i);
-                    let theta = 1.0 - r_diag * area * h_static;
-                    let b = r_diag * area * slope;
-                    if theta.is_finite() && theta > 0.0 && b.is_finite() && b >= 0.0 {
+                    let theta = tarp_theta[i];
+                    let (b, b_valid) = if x0_i < 0.0 {
+                        (tarp_b_cooler[i], tarp_b_cooler_valid[i])
+                    } else {
+                        (tarp_b_warmer[i], tarp_b_warmer_valid[i])
+                    };
+                    if tarp_theta_valid[i] && b_valid {
                         let y2 = y_abs * y_abs;
                         let residual = y2 * y_abs * (theta + b * y_abs) - abs_x;
                         let derivative = y2 * (3.0 * theta + 4.0 * b * y_abs);
@@ -382,10 +545,15 @@ impl ThermalSolver {
                 }
                 y[i] = if x0_i < 0.0 { -y_abs } else { y_abs };
             }
-            let mut q_seed = [0.0_f64; 8];
+            let mut x0_base = [0.0_f64; 8];
             for i in 0..n_tarp {
+                let mut x0_i = x0_const[i] + x0_z[i] * z;
+                for (&x0d, &dj) in x0_d[i][..M].iter().zip(&d[..M]) {
+                    x0_i += x0d * dj;
+                }
+                x0_base[i] = x0_i;
                 let surface = &surfaces[i];
-                let (_, value, _) = tarp_flux_and_derivative_y(
+                let value = tarp_flux_value_y(
                     &prepared_interior_convection[i],
                     surface.h_static_w_m2_k,
                     surface.area_m2,
@@ -398,24 +566,22 @@ impl ThermalSolver {
             }
             for _sweep in 0..4 {
                 for i in 0..n_tarp {
-                    let mut x0_eff = x0_const[i] + x0_z[i] * z;
-                    for j in 0..M {
-                        x0_eff += x0_d[i][j] * d[j];
+                    let mut x0_eff = x0_base[i];
+                    for k in 0..i {
+                        x0_eff -= r_port[i][k] * q_seed[k];
                     }
-                    for k in 0..n_tarp {
-                        if k != i {
-                            x0_eff -= r_port[i][k] * q_seed[k];
-                        }
+                    for k in (i + 1)..n_tarp {
+                        x0_eff -= r_port[i][k] * q_seed[k];
                     }
                     let surface = &surfaces[i];
-                    let area = surface.area_m2;
-                    let h_static = surface.h_static_w_m2_k;
-                    let r_diag = r_port[i][i];
-                    let theta = 1.0 - r_diag * area * h_static;
+                    let theta = tarp_theta[i];
                     let mut yi = y[i];
-                    let slope = prepared_interior_convection[i].slope_for_delta_t(x0_eff);
-                    let b = r_diag * area * slope;
-                    if theta.is_finite() && theta > 0.0 && b.is_finite() && b >= 0.0 {
+                    let (b, b_valid) = if x0_eff < 0.0 {
+                        (tarp_b_cooler[i], tarp_b_cooler_valid[i])
+                    } else {
+                        (tarp_b_warmer[i], tarp_b_warmer_valid[i])
+                    };
+                    if tarp_theta_valid[i] && b_valid {
                         let abs_y = yi.abs();
                         let y2 = yi * yi;
                         let f = y2 * yi * (theta + b * abs_y) - x0_eff;
@@ -428,7 +594,7 @@ impl ThermalSolver {
                         }
                     }
                     y[i] = yi;
-                    let (_, value, _) = tarp_flux_and_derivative_y(
+                    let value = tarp_flux_value_y(
                         &prepared_interior_convection[i],
                         surface.h_static_w_m2_k,
                         surface.area_m2,
@@ -449,18 +615,40 @@ impl ThermalSolver {
         let radiation_delta_buf = &mut state.radiation_delta_buf;
         let radiation_diag_buf = &mut state.radiation_diag_buf;
         let radiation_total_deriv_buf = &mut state.radiation_total_deriv_buf;
+        let window_dq_glass_buf = &mut state.window_live_h_buf;
+        let window_dq_zone_buf = &mut state.window_dh_surface_buf;
         for iteration in 0..12 {
             for i in 0..n_rad {
                 base_temps[i] = state.radiation_reference_temps[i] + surface_sensitivity[i] * z;
             }
             {
                 let d_slice = &d;
-                for i in 0..n_rad {
-                    let offset = i * M;
-                    let srow = &state.temperature_sensitivity[offset..offset + M];
+                let sensitivity_rows = state.temperature_sensitivity.as_chunks::<M>().0;
+                let mut i = 0usize;
+                while i + 1 < n_rad {
+                    let c0 = base_temps[i];
+                    let c1 = base_temps[i + 1];
+                    let srow0 = &sensitivity_rows[i];
+                    let srow1 = &sensitivity_rows[i + 1];
+                    let mut t0 = c0;
+                    let mut t1 = c1;
+                    for j in 0..M {
+                        let dj = d_slice[j];
+                        t0 += srow0[j] * dj;
+                        t1 += srow1[j] * dj;
+                    }
+                    radiation_temps_buf[i] = t0;
+                    radiation_temps_buf[i + 1] = t1;
+                    if !t0.is_finite() || !t1.is_finite() {
+                        return None;
+                    }
+                    i += 2;
+                }
+                if i < n_rad {
+                    let srow = &sensitivity_rows[i];
                     let mut t = base_temps[i];
-                    for (&s, &dj) in srow.iter().zip(d_slice) {
-                        t += s * dj;
+                    for j in 0..M {
+                        t += srow[j] * d_slice[j];
                     }
                     radiation_temps_buf[i] = t;
                     if !t.is_finite() {
@@ -473,13 +661,6 @@ impl ThermalSolver {
                     base_ref[window.zone_state_row] + gain_slice[window.zone_state_row] * z;
             }
             rd.fill(0.0);
-            for row in &mut jdd {
-                row.fill(0.0);
-            }
-            jdz.fill(0.0);
-            for row in &mut jyy {
-                row.fill(0.0);
-            }
             {
                 for (enclosure_idx, enclosure) in exchange.radiation_enclosures.iter().enumerate() {
                     let start = enclosure.surface_start;
@@ -494,87 +675,53 @@ impl ThermalSolver {
                         &mut radiation_diag_buf[..len],
                         &mut radiation_total_deriv_buf[..len],
                     );
-                    for offset in 0..len {
-                        rd[state.radiation_corr_index[start + offset]] =
-                            radiation_delta_buf[offset];
-                    }
-                    jac_vec1.fill(0.0);
+                    for (&index, &value) in state.radiation_corr_index[start..end]
+                        .iter()
+                        .zip(radiation_delta_buf[..len].iter())
                     {
-                        let jac_vec1_slice = &mut jac_vec1;
-                        for k in 0..len {
-                            let derivative = radiation_total_deriv_buf[k];
-                            let offset = (start + k) * M;
-                            let srow = &state.temperature_sensitivity[offset..offset + M];
-                            for (slot, &s) in jac_vec1_slice.iter_mut().zip(srow.iter()) {
-                                *slot += derivative * s;
-                            }
-                        }
-                    }
-                    let mut scalar_first = 0.0_f64;
-                    for k in 0..len {
-                        scalar_first +=
-                            radiation_total_deriv_buf[k] * surface_sensitivity[start + k];
-                    }
-                    let weight_slice = &state.radiation_radiosity_weight[start..end];
-                    let corr_index_slice = &state.radiation_corr_index[start..end];
-                    for i in 0..len {
-                        let row = corr_index_slice[i];
-                        let diag_i = radiation_diag_buf[i];
-                        let weight_i = weight_slice[i];
-                        let offset = (start + i) * M;
-                        let srow = &state.temperature_sensitivity[offset..offset + M];
-                        let lrow = &state.radiation_linear_grad[offset..offset + M];
-                        let jrow = &mut jdd[row];
-                        for j in 0..M {
-                            jrow[j] += diag_i * srow[j] + weight_i * jac_vec1[j] + lrow[j];
-                        }
-                        jdz[row] += diag_i * surface_sensitivity[start + i]
-                            + weight_i * scalar_first
-                            + rad_linear_scalar[start + i];
+                        rd[index] = value;
                     }
                 }
+            }
+            if window_count <= t_zone_work.len() {
+                fill_window_tzones_const::<M>(
+                    &base_window_temps[..window_count],
+                    &state.window_zone_sensitivity,
+                    &d,
+                    &mut t_zone_work[..window_count],
+                );
             }
             for (slot, window) in exchange.window_surfaces.iter().enumerate() {
                 let sensitivity_offset = slot * M;
                 let zone_sensitivity =
                     &state.window_zone_sensitivity[sensitivity_offset..sensitivity_offset + M];
-                let mut t_zone = base_window_temps[slot];
-                for (&s, &dj) in zone_sensitivity.iter().zip(&d[..M]) {
-                    t_zone += s * dj;
-                }
+                let t_zone = if window_count <= t_zone_work.len() {
+                    t_zone_work[slot]
+                } else {
+                    let mut t_zone = base_window_temps[slot];
+                    for (&s, &dj) in zone_sensitivity.iter().zip(&d[..M]) {
+                        t_zone += s * dj;
+                    }
+                    t_zone
+                };
                 let t_glass = radiation_temps_buf[window.radiation_surface_index];
                 let delta_t = t_glass - t_zone;
                 let (h_live, dh_dt_glass, dh_dt_zone) = state.prepared_window_convection[slot]
-                    .h_and_derivatives_w_m2_k(
+                    .h_and_derivatives_w_m2_k_prepared(
                         t_glass,
                         t_zone,
                         pressure_pa,
                         state.window_humidity[slot],
+                        state.window_specific_heat[slot],
+                        state.window_humidity_factor[slot],
                     );
                 let q_w = (h_live - window.h_static_w_m2_k) * window.area_m2 * delta_t;
                 rd[state.window_surface_corr_index[slot]] -= q_w;
                 rd[state.window_zone_corr_index[slot]] += q_w;
                 let q_scale = window.area_m2 * delta_t;
                 let q0 = (h_live - window.h_static_w_m2_k) * window.area_m2;
-                let dq_dt_glass = dh_dt_glass * q_scale + q0;
-                let dq_dt_zone = dh_dt_zone * q_scale - q0;
-                let glass_sensitivity = window.radiation_surface_index * M;
-                let glass_slice =
-                    &state.temperature_sensitivity[glass_sensitivity..glass_sensitivity + M];
-                let row_surface = state.window_surface_corr_index[slot];
-                let row_zone = state.window_zone_corr_index[slot];
-                for j in 0..M {
-                    let dq_dd = dq_dt_glass * glass_slice[j] + dq_dt_zone * zone_sensitivity[j];
-                    jdd[row_surface][j] -= dq_dd;
-                    jdd[row_zone][j] += dq_dd;
-                }
-                let dq_dz = dq_dt_glass * surface_sensitivity[window.radiation_surface_index]
-                    + dq_dt_zone * window_gain[slot];
-                jdz[state.window_surface_corr_index[slot]] -= dq_dz;
-                jdz[state.window_zone_corr_index[slot]] += dq_dz;
-            }
-            for j in 0..M {
-                jdd[j][j] -= 1.0;
+                window_dq_glass_buf[slot] = dh_dt_glass * q_scale + q0;
+                window_dq_zone_buf[slot] = dh_dt_zone * q_scale - q0;
             }
             for i in 0..n_tarp {
                 let yi = y[i];
@@ -593,17 +740,16 @@ impl ThermalSolver {
             }
             let mut max_ry = 0.0_f64;
             let mut max_q = 0.0_f64;
-            let d_slice = &d;
             for i in 0..n_tarp {
                 let yi = y[i];
                 let mut x0_i = x0_const[i] + x0_z[i] * z;
-                for (&x0d, &dj) in x0_d[i].iter().zip(d_slice) {
-                    x0_i += x0d * dj;
+                for j in 0..M {
+                    x0_i += x0_d[i][j] * d[j];
                 }
                 x0_work[i] = x0_i;
                 let mut residual = yi * yi * yi - x0_i;
-                for (&r, &qv) in r_port[i][..n_tarp].iter().zip(&q[..n_tarp]) {
-                    residual += r * qv;
+                for k in 0..n_tarp {
+                    residual += r_port[i][k] * q[k];
                 }
                 if !residual.is_finite() {
                     return None;
@@ -611,14 +757,6 @@ impl ThermalSolver {
                 max_ry = max_ry.max(residual.abs());
                 max_q = max_q.max(q[i].abs());
                 ry[i] = residual;
-                let jrow = &mut jyy[i][..n_tarp];
-                for (slot, (&r, &dq_i)) in jrow
-                    .iter_mut()
-                    .zip(r_port[i][..n_tarp].iter().zip(&dqdy[..n_tarp]))
-                {
-                    *slot = r * dq_i;
-                }
-                jyy[i][i] += 3.0 * yi * yi;
             }
             let tolerance_ry = tolerance_ry * (1.0 + max_q);
             let mut max_rd = 0.0_f64;
@@ -627,13 +765,12 @@ impl ThermalSolver {
                 max_rd = max_rd.max(rd[j].abs());
             }
             let mut zone_temp = base_ref[zone_row] + gain_slice[zone_row] * z;
-            for (&v, &dj) in jzd[..M].iter().zip(d_slice) {
-                zone_temp += v * dj;
+            for j in 0..M {
+                zone_temp += jzd[j] * d[j];
             }
             for i in 0..n_tarp {
                 let response = zone_resp[i];
                 zone_temp += response * q[i];
-                jzy[i] = response * dqdy[i];
             }
             let residual_z = zone_temp - target_c;
             if !residual_z.is_finite() {
@@ -647,6 +784,103 @@ impl ThermalSolver {
             if iteration == 11 {
                 return None;
             }
+            for row in &mut jdd {
+                row.fill(0.0);
+            }
+            jdz.fill(0.0);
+            {
+                let linear_rows = state.radiation_linear_grad.as_chunks::<M>().0;
+                for (enclosure_idx, enclosure) in exchange.radiation_enclosures.iter().enumerate() {
+                    let start = enclosure.surface_start;
+                    let len = enclosure.surface_len;
+                    let end = start + len;
+                    let sensitivity_rows = state.temperature_sensitivity.as_chunks::<M>().0;
+                    jac_vec1.fill(0.0);
+                    for k in 0..len {
+                        let derivative = radiation_total_deriv_buf[k];
+                        let srow = &sensitivity_rows[start + k];
+                        add_scaled_fixed::<M>(&mut jac_vec1, derivative, srow);
+                    }
+                    let mut scalar_first = 0.0_f64;
+                    for k in 0..len {
+                        scalar_first +=
+                            radiation_total_deriv_buf[k] * surface_sensitivity[start + k];
+                    }
+                    let weight_slice = &state.radiation_radiosity_weight[start..end];
+                    let corr_index_slice = &state.radiation_corr_index[start..end];
+                    for i in 0..len {
+                        let row = corr_index_slice[i];
+                        let diag_i = radiation_diag_buf[i];
+                        let weight_i = weight_slice[i];
+                        let srow = &sensitivity_rows[start + i];
+                        let lrow = &linear_rows[start + i];
+                        let jrow = &mut jdd[row];
+                        update_jdd_row::<M>(jrow, diag_i, srow, weight_i, &jac_vec1, lrow);
+                        jdz[row] += diag_i * surface_sensitivity[start + i]
+                            + weight_i * scalar_first
+                            + rad_linear_scalar[start + i];
+                    }
+                    let _ = enclosure_idx;
+                }
+            }
+            let sensitivity_rows = state.temperature_sensitivity.as_chunks::<M>().0;
+            for (slot, window) in exchange.window_surfaces.iter().enumerate() {
+                let sensitivity_offset = slot * M;
+                let zone_sensitivity =
+                    &state.window_zone_sensitivity[sensitivity_offset..sensitivity_offset + M];
+                let dq_dt_glass = window_dq_glass_buf[slot];
+                let dq_dt_zone = window_dq_zone_buf[slot];
+                let glass_slice = &sensitivity_rows[window.radiation_surface_index];
+                let row_surface = state.window_surface_corr_index[slot];
+                let row_zone = state.window_zone_corr_index[slot];
+                if row_surface != row_zone {
+                    let (low_index, high_index, surface_high) = if row_surface < row_zone {
+                        (row_surface, row_zone, false)
+                    } else {
+                        (row_zone, row_surface, true)
+                    };
+                    let (head, tail) = jdd.split_at_mut(high_index);
+                    let low_row = &mut head[low_index];
+                    let high_row = &mut tail[0];
+                    let (surface_row, zone_row) = if surface_high {
+                        (high_row, low_row)
+                    } else {
+                        (low_row, high_row)
+                    };
+                    update_window_jdd_rows::<M>(
+                        surface_row,
+                        zone_row,
+                        dq_dt_glass,
+                        glass_slice,
+                        dq_dt_zone,
+                        zone_sensitivity,
+                    );
+                } else {
+                    for j in 0..M {
+                        let dq_dd = dq_dt_glass * glass_slice[j] + dq_dt_zone * zone_sensitivity[j];
+                        jdd[row_surface][j] -= dq_dd;
+                        jdd[row_surface][j] += dq_dd;
+                    }
+                }
+                let dq_dz = dq_dt_glass * surface_sensitivity[window.radiation_surface_index]
+                    + dq_dt_zone * window_gain[slot];
+                jdz[state.window_surface_corr_index[slot]] -= dq_dz;
+                jdz[state.window_zone_corr_index[slot]] += dq_dz;
+            }
+            for j in 0..M {
+                jdd[j][j] -= 1.0;
+            }
+            for row in &mut jyy {
+                row.fill(0.0);
+            }
+            for i in 0..n_tarp {
+                let yi = y[i];
+                for k in 0..n_tarp {
+                    jyy[i][k] = r_port[i][k] * dqdy[k];
+                }
+                jyy[i][i] += 3.0 * yi * yi;
+                jzy[i] = zone_resp[i] * dqdy[i];
+            }
             if !factor_contiguous::<M>(&mut jdd) {
                 return None;
             }
@@ -657,21 +891,17 @@ impl ThermalSolver {
                 schur_d0[j] = -rd[j];
                 schur_d1[j] = -jdz[j];
             }
-            if !solve_contiguous::<M>(&jdd, &mut schur_d0)
-                || !solve_contiguous::<M>(&jdd, &mut schur_d1)
-            {
+            if !solve_contiguous_pair::<M>(&jdd, &mut schur_d0, &mut schur_d1) {
                 return None;
             }
             if n_tarp > 0 {
                 for i in 0..n_tarp {
                     let mut y0 = -ry[i];
                     let mut y1 = -jyz[i];
-                    for (&coef, (&s0, &s1)) in
-                        jyd[i].iter().zip(schur_d0.iter().zip(schur_d1.iter()))
-                    {
-                        let coefficient = -coef;
-                        y0 += coefficient * s0;
-                        y1 += coefficient * s1;
+                    for j in 0..M {
+                        let coefficient = -jyd[i][j];
+                        y0 += coefficient * schur_d0[j];
+                        y1 += coefficient * schur_d1[j];
                     }
                     schur_y0[i] = y0;
                     schur_y1[i] = y1;
@@ -684,9 +914,9 @@ impl ThermalSolver {
             }
             let mut denominator = gain_slice[zone_row];
             let mut rhs_z = -residual_z;
-            for (&jz, (&d1, &d0)) in jzd.iter().zip(schur_d1.iter().zip(schur_d0.iter())) {
-                denominator += jz * d1;
-                rhs_z -= jz * d0;
+            for j in 0..M {
+                denominator += jzd[j] * schur_d1[j];
+                rhs_z -= jzd[j] * schur_d0[j];
             }
             for i in 0..n_tarp {
                 denominator += jzy[i] * schur_y1[i];
@@ -735,12 +965,11 @@ impl ThermalSolver {
             }
             let dest = interior_convection_base_next.as_mut_slice();
             let rows = &state.needed_rows[..];
-            let d_slice = &d;
             for (local, &row) in rows.iter().enumerate() {
                 let mut value = base_ref[row] + gain_slice[row] * z;
                 let response = &state.correction_responses[local * M..(local + 1) * M];
-                for (&coefficient, &delta) in response.iter().zip(d_slice) {
-                    value += coefficient * delta;
+                for j in 0..M {
+                    value += response[j] * d[j];
                 }
                 dest[row] = value;
             }
@@ -837,6 +1066,7 @@ impl ThermalSolver {
             zero_u[zone_col] = 0.0;
             let zero_u_slice = zero_u.as_slice();
             let base_ref_slice = self.interior_convection_base_next_ref.as_slice();
+            let n_inputs = zero_u_slice.len();
             for (surface_idx, surface) in self
                 .config
                 .interior_exchange
@@ -844,19 +1074,17 @@ impl ThermalSolver {
                 .iter()
                 .enumerate()
             {
-                let mut t = radiation_direct_temperature_from_input(surface, zero_u_slice);
-                let count = surface.temp_from_state.len();
-                for idx in 0..count {
-                    let (row, weight) = surface.temp_from_state[idx];
-                    t += weight * base_ref_slice[row];
+                let mut t = surface.r_th_k_w * zero_u_slice[surface.input_col];
+                for &(col, weight) in &state.radiation_direct_terms[surface_idx] {
+                    t += weight * zero_u_slice[col];
                 }
-                state.radiation_reference_temps[surface_idx] = t;
-                let mut sensitivity = radiation_direct_input_weight(surface, zone_col);
-                let count = surface.temp_from_state.len();
-                for idx in 0..count {
-                    let (row, weight) = surface.temp_from_state[idx];
+                let mut sensitivity =
+                    state.radiation_direct_weights[surface_idx * n_inputs + zone_col];
+                for &(row, weight) in &surface.temp_from_state {
+                    t += weight * base_ref_slice[row];
                     sensitivity += weight * self.interior_convection_zone_gain[row];
                 }
+                state.radiation_reference_temps[surface_idx] = t;
                 state.zone_input_surface_sensitivity[surface_idx] = sensitivity;
                 surface_sensitivity[surface_idx] = sensitivity;
             }
@@ -877,13 +1105,16 @@ impl ThermalSolver {
             let capacity_tarp_x0_d = &mut state.capacity_tarp_x0_d;
             for i in 0..tarp_count {
                 let surface = &self.config.interior_convection_surfaces[i];
-                let mut constant = convection_direct_temperature_from_input(surface, zero_u_slice);
+                let mut constant = surface.r_th_k_w * zero_u_slice[surface.surface_input_col];
+                for &(col, weight) in &state.convection_direct_terms[i] {
+                    constant += weight * zero_u_slice[col];
+                }
                 for &(local, weight) in &convection_state_terms[i] {
                     let row = state.needed_rows[local];
                     constant += weight * base_ref[row];
                 }
                 state.capacity_tarp_x0_const[i] = constant - base_ref[surface.zone_state_row];
-                let mut z_coefficient = convection_direct_input_weight(surface, zone_col);
+                let mut z_coefficient = state.convection_direct_weights[i * n_inputs + zone_col];
                 for &(local, weight) in &convection_state_terms[i] {
                     let row = state.needed_rows[local];
                     z_coefficient += weight * gain_slice[row];
@@ -894,15 +1125,11 @@ impl ThermalSolver {
                 out.copy_from_slice(&tarp_direct_weight_corr[i * m..(i + 1) * m]);
                 for &(local, weight) in &convection_state_terms[i] {
                     let response = &correction_responses[local * m..(local + 1) * m];
-                    for (slot, &value) in out.iter_mut().zip(response.iter()) {
-                        *slot += weight * value;
-                    }
+                    add_scaled_response(out, response, weight, m);
                 }
                 let zone_local = row_local[surface.zone_state_row];
                 let zone_response = &correction_responses[zone_local * m..(zone_local + 1) * m];
-                for (slot, &value) in out.iter_mut().zip(zone_response.iter()) {
-                    *slot -= value;
-                }
+                subtract_response(out, zone_response, m);
             }
         }
         let mut have_warm_start = false;

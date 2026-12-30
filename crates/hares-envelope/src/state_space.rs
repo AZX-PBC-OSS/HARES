@@ -980,6 +980,100 @@ impl WoodburyScratch {
         Ok(())
     }
 
+    #[inline(always)]
+    pub(crate) fn solve_scalar_coupling_response(&mut self, raw_at_state: f64) -> Result<f64> {
+        if !raw_at_state.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: raw_at_state,
+            });
+        }
+        let rhs = -self.conductances[0] * raw_at_state;
+        if !rhs.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: rhs,
+            });
+        }
+        self.rhs[0] = rhs;
+        let value = rhs / self.lu[0];
+        if !value.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 0,
+                value,
+            });
+        }
+        self.dq[0] = value;
+        Ok(value)
+    }
+
+    #[inline]
+    pub(crate) fn coupling_is_closed_two(&self) -> bool {
+        matches!(self.factorization, CouplingFactorization::ClosedTwo)
+    }
+
+    #[inline(always)]
+    pub(crate) fn solve_closed_two_coupling_response(
+        &mut self,
+        raw0: f64,
+        raw1: f64,
+    ) -> Result<(f64, f64)> {
+        if !raw0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: raw0,
+            });
+        }
+        if !raw1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 1,
+                value: raw1,
+            });
+        }
+        let rhs0 = -self.conductances[0] * raw0;
+        let rhs1 = -self.conductances[1] * raw1;
+        if !rhs0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: rhs0,
+            });
+        }
+        if !rhs1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 1,
+                value: rhs1,
+            });
+        }
+        self.rhs[0] = rhs0;
+        self.rhs[1] = rhs1;
+        let q0 = self.lu[0] * rhs0 + self.lu[1] * rhs1;
+        let q1 = self.lu[2] * rhs0 + self.lu[3] * rhs1;
+        if !q0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 0,
+                value: q0,
+            });
+        }
+        if !q1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 1,
+                value: q1,
+            });
+        }
+        self.dq[0] = q0;
+        self.dq[1] = q1;
+        Ok((q0, q1))
+    }
+
     /// Structural fingerprint of the active coupling operator (indices and
     /// conductances; driving temperatures do not alter linear responses).
     /// Returns None until the operator is factorized.
@@ -1903,13 +1997,14 @@ impl StateSpaceModel {
         let m = scratch.m;
         let u_slice = u.as_slice();
         let n_x_slice = n_x.as_slice();
+        let b_slice = self.b_eff.as_slice();
         for k in 0..m {
             let state_idx = scratch.state_indices[k];
             let conductance = scratch.conductances[k];
             let driving_temp = scratch.driving_temps[k];
             let mut raw = n_x_slice[state_idx];
-            for (&b, &u_value) in self.b_eff.row(state_idx).iter().zip(u_slice.iter()) {
-                raw += b * u_value;
+            for (col, &u_value) in u_slice.iter().enumerate() {
+                raw += b_slice[col * n + state_idx] * u_value;
             }
             if !raw.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -1923,11 +2018,11 @@ impl StateSpaceModel {
         scratch.solve_rhs_into_q()?;
         for (slot, &row) in out.iter_mut().zip(rows.iter()) {
             let mut value = n_x_slice[row];
-            for (&b, &u_value) in self.b_eff.row(row).iter().zip(u_slice.iter()) {
-                value += b * u_value;
+            for (col, &u_value) in u_slice.iter().enumerate() {
+                value += b_slice[col * n + row] * u_value;
             }
             for k in 0..m {
-                value += scratch.q[k] * self.b_eff[(row, scratch.input_cols[k])];
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + row];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2892,6 +2987,85 @@ impl StateSpaceModel {
             return Ok((external_w, internal_w, affine_w));
         }
 
+        let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        if m == 2 {
+            let n = self.state_dim();
+            let b_slice = self.b_eff.as_slice();
+            let col_base0 = scratch.input_cols[0] * n;
+            let col_base1 = scratch.input_cols[1] * n;
+            for k in 0..2 {
+                let conductance = scratch.conductances[k];
+                let driving_temp = scratch.driving_temps[k];
+                scratch.rhs[k] = conductance * (driving_temp - 0.0);
+            }
+            scratch.solve_rhs_into_q()?;
+            let q0 = scratch.q[0];
+            let q1 = scratch.q[1];
+            let mut affine_w = 0.0;
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = 0.0;
+                value += q0 * b_slice[col_base0 + idx];
+                value += q1 * b_slice[col_base1 + idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "x_next",
+                        index: idx,
+                        value,
+                    });
+                }
+                affine_w += c_j_k * value / dt_s;
+            }
+            let mut external_w = 0.0;
+            for k in 0..2 {
+                let state_idx = scratch.state_indices[k];
+                let conductance = scratch.conductances[k];
+                scratch.rhs[k] = -conductance * scratch.committed_b_u[state_idx];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dq0 = scratch.dq[0];
+            let dq1 = scratch.dq[1];
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = scratch.committed_b_u[idx];
+                value += dq0 * b_slice[col_base0 + idx];
+                value += dq1 * b_slice[col_base1 + idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value,
+                    });
+                }
+                external_w += c_j_k * value / dt_s;
+            }
+            for k in 0..2 {
+                let state_idx = scratch.state_indices[k];
+                let conductance = scratch.conductances[k];
+                scratch.rhs[k] = -conductance * n_x[state_idx];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dq0 = scratch.dq[0];
+            let dq1 = scratch.dq[1];
+            let n_x_slice = n_x.as_slice();
+            let x_prev_slice = x_prev.as_slice();
+            let mut internal_w = 0.0;
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = n_x_slice[idx];
+                value += dq0 * b_slice[col_base0 + idx];
+                value += dq1 * b_slice[col_base1 + idx];
+                value -= x_prev_slice[idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value,
+                    });
+                }
+                internal_w += c_j_k * value / dt_s;
+            }
+            return Ok((external_w, internal_w, affine_w));
+        }
+
         // Affine term h = step(0): q_h = M^-1 H T_drive, then
         // h[i] = sum_k q_h[k] * B_d[i, col_k].
         for k in 0..m {
@@ -2904,7 +3078,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = 0.0;
             for k in 0..m {
-                value += scratch.q[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2928,7 +3102,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = scratch.committed_b_u[idx];
             for k in 0..m {
-                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.dq[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2952,7 +3126,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = n_x[idx];
             for k in 0..m {
-                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.dq[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             value -= x_prev[idx];
             if !value.is_finite() {
@@ -3129,15 +3303,22 @@ impl StateSpaceModel {
             ensure_vector_finite(&solve.tail_rhs, "x_next_fixed")?;
         }
 
+        let c_slice = self.c.as_slice();
+        let c_rows = self.c.nrows();
+        let d_slice = self.d.as_slice();
+        let d_rows = self.d.nrows();
+        let tail_rhs = solve.tail_rhs.as_slice();
         let mut y_fixed = 0.0;
-        for i in 0..n {
-            y_fixed += self.c[(output_index, i)] * solve.tail_rhs[i];
+        for (i, &tail_value) in tail_rhs[..n].iter().enumerate() {
+            y_fixed += c_slice[output_index + i * c_rows] * tail_value;
         }
+        let u_slice = u.as_slice();
         let mut du = 0.0;
-        for j in 0..self.input_dim() {
-            du += self.d[(output_index, j)] * u[j];
+        let input_dim = self.input_dim();
+        for (j, &u_value) in u_slice[..input_dim].iter().enumerate() {
+            du += d_slice[output_index + j * d_rows] * u_value;
         }
-        y_fixed += du - self.d[(output_index, input_index)] * u_i_original;
+        y_fixed += du - d_slice[input_index * d_rows + output_index] * u_i_original;
 
         let gain_key = TailGainKey {
             output_index,
@@ -3148,14 +3329,18 @@ impl StateSpaceModel {
         let effective_gain = if let Some(cached) = solve.cached_effective_gain(gain_key) {
             cached
         } else {
-            for i in 0..n {
-                solve.gain[i] = self.b_eff[(i, input_index)];
+            {
+                let n = self.state_dim();
+                let b_slice = self.b_eff.as_slice();
+                let column = &b_slice[input_index * n..(input_index + 1) * n];
+                solve.gain.as_mut_slice()[..n].copy_from_slice(column);
             }
             if m > 0 {
                 for k in 0..m {
                     let state_idx = scratch.state_indices[k];
                     let conductance = scratch.conductances[k];
-                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
+                    scratch.rhs[k] =
+                        -conductance * self.b_eff.as_slice()[input_index * n + state_idx];
                 }
                 scratch.solve_rhs_into_dq()?;
                 self.add_coupling_columns_into(
@@ -3165,9 +3350,10 @@ impl StateSpaceModel {
                 );
             }
             ensure_vector_finite(&solve.gain, "gain")?;
-            let mut effective_gain = self.d[(output_index, input_index)];
-            for i in 0..n {
-                effective_gain += self.c[(output_index, i)] * solve.gain[i];
+            let mut effective_gain = d_slice[input_index * d_rows + output_index];
+            let gain_slice = solve.gain.as_slice();
+            for (i, &gain_value) in gain_slice[..n].iter().enumerate() {
+                effective_gain += c_slice[output_index + i * c_rows] * gain_value;
             }
             solve.record_effective_gain(gain_key, effective_gain);
             effective_gain
@@ -3314,10 +3500,14 @@ impl StateSpaceModel {
             out.copy_from(&scratch.x_raw);
             return ensure_vector_finite(out, "x_next");
         }
-        for i in 0..self.state_dim() {
-            let mut value = scratch.x_raw[i];
+        let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        let x_raw = scratch.x_raw.as_slice();
+        let out_slice = out.as_mut_slice();
+        for i in 0..n {
+            let mut value = x_raw[i];
             for k in 0..m {
-                value += scratch.q[k] * self.b_eff[(i, scratch.input_cols[k])];
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + i];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -3326,7 +3516,7 @@ impl StateSpaceModel {
                     value,
                 });
             }
-            out[i] = value;
+            out_slice[i] = value;
         }
         Ok(())
     }
@@ -3347,9 +3537,20 @@ impl StateSpaceModel {
         out: &mut DVector<f64>,
     ) {
         let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        let out_slice = out.as_mut_slice();
         for (coefficient, &input_col) in coefficients.iter().zip(input_cols) {
-            for row in 0..n {
-                out[row] += coefficient * self.b_eff[(row, input_col)];
+            let column = &b_slice[input_col * n..(input_col + 1) * n];
+            let mut row = 0usize;
+            while row + 1 < n {
+                let v0 = out_slice[row] + coefficient * column[row];
+                let v1 = out_slice[row + 1] + coefficient * column[row + 1];
+                out_slice[row] = v0;
+                out_slice[row + 1] = v1;
+                row += 2;
+            }
+            if row < n {
+                out_slice[row] += coefficient * column[row];
             }
         }
     }

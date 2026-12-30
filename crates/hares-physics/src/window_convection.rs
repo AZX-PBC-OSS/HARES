@@ -8,7 +8,10 @@
 //! zone-air temperatures, the site pressure, and the solved zone humidity.
 
 use crate::air_properties::moist_air_density_kg_m3;
-use crate::constants::{CELSIUS_TO_KELVIN, CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J};
+use crate::constants::{
+    CELSIUS_TO_KELVIN, CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, DRY_AIR_GAS_CONSTANT_J_KG_K,
+    HUMIDITY_DENSITY_CORRECTION, KJ_TO_J, MIN_HUMIDITY_RATIO_DENSITY,
+};
 
 /// Lowest allowed interior convection coefficient [W/(m^2*K)], matching
 /// EnergyPlus `LowHConvLimit` and the simple-window film floor.
@@ -24,15 +27,29 @@ const MIN_WINDOW_PRESSURE_PA: f64 = 0.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowInteriorConvectionPrepared {
     height_m: f64,
+    geometry_valid: bool,
     cooler: TiltBranch,
     warmer: TiltBranch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
+enum TiltKind {
+    LowTilt,
+    Vertical,
+    Steep,
+    Downward,
+    Invalid,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct TiltBranch {
-    tilt_deg: f64,
     sine_tilt: f64,
     rayleigh_critical: f64,
+    vertical_critical_nusselt: f64,
+    steep_low_nusselt: f64,
+    steep_high_nusselt: f64,
+    downward_max_nusselt: f64,
+    kind: TiltKind,
 }
 
 impl WindowInteriorConvectionPrepared {
@@ -41,8 +58,10 @@ impl WindowInteriorConvectionPrepared {
     /// ceiling/skylight, 90 vertical wall/window, 180 floor).
     #[must_use]
     pub fn new(height_m: f64, tilt_deg: f64) -> Self {
+        let geometry_valid = height_m.is_finite() && height_m > 0.0 && tilt_deg.is_finite();
         Self {
             height_m,
+            geometry_valid,
             cooler: TiltBranch::new(tilt_deg),
             warmer: TiltBranch::new(180.0 - tilt_deg),
         }
@@ -50,6 +69,7 @@ impl WindowInteriorConvectionPrepared {
 
     /// ISO 15099 section 8.3.2.2 interior natural-convection coefficient
     /// [W/(m^2*K)] for the given glass and zone-air temperatures.
+    #[inline]
     #[must_use]
     pub fn h_w_m2_k(
         &self,
@@ -58,8 +78,15 @@ impl WindowInteriorConvectionPrepared {
         pressure_pa: f64,
         humidity_ratio: f64,
     ) -> f64 {
-        self.evaluate::<false>(surface_temp_c, air_temp_c, pressure_pa, humidity_ratio)
-            .0
+        self.evaluate::<false, false>(
+            surface_temp_c,
+            air_temp_c,
+            pressure_pa,
+            humidity_ratio,
+            0.0,
+            0.0,
+        )
+        .0
     }
 
     /// ISO 15099 section 8.3.2.2 interior natural-convection coefficient and
@@ -69,6 +96,7 @@ impl WindowInteriorConvectionPrepared {
     /// The derivatives differentiate the same correlation the value uses and
     /// return zero where the value clamps to
     /// [`ISO15099_LOW_H_CONV_LIMIT_W_M2_K`] or the domain guard fires.
+    #[inline]
     #[must_use]
     pub fn h_and_derivatives_w_m2_k(
         &self,
@@ -77,44 +105,114 @@ impl WindowInteriorConvectionPrepared {
         pressure_pa: f64,
         humidity_ratio: f64,
     ) -> (f64, f64, f64) {
-        self.evaluate::<true>(surface_temp_c, air_temp_c, pressure_pa, humidity_ratio)
+        self.evaluate::<true, false>(
+            surface_temp_c,
+            air_temp_c,
+            pressure_pa,
+            humidity_ratio,
+            0.0,
+            0.0,
+        )
     }
 
-    fn evaluate<const WITH_DERIVATIVES: bool>(
+    #[inline]
+    #[must_use]
+    pub fn runtime_constants(humidity_ratio: f64) -> (f64, f64) {
+        let w_eff = humidity_ratio.max(MIN_HUMIDITY_RATIO_DENSITY);
+        let humidity_factor = 1.0 + HUMIDITY_DENSITY_CORRECTION * w_eff;
+        let specific_heat =
+            (CP_DRY_AIR_KJ_KG_K + humidity_ratio * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J;
+        (specific_heat, humidity_factor)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn h_w_m2_k_prepared(
         &self,
         surface_temp_c: f64,
         air_temp_c: f64,
         pressure_pa: f64,
         humidity_ratio: f64,
+        specific_heat: f64,
+        humidity_factor: f64,
+    ) -> f64 {
+        self.evaluate::<false, true>(
+            surface_temp_c,
+            air_temp_c,
+            pressure_pa,
+            humidity_ratio,
+            specific_heat,
+            humidity_factor,
+        )
+        .0
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn h_and_derivatives_w_m2_k_prepared(
+        &self,
+        surface_temp_c: f64,
+        air_temp_c: f64,
+        pressure_pa: f64,
+        humidity_ratio: f64,
+        specific_heat: f64,
+        humidity_factor: f64,
+    ) -> (f64, f64, f64) {
+        self.evaluate::<true, true>(
+            surface_temp_c,
+            air_temp_c,
+            pressure_pa,
+            humidity_ratio,
+            specific_heat,
+            humidity_factor,
+        )
+    }
+
+    #[inline(always)]
+    fn evaluate<const WITH_DERIVATIVES: bool, const ENV_VALIDATED: bool>(
+        &self,
+        surface_temp_c: f64,
+        air_temp_c: f64,
+        pressure_pa: f64,
+        humidity_ratio: f64,
+        prepared_specific_heat: f64,
+        prepared_humidity_factor: f64,
     ) -> (f64, f64, f64) {
         let low = ISO15099_LOW_H_CONV_LIMIT_W_M2_K;
         let surface_k = surface_temp_c + CELSIUS_TO_KELVIN;
         let air_k = air_temp_c + CELSIUS_TO_KELVIN;
-        if !surface_temp_c.is_finite()
-            || !air_temp_c.is_finite()
-            || !self.cooler.tilt_deg.is_finite()
-            || !(200.0..=400.0).contains(&air_k)
-            || !(180.0..=450.0).contains(&surface_k)
-            || !(self.height_m.is_finite() && self.height_m > 0.0)
-            || !(pressure_pa.is_finite() && pressure_pa > MIN_WINDOW_PRESSURE_PA)
-            || !(humidity_ratio.is_finite() && humidity_ratio >= 0.0)
-        {
+        let geometry_ok = (180.0..=450.0).contains(&surface_k)
+            && (200.0..=400.0).contains(&air_k)
+            && (ENV_VALIDATED || self.geometry_valid);
+        let env_ok = ENV_VALIDATED
+            || (pressure_pa.is_finite()
+                && pressure_pa > MIN_WINDOW_PRESSURE_PA
+                && humidity_ratio.is_finite()
+                && humidity_ratio >= 0.0);
+        if !(geometry_ok && env_ok) {
             return (low, 0.0, 0.0);
         }
         let delta_t = surface_temp_c - air_temp_c;
         let film_k = air_k + 0.25 * delta_t;
         let film_c = film_k - CELSIUS_TO_KELVIN;
-        let humidity = humidity_ratio;
-        let density = moist_air_density_kg_m3(pressure_pa, film_c, humidity);
+        let density_temp_k = film_c + CELSIUS_TO_KELVIN;
+        let density = if ENV_VALIDATED {
+            pressure_pa / (DRY_AIR_GAS_CONSTANT_J_KG_K * density_temp_k * prepared_humidity_factor)
+        } else {
+            moist_air_density_kg_m3(pressure_pa, film_c, humidity_ratio)
+        };
         let conductivity = 2.873e-3 + 7.76e-5 * film_k;
         let viscosity = 3.723e-6 + 4.94e-8 * film_k;
-        let specific_heat = (CP_DRY_AIR_KJ_KG_K + humidity * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J;
+        let specific_heat = if ENV_VALIDATED {
+            prepared_specific_heat
+        } else {
+            (CP_DRY_AIR_KJ_KG_K + humidity_ratio * CP_WATER_VAPOUR_KJ_KG_K) * KJ_TO_J
+        };
         let branch = if delta_t > 0.0 {
             &self.warmer
         } else {
             &self.cooler
         };
-        let density_temp_k = film_c + CELSIUS_TO_KELVIN;
         let rayleigh = density
             * density
             * self.height_m
@@ -127,17 +225,17 @@ impl WindowInteriorConvectionPrepared {
 
         let nusselt = branch.nusselt(rayleigh);
         let coefficient = nusselt * conductivity / self.height_m;
-        if !(coefficient.is_finite() && coefficient > 0.0) {
+        if !(coefficient > 0.0 && coefficient < f64::INFINITY) {
             return (low, 0.0, 0.0);
         }
         if coefficient <= low {
             return (low, 0.0, 0.0);
         }
-        let value = coefficient.max(low);
+        let value = coefficient;
         if !WITH_DERIVATIVES || delta_t == 0.0 || rayleigh == 0.0 || density_temp_k <= 0.0 {
             return (value, 0.0, 0.0);
         }
-        let d_nusselt_d_rayleigh = branch.nusselt_derivative_wrt_rayleigh(rayleigh);
+        let d_nusselt_d_rayleigh = branch.nusselt_derivative_wrt_rayleigh(rayleigh, nusselt);
         let d_log_rayleigh_d_film = 2.0 * (-1.0 / density_temp_k)
             - 1.0 / film_k
             - 4.94e-8 / viscosity
@@ -166,72 +264,96 @@ impl TiltBranch {
     fn new(tilt_deg: f64) -> Self {
         let sine_tilt = libm::sin(tilt_deg.to_radians()).abs().max(1.0e-12);
         let rayleigh_critical = 2.5e5 * libm::pow(libm::exp(0.72 * tilt_deg) / sine_tilt, 0.2);
+        let vertical_critical_nusselt =
+            0.56 * libm::sqrt(libm::sqrt(rayleigh_critical * sine_tilt));
+        let steep_low_nusselt = 0.56 * libm::pow(1.0e5, 0.25);
+        let steep_high_nusselt = 0.56 * libm::pow(1.0e11, 0.25);
+        let downward_max_nusselt = 0.58 * libm::pow(1.0e11, 0.2);
+        let kind = if (0.0..15.0).contains(&tilt_deg) {
+            TiltKind::LowTilt
+        } else if (15.0..=90.0).contains(&tilt_deg) {
+            TiltKind::Vertical
+        } else if (90.0..=179.0).contains(&tilt_deg) {
+            TiltKind::Steep
+        } else if (179.0..=180.0).contains(&tilt_deg) {
+            TiltKind::Downward
+        } else {
+            TiltKind::Invalid
+        };
         Self {
-            tilt_deg,
             sine_tilt,
             rayleigh_critical,
+            vertical_critical_nusselt,
+            steep_low_nusselt,
+            steep_high_nusselt,
+            downward_max_nusselt,
+            kind,
         }
     }
 
+    #[inline(always)]
     fn nusselt(&self, rayleigh: f64) -> f64 {
-        let tilt = self.tilt_deg;
-        if (0.0..15.0).contains(&tilt) {
-            0.13 * libm::cbrt(rayleigh)
-        } else if (15.0..=90.0).contains(&tilt) {
-            if rayleigh <= self.rayleigh_critical {
-                0.56 * libm::sqrt(libm::sqrt(rayleigh * self.sine_tilt))
-            } else {
-                0.13 * (libm::cbrt(rayleigh) - libm::cbrt(self.rayleigh_critical))
-                    + 0.56 * libm::sqrt(libm::sqrt(self.rayleigh_critical * self.sine_tilt))
+        match self.kind {
+            TiltKind::LowTilt => 0.13 * libm::cbrt(rayleigh),
+            TiltKind::Vertical => {
+                if rayleigh <= self.rayleigh_critical {
+                    0.56 * libm::sqrt(libm::sqrt(rayleigh * self.sine_tilt))
+                } else {
+                    0.13 * (libm::cbrt(rayleigh) - libm::cbrt(self.rayleigh_critical))
+                        + self.vertical_critical_nusselt
+                }
             }
-        } else if (90.0..=179.0).contains(&tilt) {
-            let x = rayleigh * self.sine_tilt;
-            if x < 1.0e5 {
-                0.56 * libm::pow(1.0e5, 0.25)
-            } else if x >= 1.0e11 {
-                0.56 * libm::pow(1.0e11, 0.25)
-            } else {
-                0.56 * libm::sqrt(libm::sqrt(x))
+            TiltKind::Steep => {
+                let x = rayleigh * self.sine_tilt;
+                if x < 1.0e5 {
+                    self.steep_low_nusselt
+                } else if x >= 1.0e11 {
+                    self.steep_high_nusselt
+                } else {
+                    0.56 * libm::sqrt(libm::sqrt(x))
+                }
             }
-        } else if (179.0..=180.0).contains(&tilt) {
-            if rayleigh > 1.0e11 {
-                0.58 * libm::pow(1.0e11, 0.2)
-            } else {
-                0.58 * libm::pow(rayleigh, 0.2)
+            TiltKind::Downward => {
+                if rayleigh > 1.0e11 {
+                    self.downward_max_nusselt
+                } else {
+                    0.58 * libm::pow(rayleigh, 0.2)
+                }
             }
-        } else {
-            ISO15099_LOW_H_CONV_LIMIT_W_M2_K
+            TiltKind::Invalid => ISO15099_LOW_H_CONV_LIMIT_W_M2_K,
         }
     }
 
-    fn nusselt_derivative_wrt_rayleigh(&self, rayleigh: f64) -> f64 {
-        let tilt = self.tilt_deg;
+    #[inline(always)]
+    fn nusselt_derivative_wrt_rayleigh(&self, rayleigh: f64, nusselt: f64) -> f64 {
         if rayleigh <= 0.0 {
             return 0.0;
         }
-        if (0.0..15.0).contains(&tilt) {
-            0.13 * libm::cbrt(rayleigh) / (3.0 * rayleigh)
-        } else if (15.0..=90.0).contains(&tilt) {
-            if rayleigh <= self.rayleigh_critical {
-                0.56 * libm::sqrt(libm::sqrt(rayleigh * self.sine_tilt)) / (4.0 * rayleigh)
-            } else {
-                0.13 * libm::cbrt(rayleigh) / (3.0 * rayleigh)
+        match self.kind {
+            TiltKind::LowTilt => nusselt / (3.0 * rayleigh),
+            TiltKind::Vertical => {
+                if rayleigh <= self.rayleigh_critical {
+                    nusselt / (4.0 * rayleigh)
+                } else {
+                    0.13 * libm::cbrt(rayleigh) / (3.0 * rayleigh)
+                }
             }
-        } else if (90.0..=179.0).contains(&tilt) {
-            let x = rayleigh * self.sine_tilt;
-            if !(1.0e5..1.0e11).contains(&x) {
-                0.0
-            } else {
-                0.56 * libm::sqrt(libm::sqrt(x)) / (4.0 * rayleigh)
+            TiltKind::Steep => {
+                let x = rayleigh * self.sine_tilt;
+                if !(1.0e5..1.0e11).contains(&x) {
+                    0.0
+                } else {
+                    nusselt / (4.0 * rayleigh)
+                }
             }
-        } else if (179.0..=180.0).contains(&tilt) {
-            if rayleigh > 1.0e11 {
-                0.0
-            } else {
-                0.58 * libm::pow(rayleigh, 0.2) / (5.0 * rayleigh)
+            TiltKind::Downward => {
+                if rayleigh > 1.0e11 {
+                    0.0
+                } else {
+                    nusselt / (5.0 * rayleigh)
+                }
             }
-        } else {
-            0.0
+            TiltKind::Invalid => 0.0,
         }
     }
 }
