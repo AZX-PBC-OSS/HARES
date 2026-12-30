@@ -72,12 +72,38 @@ class SampleExtras:
     output_bytes: int | None = None
 
 
+_STDERR_TAIL_LINES: Final[int] = 8
+_STDERR_TAIL_CHARS: Final[int] = 1_000
+
+
 def _stderr_tail(measurement: ProcessMeasurement) -> str:
     lines = [line.strip() for line in measurement.stderr.splitlines() if line.strip()]
     if not lines:
         return ""
-    tail = lines[-1]
-    return tail[:500]
+    return "\n".join(lines[-_STDERR_TAIL_LINES:])[-_STDERR_TAIL_CHARS:]
+
+
+def _err_diagnostics(path: Path) -> str:
+    """Extract a bounded diagnostic excerpt from an EnergyPlus .err file."""
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    selected: list[str] = []
+    for index, line in enumerate(lines):
+        if "** Severe" in line or "** Fatal" in line or "**  Fatal" in line:
+            selected.append(line)
+            for follow in lines[index + 1 : index + 4]:
+                if "~~~" in follow:
+                    selected.append(follow)
+                else:
+                    break
+    if selected:
+        selected = selected[:8]
+    else:
+        selected = lines[-5:]
+    return "\n".join(selected)[-_STDERR_TAIL_CHARS:]
 
 
 def execute_sample(
@@ -91,6 +117,7 @@ def execute_sample(
     env: Mapping[str, str],
     timeout_s: float,
     verify: Callable[[ProcessMeasurement], tuple[str | None, SampleExtras]] | None = None,
+    diagnose: Callable[[], str] | None = None,
     work_dir: Path | None = None,
     cleanup_work_dir: bool = False,
 ) -> RunSample:
@@ -130,6 +157,10 @@ def execute_sample(
                     f"process used {cpu_ratio:.2f} CPU seconds per wall second, "
                     "exceeding the 1.10 single-thread bound"
                 )
+        if status != "ok" and diagnose is not None:
+            detail = diagnose()
+            if detail:
+                error = detail if not error else f"{error}; {detail}"
     except BaseException as caught_error:
         caught = caught_error
         raise
@@ -259,13 +290,18 @@ def _energyplus_provenance(
     if asset_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", asset_sha256):
         raise HarnessError("EnergyPlus asset SHA-256 must be 64 lowercase hex characters")
     version = read_tool_version(executable, ["-v"], TOOL_PROBE_TIMEOUT_S)
+    expected_version = fixture.toolchain_versions["energyplus_version"]
+    if not re.search(rf"(?<![0-9.]){re.escape(expected_version)}(?![0-9])", version):
+        raise HarnessError(
+            f"EnergyPlus version {version!r} does not match toolchain "
+            f"{fixture.toolchain_name} expected {expected_version!r}"
+        )
     idf_version: str | None = None
-    if prepared.idf is not None:
-        try:
-            idf_text = prepared.idf.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as error:
-            raise HarnessError(f"cannot read IDF {prepared.idf}: {error}") from error
-        idf_version, _ = idf_facts(idf_text, prepared.idf)
+    try:
+        idf_text = prepared.idf.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise HarnessError(f"cannot read IDF {prepared.idf}: {error}") from error
+    idf_version, _ = idf_facts(idf_text, prepared.idf)
     return EngineProvenance(
         name="energyplus",
         version=version,
@@ -277,7 +313,7 @@ def _energyplus_provenance(
         idf_version=idf_version,
         details={
             "toolchain": fixture.toolchain_name,
-            "energyplus_expected_version": fixture.toolchain_versions["energyplus_version"],
+            "energyplus_expected_version": expected_version,
         },
     )
 
@@ -306,11 +342,9 @@ def verify_energyplus_output(output_dir: Path) -> tuple[str | None, SampleExtras
         warmup = parse_warmup(eio_path, err_path)
     except WarmupParseError as error:
         return (f"invalid warm-up evidence: {error}", SampleExtras())
-    warmup_severe_count = len(warmup.severe_warnings) + int(warmup.cap_insufficient)
-    unrelated_severe_count = warmup.severe_message_count - warmup_severe_count
-    if unrelated_severe_count > 0:
+    if warmup.unrelated_severe_count > 0:
         return (
-            f"EnergyPlus reported {unrelated_severe_count} unrelated severe error(s)",
+            f"EnergyPlus reported {warmup.unrelated_severe_count} unrelated severe error(s)",
             SampleExtras(),
         )
     try:
@@ -320,16 +354,25 @@ def verify_energyplus_output(output_dir: Path) -> tuple[str | None, SampleExtras
             f"cannot measure EnergyPlus output bytes in {output_dir}: {error}",
             SampleExtras(),
         )
-    return (
-        None,
-        SampleExtras(
-            phase_timings_s={},
-            warmup_days=warmup.days_run,
-            warmup_converged=warmup.converged,
-            output_hash=None,
-            output_bytes=output_bytes,
-        ),
+    extras = SampleExtras(
+        phase_timings_s={},
+        warmup_days=warmup.days_run,
+        warmup_converged=warmup.converged,
+        output_hash=None,
+        output_bytes=output_bytes,
     )
+    if not warmup.converged:
+        reasons = [f"warm-up did not converge after {warmup.days_run} day(s)"]
+        if warmup.failing_zones:
+            reasons.append("failing zones: " + ", ".join(warmup.failing_zones))
+        if warmup.failing_checks:
+            reasons.append("failing checks: " + ", ".join(warmup.failing_checks))
+        if warmup.cap_insufficient:
+            reasons.append(
+                f"maximum warm-up days cap {warmup.cap_insufficient_days} is insufficient"
+            )
+        return ("; ".join(reasons), extras)
+    return (None, extras)
 
 
 def _run_energyplus_sample(
@@ -343,7 +386,6 @@ def _run_energyplus_sample(
     timeout_s: float,
     scratch_root: Path,
 ) -> RunSample:
-    assert prepared.idf is not None
     scratch_root.mkdir(parents=True, exist_ok=True)
     output_dir = Path(tempfile.mkdtemp(prefix=f"eplus-{fixture.id}-", dir=scratch_root))
     command = [
@@ -370,6 +412,7 @@ def _run_energyplus_sample(
         env=thread_environment(),
         timeout_s=timeout_s,
         verify=verify,
+        diagnose=lambda: _err_diagnostics(output_dir / "eplusout.err"),
         work_dir=output_dir,
         cleanup_work_dir=True,
     )
@@ -502,20 +545,25 @@ def _run_hares_sample(
         output_bytes = raw.get("output_bytes")
         if isinstance(output_bytes, bool) or not isinstance(output_bytes, int) or output_bytes < 0:
             return ("HARES telemetry lacks a valid output_bytes reading", SampleExtras())
-        return (
-            None,
-            SampleExtras(
-                phase_timings_s=phases,
-                warmup_days=warmup_days,
-                warmup_converged=warmup_converged,
-                output_hash=None,
-                vm_hwm_mib=(
-                    None if vm_hwm_kib is None else rss_to_mib(float(vm_hwm_kib), unit="kib")
-                ),
-                vm_hwm_source=(None if vm_hwm_kib is None else "proc_self_status_vmhwm_kib"),
-                output_bytes=output_bytes,
+        extras = SampleExtras(
+            phase_timings_s=phases,
+            warmup_days=warmup_days,
+            warmup_converged=warmup_converged,
+            output_hash=None,
+            vm_hwm_mib=(
+                None if vm_hwm_kib is None else rss_to_mib(float(vm_hwm_kib), unit="kib")
             ),
+            vm_hwm_source=(None if vm_hwm_kib is None else "proc_self_status_vmhwm_kib"),
+            output_bytes=output_bytes,
         )
+        if not warmup_converged:
+            outcome = raw.get("warmup_outcome")
+            outcome_text = f" ({outcome})" if isinstance(outcome, str) and outcome else ""
+            return (
+                f"HARES warm-up did not converge after {warmup_days} day(s){outcome_text}",
+                extras,
+            )
+        return (None, extras)
 
     return execute_sample(
         engine="hares",
@@ -647,8 +695,6 @@ def run_benchmark(
         )
     if prepared.mode != mode:
         raise HarnessError(f"prepared directory is for mode {prepared.mode!r}, not {mode!r}")
-    if prepared.idf is None:
-        raise HarnessError("prepared fixture has no IDF")
     expected_settings: dict[str, object] = {
         "source": fixture.source,
         "start_time": fixture.start_time,
@@ -657,6 +703,10 @@ def run_benchmark(
         "weather_year": fixture.weather_year,
         "output_mode": fixture.output_mode,
         "weather_provenance": fixture.weather_provenance,
+        "site": fixture.site.to_dict(),
+        "source_hashes": {
+            key: ref.sha256 for key, ref in fixture.files.items()
+        },
         "warmup": fixture.warmup.to_dict(),
         "toolchain": dict(fixture.toolchain_versions),
     }
@@ -712,7 +762,11 @@ def run_benchmark(
         engine_provenance["hares"] = _selected_hares_provenance(python_executable)
 
     scratch_dir = (Path(tempfile.gettempdir()) if scratch_root is None else scratch_root).resolve()
-    host = collect_host_provenance(scratch_dir if scratch_dir.exists() else REPO_ROOT)
+    try:
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as error:
+        raise HarnessError(f"cannot create scratch root {scratch_dir}: {error}") from error
+    host = collect_host_provenance(scratch_dir)
     samples: list[RunSample] = []
     ordered_engines = [engine for engine in ("hares", "energyplus") if engine in engines]
 
@@ -752,7 +806,7 @@ def run_benchmark(
         for position, engine in enumerate(order):
             samples.append(run_one(engine, repeat=repeat, order=position))
 
-    end_host = collect_host_provenance(scratch_dir if scratch_dir.exists() else REPO_ROOT)
+    end_host = collect_host_provenance(scratch_dir)
     host = dataclasses.replace(host, load_avg_end=end_host.load_avg_start)
     commit, dirty = _harness_git_identity()
     record = build_benchmark_record(

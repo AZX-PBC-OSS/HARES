@@ -331,3 +331,181 @@ def test_missing_files_fail_closed(tmp_path: Path) -> None:
         _sut.parse_eio(tmp_path / "absent.eio")
     with pytest.raises(_sut.WarmupParseError, match="cannot read .err"):
         _sut.parse_err(tmp_path / "absent.err")
+
+
+def test_parse_warmup_selects_run_period_from_multi_environment_output(tmp_path: Path) -> None:
+    eio_text = (
+        "\n".join(
+            [
+                (
+                    "Environment,Winter Design Day,SizingPeriod:DesignDay,"
+                    "01/21,01/21,WinterDesignDay,1"
+                ),
+                "Environment:WarmupDays,  6",
+                _CONVERGENCE_HEADER,
+                _row(
+                    "conditioned space",
+                    environment="SizingPeriod: Winter Design Day",
+                    max_temp="Fail",
+                ),
+                _row("attic - vented", environment="SizingPeriod: Winter Design Day"),
+                "Environment,Run Period 1,WeatherFileRunPeriod,01/01/2018,12/31/2018,Monday,365",
+                "Environment:WarmupDays, 12",
+                _row("conditioned space", environment="RunPeriod: Run Period 1"),
+                _row("attic - vented", environment="RunPeriod: Run Period 1"),
+            ]
+        )
+        + "\n"
+    )
+    err_text = (
+        _severe_block("conditioned space", days=25).replace(
+            '...Environment(RunPeriod)="Run Period 1"',
+            '...Environment(SizingPeriod)="Winter Design Day"',
+        )
+        + "\n"
+    )
+    eio_path = tmp_path / "eplusout.eio"
+    err_path = tmp_path / "eplusout.err"
+    eio_path.write_text(eio_text, encoding="utf-8")
+    err_path.write_text(err_text, encoding="utf-8")
+
+    summary = _sut.parse_warmup(eio_path, err_path)
+
+    assert summary.days_run == 12
+    assert summary.converged is True
+    run_period_zones = [
+        zone for zone in summary.zones if zone.environment == "RunPeriod: Run Period 1"
+    ]
+    assert {zone.zone_name for zone in run_period_zones} == {
+        "conditioned space",
+        "attic - vented",
+    }
+    assert all(zone.passed for zone in run_period_zones)
+
+
+_MULTI_ENVIRONMENT_EIO = (
+    "\n".join(
+        [
+            "Environment,Winter Design Day,SizingPeriod:DesignDay,"
+            "01/21,01/21,WinterDesignDay,1",
+            "Environment:WarmupDays,  6",
+            _CONVERGENCE_HEADER,
+            _row(
+                "conditioned space",
+                environment="SizingPeriod: Winter Design Day",
+                max_temp="Fail",
+            ),
+            "Environment,Run Period 1,WeatherFileRunPeriod,01/01/2018,12/31/2018,Monday,365",
+            "Environment:WarmupDays, 12",
+            _row("conditioned space", environment="RunPeriod: Run Period 1"),
+        ]
+    )
+    + "\n"
+)
+
+
+def test_sizing_only_eio_without_run_period_fails_closed() -> None:
+    eio_text = (
+        "\n".join(
+            [
+                "Environment,Winter Design Day,SizingPeriod:DesignDay,"
+                "01/21,01/21,WinterDesignDay,1",
+                "Environment:WarmupDays,  6",
+                _CONVERGENCE_HEADER,
+                _row("conditioned space", environment="SizingPeriod: Winter Design Day"),
+            ]
+        )
+        + "\n"
+    )
+
+    with pytest.raises(_sut.WarmupParseError, match="no RunPeriod"):
+        _sut.parse_eio_text(eio_text, source="sizing-only.eio")
+
+
+def test_sizing_period_severe_warning_not_counted_as_unrelated(tmp_path: Path) -> None:
+    eio_path = tmp_path / "eplusout.eio"
+    err_path = tmp_path / "eplusout.err"
+    eio_path.write_text(_MULTI_ENVIRONMENT_EIO, encoding="utf-8")
+    err_path.write_text(
+        _severe_block("conditioned space", days=25).replace(
+            '...Environment(RunPeriod)="Run Period 1"',
+            '...Environment(SizingPeriod)="Winter Design Day"',
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    summary = _sut.parse_warmup(eio_path, err_path)
+
+    assert summary.converged is True
+    assert summary.severe_warnings == ()
+    assert len(summary.sizing_severe_warnings) == 1
+    assert summary.severe_message_count == 1
+    assert summary.warmup_severe_count == 1
+    assert summary.unrelated_severe_count == 0
+
+
+def test_multiple_sizing_cap_messages_are_not_counted_as_unrelated(tmp_path: Path) -> None:
+    eio_path = tmp_path / "eplusout.eio"
+    err_path = tmp_path / "eplusout.err"
+    eio_path.write_text(
+        "\n".join(
+            [
+                "Environment,Winter Design Day,SizingPeriod:DesignDay,01/21,01/21,Winter,1",
+                "Environment:WarmupDays, 10",
+                _CONVERGENCE_HEADER,
+                _row("conditioned space", environment="SizingPeriod: Winter Design Day"),
+                "Environment,Summer Design Day,SizingPeriod:DesignDay,07/21,07/21,Summer,1",
+                "Environment:WarmupDays, 10",
+                _row("conditioned space", environment="SizingPeriod: Summer Design Day"),
+                "Environment,Run Period 1,WeatherFileRunPeriod,01/01/2018,12/31/2018,Monday,365",
+                "Environment:WarmupDays, 12",
+                _row("conditioned space", environment="RunPeriod: Run Period 1"),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    cap = (
+        "   ** Severe  ** CheckWarmupConvergence: User supplied maximum warmup days=10 "
+        "is insufficient.\n"
+    )
+    err_path.write_text(
+        _severe_block("conditioned space", days=10).replace(
+            '...Environment(RunPeriod)="Run Period 1"',
+            '...Environment(SizingPeriod)="Winter Design Day"',
+        )
+        + "\n"
+        + cap
+        + _severe_block("conditioned space", days=10).replace(
+            '...Environment(RunPeriod)="Run Period 1"',
+            '...Environment(SizingPeriod)="Summer Design Day"',
+        )
+        + "\n"
+        + cap,
+        encoding="utf-8",
+    )
+
+    summary = _sut.parse_warmup(eio_path, err_path)
+
+    assert summary.converged is True
+    assert summary.sizing_cap_insufficient is True
+    assert summary.sizing_cap_insufficient_count == 2
+    assert summary.severe_message_count == 4
+    assert summary.warmup_severe_count == 4
+    assert summary.unrelated_severe_count == 0
+
+
+def test_duplicate_warmup_days_in_one_environment_fails_closed() -> None:
+    eio_text = (
+        "Environment,Run Period 1,WeatherFileRunPeriod,01/01/2001,12/31/2001,Monday,365\n"
+        "Environment:WarmupDays, 12\n"
+        "Environment:WarmupDays, 13\n"
+        + _CONVERGENCE_HEADER
+        + "\n"
+        + _row("conditioned space")
+        + "\n"
+    )
+
+    with pytest.raises(_sut.WarmupParseError, match="duplicate Environment:WarmupDays"):
+        _sut.parse_eio_text(eio_text, source="duplicate.eio")

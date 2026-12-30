@@ -110,6 +110,7 @@ def _render_fixtures(manifest: BenchmarkManifest, *, check: bool) -> tuple[str, 
 
 def _render_warmup(summary: WarmupSummary) -> str:
     lines = [
+        f"run-period environment: {summary.run_period_environment}",
         f"warmup days: {summary.days_run}",
         f"converged: {str(summary.converged).lower()}",
         f"severe messages: {summary.severe_message_count}",
@@ -132,6 +133,37 @@ def _render_warmup(summary: WarmupSummary) -> str:
                 f"  {comparison.name}: {comparison.value} vs tolerance "
                 f"{comparison.tolerance} - {verdict}"
             )
+    if (
+        summary.sizing_zones
+        or summary.sizing_severe_warnings
+        or summary.sizing_cap_insufficient
+    ):
+        lines.extend(
+            [
+                "",
+                "sizing-period warm-up (diagnostic; excluded from run-period verdict):",
+            ]
+        )
+        for environment in summary.environments:
+            if environment.kind == "RunPeriod":
+                continue
+            if environment.days_run is None and not environment.zones:
+                continue
+            days = "-" if environment.days_run is None else str(environment.days_run)
+            lines.append(f"environment {environment.environment}: {days} warmup days")
+            for zone in environment.zones:
+                failed = ", ".join(zone.failing_checks) or "none"
+                lines.append(
+                    f"  zone {zone.zone_name}: {'PASS' if zone.passed else 'FAIL'}; "
+                    f"failed checks: {failed}"
+                )
+        for warning in summary.sizing_severe_warnings:
+            lines.append(
+                f"  severe zone {warning.zone_name}: non-converged after "
+                f"{warning.warmup_days} warmup days"
+            )
+        if summary.sizing_cap_insufficient:
+            lines.append("  maximum warmup days cap insufficient during sizing")
     return "\n".join(lines)
 
 

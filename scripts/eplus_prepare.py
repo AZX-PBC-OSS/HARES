@@ -33,7 +33,25 @@ __all__ = [
 ]
 
 DEFAULT_PREPARE_TIMEOUT_S: Final[float] = 3_600.0
-PREPARED_SCHEMA_VERSION: Final[int] = 2
+PREPARED_SCHEMA_VERSION: Final[int] = 3
+_RUN_LOG_TAIL_CHARS: Final[int] = 1_000
+
+_TRANSLATE_ONLY_DRIVER: Final[str] = '''hpxml_dir = ARGV[0]
+hpxml_path = ARGV[1]
+run_dir = ARGV[2]
+
+require File.join(hpxml_dir, 'HPXMLtoOpenStudio', 'resources', 'constants.rb')
+require File.join(hpxml_dir, 'HPXMLtoOpenStudio', 'resources', 'meta_measure.rb')
+
+measures = { 'HPXMLtoOpenStudio' => [{
+  'hpxml_path' => hpxml_path,
+  'output_dir' => run_dir,
+  'debug' => true
+}] }
+results = run_hpxml_workflow(run_dir, measures, hpxml_dir, debug: true,
+                             ep_input_format: 'idf', skip_simulation: true)
+raise 'OpenStudio-HPXML translation failed' unless results[:success]
+'''
 
 _IDF_VERSION_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^\s*Version\s*,\s*([^;,\n]+?)\s*;")
 _IDF_TIMESTEP_RE: Final[re.Pattern[str]] = re.compile(r"(?m)^\s*Timestep\s*,\s*([^;,\n]+?)\s*;")
@@ -54,8 +72,8 @@ class PreparedFixture:
     schedule: Path
     weather: Path
     weather_source: Path
-    idf: Path | None
-    hashes: Mapping[str, str | None]
+    idf: Path
+    hashes: Mapping[str, str]
     settings: Mapping[str, object]
 
 
@@ -92,10 +110,6 @@ def _set_or_add_extension_path(
     text: str,
     what: str,
 ) -> None:
-    for element in root.iter():
-        if _local_name(element.tag) == element_name:
-            element.text = text
-            return
     parent = _find_one(root, parent_name, what)
     extension = next(
         (child for child in parent if _local_name(child.tag) == "extension"),
@@ -115,6 +129,7 @@ def _normalize_hpxml(
     start_time: str,
     duration_days: int,
     time_res_s: int,
+    disable_dst: bool = False,
 ) -> None:
     if time_res_s % 60 != 0:
         raise HarnessError(f"time_res_s must be a whole number of minutes, got {time_res_s}")
@@ -135,11 +150,15 @@ def _normalize_hpxml(
     _set_child_text(simulation_control, "EndMonth", str(end.month))
     _set_child_text(simulation_control, "EndDayOfMonth", str(end.day))
     _set_child_text(simulation_control, "CalendarYear", str(start.year))
+    if disable_dst:
+        for element in root.iter():
+            if _local_name(element.tag) == "DSTObserved":
+                element.text = "false"
 
     _set_or_add_extension_path(
         root,
         "SchedulesFilePath",
-        "SoftwareInfo",
+        "BuildingSummary",
         schedule_filename,
         "schedule path",
     )
@@ -243,11 +262,24 @@ def _set_idf_object_fields(
     return idf_text[: match.start()] + rendered + idf_text[end + 1 :]
 
 
+def _idf_without_objects(idf_text: str, object_type: str) -> str:
+    """Remove every object of one IDF type, preserving all other objects."""
+    code = _idf_without_comments(idf_text)
+    matches = list(re.finditer(rf"(?im)^[ \t]*{re.escape(object_type)}[ \t]*,", code))
+    for match in reversed(matches):
+        end = code.find(";", match.end())
+        if end < 0:
+            raise HarnessError(f"benchmark IDF has an unterminated {object_type} object")
+        idf_text = idf_text[: match.start()] + idf_text[end + 1 :]
+    return idf_text
+
+
 def _idf_with_benchmark_controls(idf_text: str, fixture: FixtureSpec) -> str:
     start = datetime.fromisoformat(fixture.start_time)
     end = start + timedelta(days=fixture.duration_days - 1)
+    cleaned = _idf_without_objects(idf_text, "RunPeriodControl:DaylightSavingTime")
     updated = _set_idf_object_fields(
-        idf_text,
+        cleaned,
         "Building",
         {
             4: str(fixture.warmup.loads_tolerance),
@@ -376,6 +408,11 @@ def _validate_run_period(
                 f"IDF {idf_path} RunPeriod uses the weather-file daylight-saving period; "
                 "matched benchmark runs require local standard time"
             )
+        if _idf_objects_of_type(idf_text, "RunPeriodControl:DaylightSavingTime"):
+            raise HarnessError(
+                f"IDF {idf_path} retains a RunPeriodControl:DaylightSavingTime object; "
+                "matched benchmark runs require local standard time"
+            )
         actual_flag = _idf_field(fields, 14) or "No"
         expected_flag = "Yes" if fixture.weather_year == "actual" else "No"
         if actual_flag.lower() != expected_flag.lower():
@@ -443,20 +480,19 @@ def _validate_schedule_references(
             )
         if not candidate.is_file():
             raise HarnessError(f"IDF {idf_path} Schedule:File reference is missing: {candidate}")
-        minutes_raw = _idf_field(fields, 9)
-        if minutes_raw:
-            try:
-                minutes = int(minutes_raw)
-            except ValueError as error:
-                raise HarnessError(
-                    f"IDF {idf_path} Schedule:File minutes per item is not an integer: "
-                    f"{minutes_raw!r}"
-                ) from error
-            if minutes != expected_minutes:
-                raise HarnessError(
-                    f"IDF {idf_path} Schedule:File minutes per item is {minutes}, "
-                    f"expected {expected_minutes} for time_res_s={fixture.time_res_s}"
-                )
+        minutes_raw = _idf_field(fields, 9) or "60"
+        try:
+            minutes = int(minutes_raw)
+        except ValueError as error:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File minutes per item is not an integer: "
+                f"{minutes_raw!r}"
+            ) from error
+        if minutes != expected_minutes:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File minutes per item is {minutes}, "
+                f"expected {expected_minutes} for time_res_s={fixture.time_res_s}"
+            )
 
 
 def _validate_idf_against_fixture(
@@ -647,6 +683,21 @@ def _source_tree_sha256(root: Path) -> str:
     return sha256_text("\n".join(entries) + ("\n" if entries else ""))
 
 
+def _generation_diagnostics(generation_dir: Path, stderr: str) -> str:
+    parts: list[str] = []
+    log_path = generation_dir / "run" / "run.log"
+    try:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        log_text = ""
+    if log_text:
+        parts.append(f"run.log tail: {log_text[-_RUN_LOG_TAIL_CHARS:]}")
+    stderr_text = stderr.strip()
+    if stderr_text:
+        parts.append(f"stderr tail: {stderr_text[-_RUN_LOG_TAIL_CHARS:]}")
+    return "" if not parts else "; " + "; ".join(parts)
+
+
 def _prepare_matched_idf(
     fixture: FixtureSpec,
     work_dir: Path,
@@ -685,6 +736,9 @@ def _prepare_matched_idf(
     workflow = hpxml_dir / "workflow" / "run_simulation.rb"
     if not workflow.is_file():
         raise HarnessError(f"OpenStudio-HPXML workflow script not found: {workflow}")
+    meta_measure = hpxml_dir / "HPXMLtoOpenStudio" / "resources" / "meta_measure.rb"
+    if not meta_measure.is_file():
+        raise HarnessError(f"OpenStudio-HPXML meta_measure.rb not found: {meta_measure}")
     expected_hpxml = fixture.toolchain_versions["openstudio_hpxml_version"]
     actual_hpxml = _read_version_command([str(openstudio_path), str(workflow), "--version"])
     if expected_hpxml not in actual_hpxml:
@@ -720,35 +774,43 @@ def _prepare_matched_idf(
         ),
     }
     generation_dir = work_dir / "os_hpxml_generation"
-    command = [
-        str(openstudio_path),
-        str(workflow),
-        "-x",
-        str(work_dir / "home.xml"),
-        "-o",
-        str(generation_dir),
-        "--skip-simulation",
-        "--debug",
-    ]
+    run_dir = generation_dir / "run"
     caught: BaseException | None = None
     try:
+        try:
+            generation_dir.mkdir(parents=True, exist_ok=True)
+            driver = generation_dir / "translate_only.rb"
+            driver.write_text(_TRANSLATE_ONLY_DRIVER, encoding="utf-8")
+        except OSError as error:
+            raise HarnessError(
+                f"cannot stage OpenStudio-HPXML translation driver in {generation_dir}: {error}"
+            ) from error
+        command = [
+            str(openstudio_path),
+            str(driver),
+            str(hpxml_dir),
+            str(work_dir / "home.xml"),
+            str(run_dir),
+        ]
         measurement = run_measured_process(
             command,
             cwd=work_dir,
             env=thread_environment(),
             timeout_s=timeout_s,
         )
+        diagnostics = _generation_diagnostics(generation_dir, measurement.stderr)
         if measurement.timed_out:
-            raise HarnessError(f"OpenStudio-HPXML generation timed out after {timeout_s} s")
+            raise HarnessError(
+                f"OpenStudio-HPXML generation timed out after {timeout_s} s{diagnostics}"
+            )
         if measurement.error is not None:
-            detail = measurement.stderr.strip().splitlines()
-            suffix = f": {detail[-1]}" if detail else ""
-            raise HarnessError(f"OpenStudio-HPXML generation failed: {measurement.error}{suffix}")
-        generated = generation_dir / "in.idf"
+            raise HarnessError(
+                f"OpenStudio-HPXML generation failed: {measurement.error}{diagnostics}"
+            )
+        generated = run_dir / "in.idf"
         if not generated.is_file():
             raise HarnessError(
-                f"OpenStudio-HPXML generation did not produce {generated}; "
-                f"stderr tail: {measurement.stderr[-1000:]}"
+                f"OpenStudio-HPXML generation did not produce {generated}{diagnostics}"
             )
         destination = work_dir / "in.idf"
         _copy_file(generated, destination)
@@ -843,6 +905,7 @@ def _prepare_fixture(
         start_time=fixture.start_time,
         duration_days=fixture.duration_days,
         time_res_s=fixture.time_res_s,
+        disable_dst=mode == "matched_hpxml",
     )
     schedule_copy = work_dir / "in.schedules.csv"
     _copy_file(source_paths["schedule"], schedule_copy)
@@ -924,7 +987,7 @@ def _prepare_fixture(
 
     idf_path = work_dir / "in.idf"
     weather_source_sha = sha256_file(source_paths["weather"])
-    hashes: dict[str, str | None] = {
+    hashes: dict[str, str] = {
         "hpxml": sha256_file(normalized_hpxml),
         "schedule": sha256_file(schedule_copy),
         "weather_source": weather_source_sha,
@@ -942,6 +1005,10 @@ def _prepare_fixture(
         "weather_year": fixture.weather_year,
         "output_mode": fixture.output_mode,
         "weather_provenance": fixture.weather_provenance,
+        "site": fixture.site.to_dict(),
+        "source_hashes": {
+            key: ref.sha256 for key, ref in fixture.files.items()
+        },
         "warmup": {
             "loads_tolerance": fixture.warmup.loads_tolerance,
             "temperature_tolerance_c": fixture.warmup.temperature_tolerance_c,
@@ -1001,17 +1068,12 @@ def load_prepared(prepared_dir: Path) -> PreparedFixture:
         if not resolved.is_file():
             raise HarnessError(f"prepared fixture file is missing: {resolved}")
         resolved_files[key] = resolved
-    validated_hashes: dict[str, str | None] = {}
+    validated_hashes: dict[str, str] = {}
     for key in ("hpxml", "schedule", "weather_source", "weather_epw", "idf"):
         value = hashes.get(key)
-        if key != "idf" and not isinstance(value, str):
+        if not isinstance(value, str) or not value:
             raise HarnessError(f"prepared fixture metadata {path} lacks hashes.{key}")
-        if isinstance(value, str):
-            validated_hashes[key] = value
-        elif value is None:
-            validated_hashes[key] = None
-        else:
-            raise HarnessError(f"prepared fixture metadata {path} has invalid hashes.{key}")
+        validated_hashes[key] = value
     actual_checks = {
         "hpxml": resolved_files["hpxml"],
         "schedule": resolved_files["schedule"],
@@ -1020,8 +1082,8 @@ def load_prepared(prepared_dir: Path) -> PreparedFixture:
         "idf": resolved_files["idf"],
     }
     for key, file_path in actual_checks.items():
-        expected = validated_hashes.get(key)
-        if expected is not None and sha256_file(file_path) != expected:
+        expected = validated_hashes[key]
+        if sha256_file(file_path) != expected:
             raise HarnessError(
                 f"prepared file {file_path} no longer matches prepared.json hash {expected}"
             )

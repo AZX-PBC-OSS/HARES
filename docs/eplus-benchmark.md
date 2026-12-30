@@ -30,8 +30,12 @@ The harness:
   CSV before timing;
 - applies one explicit output channel contract per mode to both engines and
   verifies the HARES child actually returned the required report columns;
-- compares annual physical outputs descriptively with
-  `comparable`, `known-difference` and `not-comparable` labels.
+- provides the descriptive annual output comparison schema and classifier
+  (`comparable`, `known-difference` and `not-comparable` labels) for
+  caller-supplied annual values; automated annual output extraction from
+  EnergyPlus SQLite, HARES reports and published truth parquet is not yet
+  wired, so live records carry an empty `output_comparison` and unset
+  `output_hash` and reports state that explicitly.
 
 Non-goals:
 
@@ -71,10 +75,10 @@ output plus 15-minute zone and meter requests).
 
 Station elevation is the IDF `Site:Location` elevation (or the EPW `LOCATION`
 header). It is **not** the HPXML building-site elevation; for example Phoenix
-has a 346 m weather station and a 1135.2 m building site, so mixing the two
-would change the synthesized pressure and sky model. NZERTF uses the 134 m
-ERA5 grid-cell elevation from its weather synthesis; the HPXML value 439.63 is
-feet (the same site elevation), not 439.63 m. The HARES child receives the
+has a 346 m weather station and a 1135.2 ft (346 m) building site, so mixing
+the two would change the synthesized pressure and sky model. NZERTF uses the
+134 m ERA5 grid-cell elevation from its weather synthesis; the HPXML value
+439.63 is feet (the same site elevation), not 439.63 m. The HARES child receives the
 manifest station latitude, longitude, elevation and UTC offset as an explicit
 `SiteLocationOverride`, so its pressure and solar geometry use the same station
 as EnergyPlus rather than the HPXML building-site values.
@@ -251,12 +255,13 @@ fails the sample. Never mix different output modes in one comparison row.
    common run period, actual-weather mode, warm-up controls and output
    requests. Because the reconstructed EPW declares no daylight-saving
    period, matched runs also set EnergyPlus `Use Weather File Daylight Saving
-   Period` to `No` and HARES `daylight_saving` to `off`; both engines therefore
-   evaluate schedules in local standard time rather than applying HPXML DST on
-   only one side. For `published_idf_replay` it copies the cached IDF unchanged
-   apart from adding the explicit output requests: it does not rewrite
-   `Building` warm-up controls or `RunPeriod`, and the cached `RunPeriod` must
-   match the manifest start/duration. Both modes check IDF `Version`,
+   Period` to `No`, remove any `RunPeriodControl:DaylightSavingTime` object,
+   rewrite HPXML `DSTObserved` to `false`, and set HARES `daylight_saving` to
+   `off`; both engines therefore evaluate schedules in local standard time
+   rather than applying HPXML DST on only one side. For `published_idf_replay`
+   it copies the cached IDF unchanged apart from adding the explicit output
+   requests: it does not rewrite `Building` warm-up controls or `RunPeriod`,
+   and the cached `RunPeriod` must match the manifest start/duration. Both modes check IDF `Version`,
    `Timestep`, `RunPeriod`, and every `Schedule:File` reference (inside the
    prepared directory and pointing at the prepared schedule with matching
    minutes per item), and requires at least one `Schedule:File` so the staged
@@ -285,8 +290,10 @@ fails the sample. Never mix different output modes in one comparison row.
 4. A timeout kills the child process group, reaps it, removes the temporary
    output directory in `finally`, and records a failed sample. A nonzero exit
    or missing `eplusout.end`, `.eio` or `.err` is recorded as failed and never
-   averaged into a success. Severe errors unrelated to warm-up non-convergence
-   also fail the sample; warm-up severes remain visible in its convergence fields.
+   averaged into a success. A non-converged warm-up fails the sample
+   symmetrically in both engines with failing zone/check/cap or HARES warm-up
+   outcome details, and is excluded from summary statistics and paired ratios;
+   severe errors unrelated to warm-up non-convergence also fail the sample.
    Each sample records `output_bytes` (sum of EnergyPlus output-file bytes
    before cleanup, or the HARES report table's `polars_estimated_size_bytes`);
    the fixture snapshot records the first successful sample's `output_bytes`
@@ -310,7 +317,11 @@ load average, disk and tool provenance attached to the record.
 ## Output comparison and known differences
 
 `compare_annual_outputs` classifies each annual channel without applying any
-pass/fail threshold:
+pass/fail threshold. Automated extraction of annual values from EnergyPlus
+SQLite, HARES reports and published truth parquet is not yet computed in live
+runs: live records keep `output_comparison` empty and `output_hash` unset, and
+the Markdown report states that explicitly instead of omitting the section. The
+classifier below operates on caller-supplied channel values:
 
 - `comparable`: same definition and matched inputs, such as annual total site
   electricity, net electricity, PV, natural gas, domestic hot water and mean
@@ -323,17 +334,18 @@ pass/fail threshold:
   reported as absent, never as zero.
 
 The `output_hash` helper produces a canonical SHA-256 over selected annual
-values, and each run sample carries that field; a live record populates it once
-the annual outputs are extracted, so repeat equality is visible when measured
-runs are recorded. Hash equality is an output-consistency check, not an
+values, and each run sample carries that field (null in live records until
+annual outputs are extracted, so repeat equality becomes visible when measured
+runs are recorded). Hash equality is an output-consistency check, not an
 accuracy verdict. Existing accuracy gates remain in the calibration
 repository.
 
-For `published_idf_replay`, report EnergyPlus annual totals side by side with
-both the stored truth parquet and the harness run so the weather-reconstruction
-delta is visible. With `published_replay=True`, `abs_diff` and `rel_diff` use
-EnergyPlus minus published truth and the row is a `known-difference`, not a
-parity failure. A matched run with missing HARES values stays `not-comparable`.
+When annual values are supplied for `published_idf_replay`, the classifier
+reports EnergyPlus annual totals side by side with both the stored truth
+parquet and the harness run so the weather-reconstruction delta is visible.
+With `published_replay=True`, `abs_diff` and `rel_diff` use EnergyPlus minus
+published truth and the row is a `known-difference`, not a parity failure. A
+matched run with missing HARES values stays `not-comparable`.
 Replay records include the cached OSM `OS:Version` and a ResStock provenance
 entry with `release_prefix`, `building_id` and `metadata_row_hash` computed
 from the manifest fixture identity over the cached file SHA-256 hashes; the
@@ -349,13 +361,18 @@ is installed. The published truth parquet has no warm-up field and a
 successful simulation status does not prove warm-up convergence.
 
 `scripts/eplus_warmup.py` reads the exact EnergyPlus evidence formats:
-`Environment:WarmupDays,<n>` (EnergyPlus I/O Reference 26.1 — Simulation
-Parameters); the ten-field `Warmup Convergence Information` table and optional
-detailed rows; and the `** Severe  **` non-convergence message with its four
-`**   ~~~   **` comparison continuations (EnergyPlus ERM 26.1 — "Warmup
-Convergence"). EnergyPlus defaults are loads tolerance 0.04, temperature
-tolerance 0.4 C, minimum 1 day and maximum 25 days. Matched runs override the
-cap to 40 days for both engines; replay retains the cached model's cap.
+`Environment,<name>,<type>,...` blocks and per-environment
+`Environment:WarmupDays,<n>` records (EnergyPlus I/O Reference 26.1 —
+Simulation Parameters); the ten-field `Warmup Convergence Information` table
+and optional detailed rows; and the `** Severe  **` non-convergence message
+with its four `**   ~~~   **` comparison continuations (EnergyPlus ERM 26.1 —
+"Warmup Convergence"). The parser selects the single `RunPeriod` environment
+for the acceptance verdict and retains `SizingPeriod` rows and severe messages
+diagnostically, so design-day warm-up evidence is neither mistaken for a
+run-period failure nor counted as an unrelated severe error. EnergyPlus
+defaults are loads tolerance 0.04, temperature tolerance 0.4 C, minimum 1 day
+and maximum 25 days. Matched runs override the cap to 40 days for both
+engines; replay retains the cached model's cap.
 
 When a binary is available, verify the cached `bldg0462437` model without
 editing the cache:

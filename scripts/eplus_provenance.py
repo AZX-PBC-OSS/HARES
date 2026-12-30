@@ -31,13 +31,13 @@ class HostProvenance:
     glibc: str
     machine: str
     cpu_model: str
-    logical_cpus: int
+    logical_cpus: int | None
     physical_cores: int | None
-    memory_gib: float
+    memory_gib: float | None
     wsl2: bool
-    free_disk_gib: float
-    load_avg_start: tuple[float, float, float]
-    load_avg_end: tuple[float, float, float]
+    free_disk_gib: float | None
+    load_avg_start: tuple[float, float, float] | None
+    load_avg_end: tuple[float, float, float] | None
     power_mode: str
 
     def to_dict(self) -> dict[str, object]:
@@ -52,8 +52,10 @@ class HostProvenance:
             "memory_gib": self.memory_gib,
             "wsl2": self.wsl2,
             "free_disk_gib": self.free_disk_gib,
-            "load_avg_start": list(self.load_avg_start),
-            "load_avg_end": list(self.load_avg_end),
+            "load_avg_start": (
+                None if self.load_avg_start is None else list(self.load_avg_start)
+            ),
+            "load_avg_end": None if self.load_avg_end is None else list(self.load_avg_end),
             "power_mode": self.power_mode,
         }
 
@@ -132,7 +134,7 @@ def _parse_cpu_info() -> tuple[str, int | None]:
     return model, (len(cores) if cores else None)
 
 
-def _parse_memory_gib() -> float:
+def _parse_memory_gib() -> float | None:
     text = _read_optional_text(Path("/proc/meminfo"))
     if text is not None:
         for line in text.splitlines():
@@ -143,7 +145,7 @@ def _parse_memory_gib() -> float:
                         return float(parts[1]) / (1024.0 * 1024.0)
                     except ValueError:
                         break
-    return 0.0
+    return None
 
 
 def _parse_power_mode() -> str:
@@ -153,18 +155,18 @@ def _parse_power_mode() -> str:
     return "unknown"
 
 
-def _load_average() -> tuple[float, float, float]:
+def _load_average() -> tuple[float, float, float] | None:
     try:
         return os.getloadavg()
     except OSError:
-        return (0.0, 0.0, 0.0)
+        return None
 
 
-def _logical_cpus() -> int:
+def _logical_cpus() -> int | None:
     try:
         return len(os.sched_getaffinity(0))
     except (AttributeError, OSError):
-        return os.cpu_count() or 1
+        return os.cpu_count()
 
 
 def collect_host_provenance(path: Path | None = None) -> HostProvenance:
@@ -175,9 +177,9 @@ def collect_host_provenance(path: Path | None = None) -> HostProvenance:
     wsl2 = "microsoft" in kernel.lower() or "microsoft" in kernel_version.lower()
     cpu_model, physical_cores = _parse_cpu_info()
     try:
-        free_disk = shutil.disk_usage(disk_path).free / (1024.0**3)
+        free_disk: float | None = shutil.disk_usage(disk_path).free / (1024.0**3)
     except OSError:
-        free_disk = 0.0
+        free_disk = None
     load = _load_average()
     return HostProvenance(
         os_release=_parse_os_release(),

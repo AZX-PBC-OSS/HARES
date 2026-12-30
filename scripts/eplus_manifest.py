@@ -10,7 +10,7 @@ import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Final
 
@@ -385,6 +385,21 @@ def load_manifest(path: Path) -> BenchmarkManifest:
             raise ManifestError(f"{where}.start_time is not ISO-8601: {error}") from error
         if parsed_start.tzinfo is None:
             raise ManifestError(f"{where}.start_time must include a UTC offset, got {start_time!r}")
+        if (
+            parsed_start.hour,
+            parsed_start.minute,
+            parsed_start.second,
+            parsed_start.microsecond,
+        ) != (0, 0, 0, 0):
+            raise ManifestError(
+                f"{where}.start_time must be local midnight, got {start_time!r}"
+            )
+        expected_offset = timedelta(hours=site.utc_offset_h)
+        if parsed_start.utcoffset() != expected_offset:
+            raise ManifestError(
+                f"{where}.start_time UTC offset {parsed_start.utcoffset()} does not match "
+                f"site.utc_offset_h {site.utc_offset_h} ({expected_offset})"
+            )
         duration_days = _require_int(entry["duration_days"], f"{where}.duration_days")
         if duration_days < 1:
             raise ManifestError(f"{where}.duration_days must be >= 1, got {duration_days}")

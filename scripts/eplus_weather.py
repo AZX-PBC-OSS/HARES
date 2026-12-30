@@ -157,6 +157,19 @@ class StationHeader:
     utc_offset_h: float
     elevation_m: float
 
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "state_province": self.state_province,
+            "country": self.country,
+            "source": self.source,
+            "wmo": self.wmo,
+            "latitude_deg": self.latitude_deg,
+            "longitude_deg": self.longitude_deg,
+            "utc_offset_h": self.utc_offset_h,
+            "elevation_m": self.elevation_m,
+        }
+
     def __post_init__(self) -> None:
         for label, value in (
             ("station name", self.name),
@@ -624,6 +637,10 @@ def validate_epw_alignment(
     duration_days: int,
 ) -> WeatherAlignment:
     """Fail-closed preflight comparing prepared EPW outdoor air to its source CSV."""
+    if duration_days < 1:
+        raise WeatherConversionError(
+            f"weather alignment failed: duration_days must be >= 1, got {duration_days}"
+        )
     try:
         raw_bytes = source_csv.read_bytes()
         csv_text = raw_bytes.decode("utf-8-sig")
@@ -659,16 +676,14 @@ def validate_epw_alignment(
             "exceeds 0.05 C"
         )
     start = datetime.fromisoformat(requested_start).replace(tzinfo=None)
-    if (first_timestamp.year, first_timestamp.month, first_timestamp.day) != (
-        start.year,
-        start.month,
-        start.day,
-    ):
+    requested_end = start + timedelta(days=duration_days)
+    # Source CSV rows are end-of-interval stamps, so the first row covers the
+    # interval ending one hour after the requested local start.
+    if first_timestamp > start + timedelta(hours=1):
         raise WeatherConversionError(
             f"weather alignment failed: weather starts {first_timestamp.isoformat()}, "
-            f"requested run starts {requested_start}"
+            f"after the requested run start {requested_start}"
         )
-    requested_end = start + timedelta(days=duration_days)
     if source_rows[-1].timestamp < requested_end:
         raise WeatherConversionError(
             f"weather alignment failed: weather ends {source_rows[-1].timestamp.isoformat()}, "

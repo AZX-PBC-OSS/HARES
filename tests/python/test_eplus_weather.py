@@ -357,3 +357,171 @@ def test_sky_cover_uses_long_dark_run_default(tmp_path: Path) -> None:
     data = _epw_data_rows(output.read_text(encoding="utf-8"))
     assert all(float(row[22]) == pytest.approx(5.0) for row in data)
     assert all(float(row[23]) == pytest.approx(5.0) for row in data)
+
+
+def test_validate_epw_alignment_accepts_covered_mid_year_run(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = tmp_path / "weather.epw"
+    _sut.convert_resstock_csv_to_epw(weather_csv, _station(), epw)
+
+    alignment = _sut.validate_epw_alignment(
+        weather_csv,
+        epw,
+        requested_start="2018-07-01T00:00:00-07:00",
+        duration_days=30,
+    )
+
+    assert alignment.requested_start == "2018-07-01T00:00:00-07:00"
+    assert alignment.requested_days == 30
+    assert alignment.max_abs_dry_bulb_diff_c == 0.0
+
+
+def _aligned_epw(weather_csv: Path, tmp_path: Path) -> Path:
+    epw = tmp_path / "weather.epw"
+    _sut.convert_resstock_csv_to_epw(weather_csv, _station(), epw)
+    return epw
+
+
+def test_validate_epw_alignment_accepts_exact_dry_bulb_boundary(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+    lines = epw.read_text(encoding="utf-8").splitlines()
+    fields = lines[8].split(",")
+    fields[6] = "-4.95"
+    lines[8] = ",".join(fields)
+    epw.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    alignment = _sut.validate_epw_alignment(
+        weather_csv,
+        epw,
+        requested_start="2018-01-01T00:00:00-07:00",
+        duration_days=365,
+    )
+
+    assert alignment.max_abs_dry_bulb_diff_c == pytest.approx(0.05, abs=1e-9)
+
+
+def test_validate_epw_alignment_rejects_dry_bulb_above_boundary(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+    lines = epw.read_text(encoding="utf-8").splitlines()
+    fields = lines[8].split(",")
+    fields[6] = "-4.94"
+    lines[8] = ",".join(fields)
+    epw.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(_sut.WeatherConversionError, match="exceeds 0.05 C"):
+        _sut.validate_epw_alignment(
+            weather_csv,
+            epw,
+            requested_start="2018-01-01T00:00:00-07:00",
+            duration_days=365,
+        )
+
+
+def test_validate_epw_alignment_rejects_row_count_mismatch(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+    lines = epw.read_text(encoding="utf-8").splitlines()
+    epw.write_text("\n".join(lines[:-1]) + "\n", encoding="utf-8")
+
+    with pytest.raises(_sut.WeatherConversionError, match="EPW has 8759 rows"):
+        _sut.validate_epw_alignment(
+            weather_csv,
+            epw,
+            requested_start="2018-01-01T00:00:00-07:00",
+            duration_days=365,
+        )
+
+
+def test_validate_epw_alignment_rejects_timestamp_mismatch(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+    lines = epw.read_text(encoding="utf-8").splitlines()
+    fields = lines[8].split(",")
+    fields[3] = "2"
+    lines[8] = ",".join(fields)
+    epw.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    with pytest.raises(_sut.WeatherConversionError, match="EPW timestamp"):
+        _sut.validate_epw_alignment(
+            weather_csv,
+            epw,
+            requested_start="2018-01-01T00:00:00-07:00",
+            duration_days=365,
+        )
+
+
+def test_validate_epw_alignment_rejects_start_before_weather_coverage(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+
+    with pytest.raises(_sut.WeatherConversionError, match="after the requested run start"):
+        _sut.validate_epw_alignment(
+            weather_csv,
+            epw,
+            requested_start="2017-12-31T00:00:00-07:00",
+            duration_days=1,
+        )
+
+
+def test_validate_epw_alignment_rejects_end_past_weather_coverage(
+    weather_csv: Path, tmp_path: Path
+) -> None:
+    epw = _aligned_epw(weather_csv, tmp_path)
+
+    with pytest.raises(_sut.WeatherConversionError, match="weather ends"):
+        _sut.validate_epw_alignment(
+            weather_csv,
+            epw,
+            requested_start="2018-12-31T00:00:00-07:00",
+            duration_days=2,
+        )
+
+
+def _write_dark_gap_csv(tmp_path: Path, name: str, *, dark_hours: int) -> Path:
+    rows = _synthetic_rows(2018)
+    for row in rows:
+        row[5] = "0.00"
+        row[6] = "0.00"
+        row[7] = "0.00"
+    before = 500
+    after = before + 1 + dark_hours
+    for index in (before, after):
+        rows[index][5] = "600.00"
+        rows[index][6] = "450.00"
+        rows[index][7] = "150.00"
+    return _write_csv(tmp_path / name, rows)
+
+
+def test_dark_run_of_exactly_48_hours_is_interpolated(tmp_path: Path) -> None:
+    csv_path = _write_dark_gap_csv(tmp_path, "gap48.csv", dark_hours=48)
+    output = tmp_path / "gap48.epw"
+    _sut.convert_resstock_csv_to_epw(csv_path, _station(), output)
+    data = _epw_data_rows(output.read_text(encoding="utf-8"))
+
+    expected = _expected_cover(600.0, 150.0)
+    for index in range(501, 549):
+        assert float(data[index][22]) == pytest.approx(expected)
+        assert float(data[index][23]) == pytest.approx(expected)
+    assert float(data[0][22]) == pytest.approx(5.0)
+
+
+def test_dark_run_of_49_hours_uses_long_run_default(tmp_path: Path) -> None:
+    csv_path = _write_dark_gap_csv(tmp_path, "gap49.csv", dark_hours=49)
+    output = tmp_path / "gap49.epw"
+    _sut.convert_resstock_csv_to_epw(csv_path, _station(), output)
+    data = _epw_data_rows(output.read_text(encoding="utf-8"))
+
+    expected = _expected_cover(600.0, 150.0)
+    assert float(data[500][22]) == pytest.approx(expected)
+    assert float(data[550][22]) == pytest.approx(expected)
+    for index in range(501, 550):
+        assert float(data[index][22]) == pytest.approx(5.0)
+        assert float(data[index][23]) == pytest.approx(5.0)
