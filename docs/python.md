@@ -2866,14 +2866,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
   warm-up-diagnostics change alone, only the unconverged golden
   `der_pv_battery_ev_900s` carried `health.warmup.residuals.failing_zones`
   (zone 1 failing the daily cooling load check); under the exact
-  interior-exchange physics captured with the profile landing that residual
-  passes the load tolerance again, so the committed golden carries the
+  interior-exchange physics that residual passes the load tolerance again,
+  so the committed golden carries the
   converged residuals and no `failing_zones` entry, with frame digests,
   metrics, and resolved product unchanged.
 - 2026-12-30: Explicit physics profiles (`accurate` default, `fast` explicit
   provisional opt-in) and the explicit-profile golden recapture. All twelve committed
   manifests now declare `physics_profile = "accurate"`, and their golden documents
-  were re-captured cleanly on the rebased tree with matching headers (payload
+  were re-captured cleanly with matching headers (payload
   digests unchanged from the exact interior-exchange capture; only the header
   `physics_profile` and `git_head` provenance moved):
   `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,

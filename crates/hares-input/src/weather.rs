@@ -846,10 +846,11 @@ pub enum WeatherTimezoneSource {
     /// when the caller declared no explicit UTC offset. The site resolver
     /// ignores it and resolves the offset from its own coordinates.
     CoordinateDerived,
-    /// `timezone_offset_h` is a parse-time `0.0` placeholder for a format with
-    /// no embedded location (a header-only ResStock CSV read), not a declared
-    /// value. The site resolver ignores it and resolves the offset from its own
-    /// site coordinates.
+    /// `timezone_offset_h` is a placeholder rather than a declared value: the
+    /// `0.0` written by a header-only ResStock CSV read (the format has no
+    /// embedded location) or by a site-only metadata placeholder. The site
+    /// resolver ignores it and resolves the offset from its own site
+    /// coordinates.
     Placeholder,
 }
 
@@ -922,7 +923,7 @@ pub struct WeatherMeta {
     /// and `has_embedded_location` is orthogonal and never substitutes for it.
     pub pressure_source: PressureSource,
     /// Whether `timezone_offset_h` is authoritative, coordinate-derived, or a
-    /// parse-time placeholder. Required and non-defaulted, parallel to
+    /// placeholder. Required and non-defaulted, parallel to
     /// `pressure_source`.
     pub timezone_source: WeatherTimezoneSource,
 }

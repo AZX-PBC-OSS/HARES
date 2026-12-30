@@ -52,7 +52,7 @@ impl ProfileArm {
 }
 
 /// The Fast arm for single-run (profile-neutral) benchmark fixtures and the
-/// introducing PR's base-paired benchmarks: the existing criterion ID stays
+/// base-paired benchmarks: the existing criterion ID stays
 /// byte-for-byte stable and runs Fast explicitly.
 pub const FAST_ARM: ProfileArm = ProfileArm {
     profile: PhysicsProfile::Fast,

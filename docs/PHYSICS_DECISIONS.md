@@ -7783,7 +7783,7 @@ implementation and not a silent downgrade. In this release it is
 **provisional and unadvertised**: it carries no measured validation envelope,
 no BESTEST/A3/EnergyPlus-parity claim, no performance claim, and no committed
 Fast golden fixtures. Its pre-registered validation plan and ceilings are in
-`docs/validation.md`; public Fast acceptance waits for that validation landing.
+`docs/validation.md`; public Fast acceptance waits for that validation campaign.
 Accurate remains the correctness default. Both profiles keep the same solver,
 the same shared non-interior-exchange physics (exterior skin/convection and
 longwave, solar, infiltration, multi-zone doorway mixing and partitions,
@@ -7880,8 +7880,8 @@ TARP within about 0.12% on vertical surfaces at the 12.9 K reference
 temperature difference; it is the same baseline the Accurate projection
 linearizes around. **Known limitations and scope:** agreement varies with
 the temperature difference, and the film ignores its live value and direction
-(the branch choice can change the coefficient severalfold—the frozen horizontal
-values alone are 4.040 versus 0.948—and buoyancy on a sunlit floor or cold
+(the branch choice can change the coefficient severalfold; the frozen horizontal
+values alone are 4.040 versus 0.948, and buoyancy on a sunlit floor or cold
 ceiling is not captured), so Fast should not be used where surface-film
 directionality or comfort extremes are the quantity of interest.
 
@@ -8078,7 +8078,7 @@ Compare, Delta, compare_all_one, and materialize. The ResStock adapter passes
 the manifest's profile to `Fleet::from_resstock`. All twelve committed golden
 manifests and headers explicitly declare `accurate`; no golden format version
 field exists, and Fast golden manifests are deferred to the validation
-landing.
+campaign.
 
 Pinning tests: `crates/hares-input/src/config.rs`,
 `crates/hares-core/src/dwelling/physics_plan.rs`,

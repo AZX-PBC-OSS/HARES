@@ -471,7 +471,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ControlSignal`, capability bits and validation, the checkpoint version
   (`40`), the thermal snapshot schema (`9`), the per-equipment checkpoint
   versions, and the fleet envelope version (`3`) are unchanged. Measured on
-  this branch, default path: the 60 s delivered energy sits within 1 percent
+  the default path: the 60 s delivered energy sits within 1 percent
   of the 900 s energy on the six-hour heating and cooling resolution sweeps
   with no 240-to-300 s cliff (0.075 and 0.038 percent), the 60 s OCHRE parity
   conditioned-zone mean absolute error measures between 0.065 and 0.081 C on

@@ -636,7 +636,7 @@ profile against the manifest's before any simulation, frame digest, or file
 write, failing with typed `FrameGoldenError::PhysicsProfileMismatch` naming
 the golden path, header profile, and manifest profile. All committed
 manifests and golden headers explicitly declare `accurate`; Fast golden
-manifests are deferred to the validation landing.
+manifests are deferred to the validation campaign.
 
 ---
 

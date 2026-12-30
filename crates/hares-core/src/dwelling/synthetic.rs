@@ -281,8 +281,8 @@ pub(crate) struct SyntheticWeatherConfig {
     /// Constant deep-ground temperature override [°C].
     ///
     /// When `Some(t)`, overrides the generated weather's temporal-mean ground
-    /// temperature (which otherwise is the mean of the dry-bulb series — for
-    /// a constant synthetic profile, `outdoor_temp_c`) and replaces every
+    /// temperature (which otherwise is the mean of the dry-bulb series; for a
+    /// constant synthetic profile, `outdoor_temp_c`) and replaces every
     /// EPW-derived ground temperature row with the constant `t`. Non-finite
     /// values are rejected on both paths.
     ///

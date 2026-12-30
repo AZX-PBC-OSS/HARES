@@ -31,7 +31,7 @@ pub(super) struct SolverBoundary {
     pub(super) surface_id: u32,
     pub(super) area_m2: f64,
     pub(super) boundary_category: Option<BoundaryCategory>,
-    /// Tilt [°] of the face this boundary presents to its interior zone —
+    /// Tilt [°] of the face this boundary presents to its interior zone; it
     /// differs from the boundary's outward convention when the interior
     /// zone lies BELOW the boundary: an attic floor presents a ceiling
     /// (tilt 0) to the conditioned zone beneath it. Drives the cosine

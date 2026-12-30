@@ -45,8 +45,8 @@
 # the Fast arm, kept byte-for-byte stable so it pairs like-for-like against
 # the legacy base at 1.20. The same ID with a final `/accurate` segment is
 # the Accurate arm under the same target and group. Pairing keys on the
-# full criterion ID, so the two arms never cross-pair: on the introducing
-# PR a new `/accurate` ID has no base sample and is reported unpaired (never
+# full criterion ID, so the two arms never cross-pair: when a `/accurate`
+# ID is first added it has no base sample and is reported unpaired (never
 # gated); once the base carries it too, both arms pair and gate
 # independently at the same threshold.
 #

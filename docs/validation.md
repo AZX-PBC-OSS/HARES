@@ -73,7 +73,7 @@ unchanged measured baseline.
 
 ### Pre-registered Fast-vs-Accurate validation plan
 
-The validation landing compares both profiles on identical inputs (same
+The validation campaign compares both profiles on identical inputs (same
 release binary, inputs, weather, start, duration, resolution, warm-up,
 reports, and seeds) across four corpora:
 
@@ -166,7 +166,7 @@ acceptance; Accurate vectors and thresholds do not change.
 | Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
 
 The profile validation test suite, metric kernel, declared-envelope artifact,
-and dedicated CI job land with the upcoming validation landing. This release
+and dedicated CI job arrive with that validation campaign. This release
 records the pre-registered plan and ceilings only; it makes no measured Fast
 envelope claim. A Fast failure narrows Fast's documented scope or prevents
 public Fast acceptance; measured ceilings are never widened after measurement,
