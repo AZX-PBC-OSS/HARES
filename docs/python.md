@@ -2850,14 +2850,15 @@ Maturin builds against the Python in the active virtualenv. Verify with
   or physics changes: no shipped HVAC class reports a non-zero radiant HVAC
   gain, so the frames, metrics and resolved products of every golden are
   unchanged. The checkpointed `RunHealth.warmup` shape changes, so
-  `CHECKPOINT_VERSION` advances from `44` to `45` with the pinned schema
-  digest re-pinned and the fuzz checkpoint seeds refreshed. On the #350 tree
-  only the unconverged golden `der_pv_battery_ev_900s` carried
-  `health.warmup.residuals.failing_zones` (zone 1 failing the daily cooling
-  load check); under the exact interior-exchange physics captured with the
-  profile landing that residual passes the load tolerance again, so the
-  committed golden carries the converged residuals and no `failing_zones`
-  entry, with frame digests, metrics, and resolved product unchanged.
+  `CHECKPOINT_VERSION` advances from `43` to `44` with the pinned schema
+  digest re-pinned and the fuzz checkpoint seeds refreshed. On the
+  warm-up-diagnostics change alone, only the unconverged golden
+  `der_pv_battery_ev_900s` carried `health.warmup.residuals.failing_zones`
+  (zone 1 failing the daily cooling load check); under the exact
+  interior-exchange physics captured with the profile landing that residual
+  passes the load tolerance again, so the committed golden carries the
+  converged residuals and no `failing_zones` entry, with frame digests,
+  metrics, and resolved product unchanged.
 - 2026-12-30: Explicit physics profiles (`accurate` default, `fast` explicit
   provisional opt-in) and the explicit-profile golden recapture. All twelve committed
   manifests now declare `physics_profile = "accurate"`, and their golden documents
