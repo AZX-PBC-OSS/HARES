@@ -225,6 +225,7 @@ incremental state on: run the build through `make` (which pins
 | `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, ruff, pyright, `PYTHONPATH=python uv run --no-sync pyright --verifytypes hares --ignoreexternal` |
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
+| `make test-scriptf` | the `experimental-scriptf`-gated tests in the four `hares-core` targets (fails if the feature adds no executable tests, adds one outside those targets, or ignores one) |
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
 | `make fmt` | `cargo fmt` across the workspace, `tools/panic_hook_gate` and `fuzz` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |
@@ -474,6 +475,23 @@ For failing tests, nextest shows output automatically in the failure report.
 ```bash
 cargo nextest run --run-ignored all
 ```
+
+### Experimental ScriptF tests
+
+`experimental-scriptf` is non-default, so `make test`, `make test-rust` and
+the default, dst, profiling and observe CI lanes do not run its gated tests.
+Run them on their own with:
+
+```bash
+make test-scriptf
+```
+
+The target runs the four `hares-core` test targets that carry the gated tests
+(the lib unit tests plus `bestest_strict_b8`, `wiring_properties` and
+`natural_ventilation_stack`). Before running, it collects the tests with and
+without the feature across the whole `hares-core` package and fails unless the
+feature adds at least one non-ignored test and every feature-added test is
+selected by those four targets.
 
 ### nextest vs cargo test
 
