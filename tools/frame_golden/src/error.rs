@@ -44,6 +44,15 @@ pub enum FrameGoldenError {
     #[error("materialized frames unavailable: {0}")]
     MaterializedFrames(String),
 
+    #[error(
+        "physics profile mismatch for golden {golden_path}: header profile {header_profile}, manifest profile {manifest_profile}"
+    )]
+    PhysicsProfileMismatch {
+        golden_path: PathBuf,
+        header_profile: hares_input::PhysicsProfile,
+        manifest_profile: hares_input::PhysicsProfile,
+    },
+
     #[error("usage: {0}")]
     Usage(String),
 }

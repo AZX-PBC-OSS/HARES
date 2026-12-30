@@ -19,6 +19,7 @@ defaults = "python/hares/defaults"
 "pv/premium_470.toml" = "python/hares/defaults/generator/efficiency_curve.toml"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600

@@ -6,6 +6,7 @@ defaults = "python/hares/defaults"
 "envelope/Envelope Materials.csv" = "tests/fixtures/golden/consumer_shape_envelope_materials.csv"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2018-01-01T00:00:00-08:00"
 duration = 31536000
 time_res = 900

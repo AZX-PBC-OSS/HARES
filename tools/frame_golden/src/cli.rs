@@ -395,7 +395,9 @@ pub fn execute(command: Command) -> FrameGoldenResult<i32> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             let frames_dir = capture::frames_dir_for(&root, &fixture_name);
-            let golden = load_golden_doc(&capture::committed_golden_path(&manifest_path))?;
+            let golden_path = capture::committed_golden_path(&manifest_path);
+            let golden = load_golden_doc(&golden_path)?;
+            capture::check_physics_profile(&loaded, &golden_path, &golden)?;
             let products = run_products(&loaded, &root, RunOutput::Full, None)?;
             let report = compare::compare_run(
                 &fixture_name,
@@ -448,7 +450,9 @@ pub fn execute(command: Command) -> FrameGoldenResult<i32> {
                 .map(|s| s.to_string_lossy().to_string())
                 .unwrap_or_default();
             let frames_dir = capture::frames_dir_for(&root, &fixture_name);
-            let golden = load_golden_doc(&capture::committed_golden_path(&manifest_path))?;
+            let golden_path = capture::committed_golden_path(&manifest_path);
+            let golden = load_golden_doc(&golden_path)?;
+            capture::check_physics_profile(&loaded, &golden_path, &golden)?;
             let products = run_products(&loaded, &root, RunOutput::Full, None)?;
             let report =
                 compare::delta_run(&fixture_name, &golden, &frames_dir, &products, &columns)?;
@@ -488,7 +492,9 @@ pub fn execute(command: Command) -> FrameGoldenResult<i32> {
 /// comparison failures.
 fn compare_all_one(path: &Path, name: &str, root: &Path) -> FrameGoldenResult<CompareReport> {
     let loaded = GoldenManifest::load(path)?;
-    let golden = load_golden_doc(&capture::committed_golden_path(path))?;
+    let golden_path = capture::committed_golden_path(path);
+    let golden = load_golden_doc(&golden_path)?;
+    capture::check_physics_profile(&loaded, &golden_path, &golden)?;
     let products = run_products(&loaded, root, RunOutput::Full, None)?;
     let frames_dir = capture::frames_dir_for(root, name);
     compare::compare_run(name, &golden, &products, &None, Some(&frames_dir))

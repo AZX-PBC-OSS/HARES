@@ -3,9 +3,10 @@
 //! Both run a manifest through the adapter, build the golden document from
 //! the run's products, write the committed `.golden.json` next to the
 //! manifest, and (when asked) write the full frames as ZSTD Parquet under
-//! the local frames directory. `materialize` additionally refuses to
-//! produce frames whose digests differ from the committed golden: it
-//! exists to obtain the exact reference frames of a capture.
+//! the local frames directory. `materialize` additionally refuses a
+//! header/manifest physics-profile mismatch and frames whose digests differ
+//! from the committed golden: it exists to obtain the exact reference
+//! frames of a capture.
 
 use std::path::{Path, PathBuf};
 
@@ -40,6 +41,7 @@ fn build_doc(
             crate::manifest::ManifestKind::Fleet => "fleet".to_string(),
             crate::manifest::ManifestKind::ResstockFleet => "resstock_fleet".to_string(),
         },
+        physics_profile: manifest.physics_profile()?,
         features: manifest.feature_names(),
         defaults_dir: products.defaults_dir.clone(),
         defaults_digest: products.defaults_digest.clone(),
@@ -72,6 +74,25 @@ pub fn check_features(manifest: &GoldenManifest, manifest_path: &Path) -> FrameG
             manifest: manifest_path.to_path_buf(),
             required: manifest.feature_names(),
             running: running_features(),
+        });
+    }
+    Ok(())
+}
+
+/// Enforces the committed golden header's physics profile before any
+/// simulation, digest or write: a fresh run is only comparable against a
+/// golden captured under the manifest's own profile.
+pub fn check_physics_profile(
+    manifest: &GoldenManifest,
+    golden_path: &Path,
+    golden: &GoldenDoc,
+) -> FrameGoldenResult<()> {
+    let manifest_profile = manifest.physics_profile()?;
+    if golden.physics_profile != manifest_profile {
+        return Err(FrameGoldenError::PhysicsProfileMismatch {
+            golden_path: golden_path.to_path_buf(),
+            header_profile: golden.physics_profile,
+            manifest_profile,
         });
     }
     Ok(())
@@ -124,6 +145,7 @@ pub fn materialize(
         ))
     })?;
     let committed = GoldenDoc::from_bytes(&committed_bytes)?;
+    check_physics_profile(&manifest, &golden_path, &committed)?;
 
     let products = adapter_run(&manifest, repo_root, RunOutput::Full, None)?;
     let doc = build_doc(&manifest, &products, repo_root)?;

@@ -1,9 +1,10 @@
 {
   "kind": "dwelling",
+  "physics_profile": "accurate",
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "8619a3a8748dbaafa3da141815a814f312dfd7464a2032f96e3026a830f35dbf",
-  "git_head": "447ce4713c2b601fddbe54edc2f93a94af701a5e",
+  "git_head": "27051bdd59f86bccbfcdf8279525702eae649adf",
   "git_dirty": false,
   "metrics": [
     {
