@@ -11,8 +11,9 @@
 //!   `experimental-scriptf` construction with the ScriptF method named.
 //!   The selector's fingerprint is asserted (the arm's interior-LWR
 //!   injection activity is nonzero where the control's is identically
-//!   zero, and the resolved read-back is unchanged), so the recorded
-//!   annual delta is the method's response alone.
+//!   zero, the resolved input read-back is unchanged, and the resolved
+//!   physics reports the experimental identity), so the recorded annual
+//!   delta is the method's response alone.
 //! - **Arm b - the MRT linearization delta**: post-processing over the
 //!   ScriptF arm's observed per-surface temperatures: the exact T⁴
 //!   radiosity flux the arm's own diagnostics report, against the
@@ -219,6 +220,38 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
         case.id
     );
     let resolved = dwelling.resolved_model().clone();
+    let expected_window_model = if dwelling
+        .thermal_solver()
+        .config()
+        .interior_exchange
+        .window_surfaces
+        .is_empty()
+    {
+        hares_core::WindowInteriorConvectionModel::StaticUFactorFilm
+    } else {
+        hares_core::WindowInteriorConvectionModel::Iso15099
+    };
+    let expected_physics = match method {
+        InteriorLwrMethod::StarMesh => hares_core::ResolvedPhysics {
+            profile: hares_core::ResolvedPhysicsProfile::Accurate,
+            interior_longwave: hares_core::InteriorLongwaveModel::StarMeshExactT4,
+            interior_convection: hares_core::InteriorConvectionModel::TarpPerStep,
+            window_interior_convection: expected_window_model,
+        },
+        InteriorLwrMethod::ScriptF => hares_core::ResolvedPhysics {
+            profile: hares_core::ResolvedPhysicsProfile::ExperimentalScriptF,
+            interior_longwave: hares_core::InteriorLongwaveModel::ScriptFExperimental,
+            interior_convection: hares_core::InteriorConvectionModel::AshraeSimpleFrozen,
+            window_interior_convection:
+                hares_core::WindowInteriorConvectionModel::StaticUFactorFilm,
+        },
+    };
+    assert_eq!(
+        resolved.physics, expected_physics,
+        "case {} ({method:?}): the resolved physics read-back must report the experimental identity \
+         truthfully",
+        case.id
+    );
 
     let dt_hours = case.timestep_seconds as f64 / 3600.0;
     let mut record = ArmRecord {
@@ -521,7 +554,7 @@ fn epw_monthly_ground_c() -> [f64; 12] {
 const BESTEST_CONSTANT_GROUND_C: f64 = 10.0;
 
 /// One case's arm pair: the control rerun pinned bitwise, the ScriptF
-/// arm's selector fingerprint proven (the resolved read-back unchanged,
+/// arm's selector fingerprint proven (the resolved input read-back unchanged,
 /// the injection activity nonzero), the deltas printed.
 fn run_case_arms(case_id: &str) {
     let case = arm_case(case_id);
@@ -550,9 +583,10 @@ fn run_case_arms(case_id: &str) {
         "case {}: ScriptF carries no Schur-wired interior convection surfaces",
         case_id
     );
-    // The resolved read-back's input identity is unchanged: the same
-    // boundaries, windows, infiltration, site and clock the control
-    // resolved. The method selection is not a resolved input; what the
+    // The resolved input read-back is unchanged: the same boundaries,
+    // windows, infiltration, site and clock the control resolved, while the
+    // resolved physics identity reports the experimental arm. The method
+    // selection is not a resolved input; what the
     // read-back can legitimately carry differently is the autosized
     // equipment capacity, whose sizing solve runs through the assembled
     // envelope and so responds to the method - recorded below as a side

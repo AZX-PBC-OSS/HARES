@@ -376,7 +376,7 @@ impl ThermalSolver {
     fn joint_background_prefix(&mut self) -> Result<(), ThermalSolverError> {
         let mut late_delta_applied = false;
         {
-            let base_background = if self.config.interior_convection_surfaces.is_empty() {
+            let base_background = if !self.config.has_nonlinear_interior_exchange() {
                 &self.last_u
             } else {
                 &self.interior_convection_pre_u
@@ -468,7 +468,9 @@ impl ThermalSolver {
         if self.ideal_response_buf.len() != n_states {
             self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
         }
-        if self.ideal_convection_trial_u.len() != input_dim {
+        if self.config.has_nonlinear_interior_exchange()
+            && self.ideal_convection_trial_u.len() != input_dim
+        {
             self.ideal_convection_trial_u = nalgebra::DVector::zeros(input_dim).into();
         }
 

@@ -38,6 +38,107 @@ pub use hares_input::{
     EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutRowRef, RowSelection,
 };
 
+/// The effective physics profile and interior-exchange models the built
+/// solver actually runs, read back from its assembled metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedPhysics {
+    /// The effective physics identity: persisted profile or experimental
+    /// ScriptF arm.
+    pub profile: ResolvedPhysicsProfile,
+    /// The effective interior longwave model.
+    pub interior_longwave: InteriorLongwaveModel,
+    /// The effective interior convection model.
+    pub interior_convection: InteriorConvectionModel,
+    /// The effective window interior-convection model.
+    pub window_interior_convection: WindowInteriorConvectionModel,
+}
+
+/// The effective physics identity: the persisted two-value profile, or the
+/// readback-only experimental ScriptF identity for the residual-attribution
+/// construction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedPhysicsProfile {
+    Accurate,
+    Fast,
+    ExperimentalScriptF,
+}
+
+impl ResolvedPhysicsProfile {
+    /// The stable token the read-back records.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accurate => "accurate",
+            Self::Fast => "fast",
+            Self::ExperimentalScriptF => "experimental_script_f",
+        }
+    }
+}
+
+/// The effective interior longwave model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteriorLongwaveModel {
+    /// Exact-T^4 StarMesh enclosure correction over an emitted multi-face
+    /// enclosure.
+    StarMeshExactT4,
+    /// The baked 293.15 K linearised StarMesh conductance.
+    StarMeshLinearized293K,
+    /// The experimental ScriptF per-step radiosity arm.
+    ScriptFExperimental,
+}
+
+impl InteriorLongwaveModel {
+    /// The stable token the read-back records.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::StarMeshExactT4 => "star_mesh_exact_t4",
+            Self::StarMeshLinearized293K => "star_mesh_linearized_293k",
+            Self::ScriptFExperimental => "script_f_experimental",
+        }
+    }
+}
+
+/// The effective interior convection model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InteriorConvectionModel {
+    /// The per-step two-sided TARP projection.
+    TarpPerStep,
+    /// The frozen ASHRAE Simple orientation films baked into the A-matrix.
+    AshraeSimpleFrozen,
+}
+
+impl InteriorConvectionModel {
+    /// The stable token the read-back records.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::TarpPerStep => "tarp_per_step",
+            Self::AshraeSimpleFrozen => "ashrae_simple_frozen",
+        }
+    }
+}
+
+/// The effective window interior-convection model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowInteriorConvectionModel {
+    /// Dynamic ISO 15099 interior window convection.
+    Iso15099,
+    /// The static U-factor decomposition film.
+    StaticUFactorFilm,
+}
+
+impl WindowInteriorConvectionModel {
+    /// The stable token the read-back records.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Iso15099 => "iso_15099",
+            Self::StaticUFactorFilm => "static_u_factor_film",
+        }
+    }
+}
+
 /// The envelope half of the read-back, computed where the RC network is
 /// assembled (`build_default_solvers`) and carried to the dwelling's
 /// assembly, which adds the equipment's half.
@@ -79,6 +180,9 @@ pub struct ResolvedModel {
     /// geometry/provenance, or `None` when the dwelling has no operable
     /// windows.
     pub natural_ventilation: Option<ResolvedNaturalVentilation>,
+    /// The effective physics profile and interior-exchange models the built
+    /// solver uses, from the plan validation and the built solver metadata.
+    pub physics: ResolvedPhysics,
     pub site: SiteLocation,
     /// The run's horizon and clock, so a caller can check a table's row
     /// count against the engine.
@@ -847,8 +951,48 @@ pub(crate) fn resolved_infiltration(
 #[cfg(test)]
 mod tests {
     use super::{
-        RValueSource, ResolvedLayer, resolved_envelope, resolved_layers, same_zone_kept_layers,
+        InteriorConvectionModel, InteriorLongwaveModel, RValueSource, ResolvedLayer,
+        ResolvedPhysicsProfile, WindowInteriorConvectionModel, resolved_envelope, resolved_layers,
+        same_zone_kept_layers,
     };
+
+    #[test]
+    fn resolved_physics_enum_tokens_are_fixed_readback_labels() {
+        assert_eq!(ResolvedPhysicsProfile::Accurate.as_str(), "accurate");
+        assert_eq!(ResolvedPhysicsProfile::Fast.as_str(), "fast");
+        assert_eq!(
+            ResolvedPhysicsProfile::ExperimentalScriptF.as_str(),
+            "experimental_script_f"
+        );
+        assert_eq!(
+            InteriorLongwaveModel::StarMeshExactT4.as_str(),
+            "star_mesh_exact_t4"
+        );
+        assert_eq!(
+            InteriorLongwaveModel::StarMeshLinearized293K.as_str(),
+            "star_mesh_linearized_293k"
+        );
+        assert_eq!(
+            InteriorLongwaveModel::ScriptFExperimental.as_str(),
+            "script_f_experimental"
+        );
+        assert_eq!(
+            InteriorConvectionModel::TarpPerStep.as_str(),
+            "tarp_per_step"
+        );
+        assert_eq!(
+            InteriorConvectionModel::AshraeSimpleFrozen.as_str(),
+            "ashrae_simple_frozen"
+        );
+        assert_eq!(
+            WindowInteriorConvectionModel::Iso15099.as_str(),
+            "iso_15099"
+        );
+        assert_eq!(
+            WindowInteriorConvectionModel::StaticUFactorFilm.as_str(),
+            "static_u_factor_film"
+        );
+    }
     use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput};
 
     fn layer(r_m2k_w: f64, c_j_m2k: f64) -> ResolvedLayer {

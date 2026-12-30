@@ -14,6 +14,7 @@ mod dispatcher;
 pub(crate) mod envelope_lut;
 mod live_spec;
 mod loop_allocator;
+mod physics_plan;
 mod premise_zip;
 mod recording;
 mod roster;
@@ -4208,6 +4209,7 @@ fn assemble_from_blueprint_with_seed(
             infiltration: solvers.resolved_infiltration.clone(),
             doorways: resolved_doorways,
             natural_ventilation: solvers.resolved_natural_ventilation.clone(),
+            physics: solvers.resolved_physics,
             site: bp.site_location,
             // Filled after assembly finishes (including actor
             // registration), so every construction-time warning is in

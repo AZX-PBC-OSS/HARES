@@ -3034,7 +3034,9 @@ impl ThermalSolver {
                     delta_ua * (self.cached_outdoor_temp_c - self.x[state_idx]);
             }
         }
-        self.apply_dynamic_window_diagnostic_residuals(u);
+        if self.config.interior_exchange.is_active() {
+            self.apply_dynamic_window_diagnostic_residuals(u);
+        }
         for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
             use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
             let (q, category, zone_id) = match diag {
@@ -3056,31 +3058,35 @@ impl ThermalSolver {
                              validated at ThermalSolver construction",
                         );
                     let t_zone = self.y_buf[zone_output_idx];
-                    let t_surface =
-                        if let Some(surface_idx) = self.interior_convection_by_diagnostic[i] {
-                            // A mapped exact-Schur surface's diagnostic must include
-                            // the same source-driven surface lift and convection
-                            // transfer the state step used. The legacy two-path
-                            // divider omits both.
-                            let surface = &self.config.interior_convection_surfaces[surface_idx];
-                            let x_slice = self.x.as_slice();
-                            let u_slice = u.as_slice();
-                            let mut reconstructed =
-                                surface.r_th_k_w * u_slice[surface.surface_input_col];
-                            for &(row, weight) in &surface.temp_from_state {
-                                reconstructed += weight * x_slice[row];
-                            }
-                            for &(col, weight) in &surface.temp_from_ext {
-                                reconstructed += weight * u_slice[col];
-                            }
-                            for &(col, weight) in &surface.cross_surface_inputs {
-                                reconstructed += weight * u_slice[col];
-                            }
-                            reconstructed
-                        } else {
-                            let t_node = self.x[*inner_state_index];
-                            radiation_frac * t_node + (1.0 - radiation_frac) * t_zone
-                        };
+                    let t_surface = if let Some(surface_idx) = self
+                        .interior_convection_by_diagnostic
+                        .get(i)
+                        .copied()
+                        .flatten()
+                    {
+                        // A mapped exact-Schur surface's diagnostic must include
+                        // the same source-driven surface lift and convection
+                        // transfer the state step used. The legacy two-path
+                        // divider omits both.
+                        let surface = &self.config.interior_convection_surfaces[surface_idx];
+                        let x_slice = self.x.as_slice();
+                        let u_slice = u.as_slice();
+                        let mut reconstructed =
+                            surface.r_th_k_w * u_slice[surface.surface_input_col];
+                        for &(row, weight) in &surface.temp_from_state {
+                            reconstructed += weight * x_slice[row];
+                        }
+                        for &(col, weight) in &surface.temp_from_ext {
+                            reconstructed += weight * u_slice[col];
+                        }
+                        for &(col, weight) in &surface.cross_surface_inputs {
+                            reconstructed += weight * u_slice[col];
+                        }
+                        reconstructed
+                    } else {
+                        let t_node = self.x[*inner_state_index];
+                        radiation_frac * t_node + (1.0 - radiation_frac) * t_zone
+                    };
                     let h_live = self.prepared_boundary_tarp[i]
                         .unwrap_or_else(|| {
                             hares_physics::film_coefficients::InteriorConvectionPrepared::new(

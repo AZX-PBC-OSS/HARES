@@ -311,6 +311,9 @@ impl ThermalSolver {
         &mut self,
         u: &DVector<f64>,
     ) {
+        if !self.config.interior_exchange.is_active() {
+            return;
+        }
         let Self {
             config,
             x,

@@ -3246,37 +3246,55 @@ impl ThermalSolver {
                 BoundaryDiagnosticInfo::SteadyState { .. } => None,
             })
             .collect();
-        let prepared_interior_convection = config
-            .interior_convection_surfaces
-            .iter()
-            .map(|surface| {
-                hares_physics::film_coefficients::InteriorConvectionPrepared::new(surface.tilt_deg)
-            })
-            .collect();
-        let build_model_response =
-            |candidate: &StateSpaceModel| -> InteriorConvectionModelResponse {
-                let b = candidate.b_eff();
-                let d: Vec<DVector<f64>> = config
-                    .interior_convection_surfaces
-                    .iter()
-                    .map(|surface| {
-                        DVector::from_fn(candidate.state_dim(), |row, _| {
-                            b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
-                        })
-                    })
-                    .collect();
-                let r_port =
-                    build_interior_convection_r_port(&config.interior_convection_surfaces, &d);
-                InteriorConvectionModelResponse { d, r_port }
-            };
-        let interior_convection_responses = InteriorConvectionResponse {
-            base: build_model_response(&model),
-            variants: config
-                .ventilation
-                .flow_models
+        let has_nonlinear_interior_exchange = config.has_nonlinear_interior_exchange();
+        let prepared_interior_convection = if has_nonlinear_interior_exchange {
+            config
+                .interior_convection_surfaces
                 .iter()
-                .map(|variant| build_model_response(&variant.model))
-                .collect(),
+                .map(|surface| {
+                    hares_physics::film_coefficients::InteriorConvectionPrepared::new(
+                        surface.tilt_deg,
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let interior_convection_responses = if has_nonlinear_interior_exchange {
+            let build_model_response =
+                |candidate: &StateSpaceModel| -> InteriorConvectionModelResponse {
+                    let b = candidate.b_eff();
+                    let d: Vec<DVector<f64>> = config
+                        .interior_convection_surfaces
+                        .iter()
+                        .map(|surface| {
+                            DVector::from_fn(candidate.state_dim(), |row, _| {
+                                b[(row, surface.zone_input_col)]
+                                    - b[(row, surface.surface_input_col)]
+                            })
+                        })
+                        .collect();
+                    let r_port =
+                        build_interior_convection_r_port(&config.interior_convection_surfaces, &d);
+                    InteriorConvectionModelResponse { d, r_port }
+                };
+            InteriorConvectionResponse {
+                base: build_model_response(&model),
+                variants: config
+                    .ventilation
+                    .flow_models
+                    .iter()
+                    .map(|variant| build_model_response(&variant.model))
+                    .collect(),
+            }
+        } else {
+            InteriorConvectionResponse {
+                base: InteriorConvectionModelResponse {
+                    d: Vec::new(),
+                    r_port: Vec::new(),
+                },
+                variants: Vec::new(),
+            }
         };
         let zone_state_rows: Vec<usize> = wiring.zone_state_indices.values().copied().collect();
         let mut interior_exchange_state = interior_exchange::InteriorExchangeState::new(
@@ -3306,16 +3324,24 @@ impl ThermalSolver {
             interior_exchange_state.set_model_bases(exchange_model_bases);
         }
         let n_interior_convection_surfaces = config.interior_convection_surfaces.len();
-        let interior_convection_r_port_const =
+        let interior_convection_r_port_const = if has_nonlinear_interior_exchange {
             interior_convection::build_interior_convection_r_port_constants(
                 &config.interior_convection_surfaces,
-            );
-        let mut interior_convection_by_diagnostic = vec![None; config.boundary_diagnostics.len()];
-        for (surface_idx, surface) in config.interior_convection_surfaces.iter().enumerate() {
-            if let Some(diagnostic_index) = surface.diagnostic_index {
-                interior_convection_by_diagnostic[diagnostic_index] = Some(surface_idx);
+            )
+        } else {
+            Vec::new()
+        };
+        let interior_convection_by_diagnostic = if has_nonlinear_interior_exchange {
+            let mut by_diagnostic = vec![None; config.boundary_diagnostics.len()];
+            for (surface_idx, surface) in config.interior_convection_surfaces.iter().enumerate() {
+                if let Some(diagnostic_index) = surface.diagnostic_index {
+                    by_diagnostic[diagnostic_index] = Some(surface_idx);
+                }
             }
-        }
+            by_diagnostic
+        } else {
+            Vec::new()
+        };
         // Maximum raw column couplings emitted per step: at most one per
         // envelope zone (airflow) plus one per configured exterior surface
         // (linearised exterior LWR or eliminated-skin damping). Both buffers
@@ -3809,9 +3835,19 @@ impl ThermalSolver {
                 .map(|zone| (zone, ZoneEnvelopeGains::default()))
                 .collect()
         };
+        let exact_state_len = if has_nonlinear_interior_exchange {
+            n_states
+        } else {
+            0
+        };
+        let exact_input_len = if has_nonlinear_interior_exchange {
+            n_inputs
+        } else {
+            0
+        };
         let resolve_backup = ThermalResolveBackup {
             last_u: DVector::zeros(n_inputs),
-            interior_convection_pre_u: DVector::zeros(n_inputs),
+            interior_convection_pre_u: DVector::zeros(exact_input_len),
             interior_surface_temps: interior_surface_temps
                 .iter()
                 .map(|zone| vec![0.0; zone.len()])
@@ -3905,7 +3941,7 @@ impl ThermalSolver {
             ideal_base_state: CloneScratch(DVector::zeros(n_states)),
             ideal_raw_buf: CloneScratch(DVector::zeros(n_states)),
             ideal_response_buf: CloneScratch(DVector::zeros(n_states)),
-            ideal_convection_trial_u: CloneScratch(DVector::zeros(n_inputs)),
+            ideal_convection_trial_u: CloneScratch(DVector::zeros(exact_input_len)),
             ideal_convection_coeff,
             ideal_convection_flux,
             ideal_convection_flux_next,
@@ -4050,12 +4086,16 @@ impl ThermalSolver {
             interior_convection_flux_buf: vec![0.0f64; n_interior_convection_surfaces],
             interior_convection_responses,
             interior_convection_by_diagnostic,
-            interior_convection_base_next: DVector::zeros(n_states),
-            interior_convection_pre_u: DVector::zeros(n_inputs),
-            interior_convection_pre_u_save_buf: DVector::zeros(n_inputs),
-            interior_convection_trial_u: DVector::zeros(n_inputs),
-            interior_convection_base_next_ref: DVector::zeros(n_states),
-            interior_convection_zone_gain: vec![0.0f64; n_states],
+            interior_convection_base_next: DVector::zeros(exact_state_len),
+            interior_convection_pre_u: DVector::zeros(exact_input_len),
+            interior_convection_pre_u_save_buf: DVector::zeros(exact_input_len),
+            interior_convection_trial_u: DVector::zeros(exact_input_len),
+            interior_convection_base_next_ref: DVector::zeros(exact_state_len),
+            interior_convection_zone_gain: if has_nonlinear_interior_exchange {
+                vec![0.0f64; n_states]
+            } else {
+                Vec::new()
+            },
             interior_convection_coupled_responses: vec![
                 0.0f64;
                 n_interior_convection_surfaces * n_states
@@ -4616,10 +4656,11 @@ impl ThermalSolver {
         self.ideal_base_state = nalgebra::DVector::zeros(n_states).into();
         self.ideal_raw_buf = nalgebra::DVector::zeros(n_states).into();
         self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
-        self.ideal_convection_trial_u = nalgebra::DVector::zeros(n_inputs).into();
         let n_convection = self.config.interior_convection_surfaces.len();
+        let has_nonlinear = self.config.has_nonlinear_interior_exchange();
+        self.ideal_convection_trial_u =
+            nalgebra::DVector::zeros(if has_nonlinear { n_inputs } else { 0 }).into();
         reserve(&mut self.interior_convection_flux_buf, n_convection);
-        reserve(&mut self.interior_convection_zone_gain, n_states);
         reserve(
             &mut self.interior_convection_coupled_responses,
             n_convection * n_states,
@@ -4629,9 +4670,17 @@ impl ThermalSolver {
             n_convection * n_convection,
         );
         reserve(&mut self.interior_convection_x0_buf, n_convection);
-        self.interior_convection_base_next = nalgebra::DVector::zeros(n_states);
-        self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states);
-        self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs);
+        if has_nonlinear {
+            reserve(&mut self.interior_convection_zone_gain, n_states);
+            self.interior_convection_base_next = nalgebra::DVector::zeros(n_states);
+            self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states);
+            self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs);
+        } else {
+            self.interior_convection_zone_gain = Vec::new();
+            self.interior_convection_base_next = nalgebra::DVector::zeros(0);
+            self.interior_convection_base_next_ref = nalgebra::DVector::zeros(0);
+            self.interior_convection_trial_u = nalgebra::DVector::zeros(0);
+        }
         self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
             self.config.ventilation.zone_flow_schedule_cols.len(),
         ));
@@ -7260,6 +7309,72 @@ mod tests {
             ground_interfaces: Vec::new(),
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
+    }
+
+    /// A solver with no nonlinear interior exchange keeps every exact-only
+    /// scratch buffer zero-length at construction and after a reset, and the
+    /// inactive exchange state carries no row basis.
+    #[test]
+    fn inactive_interior_exchange_keeps_exact_only_scratch_zero_length() {
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let assert_trimmed = |solver: &ThermalSolver, label: &str| {
+            assert!(!solver.config.has_nonlinear_interior_exchange(), "{label}");
+            assert!(solver.interior_convection_base_next.is_empty(), "{label}");
+            assert!(solver.interior_convection_pre_u.is_empty(), "{label}");
+            assert!(
+                solver.interior_convection_pre_u_save_buf.is_empty(),
+                "{label}"
+            );
+            assert!(solver.interior_convection_trial_u.is_empty(), "{label}");
+            assert!(
+                solver.interior_convection_base_next_ref.is_empty(),
+                "{label}"
+            );
+            assert!(solver.interior_convection_zone_gain.is_empty(), "{label}");
+            assert!(
+                solver.interior_convection_by_diagnostic.is_empty(),
+                "{label}"
+            );
+            assert!(
+                solver.interior_convection_r_port_const.is_empty(),
+                "{label}"
+            );
+            assert!(
+                solver.interior_convection_responses.base.d.is_empty(),
+                "{label}"
+            );
+            assert!(
+                solver.interior_convection_responses.base.r_port.is_empty(),
+                "{label}"
+            );
+            assert!(
+                solver.interior_convection_responses.variants.is_empty(),
+                "{label}"
+            );
+            assert!(solver.ideal_convection_trial_u.is_empty(), "{label}");
+            assert!(
+                solver.interior_exchange_state.needed_rows().is_empty(),
+                "{label}"
+            );
+            assert!(
+                solver.interior_exchange_state.row_local_basis().is_empty(),
+                "{label}"
+            );
+        };
+        assert_trimmed(&solver, "at construction");
+
+        let zeros = DVector::zeros(solver.model.input_dim());
+        solver.apply_dynamic_window_diagnostic_residuals(&zeros);
+        solver
+            .interior_exchange_state
+            .restore_initial_window_humidity();
+        solver.reset_to_initial_reference();
+        assert_trimmed(&solver, "after reset");
+        assert!(
+            solver.snapshot_state().floor_buoyancy_pre_u.is_empty(),
+            "an inactive solver snapshots no exact-only pre-projection background"
+        );
     }
 
     /// The three-state (zone air plus two surface nodes), three-input model

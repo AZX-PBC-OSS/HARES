@@ -131,6 +131,26 @@ fn window_config(
     reports: Vec<ReportSpec>,
     output_chunk_size: Option<usize>,
 ) -> DwellingConfig {
+    window_config_with_profile(
+        fixture,
+        start_time,
+        overrides,
+        steps,
+        reports,
+        output_chunk_size,
+        hares_input::PhysicsProfile::default(),
+    )
+}
+
+fn window_config_with_profile(
+    fixture: &str,
+    start_time: Option<&str>,
+    overrides: Option<serde_json::Value>,
+    steps: usize,
+    reports: Vec<ReportSpec>,
+    output_chunk_size: Option<usize>,
+    physics_profile: hares_input::PhysicsProfile,
+) -> DwellingConfig {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     root.push("../../tests/fixtures/parity");
     root.push(fixture);
@@ -162,6 +182,7 @@ fn window_config(
     sim_config.time_res = chrono::Duration::seconds(900);
     sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
     sim_config.reports = reports;
+    sim_config.physics_profile = physics_profile;
     if let Some(chunk_size) = output_chunk_size {
         sim_config.output_chunk_size = chunk_size;
     }
@@ -2725,4 +2746,47 @@ fn natural_ventilation_preview_step_allocates_nothing_in_steady_state() {
             after - before,
         );
     }
+}
+
+/// The Fast profile's whole step allocates nothing in steady state either:
+/// after the one-day warm-in, 96 steps between the two counter reads are
+/// zero, proving the profile's construction trimming leaves no hidden
+/// per-step exact scratch or heap traffic.
+#[test]
+fn fast_profile_whole_step_allocates_nothing_in_steady_state() {
+    let config = window_config_with_profile(
+        "cz6b_pv_battery_ev",
+        None,
+        None,
+        192,
+        Vec::new(),
+        None,
+        hares_input::PhysicsProfile::Fast,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("the Fast dwelling builds");
+    assert_eq!(
+        dwelling.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::Fast,
+        "the fixture must run the Fast profile"
+    );
+    assert!(
+        !dwelling
+            .thermal_solver()
+            .config()
+            .has_nonlinear_interior_exchange(),
+        "the Fast fixture must carry no exact interior-exchange metadata"
+    );
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 96, "Fast warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "Fast asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the Fast whole step allocated {} times over the 96 steps after the \
+         warm-in; the profile's steady state must allocate nothing",
+        after - before,
+    );
 }
