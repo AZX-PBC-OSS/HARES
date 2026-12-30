@@ -15,11 +15,15 @@ pub(crate) mod envelope_lut;
 mod live_spec;
 mod loop_allocator;
 mod physics_plan;
+mod physics_wiring;
 mod premise_zip;
 mod recording;
 mod roster;
 pub(crate) mod sequential_hvac;
+mod solver_boundary;
 mod solver_builder;
+#[cfg(test)]
+mod solver_test_fixtures;
 mod state_transfer;
 mod step_pipeline;
 mod surface_geometry;
