@@ -5519,6 +5519,11 @@ impl HeatPumpHeaterCore {
     /// heating call, or a positive request whose DSE inversion fails closed
     /// to zero.
     fn ideal_request_holds_off(&self) -> bool {
+        // A forced mode owns the delivery decision: a zero request means no
+        // solved request arrived, so the full-duty forced fallback still runs.
+        if self.ctrl_mode_override.is_some() {
+            return false;
+        }
         self.use_ideal
             && ((self.has_authoritative_ideal_request() && self.ideal_capacity_w <= f64::EPSILON)
                 || (self.ideal_capacity_w > f64::EPSILON

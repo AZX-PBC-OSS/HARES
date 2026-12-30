@@ -546,7 +546,9 @@ impl Equipment for ElectricFurnace {
             && !control_forced_off;
         if dynamic_requested {
             if ideal_capacity_w <= f64::EPSILON {
-                duty = 0.0;
+                if self.mode_override.is_none() {
+                    duty = 0.0;
+                }
             } else if let Some(resolution) = dynamic_resolution.as_ref() {
                 let full_on_sensible_w = self.rated_capacity_w + self.fan_power_w;
                 match resolve_simple_heating_dynamic(
@@ -1173,6 +1175,7 @@ impl Equipment for ElectricFurnace {
             signal,
             self.rated_capacity_w,
             forced_off,
+            self.mode_override,
         );
         Ok(())
     }
@@ -1626,7 +1629,9 @@ impl Equipment for GasFurnace {
             && !control_forced_off;
         if dynamic_requested {
             if ideal_capacity_w <= f64::EPSILON {
-                duty = 0.0;
+                if self.mode_override.is_none() {
+                    duty = 0.0;
+                }
             } else if let Some(resolution) = dynamic_resolution.as_ref() {
                 let full_on_sensible_w = self.rated_capacity_w + self.fan_power_w;
                 match resolve_simple_heating_dynamic(
@@ -2232,6 +2237,7 @@ impl Equipment for GasFurnace {
             signal,
             self.rated_capacity_w,
             forced_off,
+            self.mode_override,
         );
         Ok(())
     }

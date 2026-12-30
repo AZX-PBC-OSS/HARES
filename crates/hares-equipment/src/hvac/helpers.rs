@@ -462,10 +462,15 @@ pub fn apply_simple_heating_ideal_capacity_control(
     signal: &ControlSignal,
     rated_capacity_w: f64,
     forced_off: bool,
+    mode_override: Option<OperatingMode>,
 ) {
     if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
         let duty = if forced_off || rated_capacity_w <= 0.0 {
             0.0
+        } else if mode_override.is_some() && *capacity_w <= f64::EPSILON {
+            // A forced mode owns delivery: a zero or wrong-sign request means
+            // no solved request arrived, so keep the forced full-duty fallback.
+            hvac.runtime.duty_cycle
         } else {
             hvac.pre_dse_capacity_w(*capacity_w).max(0.0) / rated_capacity_w
         };
@@ -1287,6 +1292,7 @@ mod tests {
             },
             10_000.0,
             false,
+            None,
         );
         assert_eq!(hvac.runtime.ideal_capacity_request_w, Some(5_000.0));
         assert!((hvac.runtime.duty_cycle - 0.5).abs() < 1e-12);
@@ -1301,9 +1307,28 @@ mod tests {
             },
             10_000.0,
             true,
+            None,
         );
         assert_eq!(forced.runtime.ideal_capacity_request_w, Some(5_000.0));
         assert_eq!(forced.runtime.duty_cycle, 0.0);
+
+        let mut forced_heating = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        forced_heating.runtime.duty_cycle = 0.9;
+        apply_simple_heating_ideal_capacity_control(
+            &mut forced_heating,
+            &ControlSignal::IdealCapacity {
+                capacity_w: -1_000.0,
+                degraded: false,
+            },
+            10_000.0,
+            false,
+            Some(OperatingMode::Heating),
+        );
+        assert!(forced_heating.runtime.ideal_capacity_signal_arrived);
+        assert_eq!(
+            forced_heating.runtime.duty_cycle, 0.9,
+            "a forced heating mode keeps its full-duty fallback when no positive request arrived"
+        );
     }
 
     /// The simple-heating delivery predicate refuses a non-positive rated

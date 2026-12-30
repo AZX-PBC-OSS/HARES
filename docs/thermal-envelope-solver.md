@@ -947,7 +947,9 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
 | `hares-envelope/src/thermal_solver/snapshot.rs` | `ThermalSnapshot` schema 11 and `migrate_legacy_window_inputs` |
 | `hares-envelope/src/thermal_solver/interior_exchange/` | Exact-T^4 longwave and dynamic ISO 15099 window projection state/scratch |
+| `hares-envelope/src/flat_lu.rs` | Shared allocation-free pivoted and unpivoted LU kernels for coupling and interior-exchange solves |
 | `hares-core/src/dwelling/physics_plan.rs` | Single profile-to-metadata seam, fail-closed wiring validation, effective physics read-back |
+| `hares-core/src/dwelling/physics_wiring.rs` | Profile-selected Schur/window target resolution and exact interior metadata population |
 | `hares-core/src/resolved.rs` | `ResolvedModel.physics` and the readback model enums |
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |

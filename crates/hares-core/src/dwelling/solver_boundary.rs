@@ -20,9 +20,9 @@ pub(super) struct WindowSolarData {
     pub(super) transmittance_winter: f64,
     pub(super) radiation_frac: f64,
     /// The effective geometric overhang shading this window, already gated to
-    /// vertical windows. Carried into [`WindowSolarProperties`] for the
+    /// vertical windows. Carried into [`hares_envelope::WindowSolarProperties`] for the
     /// autosizing loops and the resolved read-back, and its sky-dome factor
-    /// into [`ExteriorSurfaceInfo`] for the window exterior LWR correction.
+    /// into [`hares_envelope::ExteriorSurfaceInfo`] for the window exterior LWR correction.
     pub(super) overhang: Option<OverhangGeometry>,
 }
 

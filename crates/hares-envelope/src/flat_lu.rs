@@ -134,9 +134,9 @@ pub(crate) fn solve_in_place(
     Ok(())
 }
 
-/// Factors a dense row-major `n x n` matrix with partial pivoting and a
-/// fixed absolute pivot floor, using unrolled kernels for the small dimensions
-/// reached by the interior-exchange and interior-convection solvers.
+/// Factors a dense row-major `n x n` matrix with partial pivoting, using an
+/// absolute pivot floor for the small unrolled systems and the shared relative
+/// pivot guard for larger dynamic systems.
 pub(crate) fn factor_dense_lu(matrix: &mut [f64], n: usize, pivots: &mut [usize]) -> bool {
     match n {
         1 => factor_dense_lu_const::<1>(matrix, pivots),
