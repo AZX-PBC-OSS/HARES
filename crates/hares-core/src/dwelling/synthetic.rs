@@ -2180,16 +2180,43 @@ pub(crate) fn build_synthetic_building(
     Ok(building)
 }
 
-/// Resolve the generated weather's site location: the declared
-/// `[simulation.site_location]` override over the legacy Denver fallback,
-/// resolved through the same site-location resolver the dwelling uses.
-fn resolve_generated_site_location(site_location: &SiteLocationOverride) -> Result<SiteLocation> {
+/// Resolve the generated weather's site location and timezone provenance: the
+/// declared `[simulation.site_location]` fields over the legacy Denver
+/// fallback, resolved through the same site-location resolver the dwelling
+/// uses.
+///
+/// The blueprint later resolves the same site at assembly; both calls feed the
+/// shared resolver the override over the same fallback, and the synthetic site
+/// test pins their agreement.
+fn resolve_generated_site_location(
+    site_location: &SiteLocationOverride,
+) -> (SiteLocation, WeatherTimezoneSource) {
+    // Fold the override over the fallback before resolution so only one
+    // coordinate source is present and no spurious disagreement is recorded.
+    let merged = SiteLocationOverride {
+        latitude_deg: Some(
+            site_location
+                .latitude_deg
+                .unwrap_or(SYNTHETIC_SITE_LATITUDE_DEG),
+        ),
+        longitude_deg: Some(
+            site_location
+                .longitude_deg
+                .unwrap_or(SYNTHETIC_SITE_LONGITUDE_DEG),
+        ),
+        elevation_m: Some(
+            site_location
+                .elevation_m
+                .unwrap_or(SYNTHETIC_SITE_ELEVATION_M),
+        ),
+        utc_offset_h: site_location.utc_offset_h,
+    };
     let site = hares_input::hpxml::Site {
-        elevation_m: Some(SYNTHETIC_SITE_ELEVATION_M),
+        elevation_m: None,
         site_type: None,
         shielding_of_home: None,
-        latitude_deg: Some(SYNTHETIC_SITE_LATITUDE_DEG),
-        longitude_deg: Some(SYNTHETIC_SITE_LONGITUDE_DEG),
+        latitude_deg: None,
+        longitude_deg: None,
         utc_offset_h: None,
         dst_observed: None,
         dst_window: None,
@@ -2211,9 +2238,16 @@ fn resolve_generated_site_location(site_location: &SiteLocationOverride) -> Resu
         pressure_source: PressureSource::Explicit,
         timezone_source: WeatherTimezoneSource::CoordinateDerived,
     };
-    let (resolved, _diagnostics) =
-        hares_input::resolve_site_location_with_diagnostics(&site, &weather, site_location);
-    Ok(resolved)
+    let resolved = hares_input::resolve_site_location(&site, &weather, &merged);
+    // The merged override is the only declared source, so any other resolved
+    // offset came from the coordinate lookup or longitude fallback.
+    let timezone_source = if resolved.utc_offset_source == hares_input::FieldSource::CallerOverride
+    {
+        WeatherTimezoneSource::Explicit
+    } else {
+        WeatherTimezoneSource::CoordinateDerived
+    };
+    (resolved, timezone_source)
 }
 
 /// Local standard-time timestamp for generated-weather hour index `hour`
@@ -2289,12 +2323,7 @@ pub(crate) fn build_synthetic_weather(
 
     let n = 8760usize;
     let site_location = &config.simulation.site_location;
-    let resolved_site = resolve_generated_site_location(site_location)?;
-    let timezone_source = if site_location.utc_offset_h.is_some() {
-        WeatherTimezoneSource::Explicit
-    } else {
-        WeatherTimezoneSource::CoordinateDerived
-    };
+    let (resolved_site, timezone_source) = resolve_generated_site_location(site_location);
     let meta = WeatherMeta {
         location: "Synthetic".to_string(),
         latitude: resolved_site.latitude_deg,
@@ -7305,6 +7334,10 @@ occupants_present = false
         assert_eq!(weather.meta.longitude, -86.81);
         assert_eq!(weather.meta.elevation_m, 180.0);
         assert_eq!(weather.meta.timezone_offset_h, -6.0);
+        assert_eq!(
+            weather.meta.timezone_source,
+            WeatherTimezoneSource::Explicit
+        );
 
         // July 21 solar noon at longitude -86.81 in standard time (UTC-6)
         // is near local hour 12.
@@ -7366,5 +7399,45 @@ occupants_present = false
         assert_eq!(site.longitude_deg, -86.81);
         assert_eq!(site.elevation_m, 180.0);
         assert_eq!(site.latitude_source, FieldSource::CallerOverride);
+    }
+
+    /// A partial generated-weather site override without `utc_offset_h`
+    /// resolves the offset by coordinate timezone lookup and labels the
+    /// synthetic metadata's offset coordinate-derived, not explicit.
+    #[test]
+    fn synthetic_generated_weather_partial_override_marks_offset_coordinate_derived() {
+        let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-06:00"
+time_res = 3600
+duration = 3600
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert_eq!(weather.meta.latitude, 33.52);
+        assert_eq!(weather.meta.longitude, -86.81);
+        assert_eq!(weather.meta.elevation_m, 180.0);
+        assert_eq!(weather.meta.timezone_offset_h, -6.0);
+        assert_eq!(
+            weather.meta.timezone_source,
+            WeatherTimezoneSource::CoordinateDerived
+        );
     }
 }

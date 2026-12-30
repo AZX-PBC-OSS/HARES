@@ -387,7 +387,7 @@ impl SiteLocation {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::Explicit,
-            timezone_source: crate::WeatherTimezoneSource::Explicit,
+            timezone_source: crate::WeatherTimezoneSource::Placeholder,
         };
         resolve_site_location(site, &weather, &SiteLocationOverride::default())
     }
@@ -543,8 +543,8 @@ fn resolve_coord(
 /// direct ResStock parse's non-zero location fields remain lowest-precedence
 /// sources because the caller supplied them explicitly. The timezone also
 /// requires [`WeatherTimezoneSource::Explicit`], so generated weather's
-/// coordinate-derived solar-clock offset does not masquerade as a weather-file
-/// declaration.
+/// coordinate-derived solar-clock offset and header-only placeholder values do
+/// not masquerade as weather-file declarations.
 #[must_use]
 pub fn resolve_site_location(
     site: &Site,
@@ -581,9 +581,10 @@ pub fn resolve_site_location_with_diagnostics(
             (has_location || weather.timezone_offset_h != 0.0).then_some(weather.timezone_offset_h)
         }
         // A coordinate-derived offset only drives generated weather's own
-        // solar clock; site resolution must derive provenance from its own
-        // coordinates instead of labelling it as the weather file's.
-        WeatherTimezoneSource::CoordinateDerived => None,
+        // solar clock, and a placeholder is not a declared value; site
+        // resolution must derive provenance from its own coordinates instead
+        // of labelling either as the weather file's.
+        WeatherTimezoneSource::CoordinateDerived | WeatherTimezoneSource::Placeholder => None,
     };
 
     let mut diagnostics = Vec::new();
@@ -811,6 +812,7 @@ mod tests {
     fn weather_no_location() -> WeatherMeta {
         WeatherMeta {
             has_embedded_location: false,
+            timezone_source: WeatherTimezoneSource::Placeholder,
             ..weather_embedded(0.0, 0.0, 0.0, 0.0)
         }
     }
@@ -866,6 +868,23 @@ mod tests {
         // Alabama (33.5, -86.5) → America/Chicago → CST = UTC-6 (standard time).
         assert_eq!(loc.utc_offset_h, -6.0);
         assert_eq!(loc.utc_offset_source, FieldSource::TimezoneLookup);
+    }
+
+    /// A direct ResStock parse with a caller-supplied non-zero timezone keeps
+    /// it as an explicit lowest-precedence source even though the format has
+    /// no embedded location header.
+    #[test]
+    fn explicit_nonzero_weather_timezone_without_embedded_location_is_honoured() {
+        let s = site(None, None, None, None);
+        let mut w = weather_no_location();
+        w.latitude = 39.7;
+        w.longitude = -105.0;
+        w.elevation_m = 1600.0;
+        w.timezone_offset_h = -7.0;
+        w.timezone_source = WeatherTimezoneSource::Explicit;
+        let loc = resolve_site_location(&s, &w, &SiteLocationOverride::default());
+        assert_eq!(loc.utc_offset_h, -7.0);
+        assert_eq!(loc.utc_offset_source, FieldSource::WeatherFile);
     }
 
     /// A coordinate-derived weather timezone only drives generated weather's

@@ -1325,6 +1325,10 @@ impl DwellingBlueprintBuilder {
             ));
         }
         let building = inputs.hpxml.building();
+        // Generated synthetic weather resolves the same override over its
+        // fallback for its solar clock; this assembly resolution is the
+        // canonical one and runs the same resolver over the same inputs, so
+        // the two cannot diverge.
         let site_location = match inputs.weather.external_config() {
             Some(config) => external_site_location(config, &settings.sim_config.site_location)?,
             None => resolve_site_location(

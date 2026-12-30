@@ -11881,6 +11881,59 @@ mod tests {
         );
     }
 
+    #[test]
+    fn grid_emergency_releases_er_before_normal_control_resumes() {
+        let cfg = heater_config_with(|typed| {
+            typed.er_hard_lockout_time_s = Some(0.0);
+            typed.er_lockout_temp_c = Some(100.0);
+            typed.hp_lockout_temp_c = Some(100.0);
+            typed.er_setpoint_offset_c = Some(1.6);
+            typed.common.hysteresis_c = Some(1.0);
+        });
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &make_env(18.0, 0.0, 0)).unwrap();
+
+        // ER engages at 18 C (below turn-on 19.4 C) with the compressor
+        // locked out at outdoor 0 C.
+        assert_eq!(
+            eq.update_control(&make_env(18.0, 0.0, 0)),
+            OperatingMode::HeatingER
+        );
+        assert!(eq.core.er_was_on);
+
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::GridEmergency,
+            duration_s: None,
+        })
+        .unwrap();
+        let off_env = make_env(18.0, 0.0, 60);
+        assert_eq!(eq.update_control(&off_env), OperatingMode::Off);
+        assert!(
+            !eq.core.er_was_on,
+            "GridEmergency must release the ER latch"
+        );
+        assert_eq!(
+            eq.core.last_er_off_at,
+            Some(off_env.current_time),
+            "GridEmergency must stamp the ER off time"
+        );
+
+        // Release to Normal at 20 C, inside the ER hysteresis band
+        // (19.4..20.4 C) with the compressor locked out. ER may resume here
+        // only if the grid emergency left the previous ER call latched.
+        eq.apply_control(&ControlSignal::DemandResponse {
+            level: DRLevel::Normal,
+            duration_s: None,
+        })
+        .unwrap();
+        assert_eq!(
+            eq.update_control(&make_env(20.0, 0.0, 120)),
+            OperatingMode::Off,
+            "with the compressor locked out, normal control must not resurrect ER inside the hysteresis band"
+        );
+        assert!(!eq.core.er_was_on);
+    }
+
     // `er_was_on` and `last_er_off_at` are committed control state: the
     // preparation pass must not latch them, so an interleaved Step 2 actor
     // signal is evaluated against the committed pre-step state.

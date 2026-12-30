@@ -2934,10 +2934,13 @@ Maturin builds against the Python in the active virtualenv. Verify with
   twelve committed golden manifests compare bitwise identical under the
   default and `-F dst` `compare-all` lanes, so no golden payload moved and no
   numeric pin changed. Generated synthetic clear-sky weather and
-  metadata now follow a declared site override (with the Denver fallback),
-  EPW-backed synthetic site provenance reports the weather file, non-finite
-  ground temperature overrides fail closed for both weather suppliers, and an
-  inter-zone exterior solar absorptance override is rejected under StarMesh.
+  metadata now follow the declared site override; an override without
+  `utc_offset_h` resolves the offset from coordinates via timezone lookup and
+  evaluates clear-sky solar at the resolved local standard time, with Denver
+  only as the fallback site. EPW-backed synthetic site provenance reports the
+  weather file, non-finite ground temperature overrides fail closed for both
+  weather suppliers, and an inter-zone exterior solar absorptance override is
+  rejected under StarMesh.
   `CHECKPOINT_VERSION` (`43`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
   `HARESFS\0 ENVELOPE_VERSION` (`4`), the ASHRAE bands, tolerances,
   `THRESHOLD_RATIO` (`1.20`), and `ACCEPTED_RATIOS` are unchanged.

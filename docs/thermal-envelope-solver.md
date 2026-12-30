@@ -26,7 +26,7 @@ hares-envelope/src/
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
 ├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
-└── longwave_radiation.rs  4-component EnergyPlus exterior LWR, interior linearized LWR
+└── longwave_radiation.rs  4-component exterior LWR, interior linearized matrix plus Accurate exact-T^4 correction/Jacobian row-factor kernels
 
 hares-physics/src/
 ├── infiltration.rs      ASHRAE wind-stack, ELA, ACH

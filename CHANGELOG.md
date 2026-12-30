@@ -221,7 +221,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ParsedWeather.is_external`. `DwellingCheckpoint` adds
   `last_external_weather` under `CHECKPOINT_VERSION` 44 (re-pinned schema;
   version 43 and older checkpoints are rejected; the physics-profile change
-  below advances the final release schema to 45) so tick-driven restores
+  above advances the final release schema to 45) so tick-driven restores
   rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
@@ -252,9 +252,12 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   conditioned same-zone internal-mass surfaces to match the radiation star,
   while internal mass keeps its TARP convection projection. Synthetic
   EPW-backed site fields report weather-file provenance, generated clear-sky
-  weather and metadata follow a declared site override, non-finite ground
-  temperature overrides fail closed for both weather suppliers, and an
-  inter-zone exterior solar absorptance override fails closed under StarMesh.
+  weather and metadata follow the declared site override (an override without
+  `utc_offset_h` resolves the offset from coordinates via timezone lookup and
+  evaluates clear-sky solar at the resolved local standard time, with Denver
+  only as the fallback site), non-finite ground temperature overrides fail
+  closed for both weather suppliers, and an inter-zone exterior solar
+  absorptance override fails closed under StarMesh.
 
 - Changed: window heat-gain diagnostics now include the dynamic ISO 15099
   interior convection and exact-T^4 interior longwave corrections at the
