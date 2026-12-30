@@ -317,7 +317,7 @@ belongs to the dwelling-checkpoint boundary, where the required top-level
 checkpoint into an Accurate dwelling) immediately after the format-version
 check, before thermal validation or mutation, and there is no checkpoint-level
 legacy compatibility claim across profile layouts. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
-stays `11`; the dwelling checkpoint version is `44`.
+stays `11`; the dwelling checkpoint version is `45`.
 
 ### Discretization Fallback: Van Loan
 

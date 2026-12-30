@@ -6855,7 +6855,7 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-11 and `CHECKPOINT_VERSION` is 44 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
+11 and `CHECKPOINT_VERSION` is 45 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
@@ -8112,7 +8112,7 @@ restore refuse it with a typed `InvalidState` before serialization or
 mutation.
 
 `DwellingCheckpoint` carries a required top-level `physics_profile` with no
-serde default, and `CHECKPOINT_VERSION` is `44` (`THERMAL_SNAPSHOT_SCHEMA_VERSION`
+serde default, and `CHECKPOINT_VERSION` is `45` (`THERMAL_SNAPSHOT_SCHEMA_VERSION`
 stays `11`, `HARESFS\0 ENVELOPE_VERSION` stays `4`, and the runtime sidecar
 stays `2`). Validate checks the format version and then the profile
 immediately, before thermal validation or any mutation, on load, prepare,

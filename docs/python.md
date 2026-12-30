@@ -223,7 +223,7 @@ one profile across its segments and rejects an invalid token with
 `ValueError`.
 
 **Checkpoint and fleet-snapshot exceptions:** a checkpoint carries
-`format_version = 44` and a required top-level `physics_profile`. A
+`format_version = 45` and a required top-level `physics_profile`. A
 same-profile full restore through `load_state`, `load_state_with_runtime`,
 or `restore_state` continues bitwise and re-saves the same checkpoint bytes;
 `restore_building_state` is the segment-continuation contract (keeping the
@@ -444,7 +444,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 44).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 45).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -863,7 +863,7 @@ temperature; non-annual weather history takes an
 explicitly labeled approximate harmonic fallback and emits one structured
 `WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
 persist soil temperatures and pending interface state under
-`CHECKPOINT_VERSION` 44 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
+`CHECKPOINT_VERSION` 45 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
@@ -1506,7 +1506,7 @@ last-step dynamics), resets the building shell state, and clears the transient
 non-addressable count. The per-equipment HVAC checkpoint versions persist the
 controller and band fields, including the multi-head composite's version 2 blob
 (carrying its controller metadata and every head's configured switching band);
-the current global `CHECKPOINT_VERSION` is `44`.
+the current global `CHECKPOINT_VERSION` is `45`.
 
 ```python
 dw.queue_end_use_control(
@@ -2519,7 +2519,7 @@ flows and declared shared physics, including live equipment changes), not the
 prior run's last-step dynamic flows. A checkpoint written after
 a tick-driven or external-weather step records the committed historical tick
 (`last_external_weather`, with authoritative optional fields such as
-`dew_point_c`, under `CHECKPOINT_VERSION` 44) so restore rebuilds
+`dew_point_c`, under `CHECKPOINT_VERSION` 45) so restore rebuilds
 `latest_env` bitwise; it is never reused as the next step's runtime input, and
 an external-weather dwelling still requires a fresh tick for the next step.
 
@@ -2850,17 +2850,20 @@ Maturin builds against the Python in the active virtualenv. Verify with
   or physics changes: no shipped HVAC class reports a non-zero radiant HVAC
   gain, so the frames, metrics and resolved products of every golden are
   unchanged. The checkpointed `RunHealth.warmup` shape changes, so
-  `CHECKPOINT_VERSION` advances from `43` to `44` with the pinned schema
-  digest re-pinned and the fuzz checkpoint seeds refreshed. Only the
-  unconverged golden `der_pv_battery_ev_900s` gains
+  `CHECKPOINT_VERSION` advances from `44` to `45` with the pinned schema
+  digest re-pinned and the fuzz checkpoint seeds refreshed. On the #350 tree
+  only the unconverged golden `der_pv_battery_ev_900s` carried
   `health.warmup.residuals.failing_zones` (zone 1 failing the daily cooling
-  load check); its frame digests, metrics and resolved product are
-  unchanged.
+  load check); under the exact interior-exchange physics captured with the
+  profile landing that residual passes the load tolerance again, so the
+  committed golden carries the converged residuals and no `failing_zones`
+  entry, with frame digests, metrics, and resolved product unchanged.
 - 2026-12-30: Explicit physics profiles (`accurate` default, `fast` explicit
   provisional opt-in) and the explicit-profile golden recapture. All twelve committed
   manifests now declare `physics_profile = "accurate"`, and their golden documents
-  were re-captured cleanly with matching headers (their payload digests are unchanged;
-  only the header `physics_profile` and `git_head` provenance moved):
+  were re-captured cleanly on the rebased tree with matching headers (payload
+  digests unchanged from the exact interior-exchange capture; only the header
+  `physics_profile` and `git_head` provenance moved):
   `consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,

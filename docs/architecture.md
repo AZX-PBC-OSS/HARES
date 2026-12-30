@@ -583,7 +583,7 @@ pre-registered validation plan live in
 [`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) and
 [`docs/validation.md`](validation.md).
 
-### Checkpoint v44 profile identity and raw snapshot asymmetry
+### Checkpoint v45 profile identity and raw snapshot asymmetry
 
 `DwellingCheckpoint` carries a required top-level `physics_profile` with no
 serde default, populated from the saving dwelling's `SimulationConfig`.
@@ -593,7 +593,7 @@ restore, segmented continuation, Python restore, and fleet snapshot restore.
 A cross-profile restore fails closed with `HaresError::InvalidState` naming
 the building, both profiles, and the remediation; a same-profile full
 checkpoint restore stays bitwise and re-saves the same checkpoint.
-`CHECKPOINT_VERSION` is `44`,
+`CHECKPOINT_VERSION` is `45`,
 while `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `11`, the fleet frame
 `ENVELOPE_VERSION` stays `4`, and the runtime sidecar stays `2`. Experimental
 ScriptF refuses checkpoint save/load/prepare/restore earlier with

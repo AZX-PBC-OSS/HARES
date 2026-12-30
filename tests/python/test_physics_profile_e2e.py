@@ -2,7 +2,7 @@
 
 Real TOML simulation configs drive ``Dwelling``, ``Fleet``, and
 ``SteppableFleet`` through their resolved physics read-back, stepping, run
-provenance, v44 checkpoint continuation and cross-profile refusal, fleet
+provenance, v45 checkpoint continuation and cross-profile refusal, fleet
 homogeneity, and the ResStock constructor.
 """
 
@@ -126,14 +126,14 @@ def test_physics_profile_toml_dwelling_readback_and_provenance_e2e(
     assert f'physics_profile = "{profile}"' in result.provenance.config.to_toml()
 
 
-def test_physics_profile_checkpoint_v44_and_cross_profile_refusal_e2e() -> None:
+def test_physics_profile_checkpoint_v45_and_cross_profile_refusal_e2e() -> None:
     for profile in ("accurate", "fast"):
         source = _dwelling(profile)
         for _ in range(2):
             source.step()
         checkpoint = bytes(source.save_checkpoint())
         header = json.loads(checkpoint)
-        assert header["format_version"] == 44
+        assert header["format_version"] == 45
         assert header["physics_profile"] == profile
         forward = [step_result_bits(source.step()) for _ in range(2)]
 

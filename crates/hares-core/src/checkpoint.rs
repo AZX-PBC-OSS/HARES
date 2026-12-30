@@ -2318,7 +2318,8 @@ mod tests {
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 45;
-    const PINNED_SCHEMA_SHA256: &str = "REPLACE_SCHEMA_SHA";
+    const PINNED_SCHEMA_SHA256: &str =
+        "0647bc02157659cd256f12271c5f19682c6bcefd1837f4203be07413c4108d39";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

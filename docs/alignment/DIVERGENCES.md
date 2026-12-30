@@ -4011,7 +4011,7 @@ the references' differing scopes.
   exact `dt_s` only during a committed integrate, with bitwise rollback on a
   failed step. `ThermalSnapshot` persists soil temperatures and pending
   interface state in construction order under `THERMAL_SNAPSHOT_SCHEMA_VERSION`
-  11 and `CHECKPOINT_VERSION` 43, rejecting older checkpoints (the Kiva state
+  11 and `CHECKPOINT_VERSION` 45, rejecting older checkpoints (the Kiva state
   was introduced at snapshot 10 and checkpoint 41); the
   air-conditioner and heat-pump-heater checkpoints advance from versions 9 and
   10 to 10 and 11 to persist `startup_reset_count`. The resolved
@@ -4350,7 +4350,7 @@ the references' differing scopes.
   `fast` is provisional and unadvertised with no measured validation envelope
   or performance claim; no committed Fast golden manifests exist, and its
   pre-registered validation plan and ceilings are in `docs/validation.md`.
-  `CHECKPOINT_VERSION` advances from `43` to `44` for the required checkpoint
+  `CHECKPOINT_VERSION` advances from `44` to `45` for the required checkpoint
   profile identity with same-profile restore bitwise and cross-profile restore
   failing before mutation; raw schema-11 snapshot migration remains
   asymmetric and is not a bidirectional raw cross-profile rejection.

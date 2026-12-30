@@ -1,6 +1,6 @@
 //! Assembled end-to-end physics-profile tests through the production
 //! dwelling entry points: a real TOML simulation config drives the build,
-//! the resolved physics read-back, stepping, run provenance, and v44
+//! the resolved physics read-back, stepping, run provenance, and v45
 //! checkpoint continuation and cross-profile refusal.
 
 use std::path::PathBuf;
@@ -82,7 +82,7 @@ fn physics_profile_toml_dwelling_readback_provenance_and_checkpoint_continuation
         let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
         assert_eq!(checkpoint.physics_profile, profile);
         let header = serde_json::to_value(&checkpoint).expect("checkpoint serializes");
-        assert_eq!(header["format_version"], 44);
+        assert_eq!(header["format_version"], 45);
         assert_eq!(header["physics_profile"], profile.as_str());
 
         let forward: Vec<_> = (0..2)
