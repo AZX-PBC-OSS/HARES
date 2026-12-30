@@ -2785,6 +2785,7 @@ impl Dwelling {
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
             strict_envelope_lut: false,
+            physics_profile: hares_input::PhysicsProfile::default(),
         };
 
         let config = DwellingConfig {
@@ -9928,6 +9929,7 @@ destination = "memory"
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 Some(serde_json::json!({
                     "Battery": {"bms_mode": "{\"SelfConsumption\": {\"min_soc\": 0.1, \
@@ -24536,6 +24538,7 @@ latent_gain_fraction = 0.08
                     weather_year: hares_input::WeatherYear::default(),
                     warmup,
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 None,
                 1,
@@ -24957,6 +24960,7 @@ latent_gain_fraction = 0.08
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             };
             DwellingConfig {
                 hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),

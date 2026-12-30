@@ -127,6 +127,48 @@ fn manifest_dwelling_kind_requires_exactly_one_home() {
     assert_eq!(manifest.home.len(), 2);
 }
 
+/// The `[simulation]` table's `physics_profile` runs through the typed
+/// config: absent defaults to accurate, both tokens parse, and an unknown
+/// token is rejected naming both valid values.
+#[test]
+fn manifest_simulation_physics_profile_runs_through_the_typed_config() {
+    let base = manifest_text("dwelling", "[]", 1);
+    let defaulted = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &base)
+        .expect("the omitted profile defaults")
+        .simulation_config()
+        .expect("the simulation table parses");
+    assert_eq!(
+        defaulted.physics_profile,
+        hares_input::PhysicsProfile::Accurate
+    );
+
+    for (token, expected) in [
+        ("accurate", hares_input::PhysicsProfile::Accurate),
+        ("fast", hares_input::PhysicsProfile::Fast),
+    ] {
+        let text = base.replace(
+            "[simulation]",
+            &format!("[simulation]\nphysics_profile = \"{token}\""),
+        );
+        let config = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &text)
+            .expect("an explicit profile parses")
+            .simulation_config()
+            .expect("the simulation table parses");
+        assert_eq!(config.physics_profile, expected);
+    }
+
+    let unknown = base.replace("[simulation]", "[simulation]\nphysics_profile = \"turbo\"");
+    let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &unknown)
+        .expect("the manifest parses structurally")
+        .simulation_config()
+        .expect_err("an unknown profile is rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("accurate") && message.contains("fast"),
+        "the error names both valid tokens: {message}"
+    );
+}
+
 #[test]
 fn manifest_fleet_requires_weight_and_fleet_table() {
     // A [fleet] table but no weight on any home: the error names the

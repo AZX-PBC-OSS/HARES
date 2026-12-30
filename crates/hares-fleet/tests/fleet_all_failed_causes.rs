@@ -93,6 +93,7 @@ fn config_with_schedule_source(bldg_id: i64, schedule_path: Option<PathBuf>) -> 
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             bldg_id,

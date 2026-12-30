@@ -897,6 +897,7 @@ impl PySimulationConfig {
             weather_year,
             grid: grid.map(|g| g.0).unwrap_or_default(),
             strict_envelope_lut,
+            physics_profile: hares_input::PhysicsProfile::default(),
         };
         inner
             .validate()

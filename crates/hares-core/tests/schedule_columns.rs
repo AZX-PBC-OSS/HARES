@@ -125,6 +125,7 @@ fn sim_config_from_manifest(manifest: &toml::Value) -> SimulationConfig {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 
@@ -342,6 +343,7 @@ fn bldg0176775_dwelling(schedule_path: &Path) -> Dwelling {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let config = DwellingConfig {
         hpxml: InputSource::Path(bldg.join("home.xml")),

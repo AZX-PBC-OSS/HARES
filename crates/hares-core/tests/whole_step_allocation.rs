@@ -1823,6 +1823,7 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let mut dwelling = Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),
@@ -2663,6 +2664,7 @@ fn the_external_weather_step_allocates_nothing_in_steady_state() {
         weather_year: hares_input::WeatherYear::Typical,
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let external = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0));
     let mut dwelling = Dwelling::from_config(DwellingConfig {

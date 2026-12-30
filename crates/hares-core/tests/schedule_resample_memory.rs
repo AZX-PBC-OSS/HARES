@@ -432,6 +432,7 @@ fn full_year_one_second_build_is_compact_lazy_and_bounded() {
         weather_year: WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let config = DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),

@@ -517,6 +517,7 @@ fn dwelling_config_resstock(time_res_s: u64, days: u64) -> DwellingConfig {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             100,

@@ -1647,6 +1647,7 @@ fn base_xml_config(bldg_id: i64, hpxml_file: &str) -> DwellingConfig {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             bldg_id,

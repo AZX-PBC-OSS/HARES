@@ -43,6 +43,7 @@ pub(super) fn resstock_sim_config(
         weather_year,
         warmup: hares_input::Warmup::default(),
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 

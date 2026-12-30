@@ -221,6 +221,7 @@ mod tests {
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 None,
                 100,
@@ -434,6 +435,7 @@ mod tests {
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::default(),
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 Some(serde_json::json!({
                     "Air Conditioner": {"setpoint": {"cooling_setpoint_c": 40.0}},
@@ -557,6 +559,7 @@ mod tests {
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::default(),
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 None,
                 200,

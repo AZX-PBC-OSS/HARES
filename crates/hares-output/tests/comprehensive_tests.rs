@@ -46,6 +46,7 @@ fn test_config(deadband: Option<f64>) -> SimulationConfig {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::default(),
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 

@@ -1501,6 +1501,7 @@ fn simulation_config(
         weather_year: hares_input::WeatherYear::Typical,
         warmup,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 

@@ -41,9 +41,9 @@ pub use config::{
     DEFAULT_MAX_WARMUP_DAYS, DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
     DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION, DEFAULT_MIN_WARMUP_DAYS, DEFAULT_OUTPUT_CHUNK_SIZE,
     DEFAULT_TEMPERATURE_TOLERANCE_C, DEFAULT_TIME_RES_SECS, DaylightSavingMode, Destination,
-    Frequency, GridServiceConfig, HealthPolicy, KeyScope, MAX_VERBOSITY, REMOVED_KEYS, RemovedKey,
-    ReportSpec, ScheduleDiversity, Selection, SimulationConfig, Warmup, WarmupConfig,
-    check_removed_toml_keys, removed_key, removed_key_message,
+    Frequency, GridServiceConfig, HealthPolicy, KeyScope, MAX_VERBOSITY, PhysicsProfile,
+    REMOVED_KEYS, RemovedKey, ReportSpec, ScheduleDiversity, Selection, SimulationConfig, Warmup,
+    WarmupConfig, check_removed_toml_keys, removed_key, removed_key_message,
 };
 pub use defaults::{
     BiquadraticCoefficients, DefaultsCategory, DefaultsError, DefaultsStore, EquipmentDefaults,

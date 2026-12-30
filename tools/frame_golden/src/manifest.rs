@@ -303,6 +303,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "warmup",
     "grid",
     "strict_envelope_lut",
+    "physics_profile",
 ];
 
 /// The feature set the running binary was built with. The tool's features
@@ -672,6 +673,7 @@ mod tests {
             warmup: hares_input::Warmup::default(),
             grid: Default::default(),
             strict_envelope_lut: false,
+            physics_profile: hares_input::PhysicsProfile::Accurate,
         };
         let text = cfg.to_toml().expect("serialise the config");
         let table: toml::Table = toml::from_str(&text).expect("parse the TOML back");
