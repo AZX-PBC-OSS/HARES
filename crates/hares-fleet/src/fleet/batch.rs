@@ -16,8 +16,9 @@ use hares_core::{
     SimulationEngine, WarmupOutcome,
 };
 use hares_input::{
-    DefaultsSource, InputSource, ResStockBuilding, ResStockVersion, SampleWeightClass, Selection,
-    SimulationConfig, WeatherInput, classify_sample_weight, parse_resstock_metadata,
+    DefaultsSource, InputSource, PhysicsProfile, ResStockBuilding, ResStockVersion,
+    SampleWeightClass, Selection, SimulationConfig, WeatherInput, classify_sample_weight,
+    parse_resstock_metadata,
 };
 use hares_types::HaresError;
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
@@ -35,7 +36,7 @@ use super::resstock::{
 use super::time_grid::{check_time_grid, decide_fold_rows, home_fold_alignment};
 use super::{
     DwellingBuildError, FLEET_REPORT_NAME, FleetBuildReport, FleetError, HomeStatus, Result,
-    cached_fleet_pool, home_status,
+    cached_fleet_pool, check_physics_profile_homogeneity, home_status,
 };
 
 const DEFAULT_RESSTOCK_VERSION: ResStockVersion = ResStockVersion::V2025_1;
@@ -81,6 +82,8 @@ impl Fleet {
     ///
     /// # Errors
     ///
+    /// [`FleetError::HeterogeneousPhysicsProfiles`] when the configs mix
+    /// physics profiles,
     /// [`FleetError::ReservedReportName`] when a home's config already
     /// carries a report named `fleet`, and
     /// [`FleetError::DuplicateDestination`] when two homes' file
@@ -154,6 +157,9 @@ impl Fleet {
     /// from the seed and its building id), `None` keeps the documented
     /// default seed of 0. The build report names the seed the fleet runs
     /// under, so a run record is never silent about it.
+    ///
+    /// `physics_profile` is the physics profile every built home runs; `None`
+    /// resolves to [`PhysicsProfile::default()`] (Accurate).
     // The flat keyword-shaped argument list is the point: it mirrors the
     // Python `Fleet.from_resstock` keyword surface name for name.
     #[allow(clippy::too_many_arguments)]
@@ -167,12 +173,14 @@ impl Fleet {
         duration: Option<chrono::Duration>,
         defaults_path: &Path,
         master_seed: Option<u64>,
+        physics_profile: Option<PhysicsProfile>,
     ) -> Result<Self> {
         let version = resstock_version.unwrap_or(DEFAULT_RESSTOCK_VERSION);
         // The caller's seed, or the documented default when unspecified.
         // Every home's stochastic streams derive from it and the home's
         // own building id.
         let resolved_master_seed = master_seed.unwrap_or(0);
+        let physics_profile = physics_profile.unwrap_or_default();
         // The release's declared weather-year rule, and the start's year
         // when the release is a typical-year one. Both are decided before
         // any file is read.
@@ -321,6 +329,7 @@ impl Fleet {
                             start_time,
                             weather_year,
                             resolved_master_seed,
+                            physics_profile,
                         ),
                         None,
                         building.bldg_id,
@@ -964,10 +973,17 @@ fn configured_steps(config: &SimulationConfig) -> u64 {
     }
 }
 
-/// The fleet's construction-time config checks: a home whose config
-/// already carries a report named `fleet`, and two homes whose file
-/// destinations resolve to the same path.
+/// The fleet's construction-time config checks: one physics profile
+/// across the homes, a home whose config already carries a report named
+/// `fleet`, and two homes whose file destinations resolve to the same path.
 fn check_home_configs(configs: &[DwellingConfig]) -> Result<()> {
+    check_physics_profile_homogeneity(configs.iter().enumerate().map(|(index, config)| {
+        (
+            index,
+            config.settings.bldg_id,
+            config.settings.sim_config.physics_profile,
+        )
+    }))?;
     let mut seen: HashMap<String, i64> = HashMap::new();
     for config in configs {
         for spec in &config.settings.sim_config.reports {
@@ -1148,12 +1164,12 @@ pub(super) fn build_prepared_dwelling_isolated(
 /// [`DwellingBuildError`] rather than unwinding the build. The double-panic
 /// mapping names the home and logs when the error handler itself panics, so a
 /// construction failure never masquerades as a fleet-wide abort.
-pub(super) fn build_isolated<F>(
+pub(super) fn build_isolated<T, F>(
     bldg_id: i64,
     build: F,
-) -> std::result::Result<Dwelling, DwellingBuildError>
+) -> std::result::Result<T, DwellingBuildError>
 where
-    F: FnOnce() -> std::result::Result<Dwelling, HaresError>,
+    F: FnOnce() -> std::result::Result<T, HaresError>,
 {
     let build_result = panic::catch_unwind(AssertUnwindSafe(build));
     match build_result {

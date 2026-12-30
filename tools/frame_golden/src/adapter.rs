@@ -406,6 +406,9 @@ fn run_resstock_fleet(req: RunRequest) -> FrameGoldenResult<RunProducts> {
         // The documented default master seed: the captures this tool
         // compares were taken with it.
         None,
+        // The manifest declares no profile selector, so the default
+        // (Accurate) physics profile applies.
+        None,
     )
     .map_err(|err| FrameGoldenError::Engine(err.to_string()))?;
     let report = *fleet

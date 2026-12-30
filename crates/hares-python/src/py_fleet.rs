@@ -277,6 +277,7 @@ impl PyFleet {
             duration,
             &defaults,
             master_seed,
+            None,
         )
         .map_err(to_py_err)?;
         let fleet = match alignment {
@@ -644,6 +645,7 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::DuplicateDestination { .. }
         | FleetError::AlignmentRequired { .. }
         | FleetError::HeterogeneousTimeGrid { .. }
+        | FleetError::HeterogeneousPhysicsProfiles { .. }
         | FleetError::TypicalYearRequired { .. }
         | FleetError::TypicalYearConflict { .. }
         | FleetError::ResStockWeatherUnresolved { .. } => PyValueError::new_err(err.to_string()),
@@ -1942,6 +1944,17 @@ mod tests {
                 (
                     hares_fleet::FleetError::PlanFleetMismatch { plan: 2, fleet: 3 },
                     "PlanFleetMismatch",
+                ),
+                (
+                    hares_fleet::FleetError::HeterogeneousPhysicsProfiles {
+                        first_index: 0,
+                        first_bldg_id: 1,
+                        first_profile: hares_input::PhysicsProfile::Accurate,
+                        second_index: 1,
+                        second_bldg_id: 2,
+                        second_profile: hares_input::PhysicsProfile::Fast,
+                    },
+                    "HeterogeneousPhysicsProfiles",
                 ),
                 (
                     hares_fleet::FleetError::ObservationThermalEpochLength {

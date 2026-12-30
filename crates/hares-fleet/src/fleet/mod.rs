@@ -29,6 +29,38 @@ pub use steppable::{FleetWeather, PreparedDwelling, SteppableFleet};
 /// whose own config already carries it is a construction error.
 pub const FLEET_REPORT_NAME: &str = "fleet";
 
+/// Rejects a fleet that mixes physics profiles, naming the first conflicting
+/// pair.
+///
+/// `homes` yields each successfully prepared home's `(index, bldg_id,
+/// physics_profile)` in input order. The first entry establishes the fleet's
+/// profile and the first later entry carrying a different profile forms the
+/// reported pair, so the outcome is deterministic across thread counts and
+/// ahead of partial per-home preparation failures.
+fn check_physics_profile_homogeneity<I>(homes: I) -> Result<()>
+where
+    I: IntoIterator<Item = (usize, i64, hares_input::PhysicsProfile)>,
+{
+    let mut first: Option<(usize, i64, hares_input::PhysicsProfile)> = None;
+    for (index, bldg_id, profile) in homes {
+        match first {
+            None => first = Some((index, bldg_id, profile)),
+            Some((first_index, first_bldg_id, first_profile)) if profile != first_profile => {
+                return Err(FleetError::HeterogeneousPhysicsProfiles {
+                    first_index,
+                    first_bldg_id,
+                    first_profile,
+                    second_index: index,
+                    second_bldg_id: bldg_id,
+                    second_profile: profile,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Result type for fleet construction operations.
 pub type Result<T> = std::result::Result<T, FleetError>;
 
@@ -196,6 +228,20 @@ pub enum FleetError {
          offset's step grid covering at least one whole reference period)"
     )]
     HeterogeneousTimeGrid { bldg_id: i64 },
+    #[error(
+        "dwellings at index {first_index} (bldg_id {first_bldg_id}, physics profile \
+         '{first_profile}') and index {second_index} (bldg_id {second_bldg_id}, physics \
+         profile '{second_profile}') declare different physics profiles: one fleet aggregates \
+         one physics profile; build separate fleets for each profile"
+    )]
+    HeterogeneousPhysicsProfiles {
+        first_index: usize,
+        first_bldg_id: i64,
+        first_profile: hares_input::PhysicsProfile,
+        second_index: usize,
+        second_bldg_id: i64,
+        second_profile: hares_input::PhysicsProfile,
+    },
     #[error(
         "ResStock {version} ships typical (TMY3) weather: pass the run's calendar year \
          as `typical_year`; there is no built-in year"
