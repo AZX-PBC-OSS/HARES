@@ -1426,6 +1426,17 @@ impl DwellingCheckpoint {
                 );
             }
         }
+        let warmup_failing_zone_bytes = match &self.health.warmup {
+            crate::health::WarmupOutcome::Ran {
+                residuals: Some(residuals),
+                ..
+            } => residuals.failing_zones.iter().fold(0usize, |total, zone| {
+                total.saturating_add(
+                    224usize.saturating_add(zone.failed_checks.len().saturating_mul(20)),
+                )
+            }),
+            _ => 0,
+        };
         estimate = estimate
             .add(
                 self.health
@@ -1435,6 +1446,7 @@ impl DwellingCheckpoint {
                     .saturating_mul(40)
                     .saturating_add(640),
             )
+            .add(warmup_failing_zone_bytes)
             .add(
                 self.electrical
                     .buses
@@ -1630,6 +1642,17 @@ impl DwellingCheckpoint {
                 );
             }
         }
+        let warmup_failing_zone_bytes = match &self.health.warmup {
+            crate::health::WarmupOutcome::Ran {
+                residuals: Some(residuals),
+                ..
+            } => residuals.failing_zones.iter().fold(0usize, |total, zone| {
+                total.saturating_add(
+                    64usize.saturating_add(zone.failed_checks.len().saturating_mul(2)),
+                )
+            }),
+            _ => 0,
+        };
         estimate = estimate
             .add(
                 self.health
@@ -1639,6 +1662,7 @@ impl DwellingCheckpoint {
                     .saturating_mul(20)
                     .saturating_add(100),
             )
+            .add(warmup_failing_zone_bytes)
             .add(
                 self.electrical
                     .buses
@@ -4087,6 +4111,32 @@ occupancy = 0.0
                 ..hares_output::ZoneMetricAccumulatorSnapshot::default()
             },
         ];
+        checkpoint.health.warmup = crate::health::WarmupOutcome::Ran {
+            days_run: 2,
+            converged: false,
+            residuals: Some(crate::health::WarmupResiduals {
+                worst_zone: ZoneId(1),
+                max_temperature_c: 0.1,
+                min_temperature_c: 0.2,
+                heating_load: 0.3,
+                cooling_load: 0.4,
+                failing_zones: (0u16..256)
+                    .map(|index| crate::health::WarmupZoneResiduals {
+                        zone: ZoneId(index + 1),
+                        max_temperature_c: 0.1,
+                        min_temperature_c: 0.2,
+                        heating_load: 0.3,
+                        cooling_load: 0.4,
+                        failed_checks: vec![
+                            crate::health::WarmupCheck::MaxTemperature,
+                            crate::health::WarmupCheck::MinTemperature,
+                            crate::health::WarmupCheck::HeatingLoad,
+                            crate::health::WarmupCheck::CoolingLoad,
+                        ],
+                    })
+                    .collect(),
+            }),
+        };
 
         let json = serde_json::to_vec(&checkpoint).expect("the checkpoint serializes to JSON");
         let postcard = postcard::to_allocvec(&checkpoint)

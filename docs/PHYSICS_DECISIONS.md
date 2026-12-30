@@ -799,10 +799,13 @@ output into `SNLoad` and therefore into `airSysHeatRate` /
 `DataZoneEnergyDemands.cc:326-331`), including the radiant-convective
 baseboards and the radiant cooling panel
 (`ZoneEquipmentManager.cc:3908`, `:3921`, `:3959`, `:4066`), while the
-high-temperature and low-temperature radiant systems reach only the
-surfaces' radiant balance and are not credited through `SNLoad`
-(`ZoneEquipmentManager.cc:3964`, `:3975-3992`). HARES counts the whole
-sensible HVAC delivery (convective plus radiant) for every HVAC class:
+high-temperature radiant system splits its output between the surfaces'
+radiant balance and direct zone convective and latent gains
+(`SumConvHTRadSys`/`SumLatentHTRadSys`), while the low-temperature radiant
+systems reach only the surfaces' radiant balance; neither is credited
+through `SNLoad` (`ZoneEquipmentManager.cc:3964`, `:3975-3992`). HARES
+counts the whole sensible HVAC delivery (convective plus radiant) for
+every HVAC class:
 it matches EnergyPlus's credited total for the radiant-convective
 systems above, and is deliberately more inclusive than `SNLoad` for
 the surface-only radiant systems EnergyPlus does not credit there, so
