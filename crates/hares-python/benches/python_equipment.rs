@@ -20,26 +20,19 @@
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::hint::black_box;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use _hares::bench_api::{
-    PyDwelling, PyObservationPlan, PyParsedWeather, PySimulationConfig, PyWarmupArg, WholeSeconds,
-    batch_step_py, register_hares_module,
+    PyDwelling, PyObservationPlan, PyParsedWeather, batch_step_py, python_equipment_dwelling,
+    register_hares_module, repo_path,
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use numpy::PyArray2;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule, PyString};
+use pyo3::types::{PyDict, PyModule};
 
 const ENV_COUNTS: [usize; 2] = [16, 64];
 const OBS_FIELDS: [&str; 1] = ["total_power_w"];
-/// The run horizon in minute steps. It bounds how far a sample advances
-/// between restores, so it must exceed [`RESTORE_INTERVAL`]; it never
-/// affects the per-step cost, only the end check and the shared forcing
-/// table's size.
-const EPISODE_SECONDS: i64 = 60_000 * 60;
-const TIME_RES_SECONDS: i64 = 60;
 /// The steps run between restores inside one measured call. Criterion's
 /// `iter_custom` may ask for more iterations than the run horizon, so the
 /// benchmark restores every interval, outside the measured time; the
@@ -75,12 +68,6 @@ class BenchHeater(CustomEquipment):
         return CoreOutput(electric_w=250.0, electric_convention=\"consumption\")
 ";
 
-fn repo_path(relative: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(relative)
-}
-
 /// The Python `BenchHeater` class, defined against the linked extension's
 /// classes so its instances are the same `CustomEquipment` type the
 /// extension registers.
@@ -106,70 +93,6 @@ fn python_equipment_class(py: Python<'_>) -> PyResult<Bound<'_, PyAny>> {
     Ok(globals
         .get_item("BenchHeater")?
         .expect("the source defines the class"))
-}
-
-/// Builds one initialized dwelling from the committed BEopt inputs, adding
-/// one fresh Python equipment instance when a class is given.
-fn build_dwelling(
-    py: Python<'_>,
-    weather: &Bound<'_, PyAny>,
-    equipment_class: Option<&Bound<'_, PyAny>>,
-) -> PyResult<Py<PyDwelling>> {
-    let hpxml = repo_path("tests/fixtures/hpxml/ochre_samples/base.xml");
-    let schedule = repo_path("data/examples/BEopt_example_schedule.csv");
-    let defaults = repo_path("python/hares/defaults");
-    let hpxml = PyString::new(py, hpxml.to_str().expect("the HPXML path is UTF-8"));
-    let schedule = PyString::new(py, schedule.to_str().expect("the schedule path is UTF-8"));
-    let defaults = PyString::new(py, defaults.to_str().expect("the defaults path is UTF-8"));
-
-    let config = PySimulationConfig::new(
-        "2019-01-01T00:00:00",
-        WholeSeconds(EPISODE_SECONDS),
-        WholeSeconds(TIME_RES_SECONDS),
-        None,
-        false,
-        false,
-        hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
-        None,
-        None,
-        hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-        hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-        0,
-        None,
-        "on",
-        None,
-        "hpxml",
-        None,
-        hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        None,
-        PyWarmupArg::Absent,
-        "hour24",
-        "typical",
-        None,
-        false,
-        hares_input::PhysicsProfile::DEFAULT_LABEL,
-        None,
-    )?;
-    let mut dwelling = PyDwelling::from_hpxml(
-        &py.get_type::<PyDwelling>(),
-        hpxml.as_any(),
-        Some(schedule.as_any()),
-        weather,
-        config,
-        0,
-        Some(defaults.as_any()),
-        None,
-        None,
-        None,
-        None,
-        None,
-    )?;
-    dwelling.initialize()?;
-    if let Some(class) = equipment_class {
-        let instance = class.call0()?;
-        dwelling.add_custom_equipment(&instance)?;
-    }
-    Py::new(py, dwelling)
 }
 
 fn snapshot(py: Python<'_>, dwelling: &Py<PyDwelling>) -> Vec<u8> {
@@ -234,7 +157,7 @@ impl BatchFleet {
         let mut plans = Vec::with_capacity(n_envs);
         let mut snapshots = Vec::with_capacity(n_envs);
         for _ in 0..n_envs {
-            let dwelling = build_dwelling(py, weather, equipment_class)?;
+            let dwelling = python_equipment_dwelling(py, weather, equipment_class)?;
             let plan = dwelling
                 .bind(py)
                 .borrow()
@@ -322,8 +245,8 @@ fn bench_python_equipment(c: &mut Criterion) {
             python_equipment_class(py).expect("the Python equipment class defines");
 
         // Single environment: the direct `Dwelling.step()` path.
-        let rust = build_dwelling(py, &weather, None).expect("the Rust dwelling builds");
-        let python = build_dwelling(py, &weather, Some(&equipment_class))
+        let rust = python_equipment_dwelling(py, &weather, None).expect("the Rust dwelling builds");
+        let python = python_equipment_dwelling(py, &weather, Some(&equipment_class))
             .expect("the Python dwelling builds");
         let rust_snapshot = snapshot(py, &rust);
         let python_snapshot = snapshot(py, &python);

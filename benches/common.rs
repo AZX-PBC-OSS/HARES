@@ -8,14 +8,15 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use chrono::{Duration, FixedOffset, TimeZone};
+use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::Dwelling;
 use hares_core::{DwellingCheckpoint, DwellingConfig, SimulationConfig};
 
 use hares_core::DwellingSettings;
 use hares_fleet::{FleetSnapshot, SteppableFleet};
 use hares_input::{
-    DefaultsSource, Destination, Frequency, InputSource, ReportSpec, Selection, WeatherInput,
+    DefaultsSource, Destination, Frequency, InputSource, PhysicsProfile, ReportSpec, Selection,
+    WeatherInput,
 };
 use hares_types::{
     CoreCapabilities, CoreOutput, EndUse, EquipmentDescriptor, EquipmentId, ExecutionStage,
@@ -30,6 +31,85 @@ mod ducted_hpxml;
 mod fixture_start;
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One arm of a benchmark's physics-profile axis. The unsuffixed criterion ID
+/// is the Fast arm so every existing benchmark keeps its byte-for-byte ID and
+/// pairs like-for-like with the legacy base at the gate's threshold; the
+/// final-segment `/accurate` ID is the Accurate arm under the same target and
+/// group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProfileArm {
+    pub profile: PhysicsProfile,
+    suffix: &'static str,
+}
+
+impl ProfileArm {
+    /// The criterion ID for `base_id` under this arm: byte-for-byte unchanged
+    /// for Fast and with the final `/accurate` segment for Accurate.
+    pub fn id(self, base_id: impl std::fmt::Display) -> String {
+        format!("{base_id}{}", self.suffix)
+    }
+}
+
+/// The Fast arm for single-run (profile-neutral) benchmark fixtures and the
+/// introducing PR's base-paired benchmarks: the existing criterion ID stays
+/// byte-for-byte stable and runs Fast explicitly.
+pub const FAST_ARM: ProfileArm = ProfileArm {
+    profile: PhysicsProfile::Fast,
+    suffix: "",
+};
+
+/// The Accurate arm's final-segment criterion ID suffix.
+const ACCURATE_ARM: ProfileArm = ProfileArm {
+    profile: PhysicsProfile::Accurate,
+    suffix: "/accurate",
+};
+
+/// The two arms every profile-sensitive benchmark registers: Fast first (the
+/// existing unsuffixed ID), then Accurate with `/accurate` appended.
+pub const PROFILE_ARMS: [ProfileArm; 2] = [FAST_ARM, ACCURATE_ARM];
+
+/// The typed `SimulationConfig` every benchmark fixture builds. The profile is
+/// a required typed argument and every shared default lives here, so no
+/// fixture inherits the library default or selects a profile from the
+/// environment.
+pub fn bench_simulation_config(
+    profile: PhysicsProfile,
+    start_time: DateTime<FixedOffset>,
+    duration: Duration,
+    time_res: Duration,
+    reports: Vec<ReportSpec>,
+    diagnostics: bool,
+    metrics: bool,
+) -> SimulationConfig {
+    SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time,
+        duration,
+        time_res,
+        reports,
+        diagnostics,
+        metrics,
+        output_chunk_size: 1024,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: hares_input::FirstHour::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+        physics_profile: profile,
+    }
+}
 
 /// `dir/<prefix>-<n>.<ext>` with a process-wide counter `n`, so every call
 /// names a new file. `dir` is the benchmark's own directory, which each
@@ -190,7 +270,7 @@ pub fn write_weather_epw_at(path: &PathBuf, dry_bulb_c: f64) {
 /// report at `output`: the diagnostics benchmark's config, shared with the
 /// bench_construction smoke test. `diagnostics` is the two arms' only
 /// difference, so the benchmark's delta is the diagnostics recording.
-pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
+pub fn cz4a_config(diagnostics: bool, output: &Path, profile: PhysicsProfile) -> DwellingConfig {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/fixtures/parity/cz4a_ashp_hpwh");
     let start = FixedOffset::east_opt(-7 * 3600)
@@ -206,19 +286,12 @@ pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: start,
-                duration: Duration::hours(24),
-                time_res: Duration::minutes(1),
-                reports: vec![hares_input::ReportSpec {
+            bench_simulation_config(
+                profile,
+                start,
+                Duration::hours(24),
+                Duration::minutes(1),
+                vec![hares_input::ReportSpec {
                     name: "file".to_string(),
                     selection: hares_input::Selection::Verbosity(2),
                     frequency: hares_input::Frequency::default(),
@@ -228,20 +301,8 @@ pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
                     },
                 }],
                 diagnostics,
-                metrics: false,
-                output_chunk_size: 1024,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: hares_input::FirstHour::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-                physics_profile: hares_input::PhysicsProfile::default(),
-            },
+                false,
+            ),
             None,
             1,
             None,
@@ -257,6 +318,7 @@ pub fn build_dwelling_config(
     weather_path: PathBuf,
     defaults_path: PathBuf,
     duration: Duration,
+    profile: PhysicsProfile,
 ) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Path(fixture_hpxml_path()),
@@ -264,19 +326,12 @@ pub fn build_dwelling_config(
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: fixture_start::fixture_start(),
+            bench_simulation_config(
+                profile,
+                fixture_start::fixture_start(),
                 duration,
-                time_res: Duration::minutes(1),
-                reports: vec![hares_input::ReportSpec {
+                Duration::minutes(1),
+                vec![hares_input::ReportSpec {
                     name: "file".to_string(),
                     selection: hares_input::Selection::Verbosity(0),
                     frequency: hares_input::Frequency::default(),
@@ -285,21 +340,9 @@ pub fn build_dwelling_config(
                         overwrite: true,
                     },
                 }],
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 1024,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: hares_input::FirstHour::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-                physics_profile: hares_input::PhysicsProfile::default(),
-            },
+                false,
+                false,
+            ),
             None,
             bldg_id,
             None,
@@ -312,7 +355,11 @@ pub fn build_dwelling_config(
 /// with explicit duct geometry and leakage (so the dwelling reaches
 /// `DuctDistributionState::Dynamic`) and cold winter weather that drives the
 /// heat pump to step actively.
-pub fn dynamic_duct_config(dir: &Path, duration: Duration) -> DwellingConfig {
+pub fn dynamic_duct_config(
+    dir: &Path,
+    duration: Duration,
+    profile: PhysicsProfile,
+) -> DwellingConfig {
     let geometry = ducted_hpxml::DuctGeometry::first();
     let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, ducted_hpxml::cold_snap_heat_pump_plant());
     let hpxml_path = dir.join("hares-bench-dynamic-duct.xml");
@@ -332,34 +379,15 @@ pub fn dynamic_duct_config(dir: &Path, duration: Duration) -> DwellingConfig {
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
-            SimulationConfig {
-                metrics_min_hvac_runtime_fraction:
-                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
-                max_memory_rows: None,
-                scenario_seed: None,
-                schedule_diversity: Default::default(),
-                start_time: fixture_start::fixture_start(),
+            bench_simulation_config(
+                profile,
+                fixture_start::fixture_start(),
                 duration,
-                time_res: Duration::seconds(900),
-                reports: Vec::new(),
-                diagnostics: false,
-                metrics: false,
-                output_chunk_size: 1024,
-                setpoint_deadband_c: None,
-                master_seed: 0,
-                civil_timezone: None,
-                site_location: hares_input::SiteLocationOverride::default(),
-                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                health_policy: hares_input::HealthPolicy::default(),
-                first_hour_interpolation: hares_input::FirstHour::default(),
-                weather_year: hares_input::WeatherYear::default(),
-                warmup: hares_input::Warmup::Disabled,
-                strict_envelope_lut: false,
-                physics_profile: hares_input::PhysicsProfile::default(),
-            },
+                Duration::seconds(900),
+                Vec::new(),
+                false,
+                false,
+            ),
             None,
             1,
             None,
@@ -393,14 +421,22 @@ pub fn assert_dynamic_ducts_active(config: &DwellingConfig, max_steps: usize) {
     );
 }
 
-pub fn synthetic_toml(duration_s: i64, time_res_s: i64) -> String {
-    synthetic_toml_with_start(duration_s, time_res_s, "2024-01-01T00:00:00Z")
+/// The synthetic TOML fixture with `physics_profile` written explicitly under
+/// `[simulation]` from the typed profile: the TOML counterpart of
+/// `bench_simulation_config`.
+pub fn synthetic_toml(duration_s: i64, time_res_s: i64, profile: PhysicsProfile) -> String {
+    synthetic_toml_with_start(duration_s, time_res_s, "2024-01-01T00:00:00Z", profile)
 }
 
 /// The same fixture at a caller's start: the year-episode witness's
 /// non-leap case starts 2023-01-01, where the run year carries no Feb 29
 /// for the typical-weather rule to skip.
-pub fn synthetic_toml_with_start(duration_s: i64, time_res_s: i64, start: &str) -> String {
+pub fn synthetic_toml_with_start(
+    duration_s: i64,
+    time_res_s: i64,
+    start: &str,
+    profile: PhysicsProfile,
+) -> String {
     format!(
         r#"building_id = 1
 
@@ -410,6 +446,7 @@ time_res = {time_res_s}
 duration = {duration_s}
 output_chunk_size = 1000
 master_seed = 0
+physics_profile = "{profile}"
 [geometry]
 number_of_bedrooms = 3.0
 floor_area_m2 = 48.0
@@ -444,8 +481,8 @@ occupancy = 1.0
     )
 }
 
-pub fn synthetic_toml_case(path: &PathBuf, duration_s: i64) {
-    let toml = synthetic_toml(duration_s, 60);
+pub fn synthetic_toml_case(path: &PathBuf, duration_s: i64, profile: PhysicsProfile) {
+    let toml = synthetic_toml(duration_s, 60, profile);
     fs::write(path, toml).expect("failed to write synthetic TOML fixture");
 }
 
@@ -481,9 +518,9 @@ pub const YEAR_EPISODE_STEPS: usize = 8_760;
 /// construction call, with no reports (the restore refuses non-memory
 /// report destinations, and the bench measures the checkpoint, not the
 /// report row streams).
-pub fn checkpoint_small_dwelling(dir: &Path) -> Dwelling {
+pub fn checkpoint_small_dwelling(dir: &Path, profile: PhysicsProfile) -> Dwelling {
     let path = numbered_path(dir, "hares-bench-checkpoint-small", "toml");
-    synthetic_toml_case(&path, 93_600);
+    synthetic_toml_case(&path, 93_600, profile);
     Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
         .expect("the checkpoint bench's small dwelling builds")
 }
@@ -495,6 +532,7 @@ pub fn checkpoint_large_config(
     bldg_id: i64,
     schedule_path: &Path,
     weather_path: &Path,
+    profile: PhysicsProfile,
 ) -> DwellingConfig {
     let mut config = build_dwelling_config(
         dir,
@@ -503,6 +541,7 @@ pub fn checkpoint_large_config(
         weather_path.to_path_buf(),
         repo_defaults_path(),
         Duration::hours(48),
+        profile,
     );
     config.settings.sim_config.reports.clear();
     config.settings.sim_config.time_res = Duration::seconds(900);
@@ -516,8 +555,9 @@ pub fn checkpoint_large_dwelling(
     bldg_id: i64,
     schedule_path: &Path,
     weather_path: &Path,
+    profile: PhysicsProfile,
 ) -> Dwelling {
-    let config = checkpoint_large_config(dir, bldg_id, schedule_path, weather_path);
+    let config = checkpoint_large_config(dir, bldg_id, schedule_path, weather_path, profile);
     Dwelling::from_config(config).expect("the checkpoint bench's large dwelling builds")
 }
 
@@ -537,9 +577,9 @@ pub const INVARIANT_COST_LARGE_ARM_STEPS: u64 = 96;
 /// TOML written once, outside every timed and setup region. The bench builds
 /// one dwelling from the returned path and restores its step-0 checkpoint per
 /// iteration.
-pub fn invariant_cost_small_fixture(dir: &Path) -> PathBuf {
+pub fn invariant_cost_small_fixture(dir: &Path, profile: PhysicsProfile) -> PathBuf {
     let path = numbered_path(dir, "hares-bench-invariant-small", "toml");
-    synthetic_toml_case(&path, INVARIANT_COST_SMALL_DURATION_S);
+    synthetic_toml_case(&path, INVARIANT_COST_SMALL_DURATION_S, profile);
     path
 }
 
@@ -554,8 +594,8 @@ pub fn invariant_cost_small_dwelling_at(path: &Path) -> Dwelling {
 /// The invariant-cost bench's small-roster dwelling: the fixture written
 /// and one dwelling built from it, the witness and the bench_construction
 /// suite's convenience.
-pub fn invariant_cost_small_dwelling(dir: &Path) -> Dwelling {
-    invariant_cost_small_dwelling_at(&invariant_cost_small_fixture(dir))
+pub fn invariant_cost_small_dwelling(dir: &Path, profile: PhysicsProfile) -> Dwelling {
+    invariant_cost_small_dwelling_at(&invariant_cost_small_fixture(dir, profile))
 }
 
 /// The invariant-cost bench's large-roster dwelling config: the schedule
@@ -564,7 +604,11 @@ pub fn invariant_cost_small_dwelling(dir: &Path) -> Dwelling {
 /// 900 s steps) at the bench's 48-hour run length. The bench builds one
 /// dwelling from this config and restores its step-0 checkpoint per
 /// iteration, so no iteration pays a fixture write or input parse.
-pub fn invariant_cost_large_config(dir: &Path, bldg_id: i64) -> DwellingConfig {
+pub fn invariant_cost_large_config(
+    dir: &Path,
+    bldg_id: i64,
+    profile: PhysicsProfile,
+) -> DwellingConfig {
     let schedule_path = numbered_path(dir, "hares-bench-invariant-schedule", "csv");
     let weather_path = numbered_path(dir, "hares-bench-invariant-weather", "epw");
     write_schedule_csv(&schedule_path);
@@ -576,6 +620,7 @@ pub fn invariant_cost_large_config(dir: &Path, bldg_id: i64) -> DwellingConfig {
         weather_path,
         repo_defaults_path(),
         Duration::seconds(INVARIANT_COST_LARGE_DURATION_S),
+        profile,
     );
     config.settings.sim_config.reports.clear();
     config.settings.sim_config.time_res = Duration::seconds(900);
@@ -585,8 +630,12 @@ pub fn invariant_cost_large_config(dir: &Path, bldg_id: i64) -> DwellingConfig {
 /// The invariant-cost bench's large-roster dwelling: one dwelling from
 /// the prepared config, the witness and the bench_construction suite's
 /// convenience.
-pub fn invariant_cost_large_dwelling(dir: &Path, bldg_id: i64) -> Dwelling {
-    Dwelling::from_config(invariant_cost_large_config(dir, bldg_id))
+pub fn invariant_cost_large_dwelling(
+    dir: &Path,
+    bldg_id: i64,
+    profile: PhysicsProfile,
+) -> Dwelling {
+    Dwelling::from_config(invariant_cost_large_config(dir, bldg_id, profile))
         .expect("the invariant-cost bench's large dwelling builds")
 }
 
@@ -811,11 +860,15 @@ impl hares_equipment::Equipment for WitnessEquipment {
 /// deposit in the enforced state and loses it in the off state, so a
 /// switch that gated only the checks cannot pass this witness while the
 /// timed off arm still pays for the capture.
-pub fn assert_validation_witness(dir: &Path) {
+pub fn assert_validation_witness(dir: &Path, profile: PhysicsProfile) {
     const MISSING: &str = "witness missing declared field";
     const DIVERGENT: &str = "witness reactive divergent";
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::missing_declared_field(MISSING));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::missing_declared_field(MISSING),
+        profile,
+    );
     let err = dwelling.step().expect_err(
         "the default state enforces the core-output contract: the missing \
                      declared field fails the step",
@@ -827,13 +880,21 @@ pub fn assert_validation_witness(dir: &Path) {
          equipment: {msg}"
     );
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::missing_declared_field(MISSING));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::missing_declared_field(MISSING),
+        profile,
+    );
     dwelling.set_step_validation_enabled(false);
     dwelling
         .step()
         .expect("the off state is the comparison arm: the same violation runs clean");
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::missing_declared_field(MISSING));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::missing_declared_field(MISSING),
+        profile,
+    );
     dwelling.set_step_validation_enabled(true);
     let err = dwelling.step().expect_err(
         "re-enabling restores the enforcement: the switch is a state, not \
@@ -844,7 +905,11 @@ pub fn assert_validation_witness(dir: &Path) {
         "the re-enabled state's step error must name the contract violation: {err}"
     );
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::reactive_divergent(DIVERGENT));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::reactive_divergent(DIVERGENT),
+        profile,
+    );
     let err = dwelling.step().expect_err(
         "the default state enforces the port/core electrical consistency: \
                      the unreported reactive power fails the step",
@@ -856,13 +921,21 @@ pub fn assert_validation_witness(dir: &Path) {
          equipment: {msg}"
     );
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::reactive_divergent(DIVERGENT));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::reactive_divergent(DIVERGENT),
+        profile,
+    );
     dwelling.set_step_validation_enabled(false);
     dwelling
         .step()
         .expect("the off state is the comparison arm: the same divergence runs clean");
 
-    let mut dwelling = witness_dwelling(dir, WitnessEquipment::reactive_divergent(DIVERGENT));
+    let mut dwelling = witness_dwelling(
+        dir,
+        WitnessEquipment::reactive_divergent(DIVERGENT),
+        profile,
+    );
     dwelling.set_step_validation_enabled(true);
     let err = dwelling
         .step()
@@ -878,7 +951,7 @@ pub fn assert_validation_witness(dir: &Path) {
     // same step and leaves 1 kW in the shared electrical bus; the failing
     // equipment then deposits 500 W and returns an error, so the rollback
     // runs over the snapshot the capture did or did not save.
-    let mut dwelling = capture_witness_dwelling(dir);
+    let mut dwelling = capture_witness_dwelling(dir, profile);
     dwelling.step().expect(
         "the enforced state captures the bus before the failing equipment, so \
          the rollback restores the deposit and the step's always-on \
@@ -892,7 +965,7 @@ pub fn assert_validation_witness(dir: &Path) {
     // A switch that gated only the two checks would pass every case above
     // and this one, so the timed off arm would still pay for the capture
     // while the paired delta was read as the block's whole cost.
-    let mut dwelling = capture_witness_dwelling(dir);
+    let mut dwelling = capture_witness_dwelling(dir, profile);
     dwelling.set_step_validation_enabled(false);
     let err = dwelling.step().expect_err(
         "the off state's skipped capture leaves the failed step's bus \
@@ -908,8 +981,8 @@ pub fn assert_validation_witness(dir: &Path) {
 
 /// The witness's stepping dwelling: the synthetic single-equipment
 /// fixture carrying one witness equipment.
-fn witness_dwelling(dir: &Path, eq: WitnessEquipment) -> Dwelling {
-    let mut dwelling = invariant_cost_small_dwelling(dir);
+fn witness_dwelling(dir: &Path, eq: WitnessEquipment, profile: PhysicsProfile) -> Dwelling {
+    let mut dwelling = invariant_cost_small_dwelling(dir, profile);
     dwelling
         .add_equipment(Box::new(eq))
         .expect("the witness's equipment registers");
@@ -920,8 +993,8 @@ fn witness_dwelling(dir: &Path, eq: WitnessEquipment) -> Dwelling {
 /// depositing equipment registered before the failing one, so the step's
 /// execution order (insertion order within the Independent stage) leaves
 /// the deposit in the ports before the failure's rollback runs.
-fn capture_witness_dwelling(dir: &Path) -> Dwelling {
-    let mut dwelling = invariant_cost_small_dwelling(dir);
+fn capture_witness_dwelling(dir: &Path, profile: PhysicsProfile) -> Dwelling {
+    let mut dwelling = invariant_cost_small_dwelling(dir, profile);
     for equipment in [
         WitnessEquipment::depositing("witness capture depositor"),
         WitnessEquipment::failing_after_deposit("witness capture failure"),
@@ -1199,7 +1272,12 @@ pub fn parse_snapshot_home_count(value: &str) -> Result<NonZeroUsize, ParseIntEr
 /// `Destination::Memory` report. A memory report is the only destination a
 /// checkpoint restores, so the report arm exercises the rows the frame
 /// carries.
-pub fn snapshot_configs(dir: &Path, homes: usize, memory_report: bool) -> Vec<DwellingConfig> {
+pub fn snapshot_configs(
+    dir: &Path,
+    homes: usize,
+    memory_report: bool,
+    profile: PhysicsProfile,
+) -> Vec<DwellingConfig> {
     let schedule_path = numbered_path(dir, "hares-bench-snapshot-schedule", "csv");
     let weather_path = numbered_path(dir, "hares-bench-snapshot-weather", "epw");
     write_schedule_csv(&schedule_path);
@@ -1213,6 +1291,7 @@ pub fn snapshot_configs(dir: &Path, homes: usize, memory_report: bool) -> Vec<Dw
                 weather_path.clone(),
                 repo_defaults_path(),
                 Duration::days(1),
+                profile,
             );
             config.settings.sim_config.time_res = Duration::seconds(900);
             config.settings.sim_config.reports = if memory_report {
@@ -1231,9 +1310,14 @@ pub fn snapshot_configs(dir: &Path, homes: usize, memory_report: bool) -> Vec<Dw
 }
 
 /// The steppable fleet the postcard and handle arms drive.
-pub fn snapshot_fleet(dir: &Path, homes: usize, memory_report: bool) -> SteppableFleet {
+pub fn snapshot_fleet(
+    dir: &Path,
+    homes: usize,
+    memory_report: bool,
+    profile: PhysicsProfile,
+) -> SteppableFleet {
     let (fleet, errors) = SteppableFleet::from_configs(
-        snapshot_configs(dir, homes, memory_report),
+        snapshot_configs(dir, homes, memory_report, profile),
         SNAPSHOT_THREADS,
     )
     .unwrap_or_else(|err| panic!("the snapshot bench's {homes}-home fleet builds: {err}"));
@@ -1243,8 +1327,13 @@ pub fn snapshot_fleet(dir: &Path, homes: usize, memory_report: bool) -> Steppabl
 
 /// The same homes as loose dwellings, the JSON arm's container: the
 /// single-dwelling checkpoint path has no fleet-level form.
-pub fn snapshot_dwellings(dir: &Path, homes: usize, memory_report: bool) -> Vec<Dwelling> {
-    snapshot_configs(dir, homes, memory_report)
+pub fn snapshot_dwellings(
+    dir: &Path,
+    homes: usize,
+    memory_report: bool,
+    profile: PhysicsProfile,
+) -> Vec<Dwelling> {
+    snapshot_configs(dir, homes, memory_report, profile)
         .into_iter()
         .map(|config| {
             Dwelling::from_config(config)
@@ -1323,13 +1412,13 @@ pub fn json_restore(dwellings: &mut [Dwelling], json: &[Vec<u8>]) {
 /// snapshot tests own the bitwise physics comparison). Both report
 /// configurations are witnessed for the frame and JSON, so a broken memory
 /// report cannot rot silently between bench runs.
-pub fn assert_fleet_snapshot_round_trip(dir: &Path) {
+pub fn assert_fleet_snapshot_round_trip(dir: &Path, profile: PhysicsProfile) {
     for memory_report in [false, true] {
-        assert_fleet_frame_round_trip(dir, memory_report);
+        assert_fleet_frame_round_trip(dir, memory_report, profile);
     }
 
     for memory_report in [false, true] {
-        let mut dwellings = snapshot_dwellings(dir, 10, memory_report);
+        let mut dwellings = snapshot_dwellings(dir, 10, memory_report, profile);
         step_dwellings(&mut dwellings, SNAPSHOT_STEPS, "witness dwellings prefix");
         let json = json_snapshot(&dwellings);
         let before = json_checkpoints(&dwellings);
@@ -1345,18 +1434,17 @@ pub fn assert_fleet_snapshot_round_trip(dir: &Path) {
 
 /// One fleet configuration's frame round-trip: capture, diverge, restore, and
 /// compare the live metadata against the decoded frame.
-fn assert_fleet_frame_round_trip(dir: &Path, memory_report: bool) {
-    let label = if memory_report {
-        "witness report fleet"
-    } else {
-        "witness fleet"
+fn assert_fleet_frame_round_trip(dir: &Path, memory_report: bool, profile: PhysicsProfile) {
+    let label = match (profile, memory_report) {
+        (profile, true) => format!("{profile} witness report fleet"),
+        (profile, false) => format!("{profile} witness fleet"),
     };
-    let mut fleet = snapshot_fleet(dir, 10, memory_report);
-    step_fleet(&mut fleet, SNAPSHOT_STEPS, label);
+    let mut fleet = snapshot_fleet(dir, 10, memory_report, profile);
+    step_fleet(&mut fleet, SNAPSHOT_STEPS, &label);
     let frame = fleet
         .snapshot_state(None)
         .expect("the witness fleet snapshots");
-    step_fleet(&mut fleet, 2, label);
+    step_fleet(&mut fleet, 2, &label);
     if memory_report {
         let later_frame = fleet
             .snapshot_state(None)

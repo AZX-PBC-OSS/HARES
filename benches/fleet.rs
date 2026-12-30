@@ -101,6 +101,7 @@ fn run_fleet_fold_once() {
                 }
                 None | Some(ScheduleMode::Shared) => shared_schedule.clone(),
             };
+            // The one-shot diagnostic measures the unsuffixed Fast arm.
             let mut config = common::build_dwelling_config(
                 dir,
                 idx as i64 + 1,
@@ -108,6 +109,7 @@ fn run_fleet_fold_once() {
                 weather_path.clone(),
                 common::repo_defaults_path(),
                 duration,
+                common::FAST_ARM.profile,
             );
             // The production fleet shape: the homes write no own files, so
             // the fleet report is the only report and the fold reads only
@@ -155,46 +157,54 @@ fn bench_fleet(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(5));
 
     for n in [10usize, 100usize] {
-        // The fleet is built once per size, on the benchmark's first sample,
-        // and `simulate` borrows it, so an iteration times the fold alone.
-        // `measure_with_reset` drops the returned fold result after the timer
-        // stops, so the fleet's drop and the result's drop both stay out of
-        // the measurement and at most one result is resident.
-        let state: common::BenchState<Fleet> = common::BenchState::new();
-        group.bench_with_input(BenchmarkId::new("simulate_dwellings", n), &n, |b, _n| {
-            state.with(
-                || {
-                    let configs = (0..n)
-                        .map(|idx| {
-                            common::build_dwelling_config(
-                                dir,
-                                idx as i64 + 1,
-                                schedule_path.clone(),
-                                weather_path.clone(),
-                                common::repo_defaults_path(),
-                                chrono::Duration::days(1),
-                            )
-                        })
-                        .collect::<Vec<_>>();
-                    Fleet::from_buildings(configs)
-                        .expect("no reserved report or shared destination")
-                },
-                |fleet| {
-                    b.iter_custom(|iters| {
-                        common::measure_with_reset(
-                            iters,
-                            fleet,
-                            |_fleet| {},
-                            |fleet| {
-                                fleet
-                                    .simulate(&fold_report(Frequency::Hourly), 4, chunk(64))
-                                    .expect("the fleet bench's simulate runs")
-                            },
-                        )
-                    })
+        for arm in common::PROFILE_ARMS {
+            // The fleet is built once per size and profile, on the
+            // benchmark's first sample, and `simulate` borrows it, so an
+            // iteration times the fold alone. `measure_with_reset` drops the
+            // returned fold result after the timer stops, so the fleet's drop
+            // and the result's drop both stay out of the measurement and at
+            // most one result is resident.
+            let state: common::BenchState<Fleet> = common::BenchState::new();
+            group.bench_with_input(
+                BenchmarkId::new("simulate_dwellings", arm.id(n)),
+                &n,
+                |b, _n| {
+                    state.with(
+                        || {
+                            let configs = (0..n)
+                                .map(|idx| {
+                                    common::build_dwelling_config(
+                                        dir,
+                                        idx as i64 + 1,
+                                        schedule_path.clone(),
+                                        weather_path.clone(),
+                                        common::repo_defaults_path(),
+                                        chrono::Duration::days(1),
+                                        arm.profile,
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            Fleet::from_buildings(configs)
+                                .expect("no reserved report or shared destination")
+                        },
+                        |fleet| {
+                            b.iter_custom(|iters| {
+                                common::measure_with_reset(
+                                    iters,
+                                    fleet,
+                                    |_fleet| {},
+                                    |fleet| {
+                                        fleet
+                                            .simulate(&fold_report(Frequency::Hourly), 4, chunk(64))
+                                            .expect("the fleet bench's simulate runs")
+                                    },
+                                )
+                            })
+                        },
+                    );
                 },
             );
-        });
+        }
     }
 
     group.finish();
@@ -234,57 +244,71 @@ fn bench_fleet_fold(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(3));
 
     for n in fleet_sizes {
-        // The fleet is built once per size, on the first chunk's first
-        // sample; both chunkings borrow it, so an iteration times the fold
-        // alone and `measure_with_reset` drops each iteration's fold result
-        // after the timer stops (bounded retention at 1,000 homes).
-        let state: common::BenchState<Fleet> = common::BenchState::new();
-        for (chunk_label, chunk_size) in [("chunk_64", 64usize), ("chunk_1000", 1000usize)] {
-            group.bench_with_input(BenchmarkId::new(chunk_label, n), &n, |b, _n| {
-                state.with(
-                    || {
-                        let configs = (0..n)
-                            .map(|idx| {
-                                let mut config = common::build_dwelling_config(
-                                    dir,
-                                    idx as i64 + 1,
-                                    schedule_path.clone(),
-                                    weather_path.clone(),
-                                    common::repo_defaults_path(),
-                                    chrono::Duration::hours(24),
-                                );
-                                // The production fleet shape: the homes write
-                                // no own files, so the fleet report is the
-                                // only report and the fold reads only it.
-                                config.settings.sim_config.reports.clear();
-                                config.settings.sim_config.time_res =
-                                    chrono::Duration::seconds(900);
-                                config
+        // The bounded section-6 profile set is the 100 and 1,000 home
+        // sizes; the full-scale 10,000 stress size remains the single-run
+        // Fast arm.
+        let fast_only = [common::FAST_ARM];
+        let arms: &[common::ProfileArm] = if n == 10_000 {
+            &fast_only
+        } else {
+            &common::PROFILE_ARMS
+        };
+        for arm in arms {
+            // The fleet is built once per size and profile, on the first
+            // chunk's first sample; both chunkings borrow it, so an iteration
+            // times the fold alone and `measure_with_reset` drops each
+            // iteration's fold result after the timer stops (bounded
+            // retention at 1,000 homes).
+            let state: common::BenchState<Fleet> = common::BenchState::new();
+            for (chunk_label, chunk_size) in [("chunk_64", 64usize), ("chunk_1000", 1000usize)] {
+                group.bench_with_input(BenchmarkId::new(chunk_label, arm.id(n)), &n, |b, _n| {
+                    state.with(
+                        || {
+                            let configs = (0..n)
+                                .map(|idx| {
+                                    let mut config = common::build_dwelling_config(
+                                        dir,
+                                        idx as i64 + 1,
+                                        schedule_path.clone(),
+                                        weather_path.clone(),
+                                        common::repo_defaults_path(),
+                                        chrono::Duration::hours(24),
+                                        arm.profile,
+                                    );
+                                    // The production fleet shape: the homes
+                                    // write no own files, so the fleet report
+                                    // is the only report and the fold reads
+                                    // only it.
+                                    config.settings.sim_config.reports.clear();
+                                    config.settings.sim_config.time_res =
+                                        chrono::Duration::seconds(900);
+                                    config
+                                })
+                                .collect::<Vec<_>>();
+                            Fleet::from_buildings(configs)
+                                .expect("no reserved report or shared destination")
+                        },
+                        |fleet| {
+                            b.iter_custom(|iters| {
+                                common::measure_with_reset(
+                                    iters,
+                                    fleet,
+                                    |_fleet| {},
+                                    |fleet| {
+                                        fleet
+                                            .simulate(
+                                                &fold_report(Frequency::Hourly),
+                                                8,
+                                                chunk(chunk_size),
+                                            )
+                                            .expect("the fleet bench's simulate runs")
+                                    },
+                                )
                             })
-                            .collect::<Vec<_>>();
-                        Fleet::from_buildings(configs)
-                            .expect("no reserved report or shared destination")
-                    },
-                    |fleet| {
-                        b.iter_custom(|iters| {
-                            common::measure_with_reset(
-                                iters,
-                                fleet,
-                                |_fleet| {},
-                                |fleet| {
-                                    fleet
-                                        .simulate(
-                                            &fold_report(Frequency::Hourly),
-                                            8,
-                                            chunk(chunk_size),
-                                        )
-                                        .expect("the fleet bench's simulate runs")
-                                },
-                            )
-                        })
-                    },
-                );
-            });
+                        },
+                    );
+                });
+            }
         }
     }
 

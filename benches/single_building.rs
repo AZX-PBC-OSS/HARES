@@ -22,23 +22,26 @@ fn bench_single_building(c: &mut Criterion) {
         ("30_day", chrono::Duration::days(30)),
         ("1_year", chrono::Duration::days(365)),
     ] {
-        group.bench_with_input(
-            BenchmarkId::from_parameter(label),
-            &duration,
-            |b, duration| {
-                b.iter(|| {
-                    let cfg = common::build_dwelling_config(
-                        dir,
-                        1,
-                        schedule_path.clone(),
-                        weather_path.clone(),
-                        common::repo_defaults_path(),
-                        *duration,
-                    );
-                    let _ = engine.run(cfg).expect("single building benchmark run");
-                });
-            },
-        );
+        for arm in common::PROFILE_ARMS {
+            group.bench_with_input(
+                BenchmarkId::from_parameter(arm.id(label)),
+                &duration,
+                |b, duration| {
+                    b.iter(|| {
+                        let cfg = common::build_dwelling_config(
+                            dir,
+                            1,
+                            schedule_path.clone(),
+                            weather_path.clone(),
+                            common::repo_defaults_path(),
+                            *duration,
+                            arm.profile,
+                        );
+                        let _ = engine.run(cfg).expect("single building benchmark run");
+                    });
+                },
+            );
+        }
     }
 
     group.finish();
@@ -50,21 +53,22 @@ fn bench_single_building(c: &mut Criterion) {
 fn bench_dynamic_ducts(c: &mut Criterion) {
     let temp = tempfile::tempdir().expect("benchmark directory");
     let dir = temp.path();
-    let config = common::dynamic_duct_config(dir, chrono::Duration::days(30));
-    common::assert_dynamic_ducts_active(&config, 24);
-
     let engine = SimulationEngine::new();
     let mut group = c.benchmark_group("dynamic_ducts");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
-    group.bench_function("30_day", |b| {
-        b.iter(|| {
-            let _ = engine
-                .run(config.clone())
-                .expect("dynamic ducts benchmark run");
+    for arm in common::PROFILE_ARMS {
+        let config = common::dynamic_duct_config(dir, chrono::Duration::days(30), arm.profile);
+        common::assert_dynamic_ducts_active(&config, 24);
+        group.bench_function(arm.id("30_day"), |b| {
+            b.iter(|| {
+                let _ = engine
+                    .run(config.clone())
+                    .expect("dynamic ducts benchmark run");
+            });
         });
-    });
+    }
     group.finish();
 }
 
@@ -85,49 +89,52 @@ fn bench_output_destination(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(2));
 
     for label in ["no_report", "memory", "csv", "parquet"] {
-        group.bench_function(label, |b| {
-            b.iter(|| {
-                let mut cfg = common::build_dwelling_config(
-                    dir,
-                    1,
-                    schedule_path.clone(),
-                    weather_path.clone(),
-                    common::repo_defaults_path(),
-                    chrono::Duration::days(30),
-                );
-                cfg.settings.sim_config.reports = match label {
-                    "no_report" => Vec::new(),
-                    "memory" => vec![hares_input::ReportSpec {
-                        name: "frame".to_string(),
-                        selection: hares_input::Selection::Verbosity(2),
-                        frequency: hares_input::Frequency::default(),
-                        destination: hares_input::Destination::Memory,
-                    }],
-                    other => {
-                        let ext = if other == "csv" { "csv" } else { "parquet" };
-                        let path = common::numbered_path(dir, "hares-bench-report", ext);
-                        let destination = if other == "csv" {
-                            hares_input::Destination::Csv {
-                                path,
-                                overwrite: true,
-                            }
-                        } else {
-                            hares_input::Destination::Parquet {
-                                path,
-                                overwrite: true,
-                            }
-                        };
-                        vec![hares_input::ReportSpec {
-                            name: "file".to_string(),
+        for arm in common::PROFILE_ARMS {
+            group.bench_function(arm.id(label), |b| {
+                b.iter(|| {
+                    let mut cfg = common::build_dwelling_config(
+                        dir,
+                        1,
+                        schedule_path.clone(),
+                        weather_path.clone(),
+                        common::repo_defaults_path(),
+                        chrono::Duration::days(30),
+                        arm.profile,
+                    );
+                    cfg.settings.sim_config.reports = match label {
+                        "no_report" => Vec::new(),
+                        "memory" => vec![hares_input::ReportSpec {
+                            name: "frame".to_string(),
                             selection: hares_input::Selection::Verbosity(2),
                             frequency: hares_input::Frequency::default(),
-                            destination,
-                        }]
-                    }
-                };
-                let _ = engine.run(cfg).expect("destination benchmark run");
+                            destination: hares_input::Destination::Memory,
+                        }],
+                        other => {
+                            let ext = if other == "csv" { "csv" } else { "parquet" };
+                            let path = common::numbered_path(dir, "hares-bench-report", ext);
+                            let destination = if other == "csv" {
+                                hares_input::Destination::Csv {
+                                    path,
+                                    overwrite: true,
+                                }
+                            } else {
+                                hares_input::Destination::Parquet {
+                                    path,
+                                    overwrite: true,
+                                }
+                            };
+                            vec![hares_input::ReportSpec {
+                                name: "file".to_string(),
+                                selection: hares_input::Selection::Verbosity(2),
+                                frequency: hares_input::Frequency::default(),
+                                destination,
+                            }]
+                        }
+                    };
+                    let _ = engine.run(cfg).expect("destination benchmark run");
+                });
             });
-        });
+        }
     }
 
     group.finish();

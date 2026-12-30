@@ -20,21 +20,19 @@
 
 use std::collections::HashMap;
 use std::hint::black_box;
-use std::num::NonZeroUsize;
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use _hares::bench_api::{
     PyActionPlan, PyDwelling, PyFleetObservationPlan, PyObservationPlan, PyParsedWeather,
-    PySimulationConfig, PySteppableFleet, PyWarmupArg, WholeSeconds, batch_step_py,
-    batch_step_with_plan_py,
+    PySteppableFleet, batch_step_py, batch_step_with_plan_py, mixed_roster_fleet, repo_path,
+    rl_batch_step_dwelling,
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString, PyTuple};
+use pyo3::types::{PyBytes, PyList, PyTuple};
 
 /// The release benchmark reports the calling thread's steady-state
 /// allocations per step on both arms, so the bench binary installs the
@@ -45,8 +43,6 @@ static GLOBAL: CountingAllocator = CountingAllocator;
 const ENV_COUNTS: [usize; 3] = [16, 64, 256];
 const OBS_FIELDS: [&str; 1] = ["total_power_w"];
 const MIXED_FLEET_HOMES: usize = 598;
-const MIXED_TIME_RES_SECONDS: i64 = 60;
-const MIXED_EPISODE_SECONDS: i64 = 20_000 * MIXED_TIME_RES_SECONDS;
 const MIXED_METER_FIELDS: [&str; 4] = [
     "total_power_w",
     "reactive_power_var",
@@ -62,17 +58,6 @@ const MIXED_DIAGNOSTIC_FIELDS: [&str; 5] = [
 ];
 const ACTION_VALUE: f64 = 21.0;
 const ACTION_BOUNDS: (f64, f64) = (-50.0, 80.0);
-/// The measured episode: 20,000 minute steps. A Criterion sample restores
-/// the fleet before its timed run and targets half a second, so the episode
-/// is far past any single sample's iteration count on any host.
-const EPISODE_SECONDS: i64 = 20_000 * 60;
-const TIME_RES_SECONDS: i64 = 60;
-
-fn repo_path(relative: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(relative)
-}
 
 /// One n-environment fleet: the initialized dwellings, their frozen
 /// observation plans, the float64 action matrix and observation buffer the
@@ -87,12 +72,6 @@ struct BatchFleet {
 
 impl BatchFleet {
     fn new(py: Python<'_>, n_envs: usize, weather: &Bound<'_, PyAny>) -> PyResult<Self> {
-        let hpxml = repo_path("tests/fixtures/hpxml/ochre_samples/base.xml");
-        let schedule = repo_path("data/examples/BEopt_example_schedule.csv");
-        let defaults = repo_path("python/hares/defaults");
-        let hpxml = PyString::new(py, hpxml.to_str().expect("the HPXML path is UTF-8"));
-        let schedule = PyString::new(py, schedule.to_str().expect("the schedule path is UTF-8"));
-        let defaults = PyString::new(py, defaults.to_str().expect("the defaults path is UTF-8"));
         let fields: Vec<String> = OBS_FIELDS
             .iter()
             .map(|field| (*field).to_string())
@@ -102,50 +81,7 @@ impl BatchFleet {
         let mut plans = Vec::with_capacity(n_envs);
         let mut snapshots = Vec::with_capacity(n_envs);
         for _ in 0..n_envs {
-            let config = PySimulationConfig::new(
-                "2019-01-01T00:00:00",
-                WholeSeconds(EPISODE_SECONDS),
-                WholeSeconds(TIME_RES_SECONDS),
-                None,
-                false,
-                false,
-                hares_input::DEFAULT_OUTPUT_CHUNK_SIZE,
-                None,
-                None,
-                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                0,
-                None,
-                "on",
-                None,
-                "hpxml",
-                None,
-                hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                None,
-                PyWarmupArg::Absent,
-                "hour24",
-                "typical",
-                None,
-                false,
-                hares_input::PhysicsProfile::DEFAULT_LABEL,
-                None,
-            )?;
-            let mut dwelling = PyDwelling::from_hpxml(
-                &py.get_type::<PyDwelling>(),
-                hpxml.as_any(),
-                Some(schedule.as_any()),
-                weather,
-                config,
-                0,
-                Some(defaults.as_any()),
-                None,
-                None,
-                None,
-                None,
-                None,
-            )?;
-            dwelling.initialize()?;
-            let dwelling = Py::new(py, dwelling)?;
+            let dwelling = rl_batch_step_dwelling(py, weather)?;
             let plan = dwelling
                 .bind(py)
                 .borrow()
@@ -418,52 +354,7 @@ impl SteppableFleetBench {
         weather: &Bound<'_, PyAny>,
         spec: SteppableActionSpec,
     ) -> PyResult<Self> {
-        let base_path = repo_path("tests/fixtures/hpxml/ochre_samples/base.xml");
-        let battery_path = repo_path("data/examples/pv_battery_example.xml");
-        let schedule_path = repo_path("data/examples/BEopt_example_schedule.csv");
-        let defaults_path = repo_path("python/hares/defaults");
-        let base = PyString::new(py, base_path.to_str().expect("the HPXML path is UTF-8"));
-        let battery = PyString::new(py, battery_path.to_str().expect("the HPXML path is UTF-8"));
-        let schedule = PyString::new(
-            py,
-            schedule_path.to_str().expect("the schedule path is UTF-8"),
-        );
-        let defaults = PyString::new(
-            py,
-            defaults_path.to_str().expect("the defaults path is UTF-8"),
-        );
-        let battery_mode = PyDict::new(py);
-        battery_mode.set_item("bms_mode", "Manual")?;
-        let battery_override = PyDict::new(py);
-        battery_override.set_item("Battery", &battery_mode)?;
-        let hpxml_paths = PyList::empty(py);
-        let overrides = PyList::empty(py);
-        for index in 0..n_homes {
-            if index % 2 == 0 {
-                hpxml_paths.append(&base)?;
-                overrides.append(py.None())?;
-            } else {
-                hpxml_paths.append(&battery)?;
-                overrides.append(&battery_override)?;
-            }
-        }
-        let n_threads = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
-        let n_threads = isize::try_from(n_threads).expect("the host core count fits in isize");
-        let fleet = PySteppableFleet::from_hpxml_batch(
-            &py.get_type::<PySteppableFleet>(),
-            hpxml_paths.as_any(),
-            weather,
-            Some("2019-01-01T00:00:00"),
-            Some(WholeSeconds(MIXED_EPISODE_SECONDS)),
-            Some(MIXED_TIME_RES_SECONDS as f64),
-            None,
-            true,
-            n_threads,
-            Some(schedule.as_any()),
-            Some(defaults.as_any()),
-            None,
-            Some(overrides.as_any()),
-        )?;
+        let fleet = mixed_roster_fleet(py, n_homes, weather)?;
         let meter_fields = PyList::new(py, MIXED_METER_FIELDS)?;
         let diagnostic_fields = PyList::new(py, MIXED_DIAGNOSTIC_FIELDS)?;
         let meter_plan = Py::new(py, fleet.observation_plan(meter_fields.as_any())?)?;

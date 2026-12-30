@@ -41,6 +41,15 @@
 # select from, and every target without an accepted ceiling gates at
 # THRESHOLD_RATIO.
 #
+# Profile-explicit benchmark IDs: an unsuffixed dwelling benchmark ID is
+# the Fast arm, kept byte-for-byte stable so it pairs like-for-like against
+# the legacy base at 1.20. The same ID with a final `/accurate` segment is
+# the Accurate arm under the same target and group. Pairing keys on the
+# full criterion ID, so the two arms never cross-pair: on the introducing
+# PR a new `/accurate` ID has no base sample and is reported unpaired (never
+# gated); once the base carries it too, both arms pair and gate
+# independently at the same threshold.
+#
 # Subcommands:
 #   build-binaries <out-dir>
 #       Build every managed runtime benchmark target this tree declares
@@ -113,7 +122,8 @@
 #       regression that reproduces on the confirmation rounds, a
 #       single-round drift that must not flag, the recorded within-job
 #       drift (a sequential base-then-head phase shift) that the paired
-#       design absorbs, and an unpaired new benchmark. jq and bash only:
+#       design absorbs, an unpaired new benchmark, and the profile-explicit
+#       Fast/unsuffixed versus `/accurate` pairing rules. jq and bash only:
 #       deciding the gate's verdict must never need a Rust build.
 #
 # critcmp --export shape (BurntSushi/critcmp src/data.rs):
@@ -151,6 +161,12 @@ COMPILE_ONLY_BENCH_TARGETS=(rl_batch_step python_equipment)
 # records the measured ratio and the justification for accepting it.
 declare -A ACCEPTED_RATIOS=()
 
+# Profile-explicit benchmark IDs: unsuffixed dwelling benchmark IDs are the
+# Fast arm paired byte-for-byte against legacy base; a final `/accurate`
+# segment names the Accurate arm of the same target and group. The paired
+# comparison below keys on the full criterion ID, so an unsuffixed ID and
+# its `/accurate` sibling never cross-pair.
+#
 # One target's ceiling: its accepted ratio from ACCEPTED_RATIOS, the
 # default THRESHOLD_RATIO when it carries none.
 threshold_for() {
@@ -1429,6 +1445,113 @@ STUB
         "$(grep -c '^::error::unclassified bench target(s) in cargo metadata.*unclassified_bench' "$scratch/cab-unclassified-err")"
     check "check-all-benches: an unclassified target stops before compiling" 0 \
         "$(grep -c '^cargo bench' "$cab_log" || true)"
+
+    # 16. Profile-explicit benchmark IDs: every dwelling benchmark's
+    #     unsuffixed ID is the Fast arm that pairs byte-for-byte with legacy
+    #     base, and its final-segment `/accurate` sibling is the Accurate
+    #     arm. Pairing keys on the full criterion ID, so the two profiles
+    #     never cross-pair.
+    profile_fixture() {
+        local out="$1"
+        shift
+        jq -n --slurpfile src "$fx/clean-baseline.json" --args '
+          $src[0] as $base
+          | ($base.benchmarks["single_building/simulate/16"]) as $entry
+          | reduce $ARGS.positional[] as $spec ($base;
+              ($spec | split("=")) as [$key, $scale]
+              | .benchmarks[$key] = ($entry
+                  | .criterion_estimates_v1 |= with_entries(
+                      if .value == null then . else .value.point_estimate *= ($scale | tonumber) end
+                    )))' "$@" > "$out"
+    }
+    local profile_fast="rl_step/dwelling_step_single"
+    local profile_accurate="$profile_fast/accurate"
+    local profile_base="$scratch/profile-base.json"
+    local profile_head="$scratch/profile-head.json"
+    local profile_intro profile_fast_pair
+    profile_fixture "$profile_base" "$profile_fast=1"
+    profile_fixture "$profile_head" "$profile_fast=1" "$profile_accurate=2"
+    profile_intro="$(run_paired "$profile_base" "$profile_head")"
+    check "profile: a new /accurate id is reported unpaired" "$profile_accurate" \
+        "$(jq -r '.unpaired | join(",")' <<<"$profile_intro")"
+    check "profile: a new /accurate id is excluded from regressions" 0 \
+        "$(jq -r --arg id "$profile_accurate" '[.regressions[] | select(.name == $id)] | length' <<<"$profile_intro")"
+    check "profile: unsuffixed Fast id pairs exactly with base (not unpaired)" 0 \
+        "$(jq -r --arg id "$profile_fast" '[.unpaired[] | select(. == $id)] | length' <<<"$profile_intro")"
+    check "profile: a new /accurate id leaves the Fast gate clean" 0 "$(count <<<"$profile_intro")"
+    profile_fixture "$scratch/profile-fast-pair.json" "$profile_fast=1.10"
+    profile_fast_pair="$(run_paired "$profile_base" "$scratch/profile-fast-pair.json")"
+    check "profile: unsuffixed Fast id pairs against its own base sample" 0 \
+        "$(jq -r '.unpaired | length' <<<"$profile_fast_pair")"
+    check "profile: unsuffixed Fast id passes below 1.20" 0 "$(count <<<"$profile_fast_pair")"
+
+    # A flagged /accurate id is the only regression, and its confirmation
+    # filter matches the head binary's /accurate id without matching the
+    # unsuffixed Fast sibling.
+    local profile_both="$scratch/profile-both.json"
+    local profile_accurate_flag="$scratch/profile-accurate-flag.json"
+    local profile_flag profile_filter
+    profile_fixture "$profile_both" "$profile_fast=1" "$profile_accurate=1"
+    profile_fixture "$profile_accurate_flag" "$profile_fast=1" "$profile_accurate=2"
+    profile_flag="$(run_paired "$profile_both" "$profile_accurate_flag")"
+    check "profile: flagged /accurate id is the only regression" "$profile_accurate" \
+        "$(names <<<"$profile_flag")"
+    profile_filter="$(cmd_filter <<<"$profile_flag")"
+    check "profile: flagged /accurate id generates a confirmation filter matching the head /accurate id" \
+        "$profile_accurate" \
+        "$(jq -rn --arg f "$profile_filter" --slurpfile head "$profile_accurate_flag" \
+            '[ $head[0].benchmarks | keys[] | select(test($f)) ] | join(",")')"
+    check "profile: the /accurate confirmation filter does not match the unsuffixed Fast sibling" 0 \
+        "$(jq -n --arg f "$profile_filter" --arg id "$profile_fast" 'if ($id | test($f)) then 1 else 0 end')"
+
+    # Post-merge base carries both unsuffixed Fast and /accurate IDs: both
+    # sets pair and gate independently at the same threshold.
+    local profile_fleet="fleet/simulate_dwellings/10"
+    local profile_fleet_accurate="$profile_fleet/accurate"
+    local profile_merged_base="$scratch/profile-merged-base.json"
+    local profile_merged_head="$scratch/profile-merged-head.json"
+    local profile_merged
+    profile_fixture "$profile_merged_base" \
+        "$profile_fast=1" "$profile_accurate=1" \
+        "$profile_fleet=1" "$profile_fleet_accurate=1"
+    profile_fixture "$profile_merged_head" \
+        "$profile_fast=2" "$profile_accurate=1" \
+        "$profile_fleet=1" "$profile_fleet_accurate=2"
+    profile_merged="$(run_paired "$profile_merged_base" "$profile_merged_head")"
+    check "profile: post-merge both sets pair (nothing unpaired)" 0 \
+        "$(jq -r '.unpaired | length' <<<"$profile_merged")"
+    check "profile: post-merge both sets gate independently" \
+        "fleet/simulate_dwellings/10/accurate,rl_step/dwelling_step_single" \
+        "$(names <<<"$profile_merged")"
+    check "profile: post-merge each flagged arm records its own 2x delta" "100,100" \
+        "$(jq -r '[.regressions[] | .pct_slower] | map(tostring) | sort | join(",")' <<<"$profile_merged")"
+
+    # No cross-profile pairing: an unsuffixed Fast ID and its /accurate
+    # sibling are distinct keys and never pair with each other.
+    local profile_fast_only="$scratch/profile-fast-only.json"
+    local profile_accurate_only="$scratch/profile-accurate-only.json"
+    local profile_no_cross
+    profile_fixture "$profile_fast_only" "$profile_fast=1"
+    profile_fixture "$profile_accurate_only" "$profile_accurate=2"
+    profile_no_cross="$(run_paired "$profile_fast_only" "$profile_accurate_only")"
+    check "profile: unmatched Fast base and /accurate head do not compare" 0 \
+        "$(count <<<"$profile_no_cross")"
+    check "profile: unmatched Fast base id is unpaired" 1 \
+        "$(jq -r --arg id "$profile_fast" '[.unpaired[] | select(. == $id)] | length' <<<"$profile_no_cross")"
+    check "profile: unmatched /accurate head id is unpaired" 1 \
+        "$(jq -r --arg id "$profile_accurate" '[.unpaired[] | select(. == $id)] | length' <<<"$profile_no_cross")"
+    local profile_both_base="$scratch/profile-both-base.json"
+    local profile_accurate_head="$scratch/profile-accurate-head.json"
+    local profile_cross_ratio
+    profile_fixture "$profile_both_base" "$profile_fast=1" "$profile_accurate=2"
+    profile_fixture "$profile_accurate_head" "$profile_accurate=3"
+    profile_cross_ratio="$(run_paired "$profile_both_base" "$profile_accurate_head")"
+    check "profile: unmatched Fast base id stays unpaired when /accurate is present" "$profile_fast" \
+        "$(jq -r '.unpaired | join(",")' <<<"$profile_cross_ratio")"
+    check "profile: /accurate pairs only its own sibling id" "$profile_accurate" \
+        "$(names <<<"$profile_cross_ratio")"
+    check "profile: /accurate ratio uses its own sibling baseline, not the Fast base" "50" \
+        "$(jq -r '.regressions[0].pct_slower' <<<"$profile_cross_ratio")"
 
     echo ""
     if [ "$failures" -gt 0 ]; then
