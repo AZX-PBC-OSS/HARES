@@ -3638,10 +3638,127 @@ pub static NUMBEROF_OCCUPANTS: HpxmlElement = HpxmlElement {
     description: "building or conditioned-space design occupant count",
 };
 
+/// the `<MultiHeadMiniSplit>` extension payload under a heat pump
+pub static MULTI_HEAD_MINI_SPLIT: HpxmlElement = HpxmlElement {
+    name: "MultiHeadMiniSplit",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit",
+    unit: None,
+    description: "the multi-head mini-split composite declaration under a heat pump extension",
+};
+
+/// the `<IndoorHeads>` container of a multi-head mini-split declaration
+pub static INDOOR_HEADS: HpxmlElement = HpxmlElement {
+    name: "IndoorHeads",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/IndoorHeads",
+    unit: None,
+    description: "the container of a multi-head mini-split's indoor heads",
+};
+
+/// one `<IndoorHead>` of a multi-head mini-split declaration
+pub static INDOOR_HEAD: HpxmlElement = HpxmlElement {
+    name: "IndoorHead",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/IndoorHeads/IndoorHead",
+    unit: None,
+    description: "one indoor head of a multi-head mini-split system",
+};
+
+/// the `<RatedSHR>` sensible heat ratio of an indoor head
+pub static RATED_SHR: HpxmlElement = HpxmlElement {
+    name: "RatedSHR",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/IndoorHeads/IndoorHead/RatedSHR",
+    unit: None,
+    description: "the rated cooling sensible heat ratio of an indoor head",
+};
+
+/// the `<MasterHead>` reference for a MasterZone mode priority
+pub static MASTER_HEAD: HpxmlElement = HpxmlElement {
+    name: "MasterHead",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/MasterHead",
+    unit: None,
+    description: "the indoor head that selects the active mode under MasterZone priority",
+};
+
+/// the `<ModePriority>` arbitration rule of a multi-head mini-split
+pub static MODE_PRIORITY: HpxmlElement = HpxmlElement {
+    name: "ModePriority",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/ModePriority",
+    unit: None,
+    description: "the heating/cooling conflict arbitration rule of a multi-head mini-split",
+};
+
+/// the `<MinModeSwitchTimeSeconds>` reversal lock of a multi-head mini-split
+pub static MIN_MODE_SWITCH_TIME_SECONDS: HpxmlElement = HpxmlElement {
+    name: "MinModeSwitchTimeSeconds",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/MinModeSwitchTimeSeconds",
+    unit: Some(hares_types::Unit::Second),
+    description: "the minimum interval between heating/cooling reversals",
+};
+
+/// the `<CapacityAllocationPolicy>` head allocation policy of a multi-head mini-split
+pub static CAPACITY_ALLOCATION_POLICY: HpxmlElement = HpxmlElement {
+    name: "CapacityAllocationPolicy",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/CapacityAllocationPolicy",
+    unit: None,
+    description: "the capacity allocation policy among active indoor heads",
+};
+
+/// the `<PanHeaterWatts>` condensate pan heater rating of a multi-head mini-split
+pub static PAN_HEATER_WATTS: HpxmlElement = HpxmlElement {
+    name: "PanHeaterWatts",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/PanHeaterWatts",
+    unit: Some(hares_types::Unit::Watt),
+    description: "the rated condensate pan heater power",
+};
+
+/// the `<PanHeaterTempC>` condensate pan heater threshold of a multi-head mini-split
+pub static PAN_HEATER_TEMP_C: HpxmlElement = HpxmlElement {
+    name: "PanHeaterTempC",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/PanHeaterTempC",
+    unit: Some(hares_types::Unit::Celsius),
+    description: "the outdoor temperature below which the condensate pan heater runs",
+};
+
+/// the `<PipingCorrectionFactorCooling>` cooling piping factor of a multi-head mini-split
+pub static PIPING_CORRECTION_FACTOR_COOLING: HpxmlElement = HpxmlElement {
+    name: "PipingCorrectionFactorCooling",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/PipingCorrectionFactorCooling",
+    unit: None,
+    description: "the cooling-axis piping correction factor",
+};
+
+/// the `<PipingCorrectionFactorHeating>` heating piping factor of a multi-head mini-split
+pub static PIPING_CORRECTION_FACTOR_HEATING: HpxmlElement = HpxmlElement {
+    name: "PipingCorrectionFactorHeating",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/PipingCorrectionFactorHeating",
+    unit: None,
+    description: "the heating-axis piping correction factor",
+};
+
+/// the `<Priority>` allocation order of one indoor head
+pub static PRIORITY: HpxmlElement = HpxmlElement {
+    name: "Priority",
+    context: "BuildingDetails/Systems/HVAC/HVACPlant/HeatPump/extension/MultiHeadMiniSplit/IndoorHeads/IndoorHead/Priority",
+    unit: None,
+    description: "the allocation priority of an indoor head under PriorityOrder",
+};
+
 /// Every element the parser reads. The accessors take these by
 /// reference, so the list is the parser's own vocabulary, never a
 /// parallel list.
 pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
+    &MULTI_HEAD_MINI_SPLIT,
+    &INDOOR_HEADS,
+    &INDOOR_HEAD,
+    &RATED_SHR,
+    &MASTER_HEAD,
+    &MODE_PRIORITY,
+    &MIN_MODE_SWITCH_TIME_SECONDS,
+    &CAPACITY_ALLOCATION_POLICY,
+    &PAN_HEATER_WATTS,
+    &PAN_HEATER_TEMP_C,
+    &PIPING_CORRECTION_FACTOR_COOLING,
+    &PIPING_CORRECTION_FACTOR_HEATING,
+    &PRIORITY,
     &HVACSIZING_CONTROL,
     &MANUAL_J_INPUTS,
     &INTERNAL_LOADS_SENSIBLE,

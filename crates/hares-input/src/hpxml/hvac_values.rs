@@ -39,7 +39,7 @@ impl HvacSystemKind {
 
 /// The axis an efficiency rating applies to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum EfficiencyChannel {
+pub(crate) enum EfficiencyChannel {
     Heating,
     Cooling,
     BackupHeating,
@@ -63,7 +63,7 @@ pub(super) struct HvacEfficiency {
 
 /// One space-conditioning system's scoped capacities and efficiency ratings.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct HvacSystem {
+pub(crate) struct HvacSystem {
     pub(super) id: Option<String>,
     pub(super) kind: HvacSystemKind,
     pub(super) heating_capacity_w: Option<f64>,

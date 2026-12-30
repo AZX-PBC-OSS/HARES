@@ -4063,6 +4063,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4097,6 +4098,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4133,6 +4135,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -5272,6 +5275,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -5614,6 +5618,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -5664,6 +5669,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -6188,6 +6194,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let mut schedule = make_schedule_with_water_heater_columns(
@@ -6237,6 +6244,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let result = super::water_heater_avg_daily_draw_l(&spec);
@@ -6337,6 +6345,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let result = determine_max_w(&spec, mean_fraction);
@@ -7801,6 +7810,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8009,6 +8019,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
         let mut specs = vec![spec];
 
@@ -8112,6 +8123,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
         let mut specs = vec![spec];
 
@@ -8250,6 +8262,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8716,6 +8729,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }];
 
         inject_schedule_into_specs(

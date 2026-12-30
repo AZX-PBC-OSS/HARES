@@ -301,6 +301,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Electric Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Other Electric Power (kW)",
     "nullable": false
   },
@@ -866,6 +871,16 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Mode (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Setpoint (C)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Other Mode (-)",
     "nullable": true
   },
@@ -1217,6 +1232,11 @@
   {
     "arrow_type": "Float64",
     "name": "Microwave Energy (kWh)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Energy (kWh)",
     "nullable": false
   },
   {
@@ -1782,6 +1802,16 @@
   {
     "arrow_type": "Float64",
     "name": "Microwave Power Factor (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Reactive Power (kVAR)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Power Factor (-)",
     "nullable": true
   },
   {
@@ -3126,6 +3156,51 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Schedule (-)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Defrost State (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split ER Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Speed (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Main Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Fan Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Runtime Fraction (-)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Capacity (W)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split COP (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Other Schedule (-)",
     "nullable": false
   },
@@ -4392,6 +4467,71 @@
   {
     "arrow_type": "Float64",
     "name": "MSHP Heater ER Capacity (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Supply Temperature (C)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Return Temperature (C)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Compressor Power (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Compressor Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Fan Electric Power (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Fan Power (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Min On Time (s)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Min Off Time (s)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Supply Air Temperature (C)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Pan Heater Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Crankcase Power (kW)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Heat Pump Capacity (W)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split ER Capacity (W)",
     "nullable": true
   },
   {

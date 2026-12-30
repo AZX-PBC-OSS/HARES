@@ -423,6 +423,7 @@ fn malformed_explicit_equipment_id_fails_the_build_loudly() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     };
     spec.parameters
         .insert("equipment_id".to_string(), json!(-1));
@@ -553,6 +554,7 @@ fn malformed_equipment_id_in_the_typed_payload_fails_the_build_loudly() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     };
     blueprint.add_equipment_spec(spec).expect("add spec");
 
@@ -635,6 +637,7 @@ fn non_identity_init_failure_is_fatal_after_the_identity_checks() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     };
     blueprint.add_equipment_spec(spec).expect("add spec");
 

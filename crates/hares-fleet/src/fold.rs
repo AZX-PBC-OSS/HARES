@@ -448,12 +448,24 @@ impl FleetFold {
                     .any(|column| column.name() == field.name())
             });
         for field in fields {
-            if !self
+            let (over_time, across) = field_fleet_rules(field)?;
+            if let Some(slot) = self
                 .columns
                 .iter()
-                .any(|column| column.name() == field.name())
+                .position(|column| column.name() == field.name())
             {
-                let (over_time, across) = field_fleet_rules(field)?;
+                if let Some(labels) = over_time.enum_codes
+                    && self.enum_labels[slot].is_none_or(|current| labels > current)
+                {
+                    self.enum_labels[slot] = Some(labels);
+                    self.columns[slot] = field.clone();
+                    for cells in self.cells.values_mut() {
+                        if let Some(cell) = cells.get_mut(slot) {
+                            cell.counts.resize(labels, 0.0);
+                        }
+                    }
+                }
+            } else {
                 self.rules.push(across);
                 self.enum_labels.push(over_time.enum_codes);
                 self.columns.push(field.clone());
@@ -492,8 +504,8 @@ impl FleetFold {
                     // votes nothing (no count, no weight), by the same
                     // rule the reducer applies to an out-of-range code.
                     if let Some(code) = mode_code(*value, labels) {
-                        if cell.counts.is_empty() {
-                            cell.counts = vec![0.0; labels];
+                        if cell.counts.len() < labels {
+                            cell.counts.resize(labels, 0.0);
                         }
                         cell.counts[code] += weight;
                         cell.weight += weight;
@@ -1851,6 +1863,59 @@ mod tests {
             column(&covered_weight, 1)[0].unwrap().to_bits(),
             0.0_f64.to_bits()
         );
+    }
+
+    /// Heterogeneous stage-count fleets fold legal 5+ stage codes
+    /// regardless of home order: a later home's wider label table widens
+    /// the column and its existing vote buckets, and an earlier wider
+    /// table keeps later narrower homes' codes legal.
+    #[test]
+    fn fleet_mode_widens_enum_labels_across_heterogeneous_homes() {
+        let key = 0_i64;
+        let cases: [(bool, f64, f64, f64, f64, f64); 4] = [
+            (false, 1.0, 2.0, 6.0, 3.0, 6.0),
+            (true, 1.0, 2.0, 6.0, 3.0, 6.0),
+            (true, 1.0, 2.0, 7.0, 4.0, 7.0),
+            (false, 2.0, 1.0, 6.0, 3.0, 3.0),
+        ];
+        for (wide_first, narrow_weight, wide_weight, wide_code, narrow_code, expected) in cases {
+            let wide = vec![enum_field("Speed (-)", 8)];
+            let narrow = vec![enum_field("Speed (-)", 5)];
+            let mut fold = default_fold();
+            let homes: [(Vec<Field>, f64, f64); 2] = if wide_first {
+                [
+                    (wide, wide_weight, wide_code),
+                    (narrow, narrow_weight, narrow_code),
+                ]
+            } else {
+                [
+                    (narrow, narrow_weight, narrow_code),
+                    (wide, wide_weight, wide_code),
+                ]
+            };
+            for (index, (fields, weight, code)) in homes.iter().enumerate() {
+                let mut table = BTreeMap::new();
+                table.insert(key, vec![Some(*code)]);
+                fold.fold_home(index, *weight, fields, &table)
+                    .expect("valid weight");
+            }
+            let (aggregate, _, _) = fold.finish();
+            assert_eq!(
+                column(&aggregate, 1)[0].unwrap().to_bits(),
+                expected.to_bits(),
+                "wide_first={wide_first}, narrow_weight={narrow_weight}, wide_weight={wide_weight}: the weighted stage vote must survive widening"
+            );
+            assert_eq!(
+                aggregate
+                    .schema()
+                    .field(1)
+                    .metadata()
+                    .get("enum_labels")
+                    .map(String::as_str),
+                Some("8"),
+                "the widened label count reaches the output field metadata"
+            );
+        }
     }
 
     /// A binary State column keeps the weighted mean, which is the duty

@@ -603,14 +603,14 @@ class TestRuntimeSidecarCheckpointRestore:
         elif corruption == "trailing":
             invalid_runtime = runtime + b"\0"
         else:
-            invalid_runtime = b"\x02" + runtime[1:]
+            invalid_runtime = b"\x03" + runtime[1:]
 
         target = make_dwelling(duration_s=600, time_res_s=60)
         target.step()
         checkpoint_before = bytes(target.save_checkpoint())
         runtime_before = bytes(target.save_runtime_state())
         error = (
-            r"runtime state version 2; expected 1"
+            r"runtime state version 3; expected 2"
             if corruption == "version"
             else "runtime state"
         )
@@ -764,8 +764,8 @@ class TestLiveRosterCheckpointRoundTrip:
         continuous = _live_spec_checkpoint_dwelling()
         checkpoint = bytes(continuous.save_checkpoint())
         snapshot = bytes(continuous.snapshot_state())
-        assert json.loads(checkpoint)["format_version"] == 42
-        assert json.loads(snapshot)["format_version"] == 42
+        assert json.loads(checkpoint)["format_version"] == 43
+        assert json.loads(snapshot)["format_version"] == 43
         forward = [_bitwise_step(continuous.step()) for _ in range(2)]
 
         restored_cp = _live_spec_checkpoint_dwelling()

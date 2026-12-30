@@ -504,7 +504,7 @@ file-driven step clears `last_external_weather` while keeping
 step's runtime input: an external-weather dwelling still requires a fresh tick
 matching the current UTC epoch on every step. `restore_building_state` resets
 to the step-0 baseline and clears both the recorded tick and the sticky
-override. `CHECKPOINT_VERSION` is 42 for these fields, and `SteppableFleet`
+override. `CHECKPOINT_VERSION` is 43 for these fields, and `SteppableFleet`
 snapshots preserve the same continuity across restore.
 
 ### Sub-minute weather at `dt = 1 s`

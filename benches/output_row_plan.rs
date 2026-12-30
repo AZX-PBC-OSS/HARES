@@ -89,6 +89,7 @@ fn bench_output_row_plan(c: &mut Criterion) {
         cooling_setpoint_source: None,
         electrical_bus_id: None,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     })
     .collect();
     let zones = vec![

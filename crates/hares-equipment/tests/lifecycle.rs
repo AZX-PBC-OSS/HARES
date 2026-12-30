@@ -667,6 +667,16 @@ fn config_for_class(class: &str) -> EquipmentConfig {
             hares_types::Conditioning::Conditioned,
         ))
         .expect("unique zone record");
+    if class == "Multi Head Mini Split" {
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                hares_types::ZoneId(2),
+                "bedroom",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique second zone record");
+    }
     cfg.zone_map = Some(zone_map);
     cfg
 }
@@ -678,15 +688,36 @@ fn set_hvac_static_setpoints(config: &mut EquipmentConfig, heating_c: f64, cooli
     let ConfigPayload::Typed { data, .. } = &mut config.payload else {
         return false;
     };
-    let Some(setpoint) = data
+    if let Some(setpoint) = data
         .get_mut("setpoint")
         .and_then(serde_json::Value::as_object_mut)
+    {
+        setpoint.insert("heating_setpoint_c".to_string(), heating_c.into());
+        setpoint.insert("cooling_setpoint_c".to_string(), cooling_c.into());
+        return true;
+    }
+    let Some(heads) = data
+        .get_mut("heads")
+        .and_then(serde_json::Value::as_array_mut)
     else {
         return false;
     };
-    setpoint.insert("heating_setpoint_c".to_string(), heating_c.into());
-    setpoint.insert("cooling_setpoint_c".to_string(), cooling_c.into());
-    true
+    let mut configured = false;
+    for head in heads {
+        let Some(head_obj) = head.as_object_mut() else {
+            continue;
+        };
+        let setpoint = head_obj
+            .entry("setpoint".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(setpoint_obj) = setpoint.as_object_mut() else {
+            continue;
+        };
+        setpoint_obj.insert("heating_setpoint_c".to_string(), heating_c.into());
+        setpoint_obj.insert("cooling_setpoint_c".to_string(), cooling_c.into());
+        configured = true;
+    }
+    configured
 }
 
 fn typed_config_for_class(class: &str) -> EquipmentConfig {
@@ -1475,6 +1506,8 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 handlers: vec![],
             },
         ),
+        "Multi Head Mini Split" => hares_equipment::sample_config::sample_config_for_class(class)
+            .expect("the multi-head sample config builds"),
         "EventBasedLoad" | "Clothes Washer" | "Dishwasher" | "Clothes Dryer" | "Cooking Range"
         | "Microwave" => config_mixed(
             class,
@@ -1502,6 +1535,16 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
 }
 
 fn env_for_class(class: &str) -> EnvironmentState {
+    if class == "Multi Head Mini Split" {
+        let mut env = env_with_zone_temp(21.0);
+        env.zones.push(hares_types::ZoneState::new(
+            ZoneId(2),
+            21.0,
+            env.zones[0].humidity_ratio,
+            env.zones[0].volume_m3,
+        ));
+        return env;
+    }
     if class == "PV" {
         env_with_pv_surface()
     } else if matches!(
@@ -1840,6 +1883,9 @@ fn every_registered_thermostat_declares_the_setpoints_it_serves() {
                 Some(axis),
                 "'{class}' serves the axis its end use names"
             ),
+            Some(ThermostatAxes::Both) if class == "Multi Head Mini Split" => {
+                assert_eq!(band, Some(ThermostatBandClass::Cycling))
+            }
             Some(ThermostatAxes::Both) => assert_eq!(band, Some(ThermostatBandClass::Ideal)),
             None => continue,
         }
@@ -1903,18 +1949,32 @@ fn every_hvac_thermostat_reports_a_setpoint_state() {
         assert_eq!(state.effective_heating_c(), expected_heating);
         assert_eq!(state.effective_cooling_c(), expected_cooling);
 
+        let zone_scoped = eq
+            .descriptor()
+            .control_capabilities
+            .contains(ControlCapabilities::ZONE_SCOPED_CONTROL);
         let (heating_setpoint_c, cooling_setpoint_c) = match axes {
             ThermostatAxes::One(ThermostatAxis::Heating) | ThermostatAxes::Both => {
                 (Some(0.0), None)
             }
             ThermostatAxes::One(ThermostatAxis::Cooling) => (None, Some(0.0)),
         };
-        eq.apply_control(&ControlSignal::ThermalSetpoint {
-            heating_setpoint_c,
-            cooling_setpoint_c,
-            deadband_c: None,
-        })
-        .unwrap_or_else(|e| panic!("'{class}': zero setpoint rejected: {e}"));
+        let zero_signal = if zone_scoped {
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(1),
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c: None,
+            }
+        } else {
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c: None,
+            }
+        };
+        eq.apply_control(&zero_signal)
+            .unwrap_or_else(|e| panic!("'{class}': zero setpoint rejected: {e}"));
         let zero_state = eq
             .thermostat_setpoint_state()
             .expect("an HVAC thermostat reports a setpoint state");
@@ -1934,18 +1994,35 @@ fn every_hvac_thermostat_reports_a_setpoint_state() {
         }
 
         if axes == ThermostatAxes::Both {
-            eq.apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: None,
-                cooling_setpoint_c: None,
-                deadband_c: None,
-            })
-            .expect("release the heating override");
-            eq.apply_control(&ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: None,
-                cooling_setpoint_c: Some(0.0),
-                deadband_c: None,
-            })
-            .expect("a zero cooling override is valid");
+            if zone_scoped {
+                eq.apply_control(&ControlSignal::ZoneThermalSetpoint {
+                    zone: ZoneId(1),
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                })
+                .expect("release the heating override");
+                eq.apply_control(&ControlSignal::ZoneThermalSetpoint {
+                    zone: ZoneId(1),
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: Some(0.0),
+                    deadband_c: None,
+                })
+                .expect("a zero cooling override is valid");
+            } else {
+                eq.apply_control(&ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                })
+                .expect("release the heating override");
+                eq.apply_control(&ControlSignal::ThermalSetpoint {
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: Some(0.0),
+                    deadband_c: None,
+                })
+                .expect("a zero cooling override is valid");
+            }
             let cooling_state = eq
                 .thermostat_setpoint_state()
                 .expect("an HVAC thermostat reports a setpoint state");
@@ -1996,6 +2073,66 @@ fn every_hvac_class_reports_its_active_demand_response_offset() {
             .control_capabilities
             .contains(ControlCapabilities::DEMAND_RESPONSE)
         {
+            continue;
+        }
+        if axes == ThermostatAxes::Both
+            && eq
+                .descriptor()
+                .control_capabilities
+                .contains(ControlCapabilities::ZONE_SCOPED_CONTROL)
+        {
+            let state = eq
+                .thermostat_setpoint_state()
+                .expect("dual-axis composite reports a setpoint state");
+            let scheduled_heating = state.scheduled_heating_c.expect("heating axis");
+            let scheduled_cooling = state.scheduled_cooling_c.expect("cooling axis");
+            for (level, heating_offset, cooling_offset) in [
+                (DRLevel::Moderate, -1.0, 1.0),
+                (DRLevel::High, -2.0, 2.0),
+                (DRLevel::Critical, -3.0, 3.0),
+            ] {
+                eq.apply_control(&ControlSignal::DemandResponse {
+                    level,
+                    duration_s: None,
+                })
+                .unwrap_or_else(|e| panic!("'{class}': {level:?} DR rejected: {e}"));
+                let state = eq
+                    .thermostat_setpoint_state()
+                    .expect("dual-axis composite reports a setpoint state");
+                assert_eq!(
+                    state.runtime_heating_c,
+                    Some(scheduled_heating + heating_offset),
+                    "'{class}': {level:?} heating DR offset"
+                );
+                assert_eq!(
+                    state.runtime_cooling_c,
+                    Some(scheduled_cooling + cooling_offset),
+                    "'{class}': {level:?} cooling DR offset"
+                );
+            }
+            eq.apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::GridEmergency,
+                duration_s: None,
+            })
+            .unwrap();
+            let state = eq.thermostat_setpoint_state().unwrap();
+            assert_eq!(state.runtime_heating_c, None);
+            assert_eq!(state.runtime_cooling_c, None);
+            eq.apply_control(&ControlSignal::DemandResponse {
+                level: DRLevel::Normal,
+                duration_s: None,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(1),
+                heating_setpoint_c: Some(18.0),
+                cooling_setpoint_c: Some(30.0),
+                deadband_c: None,
+            })
+            .unwrap_or_else(|e| panic!("'{class}': zone setpoint rejected: {e}"));
+            let state = eq.thermostat_setpoint_state().unwrap();
+            assert_eq!(state.runtime_heating_c, Some(18.0));
+            assert_eq!(state.runtime_cooling_c, Some(30.0));
             continue;
         }
         let axis = match axes {
@@ -2439,6 +2576,7 @@ fn required_read_back(class: &str) -> Option<&'static [&'static str]> {
         }
         // The ideal unit's back-calculated capacity is capped at the rated one.
         "Ideal HVAC" => Some(&["rated_capacity_w"]),
+        "Multi Head Mini Split" => Some(&["rated_capacity_w", "rated_eir"]),
         // The dehumidifier: the rated removal, the energy factor and the
         // load fraction its control serves.
         "Dehumidifier" => Some(&[

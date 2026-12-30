@@ -17,6 +17,7 @@ use arrow::datatypes::Schema;
 use chrono_tz::Tz;
 use hares_control::DispatchTarget;
 use hares_equipment::Equipment;
+use hares_equipment::EquipmentZoneBindings;
 use hares_equipment::StateTransferPolicy;
 use hares_input::{EquipmentSpec, Selection};
 use hares_output::{
@@ -1143,6 +1144,11 @@ impl Dwelling {
         mut actors: Vec<Box<dyn Actor>>,
         initialize: bool,
     ) -> Result<()> {
+        if eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split" {
+            return Err(super::live_spec::live_multi_head_rejection(
+                &eq.descriptor().name,
+            ));
+        }
         if self.recording_started() && (initialize || eq.publishes_declared_telemetry_columns()) {
             return Err(HaresError::Equipment(format!(
                 "equipment '{}' cannot join after recording has started: its declared \
@@ -1435,24 +1441,26 @@ impl Dwelling {
             let is_conditioning_equipment = descriptor.end_use.is_hvac() || is_ventilation_fan;
             let multi_zone = self.thermal_solver.is_multi_zone();
             if is_conditioning_equipment {
-                let zone = match descriptor.zone {
-                    Some(zone) => Some(zone),
-                    None if multi_zone => {
-                        return Err(HaresError::Equipment(format!(
-                            "equipment '{}' has no explicit zone binding in a multi-zone building",
-                            descriptor.name
-                        )));
-                    }
-                    None => None,
+                let bound_zones: Vec<hares_types::ZoneId> = match eq.zone_bindings() {
+                    EquipmentZoneBindings::Many(zones) => zones.to_vec(),
+                    EquipmentZoneBindings::Single(zone) => vec![zone],
+                    EquipmentZoneBindings::None => descriptor.zone.into_iter().collect(),
                 };
-                if let Some(zone) = zone {
+                if bound_zones.is_empty() && multi_zone {
+                    return Err(HaresError::Equipment(format!(
+                        "equipment '{}' has no explicit zone binding in a multi-zone building",
+                        descriptor.name
+                    )));
+                }
+                for &bound_zone in &bound_zones {
                     super::blueprint::validate_conditioning_equipment_zone(
                         &self.blueprint.building,
                         &descriptor.name,
-                        zone,
+                        bound_zone,
                         is_ventilation_fan,
                     )?;
                 }
+                let zone = descriptor.zone.or_else(|| bound_zones.first().copied());
                 if let Some(physics) = fan_physics {
                     let target_zone =
                         zone.unwrap_or_else(|| self.thermal_solver.config().indoor_zone_id);
@@ -2003,6 +2011,17 @@ impl Dwelling {
         initialize: bool,
         policy: StateTransferPolicy,
     ) -> Result<Box<dyn Equipment>> {
+        if new_equipment.descriptor().equipment_type.as_ref() == "Multi Head Mini Split" {
+            return Err(super::live_spec::live_multi_head_rejection(
+                &new_equipment.descriptor().name,
+            ));
+        }
+        if self.equipment.iter().any(|equipment| {
+            let descriptor = equipment.descriptor();
+            descriptor.name == name && descriptor.equipment_type.as_ref() == "Multi Head Mini Split"
+        }) {
+            return Err(super::live_spec::live_multi_head_rejection(name));
+        }
         if self.recording_started()
             && (initialize || new_equipment.publishes_declared_telemetry_columns())
         {
@@ -2414,6 +2433,8 @@ impl Dwelling {
             self.live_equipment_specs.insert(new_name.clone(), spec);
         }
         self.hvac_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(&new_name);
         if let Some(table) = candidate_stage_table {
             self.hvac_stage_tables.insert(new_name.clone(), table);
         }
@@ -2582,7 +2603,11 @@ impl Dwelling {
     /// metrics plan. The prospective equipment slice, not the previously
     /// installed roster, determines HVAC service and setpoint axes during a
     /// mid-run change.
-    fn zone_metric_specs(&self, equipment: &[&dyn Equipment]) -> Vec<hares_output::ZoneMetricSpec> {
+    fn zone_metric_specs(
+        &self,
+        equipment: &[&dyn Equipment],
+        frozen_plan: Option<&hares_output::MetricsInputPlan>,
+    ) -> Vec<hares_output::ZoneMetricSpec> {
         let zone_names = self.zone_names();
         let building_zones = &self.blueprint.building.zones;
         self.latest_env
@@ -2600,23 +2625,46 @@ impl Dwelling {
                     .unwrap_or_else(|| zone_key.clone());
                 let is_conditioned = building_zone.is_some_and(|bz| bz.is_conditioned());
                 let floor_area_m2 = building_zone.and_then(|bz| bz.floor_area_m2).unwrap_or(0.0);
-                let served_by_hvac = equipment.iter().any(|eq| {
+                let serves_zone = |eq: &dyn Equipment| {
                     let descriptor = eq.descriptor();
-                    descriptor.zone == Some(zone.id)
-                        && (descriptor.end_use == hares_types::EndUse::HVAC_HEATING
-                            || descriptor.end_use == hares_types::EndUse::HVAC_COOLING)
-                });
+                    let binds_zone = descriptor.zone == Some(zone.id)
+                        || eq.serves_hvac_zone(zone.id)
+                        || matches!(
+                            eq.zone_bindings(),
+                            EquipmentZoneBindings::Many(zones) if zones.contains(&zone.id)
+                        );
+                    let hvac_end_use = descriptor.end_use == hares_types::EndUse::HVAC_HEATING
+                        || descriptor.end_use == hares_types::EndUse::HVAC_COOLING
+                        || eq.is_dual_mode_hvac();
+                    (binds_zone, hvac_end_use)
+                };
+                let served_by_hvac = equipment
+                    .iter()
+                    .any(|eq| matches!(serves_zone(*eq), (true, true)));
+                let multi_head = equipment
+                    .iter()
+                    .any(|eq| eq.is_dual_mode_hvac() && eq.serves_hvac_zone(zone.id))
+                    || frozen_plan.is_some_and(|plan| {
+                        plan.zone_inputs
+                            .iter()
+                            .any(|input| input.multi_head && input.zone_id == zone.id)
+                    });
                 let equipment_serves = |axis| {
                     equipment.iter().any(|eq| {
-                        eq.descriptor().zone == Some(zone.id)
-                            && eq.thermostat_axes().is_some_and(|axes| axes.serves(axis))
+                        let (binds_zone, _) = serves_zone(*eq);
+                        binds_zone && eq.thermostat_axes().is_some_and(|axes| axes.serves(axis))
                     })
                 };
+                let per_zone_setpoints = equipment
+                    .iter()
+                    .find_map(|eq| eq.per_zone_setpoints_c(zone.id));
                 let has_heating_setpoint =
                     building_zone.and_then(|bz| bz.heating_setpoint_c).is_some()
+                        || per_zone_setpoints.is_some_and(|(heating_c, _)| heating_c.is_finite())
                         || equipment_serves(ThermostatAxis::Heating);
                 let has_cooling_setpoint =
                     building_zone.and_then(|bz| bz.cooling_setpoint_c).is_some()
+                        || per_zone_setpoints.is_some_and(|(_, cooling_c)| cooling_c.is_finite())
                         || equipment_serves(ThermostatAxis::Cooling);
                 hares_output::ZoneMetricSpec {
                     zone_key,
@@ -2627,6 +2675,7 @@ impl Dwelling {
                     served_by_hvac,
                     has_heating_setpoint,
                     has_cooling_setpoint,
+                    multi_head,
                 }
             })
             .collect()
@@ -2662,6 +2711,15 @@ impl Dwelling {
                     id: desc.id,
                     fuel: desc.fuel,
                     end_use: desc.end_use.clone(),
+                    declared_end_uses: {
+                        let declared = eq.declared_end_uses();
+                        if declared.len() == 1 && declared[0] == desc.end_use {
+                            Vec::new()
+                        } else {
+                            declared.to_vec()
+                        }
+                    },
+                    is_dual_mode_hvac: eq.is_dual_mode_hvac(),
                     core_capabilities: desc.core_capabilities,
                     telemetry: desc.telemetry_fields.clone(),
                     has_integrated_dc_pv: eq.has_integrated_dc_pv(),
@@ -2680,7 +2738,11 @@ impl Dwelling {
             equipment: equipment_input,
             zones,
             zone_metrics: if multi_zone {
-                self.zone_metric_specs(equipment)
+                let frozen_plan = self
+                    .recording_started()
+                    .then(|| self.metrics_calculator.as_ref().map(|c| c.plan()))
+                    .flatten();
+                self.zone_metric_specs(equipment, frozen_plan)
             } else {
                 Vec::new()
             },
@@ -2979,9 +3041,17 @@ impl Dwelling {
                 .iter()
                 .map(|eq| {
                     let desc = eq.descriptor();
+                    let indoor_zone_id = self.thermal_solver.config().indoor_zone_id;
+                    let serves_indoor_hvac = desc.end_use.is_hvac() || eq.is_dual_mode_hvac();
+                    let binds_multi_zone = matches!(
+                        eq.zone_bindings(),
+                        EquipmentZoneBindings::Many(zones) if !zones.is_empty()
+                    );
                     desc.stage == ExecutionStage::Thermal
-                        && desc.end_use.is_hvac()
-                        && desc.zone == Some(self.thermal_solver.config().indoor_zone_id)
+                        && serves_indoor_hvac
+                        && (desc.zone == Some(indoor_zone_id)
+                            || eq.serves_hvac_zone(indoor_zone_id)
+                            || binds_multi_zone)
                 })
                 .collect(),
             equipment_ids: equipment.iter().map(|eq| eq.descriptor().id).collect(),
@@ -3284,7 +3354,12 @@ impl Dwelling {
         )?;
         let metrics_calculator = match self.metrics_calculator.as_ref() {
             Some(calculator) => {
-                match self.metrics_input_plan(equipment, &union_schema, catalogue)? {
+                match self.metrics_input_plan(
+                    equipment,
+                    &union_schema,
+                    catalogue,
+                    Some(calculator.plan()),
+                )? {
                     Some(plan) => Some(calculator.evolve_plan(plan).map_err(|err| {
                         HaresError::InvalidState(format!("metrics plan evolution failed: {err}"))
                     })?),
@@ -3311,6 +3386,7 @@ impl Dwelling {
         equipment: &[&dyn Equipment],
         union_schema: &Schema,
         catalogue: &Catalogue,
+        frozen_plan: Option<&hares_output::MetricsInputPlan>,
     ) -> Result<Option<hares_output::MetricsInputPlan>> {
         if !self.sim_config.metrics {
             return Ok(None);
@@ -3322,18 +3398,18 @@ impl Dwelling {
             .map(|f| f.name().clone())
             .collect();
         let plan = if self.thermal_solver.is_multi_zone() {
-            let specs = self.zone_metric_specs(equipment);
+            let specs = self.zone_metric_specs(equipment, frozen_plan);
             hares_output::MetricsInputPlan::build_with_zones(
                 &available,
                 &self.sim_config,
-                catalogue.equipment_end_uses(),
+                catalogue.equipment_declared_end_uses(),
                 &specs,
             )
         } else {
             hares_output::MetricsInputPlan::build(
                 &available,
                 &self.sim_config,
-                catalogue.equipment_end_uses(),
+                catalogue.equipment_declared_end_uses(),
             )
         }
         .map_err(|err| {
@@ -3350,7 +3426,7 @@ impl Dwelling {
         union_schema: &Schema,
         catalogue: &Catalogue,
     ) -> Result<Option<MetricsCalculator>> {
-        let Some(plan) = self.metrics_input_plan(equipment, union_schema, catalogue)? else {
+        let Some(plan) = self.metrics_input_plan(equipment, union_schema, catalogue, None)? else {
             return Ok(None);
         };
         let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
@@ -3399,6 +3475,8 @@ impl Dwelling {
         // removal, end-use removal, and clearing; replacements explicitly
         // drop the old table above because their reused name stays live.
         self.hvac_stage_tables
+            .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
+        self.multi_head_stage_tables
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));
         self.setpoints_reconciled_by_equipment
             .retain(|name, _| plan.equipment_id_by_name.contains_key(name));

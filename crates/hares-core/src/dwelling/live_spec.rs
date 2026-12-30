@@ -40,9 +40,25 @@ use crate::resolved::ResolvedEquipment;
 use super::conversions;
 use super::{Dwelling, Result};
 
+/// Reject a live composite add/replace before any staged mutation.
+pub(super) fn live_multi_head_rejection(name: &str) -> HaresError {
+    HaresError::Equipment(format!(
+        "equipment '{name}': live add/replace of a Multi Head Mini Split is not supported in v1; construct the multi-head system in a DwellingBlueprint so its head zone bindings and simultaneous ideal-capacity solve are resolved at assembly"
+    ))
+}
+
 /// Materialize a live spec's canonical zone key on the numeric payload that
 /// equipment construction and zone-capacitance setup read.
 fn bind_live_spec_zone(spec: &mut EquipmentSpec, building: &hares_input::Building) -> Result<()> {
+    if hares_input::hpxml::is_multi_head_mini_split(&spec.name) {
+        return Err(live_multi_head_rejection(spec.effective_instance_name()));
+    }
+    if !spec.head_zone_keys.is_empty() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': head_zone_keys is only supported on Multi Head Mini Split equipment",
+            spec.effective_instance_name()
+        )));
+    }
     let Some(zone_key) = spec.zone_key.clone() else {
         return Ok(());
     };
@@ -817,6 +833,7 @@ impl Dwelling {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -1288,6 +1305,45 @@ impl Dwelling {
         let defaults = bp.inputs.defaults.store();
         let override_root = self.local_override_root();
         let mut staged_warnings: Vec<Warning> = Vec::new();
+
+        let is_multi_head = hares_input::hpxml::is_multi_head_mini_split(&spec.name);
+        if !is_multi_head && !spec.head_zone_keys.is_empty() {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{}': head_zone_keys is only supported on Multi Head Mini Split equipment",
+                spec.effective_instance_name()
+            )));
+        }
+        if is_multi_head {
+            if spec.zone_key.is_some() || spec.parameters.contains_key("zone_id") {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{}' has conflicting zone bindings: a Multi Head Mini Split uses ordered head_zone_keys, not zone_key/zone_id",
+                    spec.effective_instance_name()
+                )));
+            }
+            if spec.head_zone_keys.len() < 2 {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{}': head_zone_keys must contain at least 2 heads mapped to unique conditioned indoor zones",
+                    spec.effective_instance_name()
+                )));
+            }
+            return Err(live_multi_head_rejection(spec.effective_instance_name()));
+        }
+        if let Some(target) = replace_name {
+            let target_is_composite =
+                self.live_equipment_specs
+                    .get(target)
+                    .is_some_and(|existing| {
+                        hares_input::hpxml::is_multi_head_mini_split(&existing.name)
+                    })
+                    || self.equipment.iter().any(|equipment| {
+                        let descriptor = equipment.descriptor();
+                        descriptor.name == target
+                            && descriptor.equipment_type.as_ref() == "Multi Head Mini Split"
+                    });
+            if target_is_composite {
+                return Err(live_multi_head_rejection(target));
+            }
+        }
 
         conversions::apply_spec_bag_to_typed_config(&mut spec)
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
@@ -2138,6 +2194,8 @@ impl Dwelling {
             None => old,
         };
         self.hvac_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(name);
+        self.multi_head_stage_tables.remove(&new_display_name);
         self.resolved.equipment[pos] = entry;
         *self.environment.schedule_mut() = prepared.schedule;
         if self.setpoints_reconciled_by_equipment.contains_key(name) && new_display_name != name {

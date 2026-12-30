@@ -352,6 +352,7 @@ fn malformed_equipment_id_rejection_names_the_received_value() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     };
     spec.parameters
         .insert("equipment_id".to_string(), serde_json::json!(-1));
@@ -425,6 +426,7 @@ fn equipment_named_total_at_build_time_never_silences_the_aggregate_total() {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         })
         .expect("add spec");
     let mut dwelling = blueprint

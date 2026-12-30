@@ -377,12 +377,19 @@ pub fn load_versioned<T: DeserializeOwned>(
     }
     let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI);
     let result =
-        postcard::from_bytes_crc32(&bytes[VERSION_PREAMBLE_LEN..], crc.digest()).map_err(|e| {
-            HaresError::Equipment(format!(
-                "{} checkpoint deserialization failed for equipment {:?}: {e}",
+        match postcard::take_from_bytes_crc32::<T>(&bytes[VERSION_PREAMBLE_LEN..], crc.digest()) {
+            Ok((decoded, [])) => Ok(decoded),
+            Ok((_decoded, remainder)) => Err(HaresError::Equipment(format!(
+                "{} checkpoint deserialization failed for equipment {:?}: trailing {} bytes",
+                equipment_type,
+                equipment_id,
+                remainder.len()
+            ))),
+            Err(err) => Err(HaresError::Equipment(format!(
+                "{} checkpoint deserialization failed for equipment {:?}: {err}",
                 equipment_type, equipment_id
-            ))
-        });
+            ))),
+        };
     #[cfg(feature = "observe")]
     tracing::debug!(
         equipment_type = %equipment_type,
@@ -487,6 +494,24 @@ mod tests {
         assert!(
             err_msg.contains("too short"),
             "error should mention short blob; got: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn versioned_blob_rejects_trailing_bytes() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct S {
+            a: u32,
+        }
+        let s = S { a: 7 };
+        let mut bytes =
+            try_save_versioned(&s, 1, "S").expect("serialization should not fail in test");
+        bytes.push(0xAA);
+        let err = load_versioned::<S>(&bytes, 1, "S", EquipmentId(0))
+            .expect_err("trailing bytes must fail closed");
+        assert!(
+            err.to_string().contains("trailing"),
+            "error should mention trailing bytes; got: {err}"
         );
     }
 

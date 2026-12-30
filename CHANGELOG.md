@@ -13,6 +13,38 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: multi-head mini-split support with one shared variable-speed outdoor
+  condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML
+  `<HeatPump><extension><MultiHeadMiniSplit>`, `ZoneManifest` and synthetic
+  TOML `[[mini_split_systems]]`, and the programmatic builder declare the same
+  composite with dual outdoor performance models (`VrfSysCurve` typed curves or
+  rating-resolved `MultispeedStages`), mode arbitration with a `300 s` reversal
+  lock, `WaterFilling`/`PriorityOrder`/`ProRata` capacity allocation, shared
+  crankcase and `150 W` pan-heater parasitics, EnergyPlus terminal-sum
+  autosizing, and fail-closed v1 validation. Python adds the strictly typed
+  `MSHPOutdoorUnit`, `MSHPHead`, and `MultiHeadMiniSplit` constructors,
+  `multi_head_stage_table(name)` on `DwellingBlueprint`, `DwellingBlueprintRef`,
+  and `Dwelling`, zone-scoped `ControlSignal` and `Signal` constructors
+  (`ideal_capacity_for_zone`, `zone_thermal_setpoint`,
+  `zone_thermal_setpoint_delta`, `zone_mode_override`), and the five optional
+  multi-head `ZoneMetrics` fields (`hvac_electric_kwh`,
+  `hvac_heating_delivered_kwh`, `hvac_cooling_delivered_kwh`,
+  `unmet_heating_kwh`, `unmet_cooling_kwh`). The composite meters separate
+  HVAC heating and cooling end uses whose channel powers sum to the equipment
+  meter, and defines per-zone multi-head output columns at minimum verbosity 9.
+  Live add and replace of a composite fail closed with
+  `HaresEquipmentError` before any mutation; blueprint add and live removal
+  are supported, including after metrics recording starts. The composite
+  exposes its declared HVAC controller metadata and rejects active remote DR on
+  a non-addressable unit, labels its end use by its active mode for
+  `ByEndUse` dispatch and live observations, persists controller metadata and
+  per-head configured bands in its version 2 equipment checkpoint, wires
+  `defrost_capacity_reduction_factor`, and rejects inert `stage_shrs`,
+  flow-fraction curves/bounds, positive `resistive_defrost_zone_fraction`,
+  and nonzero `defrost_power_w` fail-closed. Zone-scoped ideal capacity is
+  signed (positive heating, negative cooling), and dispatch priority is
+  tracked independently per head zone across passes.
+
 - Changed: multi-zone `metrics_from_table` requires every modelled zone's
   `Temperature - {label} (C)` column (report verbosity 2+) and, for each
   conditioned zone with a declared setpoint axis, at least one scheduled or
@@ -46,11 +78,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   planned per connected foundation group under multi-zone routing while
   programmatic `Floor` boundaries and BESTEST keep the legacy driver.
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` moves from `10` to `11` and
-  `CHECKPOINT_VERSION` from `41` to `42` to persist sorted doorway mixing
+  `CHECKPOINT_VERSION` from `41` to `43` to persist sorted doorway mixing
   records, per-zone mechanical ventilation flows, the live ventilation
-  roster's shared balance and direction, and the per-zone metrics plan and
-  accumulators, with the pinned schema digest re-pinned and fuzz checkpoint
-  seeds refreshed.
+  roster's shared balance and direction, the per-zone metrics plan and
+  accumulators, and the multi-head per-zone metric inputs and accumulators,
+  with the pinned schema digest re-pinned and fuzz checkpoint seeds refreshed.
   Multi-zone ventilation fans obey one fan per zone, one shared
   balance/direction/recovery configuration, and at most one heat-recovery fan
   at assembly and on live equipment add or replacement (the evicted fan is
@@ -61,7 +93,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   bake the unrecovered conductance basis once, and recovery effectiveness
   rides the coupling, so live bypass or defrost derating stays consistent
   with a freshly constructed solver and with snapshot restore.
-  `HARESFS\0 ENVELOPE_VERSION` stays `3` and no additional per-equipment
+  `HARESFS\0 ENVELOPE_VERSION` advances from `3` to `4` and the standalone
+  runtime sidecar version advances from `1` to `2` for the zone-scoped
+  control-signal vocabulary; no additional per-equipment
   checkpoint version changes for multi-zone state. Single-zone inputs keep
   the legacy scalar solver path; their Python step keys follow the label
   migration recorded below.
@@ -94,11 +128,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `WeatherTick`, `WeatherBatch`, `AnnualClimateSummary`, and
   `ExternalWeatherConfig` classes, `ParsedWeather.from_external`, and
   `ParsedWeather.is_external`. `DwellingCheckpoint` adds
-  `last_external_weather` under `CHECKPOINT_VERSION` 42 (re-pinned schema;
-  v41 checkpoints are rejected) so tick-driven restores rebuild `latest_env`
+  `last_external_weather` under `CHECKPOINT_VERSION` 43 (re-pinned schema;
+  v42 and older checkpoints are rejected) so tick-driven restores rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
-  stays 3. Any one-shot weather tick, including a file-backed override,
+  is 4. Any one-shot weather tick, including a file-backed override,
   refuses replay export even with a recorded script because the manifest
   carries no tick history. Exact file-row parity requires the row's dew point
   plus effective pressure and sky temperature where applicable; non-tick

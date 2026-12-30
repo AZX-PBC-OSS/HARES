@@ -4103,8 +4103,11 @@ impl ThermalSolver {
             zero_transfer_columns: Arc::new(zero_transfer_columns),
             lwr_surfaces_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_linearised_warned_zones: HashSet::new(),
-            energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
-            zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent),
+            // One spare slot beyond the zone count: these per-zone maps fill
+            // lazily, and growing a map at its zone-count capacity on a first
+            // insertion would allocate in the steady-state solve.
+            energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent + 1),
+            zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent + 1),
             zone_temps_output_indices,
             zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
             zone_energy_balance_specs,
@@ -4112,9 +4115,9 @@ impl ThermalSolver {
             zone_sensible_columns,
             zone_solve_indices,
             balance_node_terms,
-            ideal_capacity_failure_counts: HashMap::with_capacity(n_zones_for_latent),
-            last_good_capacity_w: HashMap::with_capacity(n_zones_for_latent),
-            non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            ideal_capacity_failure_counts: HashMap::with_capacity(n_zones_for_latent + 1),
+            last_good_capacity_w: HashMap::with_capacity(n_zones_for_latent + 1),
+            non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent + 1),
             non_port_zone_input_buf: Vec::with_capacity(n_zones_for_latent),
             non_port_zone_input_w: Vec::with_capacity(n_zones_for_latent),
             non_hvac_port_input_buf: DVector::zeros(n_inputs),
@@ -4570,11 +4573,13 @@ impl ThermalSolver {
         reserve_map(&mut self.solar_irr_slot_buf, n_ext.max(solar_capacity));
         reserve(&mut self.solar_slot_map_keys, solar_capacity);
         reserve(&mut self.resolved_windows, solar_capacity);
-        reserve_map(&mut self.energy_balance_residuals, zone_count);
-        reserve_map(&mut self.zone_air_stored_w, zone_count);
-        reserve_map(&mut self.ideal_capacity_failure_counts, zone_count);
-        reserve_map(&mut self.last_good_capacity_w, zone_count);
-        reserve_map(&mut self.non_hvac_zone_input_w, zone_count);
+        reserve_map(&mut self.energy_balance_residuals, zone_count + 1);
+        reserve_map(&mut self.zone_air_stored_w, zone_count + 1);
+        reserve_map(&mut self.ideal_capacity_failure_counts, zone_count + 1);
+        // Keep one spare slot so lazily inserted per-zone entries cannot
+        // trigger hot-path growth after restore.
+        reserve_map(&mut self.last_good_capacity_w, zone_count + 1);
+        reserve_map(&mut self.non_hvac_zone_input_w, zone_count + 1);
         reserve_set(&mut self.ideal_capacity_degraded_zones, zone_count);
         reserve_set(&mut self.ideal_capacity_degraded_warned_zones, zone_count);
         reserve_set(&mut self.ideal_capacity_warned_zones, zone_count);

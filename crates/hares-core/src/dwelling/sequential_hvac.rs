@@ -24,7 +24,7 @@
 //! The plan is roster-derived state: it is rebuilt at every roster freeze and
 //! re-applied to the equipment after a checkpoint restore, never serialized.
 
-use hares_equipment::Equipment;
+use hares_equipment::{Equipment, EquipmentZoneBindings};
 use hares_physics::constants::{
     CP_DRY_AIR_KJ_KG_K, CP_WATER_VAPOUR_KJ_KG_K, KJ_TO_J, LATENT_HEAT_VAPORISATION_0C_J_KG,
 };
@@ -276,13 +276,39 @@ pub(crate) fn build(
 ) -> Result<SequentialHvacPlan> {
     let mut heating: Vec<Candidate> = Vec::new();
     let mut cooling: Vec<Candidate> = Vec::new();
+    // Multi-zone HVAC systems are excluded from the sequential groups: each
+    // head zone is served exclusively by the composite in v1, so its
+    // sequential scale is 1.0 by construction. Record every bound zone and
+    // every other space-conditioning candidate so the roster-freeze guard
+    // fails closed on a shared zone or a non-identity scale below.
+    let mut multi_zone_hvac: Vec<(usize, Vec<ZoneId>)> = Vec::new();
+    let mut conditioning_zones: Vec<(usize, ZoneId)> = Vec::new();
     for (idx, eq) in equipment.iter().enumerate() {
+        let binding = eq.zone_bindings();
+        let bound_zones: Vec<ZoneId> = match binding {
+            EquipmentZoneBindings::Many(zones) => zones.to_vec(),
+            _ => Vec::new(),
+        };
+        let axes = eq.thermostat_axes();
+        let is_multi_zone = axes.is_some() && !bound_zones.is_empty();
+        if is_multi_zone {
+            multi_zone_hvac.push((idx, bound_zones.clone()));
+        }
         let Some(fraction) = eq.hvac_load_fraction() else {
             continue;
         };
-        let Some(axes) = eq.thermostat_axes() else {
+        let Some(axes) = axes else {
             continue;
         };
+        if is_multi_zone {
+            for &zone in &bound_zones {
+                conditioning_zones.push((idx, zone));
+            }
+            continue;
+        }
+        if let Some(zone) = eq.descriptor().zone {
+            conditioning_zones.push((idx, zone));
+        }
         // A heat pump's separate backup serves the primary's load as a
         // fallback, not the zone directly: its declared fraction does not
         // count toward the non-backup aggregate, so it never over-declares the
@@ -317,6 +343,21 @@ pub(crate) fn build(
             });
         }
     }
+    for (multi_idx, bound_zones) in &multi_zone_hvac {
+        let name = &equipment[*multi_idx].descriptor().name;
+        for &zone in bound_zones {
+            if conditioning_zones
+                .iter()
+                .any(|(other_idx, other_zone)| other_idx != multi_idx && *other_zone == zone)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "zone {}: multi-zone HVAC '{name}' shares a zone with another \
+                     space-conditioning system",
+                    zone.0
+                )));
+            }
+        }
+    }
 
     let mut plan = SequentialHvacPlan {
         groups: Vec::new(),
@@ -325,6 +366,20 @@ pub(crate) fn build(
     add_axis_groups(&mut plan, heating, Axis::Heating, equipment)?;
     add_axis_groups(&mut plan, cooling, Axis::Cooling, equipment)?;
     reorder_cooling_first(&mut plan, cooling_first_zones);
+    let scales = plan.delivery_scales(equipment.len());
+    for (idx, eq) in equipment.iter().enumerate() {
+        let multi_zone_scale_required = eq.has_multiple_ideal_targets()
+            || matches!(eq.zone_bindings(), EquipmentZoneBindings::Many(zones) if !zones.is_empty());
+        if multi_zone_scale_required && (scales[idx].heating != 1.0 || scales[idx].cooling != 1.0) {
+            return Err(HaresError::Dwelling(format!(
+                "multi-zone HVAC '{}' received a non-identity sequential delivery scale \
+                 (heating {}, cooling {})",
+                eq.descriptor().name,
+                scales[idx].heating,
+                scales[idx].cooling
+            )));
+        }
+    }
     Ok(plan)
 }
 
@@ -458,6 +513,169 @@ fn add_axis_groups(
 mod tests {
     use super::*;
     use hares_equipment::{ElectricBaseboardConfig, Equipment, EquipmentConfig, EquipmentRegistry};
+    use hares_types::{
+        CoreCapabilities, CoreOutput, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
+        ExecutionStage, FuelType, OperatingMode, PortDeclaration, PortSlots, Telemetry,
+        ThermostatAxes,
+    };
+
+    /// A minimal multi-zone HVAC stand-in for the roster-freeze guard tests.
+    struct MultiZoneMock {
+        descriptor: EquipmentDescriptor,
+        telemetry: Telemetry,
+        core_output: CoreOutput,
+        bound_zones: Vec<ZoneId>,
+        single_zone: Option<ZoneId>,
+        fraction: f64,
+        axes: ThermostatAxes,
+        multi_target: bool,
+    }
+
+    impl MultiZoneMock {
+        fn many(name: &str, zones: Vec<ZoneId>, fraction: f64) -> Box<dyn Equipment> {
+            Box::new(Self {
+                descriptor: EquipmentDescriptor {
+                    id: EquipmentId(90),
+                    name: name.to_string(),
+                    end_use: EndUse::HVAC_HEATING,
+                    equipment_type: std::borrow::Cow::Borrowed("MultiZoneMock"),
+                    zone: None,
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Thermal,
+                    control_capabilities: hares_types::ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: Vec::new(),
+                    zone_type: None,
+                },
+                telemetry: Telemetry::default(),
+                core_output: CoreOutput::default(),
+                bound_zones: zones,
+                single_zone: None,
+                fraction,
+                axes: ThermostatAxes::Both,
+                multi_target: true,
+            })
+        }
+
+        fn single_multi_target(name: &str, zone: ZoneId, fraction: f64) -> Box<dyn Equipment> {
+            // A single-zone binding exercises the non-identity scale guard
+            // without tripping the multi-zone sharing guard.
+            Box::new(Self {
+                descriptor: EquipmentDescriptor {
+                    id: EquipmentId(91),
+                    name: name.to_string(),
+                    end_use: EndUse::HVAC_HEATING,
+                    equipment_type: std::borrow::Cow::Borrowed("MultiZoneMock"),
+                    zone: Some(zone),
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Thermal,
+                    control_capabilities: hares_types::ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: Vec::new(),
+                    zone_type: None,
+                },
+                telemetry: Telemetry::default(),
+                core_output: CoreOutput::default(),
+                bound_zones: vec![zone],
+                single_zone: Some(zone),
+                fraction,
+                axes: ThermostatAxes::Both,
+                multi_target: true,
+            })
+        }
+    }
+
+    impl Equipment for MultiZoneMock {
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            &self.descriptor
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            &[]
+        }
+
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            Vec::new()
+        }
+
+        fn rename(&mut self, name: String) {
+            self.descriptor.name = name;
+        }
+
+        fn set_equipment_id(
+            &mut self,
+            id: EquipmentId,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            self.descriptor.id = id;
+            Ok(())
+        }
+
+        fn init(
+            &mut self,
+            _config: &EquipmentConfig,
+            _env: &EnvironmentState,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
+            OperatingMode::Off
+        }
+
+        fn step(
+            &mut self,
+            _env: &EnvironmentState,
+            _dt: std::time::Duration,
+            _ports: &mut PortSlots,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            &self.telemetry
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            &self.core_output
+        }
+
+        fn save_state(&self) -> std::result::Result<Vec<u8>, hares_types::HaresError> {
+            Ok(Vec::new())
+        }
+
+        fn load_state(
+            &mut self,
+            _state: &[u8],
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn apply_signal(
+            &mut self,
+            _signal: &hares_types::ControlSignal,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn thermostat_axes(&self) -> Option<ThermostatAxes> {
+            Some(self.axes)
+        }
+
+        fn hvac_load_fraction(&self) -> Option<f64> {
+            Some(self.fraction)
+        }
+
+        fn zone_bindings(&self) -> EquipmentZoneBindings<'_> {
+            match self.single_zone {
+                Some(zone) => EquipmentZoneBindings::Single(zone),
+                None => EquipmentZoneBindings::Many(&self.bound_zones),
+            }
+        }
+
+        fn has_multiple_ideal_targets(&self) -> bool {
+            self.multi_target
+        }
+    }
 
     /// A single-zone electric baseboard carrying `fraction` and `rank`.
     fn baseboard(name: &str, fraction: f64, rank: Option<u32>) -> Box<dyn Equipment> {
@@ -893,6 +1111,49 @@ mod tests {
             residual_ideal_cooling_delivery(500.0, f64::NAN, f64::NAN, f64::NAN),
             (500.0, 0.0),
             "heating must not be gated by cooling-only zone state"
+        );
+    }
+
+    #[test]
+    fn multi_zone_hvac_sharing_a_head_zone_with_another_conditioning_system_fails_closed() {
+        let multi = MultiZoneMock::many("MSHP", vec![ZoneId(1), ZoneId(2)], 1.0);
+        let baseboard = baseboard("BB-A", 1.0, Some(0));
+        let err = build(&[multi.as_ref(), baseboard.as_ref()], &[])
+            .expect_err("a shared head zone must fail the roster-freeze guard");
+        assert!(matches!(err, HaresError::Dwelling(_)));
+        assert!(
+            err.to_string().contains(
+                "zone 1: multi-zone HVAC 'MSHP' shares a zone with another space-conditioning system"
+            ),
+            "the failure names the shared zone and system: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_zone_hvac_alone_keeps_identity_sequential_scales() {
+        let multi = MultiZoneMock::many("MSHP", vec![ZoneId(1), ZoneId(2)], 1.0);
+        let plan = build(&[multi.as_ref()], &[]).expect("an exclusive multi-zone unit builds");
+        assert!(
+            plan.groups.is_empty(),
+            "multi-zone HVAC is excluded from sequential groups"
+        );
+        let scales = plan.delivery_scales(1);
+        assert_eq!(scales[0].heating, 1.0);
+        assert_eq!(scales[0].cooling, 1.0);
+    }
+
+    #[test]
+    fn multi_target_equipment_with_a_non_identity_sequential_scale_fails_closed() {
+        let multi = MultiZoneMock::single_multi_target("MSHP", ZoneId(1), 0.5);
+        let baseboard = baseboard("BB-A", 0.5, Some(0));
+        let err = build(&[multi.as_ref(), baseboard.as_ref()], &[])
+            .expect_err("a multi-target unit must not receive a sequential scale");
+        assert!(matches!(err, HaresError::Dwelling(_)));
+        assert!(
+            err.to_string().contains(
+                "multi-zone HVAC 'MSHP' received a non-identity sequential delivery scale"
+            ),
+            "the failure names the non-identity scale: {err}"
         );
     }
 }

@@ -2,8 +2,8 @@
 
 use hares_types::{
     ControlSignal, DRLevel, DutyCycleComponent as RustDutyCycleComponent,
-    EvConnectionState as RustEvConnectionState, IdealCapacityMode, InverterPriority, OperatingMode,
-    ProtocolId, ZoneId, validate_usage_multiplier,
+    EvConnectionState as RustEvConnectionState, IdealCapacityMode, IdealZoneCapacity,
+    InverterPriority, OperatingMode, ProtocolId, ZoneId, validate_usage_multiplier,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -14,7 +14,7 @@ use crate::py_enums::{
     PyDutyCycleComponent, PyEvConnectionState, PyIdealCapacityMode, PyInverterPriority,
 };
 use crate::utils::{
-    dict_optional, dict_required, finite_f64_optional, finite_f64_required,
+    dict_optional, dict_required, finite_f64_optional, finite_f64_required, strict_u16,
     unexpected_keyword_error, validate_finite, validate_non_negative, validate_range,
     validate_thermal_setpoint_band,
 };
@@ -154,6 +154,76 @@ impl PyControlSignal {
             signal: ControlSignal::IdealCapacity {
                 capacity_w,
                 degraded: false,
+            },
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, capacity_w, degraded=false))]
+    pub fn ideal_capacity_for_zone(
+        zone: &Bound<'_, PyAny>,
+        capacity_w: f64,
+        degraded: bool,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "IdealCapacityForZone: zone")?;
+        validate_finite(capacity_w, "capacity_w")?;
+        Ok(Self {
+            signal: ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone,
+                capacity_w,
+                degraded,
+            }),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heat_c=None, cool_c=None, deadband_c=None))]
+    pub fn zone_thermal_setpoint(
+        zone: &Bound<'_, PyAny>,
+        heat_c: Option<f64>,
+        cool_c: Option<f64>,
+        deadband_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneThermalSetpoint: zone")?;
+        let signal = ControlSignal::ZoneThermalSetpoint {
+            zone,
+            heating_setpoint_c: heat_c,
+            cooling_setpoint_c: cool_c,
+            deadband_c,
+        };
+        signal
+            .validate_numeric_bounds()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { signal })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_delta_c=None, cooling_delta_c=None))]
+    pub fn zone_thermal_setpoint_delta(
+        zone: &Bound<'_, PyAny>,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneThermalSetpointDelta: zone")?;
+        let signal = ControlSignal::ZoneThermalSetpointDelta {
+            zone,
+            heating_delta_c,
+            cooling_delta_c,
+        };
+        signal
+            .validate_numeric_bounds()
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { signal })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, mode))]
+    pub fn zone_mode_override(zone: &Bound<'_, PyAny>, mode: Option<PyMode>) -> PyResult<Self> {
+        let zone = zone_scoped_id(zone, "ZoneModeOverride: zone")?;
+        Ok(Self {
+            signal: ControlSignal::ZoneModeOverride {
+                zone,
+                mode: mode.map(PyMode::into_operating_mode),
             },
         })
     }
@@ -626,6 +696,50 @@ impl PyControlSignal {
                     degraded: false,
                 }
             }
+            "IdealCapacityForZone" => {
+                let zone = dict_zone_id(d)?;
+                let capacity_w: f64 = dict_required(d, "capacity_w")?;
+                validate_finite(capacity_w, "capacity_w")?;
+                let degraded: bool = dict_optional(d, "degraded")?.unwrap_or(false);
+                ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                    zone,
+                    capacity_w,
+                    degraded,
+                })
+            }
+            "ZoneThermalSetpoint" => {
+                let zone = dict_zone_id(d)?;
+                let heating_setpoint_c = finite_f64_optional(d, "heating_setpoint_c")?;
+                let cooling_setpoint_c = finite_f64_optional(d, "cooling_setpoint_c")?;
+                let deadband_c = finite_f64_optional(d, "deadband_c")?;
+                let signal = ControlSignal::ZoneThermalSetpoint {
+                    zone,
+                    heating_setpoint_c,
+                    cooling_setpoint_c,
+                    deadband_c,
+                };
+                signal
+                    .validate_numeric_bounds()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                signal
+            }
+            "ZoneThermalSetpointDelta" => {
+                let zone = dict_zone_id(d)?;
+                let signal = ControlSignal::ZoneThermalSetpointDelta {
+                    zone,
+                    heating_delta_c: finite_f64_optional(d, "heating_delta_c")?,
+                    cooling_delta_c: finite_f64_optional(d, "cooling_delta_c")?,
+                };
+                signal
+                    .validate_numeric_bounds()
+                    .map_err(|err| PyValueError::new_err(err.to_string()))?;
+                signal
+            }
+            "ZoneModeOverride" => {
+                let zone = dict_zone_id(d)?;
+                let mode = parse_optional_mode_or_enum(d, "mode")?;
+                ControlSignal::ZoneModeOverride { zone, mode }
+            }
             "ThermalSetpointDelta" => ControlSignal::ThermalSetpointDelta {
                 heating_delta_c: finite_f64_optional(d, "heating_delta_c")?,
                 cooling_delta_c: finite_f64_optional(d, "cooling_delta_c")?,
@@ -686,22 +800,9 @@ impl PyControlSignal {
                 ControlSignal::ChargePowerLimit { max_charge_w }
             }
             "NonHvacZoneInput" => {
-                let zone_val = d
-                    .get_item("zone")?
-                    .ok_or_else(|| PyValueError::new_err("missing required key `zone`"))?;
-                if zone_val.is_instance_of::<PyBool>() {
-                    return Err(PyValueError::new_err(
-                        "invalid value for `zone`: bool is not a zone id",
-                    ));
-                }
-                let zone: u16 = zone_val
-                    .extract()
-                    .map_err(|_| PyValueError::new_err("invalid value for `zone`"))?;
+                let zone = dict_zone_id(d)?;
                 let watts = finite_f64_required(d, "watts")?;
-                ControlSignal::NonHvacZoneInput {
-                    zone: ZoneId(zone),
-                    watts,
-                }
+                ControlSignal::NonHvacZoneInput { zone, watts }
             }
             _ => {
                 return Err(PyValueError::new_err(format!(
@@ -870,22 +971,7 @@ impl PyControlSignal {
             }
             ControlSignal::ModeOverride { mode } => {
                 dict.set_item("type", "ModeOverride")?;
-                let m_str = match mode {
-                    OperatingMode::Off => "Off",
-                    OperatingMode::Heating => "Heating",
-                    OperatingMode::Cooling => "Cooling",
-                    OperatingMode::Defrost => "Defrost",
-                    OperatingMode::Standby => "Standby",
-                    OperatingMode::Charging => "Charging",
-                    OperatingMode::Discharging => "Discharging",
-                    OperatingMode::HeatingHP => "HeatingHP",
-                    OperatingMode::HeatingER => "HeatingER",
-                    OperatingMode::HeatingHPAndER => "HeatingHPAndER",
-                    OperatingMode::HeatPumpWH => "HeatPumpWH",
-                    OperatingMode::BackupElement => "BackupElement",
-                    OperatingMode::On => "On",
-                };
-                dict.set_item("mode", m_str)?;
+                dict.set_item("mode", operating_mode_name(*mode))?;
             }
             ControlSignal::ModeOverrideRelease => {
                 dict.set_item("type", "ModeOverrideRelease")?;
@@ -916,6 +1002,55 @@ impl PyControlSignal {
                 dict.set_item("type", "IdealCapacity")?;
                 dict.set_item("capacity_w", capacity_w)?;
                 dict.set_item("degraded", degraded)?;
+            }
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone,
+                capacity_w,
+                degraded,
+            }) => {
+                dict.set_item("type", "IdealCapacityForZone")?;
+                dict.set_item("zone", zone.0)?;
+                dict.set_item("capacity_w", capacity_w)?;
+                dict.set_item("degraded", degraded)?;
+            }
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c,
+            } => {
+                dict.set_item("type", "ZoneThermalSetpoint")?;
+                dict.set_item("zone", zone.0)?;
+                if let Some(v) = heating_setpoint_c {
+                    dict.set_item("heating_setpoint_c", v)?;
+                }
+                if let Some(v) = cooling_setpoint_c {
+                    dict.set_item("cooling_setpoint_c", v)?;
+                }
+                if let Some(v) = deadband_c {
+                    dict.set_item("deadband_c", v)?;
+                }
+            }
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c,
+                cooling_delta_c,
+            } => {
+                dict.set_item("type", "ZoneThermalSetpointDelta")?;
+                dict.set_item("zone", zone.0)?;
+                if let Some(v) = heating_delta_c {
+                    dict.set_item("heating_delta_c", v)?;
+                }
+                if let Some(v) = cooling_delta_c {
+                    dict.set_item("cooling_delta_c", v)?;
+                }
+            }
+            ControlSignal::ZoneModeOverride { zone, mode } => {
+                dict.set_item("type", "ZoneModeOverride")?;
+                dict.set_item("zone", zone.0)?;
+                if let Some(mode) = mode {
+                    dict.set_item("mode", operating_mode_name(*mode))?;
+                }
             }
             ControlSignal::IdealCapacityModeOverride { mode } => {
                 dict.set_item("type", "IdealCapacityModeOverride")?;
@@ -969,6 +1104,62 @@ impl PyControlSignal {
     fn __repr__(&self) -> String {
         format!("ControlSignal({:?})", self.signal)
     }
+}
+
+fn operating_mode_name(mode: OperatingMode) -> &'static str {
+    match mode {
+        OperatingMode::Off => "Off",
+        OperatingMode::Heating => "Heating",
+        OperatingMode::Cooling => "Cooling",
+        OperatingMode::Defrost => "Defrost",
+        OperatingMode::Standby => "Standby",
+        OperatingMode::Charging => "Charging",
+        OperatingMode::Discharging => "Discharging",
+        OperatingMode::HeatingHP => "HeatingHP",
+        OperatingMode::HeatingER => "HeatingER",
+        OperatingMode::HeatingHPAndER => "HeatingHPAndER",
+        OperatingMode::HeatPumpWH => "HeatPumpWH",
+        OperatingMode::BackupElement => "BackupElement",
+        OperatingMode::On => "On",
+    }
+}
+
+fn zone_scoped_id(value: &Bound<'_, PyAny>, context: &str) -> PyResult<ZoneId> {
+    strict_u16(value, context).map(ZoneId)
+}
+
+fn dict_zone_id(d: &Bound<'_, PyDict>) -> PyResult<ZoneId> {
+    let zone_val = d
+        .get_item("zone")?
+        .ok_or_else(|| PyValueError::new_err("missing required key `zone`"))?;
+    if zone_val.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(
+            "invalid value for `zone`: bool is not a zone id",
+        ));
+    }
+    let zone: u16 = zone_val
+        .extract()
+        .map_err(|_| PyValueError::new_err("invalid value for `zone`"))?;
+    Ok(ZoneId(zone))
+}
+
+fn parse_optional_mode_or_enum(
+    d: &Bound<'_, PyDict>,
+    key: &str,
+) -> PyResult<Option<OperatingMode>> {
+    let Some(value) = d.get_item(key)? else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if let Ok(mode) = value.extract::<PyMode>() {
+        return Ok(Some(mode.into_operating_mode()));
+    }
+    if let Ok(s) = value.extract::<String>() {
+        return Ok(Some(parse_mode(&s)?));
+    }
+    Err(PyValueError::new_err(format!("invalid value for `{key}`")))
 }
 
 fn parse_mode(mode: &str) -> PyResult<OperatingMode> {
@@ -1467,6 +1658,88 @@ mod tests {
                     "from_dict should accept {variant} with {fields:?}, got {result:?}"
                 );
             }
+        });
+    }
+
+    #[test]
+    fn zone_scoped_dict_signals_round_trip_their_payloads() {
+        test_requires_python(|py| {
+            let cls = py.get_type::<PyControlSignal>();
+            let check = |d: &Bound<'_, PyDict>, expected: ControlSignal| {
+                let parsed = PyControlSignal::from_dict(&cls, d).expect("zone dict parses");
+                assert_eq!(parsed.signal, expected);
+                let round_tripped = parsed.to_dict(py).expect("zone dict serialises");
+                let reparsed =
+                    PyControlSignal::from_dict(&cls, &round_tripped).expect("round-trip parses");
+                assert_eq!(reparsed.signal, expected);
+            };
+
+            let d = PyDict::new(py);
+            d.set_item("type", "IdealCapacityForZone").unwrap();
+            d.set_item("zone", 2i64).unwrap();
+            d.set_item("capacity_w", 1500.0_f64).unwrap();
+            d.set_item("degraded", true).unwrap();
+            check(
+                &d,
+                ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                    zone: ZoneId(2),
+                    capacity_w: 1500.0,
+                    degraded: true,
+                }),
+            );
+
+            let d = PyDict::new(py);
+            d.set_item("type", "ZoneThermalSetpoint").unwrap();
+            d.set_item("zone", 3i64).unwrap();
+            d.set_item("heating_setpoint_c", 20.0_f64).unwrap();
+            d.set_item("cooling_setpoint_c", 24.0_f64).unwrap();
+            d.set_item("deadband_c", 1.0_f64).unwrap();
+            check(
+                &d,
+                ControlSignal::ZoneThermalSetpoint {
+                    zone: ZoneId(3),
+                    heating_setpoint_c: Some(20.0),
+                    cooling_setpoint_c: Some(24.0),
+                    deadband_c: Some(1.0),
+                },
+            );
+
+            let d = PyDict::new(py);
+            d.set_item("type", "ZoneThermalSetpointDelta").unwrap();
+            d.set_item("zone", 4i64).unwrap();
+            d.set_item("heating_delta_c", 2.0_f64).unwrap();
+            d.set_item("cooling_delta_c", -1.0_f64).unwrap();
+            check(
+                &d,
+                ControlSignal::ZoneThermalSetpointDelta {
+                    zone: ZoneId(4),
+                    heating_delta_c: Some(2.0),
+                    cooling_delta_c: Some(-1.0),
+                },
+            );
+
+            let d = PyDict::new(py);
+            d.set_item("type", "ZoneModeOverride").unwrap();
+            d.set_item("zone", 5i64).unwrap();
+            d.set_item("mode", "Heating").unwrap();
+            check(
+                &d,
+                ControlSignal::ZoneModeOverride {
+                    zone: ZoneId(5),
+                    mode: Some(OperatingMode::Heating),
+                },
+            );
+
+            let d = PyDict::new(py);
+            d.set_item("type", "ZoneModeOverride").unwrap();
+            d.set_item("zone", 5i64).unwrap();
+            check(
+                &d,
+                ControlSignal::ZoneModeOverride {
+                    zone: ZoneId(5),
+                    mode: None,
+                },
+            );
         });
     }
 

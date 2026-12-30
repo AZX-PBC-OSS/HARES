@@ -106,6 +106,30 @@ from ._hares_types import (
     LutRowRefDict as LutRowRefDict,
 )
 from ._hares_types import (
+    MshpCapacityAllocationName as MshpCapacityAllocationName,
+)
+from ._hares_types import (
+    MshpCombinationRatioCurve as MshpCombinationRatioCurve,
+)
+from ._hares_types import (
+    MshpDefrostControlName as MshpDefrostControlName,
+)
+from ._hares_types import (
+    MshpDefrostStrategyName as MshpDefrostStrategyName,
+)
+from ._hares_types import (
+    MshpModePriorityName as MshpModePriorityName,
+)
+from ._hares_types import (
+    MshpMultispeedAxis as MshpMultispeedAxis,
+)
+from ._hares_types import (
+    MshpOutdoorAxis as MshpOutdoorAxis,
+)
+from ._hares_types import (
+    MshpStageTable as MshpStageTable,
+)
+from ._hares_types import (
     NaturalVentilationModeName as NaturalVentilationModeName,
 )
 from ._hares_types import (
@@ -984,6 +1008,25 @@ class ControlSignal:
     @staticmethod
     def ideal_capacity(capacity_w: float) -> ControlSignal: ...
     @staticmethod
+    def ideal_capacity_for_zone(
+        zone: int, capacity_w: float, degraded: bool = ...
+    ) -> ControlSignal: ...
+    @staticmethod
+    def zone_thermal_setpoint(
+        zone: int,
+        heat_c: float | None = ...,
+        cool_c: float | None = ...,
+        deadband_c: float | None = ...,
+    ) -> ControlSignal: ...
+    @staticmethod
+    def zone_thermal_setpoint_delta(
+        zone: int,
+        heating_delta_c: float | None = ...,
+        cooling_delta_c: float | None = ...,
+    ) -> ControlSignal: ...
+    @staticmethod
+    def zone_mode_override(zone: int, mode: Mode | None) -> ControlSignal: ...
+    @staticmethod
     def load_fraction(fraction: float) -> ControlSignal: ...
     @staticmethod
     def usage_multiplier(multiplier: float) -> ControlSignal: ...
@@ -1198,6 +1241,37 @@ class Signal:
         zone: int
         watts: float
 
+    class IdealCapacityForZone(Signal):
+        __match_args__: tuple[Literal["zone"], Literal["capacity_w"], Literal["degraded"]]
+        zone: int
+        capacity_w: float
+        degraded: bool
+
+    class ZoneThermalSetpoint(Signal):
+        __match_args__: tuple[
+            Literal["zone"],
+            Literal["heating_c"],
+            Literal["cooling_c"],
+            Literal["deadband_c"],
+        ]
+        zone: int
+        heating_c: float | None
+        cooling_c: float | None
+        deadband_c: float | None
+
+    class ZoneThermalSetpointDelta(Signal):
+        __match_args__: tuple[
+            Literal["zone"], Literal["heating_delta_c"], Literal["cooling_delta_c"]
+        ]
+        zone: int
+        heating_delta_c: float | None
+        cooling_delta_c: float | None
+
+    class ZoneModeOverride(Signal):
+        __match_args__: tuple[Literal["zone"], Literal["mode"]]
+        zone: int
+        mode: Mode | None
+
     @staticmethod
     def thermal_setpoint(
         heating_c: float | None = ...,
@@ -1291,6 +1365,23 @@ class Signal:
     def charge_power_limit(max_charge_w: float | None = ...) -> Signal: ...
     @staticmethod
     def non_hvac_zone_input(zone: int, watts: float) -> Signal: ...
+    @staticmethod
+    def ideal_capacity_for_zone(zone: int, capacity_w: float, degraded: bool = ...) -> Signal: ...
+    @staticmethod
+    def zone_thermal_setpoint(
+        zone: int,
+        heating_c: float | None = ...,
+        cooling_c: float | None = ...,
+        deadband_c: float | None = ...,
+    ) -> Signal: ...
+    @staticmethod
+    def zone_thermal_setpoint_delta(
+        zone: int,
+        heating_delta_c: float | None = ...,
+        cooling_delta_c: float | None = ...,
+    ) -> Signal: ...
+    @staticmethod
+    def zone_mode_override(zone: int, mode: Mode | None) -> Signal: ...
     def __repr__(self) -> str: ...
 
 class DispatchRequest:
@@ -3134,6 +3225,205 @@ class MSHPHeater:
     def secondary_pf(self) -> SecondaryMotorPf | None: ...
     def __repr__(self) -> str: ...
 
+class MSHPOutdoorUnit:
+    """Shared outdoor-unit configuration of a multi-head mini-split.
+
+    Each axis declares exactly one of ``rating`` (optionally beside
+    ``rated_capacity_w``), ``vrf_sys_curve``, or ``multispeed_stages``. A
+    rating axis resolves through the composition-time defaults bridge; no
+    rating conversion happens in Python. ``mode_priority`` is
+    ``"load_priority"``, ``"zone_count_priority"``, or ``"master_zone"``
+    (which requires ``master_head_id``). ``capacity_allocation`` is
+    ``"water_filling"``, ``"pro_rata"``, or ``"priority_order"``.
+    ``defrost_power_w`` must be ``0.0`` because the VRF defrost model does
+    not use the legacy fixed-power term."""
+
+    def __init__(
+        self,
+        *,
+        cooling: MshpOutdoorAxis,
+        heating: MshpOutdoorAxis,
+        piping_correction_factor_cooling: float = ...,
+        piping_correction_factor_heating: float = ...,
+        mode_priority: MshpModePriorityName = ...,
+        master_head_id: str | None = ...,
+        min_mode_switch_time_s: float = ...,
+        capacity_allocation: MshpCapacityAllocationName = ...,
+        defrost_control: MshpDefrostControlName = ...,
+        defrost_strategy: MshpDefrostStrategyName = ...,
+        defrost_time_fraction: float | None = ...,
+        defrost_max_oat_c: float | None = ...,
+        defrost_capacity_reduction_factor: float = ...,
+        defrost_power_w: float = ...,
+        defrost_eir_coeffs: list[float] | None = ...,
+        defrost_resistive_capacity_w: float = ...,
+        defrost_resistive_zone_fraction: float = ...,
+        defrost_discrete_cycle: bool = ...,
+        crankcase_heater_w: float = ...,
+        crankcase_max_temp_c: float = ...,
+        crankcase_capacity_curve_coeffs: list[float] | None = ...,
+        pan_heater_w: float = ...,
+        pan_heater_temp_c: float = ...,
+        design_combination_ratio: float = ...,
+        cr_curve_cooling: MshpCombinationRatioCurve | None = ...,
+        cr_curve_heating: MshpCombinationRatioCurve | None = ...,
+        min_oat_compressor_cooling_c: float | None = ...,
+        max_oat_heating_c: float | None = ...,
+    ) -> None: ...
+    @property
+    def cooling(self) -> MshpOutdoorAxis: ...
+    @property
+    def heating(self) -> MshpOutdoorAxis: ...
+    @property
+    def piping_correction_factor_cooling(self) -> float: ...
+    @property
+    def piping_correction_factor_heating(self) -> float: ...
+    @property
+    def mode_priority(self) -> MshpModePriorityName: ...
+    @property
+    def master_head_id(self) -> str | None: ...
+    @property
+    def min_mode_switch_time_s(self) -> float: ...
+    @property
+    def capacity_allocation(self) -> MshpCapacityAllocationName: ...
+    @property
+    def defrost_control(self) -> MshpDefrostControlName: ...
+    @property
+    def defrost_strategy(self) -> MshpDefrostStrategyName: ...
+    @property
+    def defrost_time_fraction(self) -> float: ...
+    @property
+    def defrost_max_oat_c(self) -> float: ...
+    @property
+    def defrost_capacity_reduction_factor(self) -> float: ...
+    @property
+    def defrost_power_w(self) -> float: ...
+    @property
+    def defrost_eir_coeffs(self) -> list[float] | None: ...
+    @property
+    def defrost_resistive_capacity_w(self) -> float: ...
+    @property
+    def defrost_resistive_zone_fraction(self) -> float: ...
+    @property
+    def defrost_discrete_cycle(self) -> bool: ...
+    @property
+    def crankcase_heater_w(self) -> float: ...
+    @property
+    def crankcase_max_temp_c(self) -> float: ...
+    @property
+    def crankcase_capacity_curve_coeffs(self) -> list[float] | None: ...
+    @property
+    def pan_heater_w(self) -> float: ...
+    @property
+    def pan_heater_temp_c(self) -> float: ...
+    @property
+    def design_combination_ratio(self) -> float: ...
+    @property
+    def cr_curve_cooling(self) -> MshpCombinationRatioCurve | None: ...
+    @property
+    def cr_curve_heating(self) -> MshpCombinationRatioCurve | None: ...
+    @property
+    def min_oat_compressor_cooling_c(self) -> float | None: ...
+    @property
+    def max_oat_heating_c(self) -> float | None: ...
+    def __repr__(self) -> str: ...
+
+class MSHPHead:
+    """One indoor head of a multi-head mini-split.
+
+    ``zone`` is a canonical conditioned indoor zone key; ``zone_id``
+    optionally pins the resolved zone id. An omitted capacity axis is
+    autosized by the dwelling build. Delivery fractions must stay within the
+    full-service ``[1.0, 1.01]`` rounding envelope in v1.
+    """
+
+    def __init__(
+        self,
+        head_id: str,
+        zone: str,
+        *,
+        rated_shr: float,
+        fan_power_w: float,
+        zone_id: int | None = ...,
+        heating_capacity_w: float | None = ...,
+        cooling_capacity_w: float | None = ...,
+        airflow_m3_s: float | None = ...,
+        fraction_heat_load_served: float = ...,
+        fraction_cool_load_served: float = ...,
+        heating_setpoint_c: float | None = ...,
+        cooling_setpoint_c: float | None = ...,
+        deadband_c: float | None = ...,
+        min_cycle_time_s: float | None = ...,
+        min_on_time_s: float | None = ...,
+        min_off_time_s: float | None = ...,
+        priority: int | None = ...,
+        latent_degradation_gamma: float = ...,
+    ) -> None: ...
+    @property
+    def head_id(self) -> str: ...
+    @property
+    def zone(self) -> str: ...
+    @property
+    def zone_id(self) -> int | None: ...
+    @property
+    def heating_capacity_w(self) -> float | None: ...
+    @property
+    def cooling_capacity_w(self) -> float | None: ...
+    @property
+    def rated_shr(self) -> float: ...
+    @property
+    def fan_power_w(self) -> float: ...
+    @property
+    def airflow_m3_s(self) -> float | None: ...
+    @property
+    def fraction_heat_load_served(self) -> float: ...
+    @property
+    def fraction_cool_load_served(self) -> float: ...
+    @property
+    def heating_setpoint_c(self) -> float | None: ...
+    @property
+    def cooling_setpoint_c(self) -> float | None: ...
+    @property
+    def deadband_c(self) -> float | None: ...
+    @property
+    def min_cycle_time_s(self) -> float | None: ...
+    @property
+    def min_on_time_s(self) -> float | None: ...
+    @property
+    def min_off_time_s(self) -> float | None: ...
+    @property
+    def priority(self) -> int | None: ...
+    @property
+    def latent_degradation_gamma(self) -> float: ...
+    def __repr__(self) -> str: ...
+
+class MultiHeadMiniSplit:
+    """A complete multi-head mini-split declaration.
+
+    ``name`` is the composite's unique equipment identity and ``heads`` must
+    contain at least two heads with unique ids and zones. Blueprint assembly,
+    pre-build stage inspection, and removal are supported; live add and
+    replace fail closed with ``HaresEquipmentError``.
+    """
+
+    def __init__(
+        self,
+        name: str,
+        outdoor: MSHPOutdoorUnit,
+        heads: list[MSHPHead],
+        *,
+        electrical_bus_id: int | None = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def outdoor(self) -> MSHPOutdoorUnit: ...
+    @property
+    def heads(self) -> list[MSHPHead]: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
+    def __repr__(self) -> str: ...
+
 class GSHPHeater:
     def __init__(
         self,
@@ -4846,6 +5136,16 @@ class ZoneMetrics:
     def unmet_cooling_hours(self) -> float | None: ...
     @property
     def envelope_loads_kwh(self) -> ZoneEnvelopeLoadsKwh | None: ...
+    @property
+    def hvac_electric_kwh(self) -> float | None: ...
+    @property
+    def hvac_heating_delivered_kwh(self) -> float | None: ...
+    @property
+    def hvac_cooling_delivered_kwh(self) -> float | None: ...
+    @property
+    def unmet_heating_kwh(self) -> float | None: ...
+    @property
+    def unmet_cooling_kwh(self) -> float | None: ...
     def __eq__(self, other: object) -> bool: ...
     def __repr__(self) -> str: ...
 
@@ -5819,6 +6119,10 @@ class DwellingBlueprintRef:
         """The frozen blueprint's composition-resolved stage table for the
         named DX equipment, or ``None`` when no matching DX equipment exists.
         Capacities are still deferred to autosizing; the ratios are populated."""
+    def multi_head_stage_table(self, name: str) -> MshpStageTable | None:
+        """The frozen blueprint's composition-resolved multi-head stage
+        summary for the named ``Multi Head Mini Split``, or ``None`` for any
+        other class."""
 
 # ---------------------------------------------------------------------------
 # DwellingBlueprint
@@ -5865,6 +6169,11 @@ class DwellingBlueprint:
         """The composition-resolved stage table for the named DX equipment,
         or ``None`` when no matching DX equipment exists. ``stage_capacities_w``
         is ``None`` while the capacity is deferred to autosizing."""
+    def multi_head_stage_table(self, name: str) -> MshpStageTable | None:
+        """The composition-resolved multi-head stage summary for the named
+        ``Multi Head Mini Split``, or ``None`` for any other class. An outdoor
+        capacity pending autosize reports empty ``stage_capacities_w`` and
+        ``autosize = True``; head-only autosizing retains explicit outdoor stages."""
     def remove_equipment(self, name: str) -> None: ...
     def remove_equipment_by_end_use(self, end_uses: EndUse | list[EndUse]) -> int: ...
     def set_natural_ventilation(
@@ -6149,6 +6458,9 @@ class Dwelling:
         """The post-autosize stage table for the named DX equipment, or
         ``None`` when no matching DX equipment exists. ``stage_capacities_w``
         is populated even when the unit was autosized."""
+    def multi_head_stage_table(self, name: str) -> MshpStageTable | None:
+        """The post-autosize multi-head stage summary for the named
+        ``Multi Head Mini Split``, or ``None`` for any other class."""
     def equipment_zip(self, name: str) -> dict[str, float | bool] | None: ...
     def thermostat_band_range(self, name: str) -> tuple[float, float] | None: ...
     def thermostat_axes(self, name: str) -> list[str] | None: ...

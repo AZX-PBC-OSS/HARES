@@ -787,6 +787,42 @@ fn land_spec_parameters(
     Ok(())
 }
 
+/// Check the composite's declared zone bindings after every override layer.
+fn validate_effective_multi_head_zone_keys(
+    spec: &hares_input::EquipmentSpec,
+    type_name: &str,
+    data: &Value,
+) -> Result<()> {
+    if type_name != "Multi Head Mini Split" || spec.head_zone_keys.is_empty() {
+        // Schema samples carry no declaration binding. Real assemblies require
+        // at least two keys during blueprint validation before reaching here.
+        return Ok(());
+    }
+    let display_name = spec.effective_instance_name();
+    let config: hares_equipment::MultiHeadMiniSplitConfig = serde_json::from_value(data.clone())
+        .map_err(|err| {
+            HaresError::Equipment(format!(
+                "equipment '{display_name}': its effective Multi Head Mini Split payload is invalid: {err}"
+            ))
+        })?;
+    if config.heads.len() != spec.head_zone_keys.len() {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{display_name}': effective head count {} does not match head_zone_keys count {}",
+            config.heads.len(),
+            spec.head_zone_keys.len()
+        )));
+    }
+    for (index, head) in config.heads.iter().enumerate() {
+        if head.zone_key != spec.head_zone_keys[index] {
+            return Err(HaresError::Equipment(format!(
+                "equipment '{display_name}': effective head '{}' binds zone '{}' but head_zone_keys[{index}] is '{}'",
+                head.head_id, head.zone_key, spec.head_zone_keys[index]
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Build the typed [`EquipmentConfig`] for a spec from its payload plus the
 /// dwelling-level override layer and one ZIP sidecar value, validating the
 /// merged payload against the typed struct the payload's type name
@@ -855,6 +891,7 @@ fn spec_config_from_typed(
             ))
         })?;
     }
+    validate_effective_multi_head_zone_keys(spec, type_name, &merged_data)?;
     let mut eq_cfg = EquipmentConfig::with_payload(
         display_name.to_string(),
         typed.ochre_class.clone(),
@@ -1021,7 +1058,9 @@ pub(crate) fn apply_hvac_load_fraction_overrides_for_autosize(
         return Err(non_object_overrides(overrides));
     };
     for spec in specs {
-        if !defers_capacity_to_autosizing(spec) {
+        if !defers_capacity_to_autosizing(spec)
+            || hares_input::hpxml::is_multi_head_mini_split(&spec.name)
+        {
             continue;
         }
         let layers = hares_input::hpxml::override_layers_for_spec(root, spec)?;
@@ -1158,6 +1197,7 @@ pub(crate) fn merged_equipment_config(
         typed_config: spec.typed_config.clone(),
         system_id: spec.system_id.clone(),
         zone_key: spec.zone_key.clone(),
+        head_zone_keys: spec.head_zone_keys.clone(),
         distribution_system_idref: spec.distribution_system_idref.clone(),
         related_hvac_idref: spec.related_hvac_idref.clone(),
         primary_role: spec.primary_role.clone(),
@@ -2959,6 +2999,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -3053,6 +3094,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         // The lower layer's bypass survives a merge that does not touch it.
@@ -3364,6 +3406,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -3937,6 +3980,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4021,6 +4065,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -4114,6 +4159,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -4192,6 +4238,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4421,6 +4468,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4457,6 +4505,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4516,6 +4565,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -4611,6 +4661,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -5009,6 +5060,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -7659,6 +7711,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8310,6 +8363,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8607,6 +8661,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8673,6 +8728,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -8722,6 +8778,7 @@ pub(super) mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

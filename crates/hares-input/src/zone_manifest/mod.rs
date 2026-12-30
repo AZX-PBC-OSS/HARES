@@ -12,6 +12,8 @@ use hares_types::{Conditioning, HaresError, SpaceKind, ZoneKey};
 use serde::{Deserialize, Serialize};
 
 use crate::schedule_resolve::setpoint_value_is_implausible;
+pub mod mini_split;
+pub use mini_split::apply_manifest_mini_split_systems;
 
 pub const ZONE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Tolerance for occupancy shares summing to one, matching the runtime rule.
@@ -68,6 +70,8 @@ pub struct ZoneManifest {
     pub doorways: Vec<ManifestDoorway>,
     #[serde(default)]
     pub hvac_bindings: Vec<ManifestHvacBinding>,
+    #[serde(default)]
+    pub mini_split_systems: Vec<ManifestMiniSplitSystem>,
     #[serde(default)]
     pub occupancy: Vec<ManifestOccupancy>,
     #[serde(default)]
@@ -210,6 +214,120 @@ pub struct ManifestHvacBinding {
     pub heating_setpoint_c: Option<f64>,
     #[serde(default)]
     pub cooling_setpoint_c: Option<f64>,
+}
+
+/// One complete multi-head mini-split declaration in a manifest.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestMiniSplitSystem {
+    #[serde(alias = "system_id", alias = "name", alias = "instance_name")]
+    pub equipment: String,
+    pub outdoor: ManifestMiniSplitOutdoor,
+    pub heads: Vec<ManifestMiniSplitHead>,
+}
+
+/// One outdoor performance axis of a manifest multi-head mini-split.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestMiniSplitAxis {
+    #[serde(default, alias = "capacity_w")]
+    pub rated_capacity_w: Option<f64>,
+    #[serde(default)]
+    pub rating: Option<crate::hvac_rating::HvacRating>,
+    #[serde(default)]
+    pub vrf_sys_curve: Option<hares_equipment::VrfSysCurveAxisConfig>,
+    #[serde(default)]
+    pub multispeed_stages: Option<hares_equipment::MultispeedOutdoorAxisConfig>,
+}
+
+/// Outer-unit declaration of a manifest multi-head mini-split.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestMiniSplitOutdoor {
+    pub cooling: ManifestMiniSplitAxis,
+    pub heating: ManifestMiniSplitAxis,
+    #[serde(default)]
+    pub piping_correction_factor_cooling: Option<f64>,
+    #[serde(default)]
+    pub piping_correction_factor_heating: Option<f64>,
+    #[serde(default)]
+    pub mode_priority: Option<hares_equipment::ModePriority>,
+    #[serde(default)]
+    pub min_mode_switch_time_s: Option<f64>,
+    #[serde(default)]
+    pub capacity_allocation_policy: Option<hares_equipment::CapacityAllocationPolicy>,
+    #[serde(default)]
+    pub defrost: Option<hares_equipment::DefrostConfig>,
+    #[serde(default)]
+    pub crankcase_heater_w: Option<f64>,
+    #[serde(default)]
+    pub crankcase_max_temp_c: Option<f64>,
+    #[serde(default)]
+    pub crankcase_capacity_curve_coeffs: Option<[f64; 3]>,
+    #[serde(default)]
+    pub pan_heater_w: Option<f64>,
+    #[serde(default)]
+    pub pan_heater_temp_c: Option<f64>,
+    #[serde(default)]
+    pub design_combination_ratio: Option<f64>,
+    #[serde(default)]
+    pub cr_curve_cooling: Option<hares_equipment::CombinationRatioCurveConfig>,
+    #[serde(default)]
+    pub cr_curve_heating: Option<hares_equipment::CombinationRatioCurveConfig>,
+    #[serde(default)]
+    pub min_oat_compressor_cooling_c: Option<f64>,
+    #[serde(default)]
+    pub max_oat_heating_c: Option<f64>,
+    #[serde(default)]
+    pub num_compressors: Option<u32>,
+    #[serde(default)]
+    pub heat_recovery: Option<bool>,
+    #[serde(default)]
+    pub condenser_type: Option<hares_equipment::CondenserType>,
+    #[serde(default)]
+    pub integrated_electric_backup: Option<bool>,
+    #[serde(default)]
+    pub continuous_fan: Option<bool>,
+    #[serde(default)]
+    pub autosize_heating: Option<bool>,
+    #[serde(default)]
+    pub autosize_cooling: Option<bool>,
+}
+
+/// One head declaration of a manifest multi-head mini-split.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManifestMiniSplitHead {
+    pub head_id: String,
+    pub zone_key: ZoneKey,
+    #[serde(default)]
+    pub heating_capacity_w: Option<f64>,
+    #[serde(default)]
+    pub cooling_capacity_w: Option<f64>,
+    pub rated_shr: f64,
+    pub fan_power_w: f64,
+    #[serde(default)]
+    pub airflow_m3_s: Option<f64>,
+    #[serde(default = "default_one")]
+    pub fraction_heat_load_served: f64,
+    #[serde(default = "default_one")]
+    pub fraction_cool_load_served: f64,
+    #[serde(default)]
+    pub setpoint: hares_equipment::HvacSetpointConfig,
+    #[serde(default)]
+    pub heating_setpoint_c: Option<f64>,
+    #[serde(default)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[serde(default)]
+    pub deadband_c: Option<f64>,
+    #[serde(default)]
+    pub priority: Option<u32>,
+    #[serde(default)]
+    pub latent_degradation_gamma: f64,
+}
+
+fn default_one() -> f64 {
+    1.0
 }
 
 /// One explicit occupancy assignment for a zone.
@@ -761,6 +879,7 @@ impl ZoneManifest {
                 }
             }
         }
+        validate_mini_split_systems(self)?;
         let mut occupancy_zones = std::collections::BTreeSet::new();
         let mut share_sum = 0.0;
         for occupancy in &self.occupancy {
@@ -918,6 +1037,11 @@ impl ZoneManifest {
         for binding in &mut self.hvac_bindings {
             normalize_key(&mut binding.zone_key);
         }
+        for system in &mut self.mini_split_systems {
+            for head in &mut system.heads {
+                normalize_key(&mut head.zone_key);
+            }
+        }
         for occupancy in &mut self.occupancy {
             normalize_key(&mut occupancy.zone_key);
         }
@@ -988,3 +1112,358 @@ impl ZoneManifest {
 
 mod apply;
 pub use apply::apply_zone_manifest;
+fn validate_mini_split_systems(manifest: &ZoneManifest) -> Result<(), HaresError> {
+    use crate::hpxml::multi_head::{
+        RawHead, RawOutdoorAxis, raw_axis_value, validate_manifest_axis, validate_manifest_head,
+    };
+    use hares_equipment::hvac::multi_head::config::{
+        COMBINATION_RATIO_MAX, COMBINATION_RATIO_MIN, HEAD_FRACTION_MAX, HEAD_FRACTION_MIN,
+        MAX_MODE_SWITCH_TIME_S,
+    };
+    let mut equipment = std::collections::BTreeSet::new();
+    for system in &manifest.mini_split_systems {
+        let identity = system.equipment.trim();
+        if identity.is_empty() {
+            return Err(HaresError::Dwelling(
+                "mini_split_systems entry must name the equipment it declares".to_string(),
+            ));
+        }
+        if !equipment.insert(identity.to_string()) {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems declares duplicate equipment '{identity}'"
+            )));
+        }
+        if system.heads.len() < 2 {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': a Multi Head Mini Split requires at least two indoor heads; got {}",
+                system.heads.len()
+            )));
+        }
+        let mut head_ids = std::collections::BTreeSet::new();
+        let mut zone_keys = std::collections::BTreeSet::new();
+        for (index, head) in system.heads.iter().enumerate() {
+            if head.head_id.trim().is_empty() {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': head_id must not be empty"
+                )));
+            }
+            if !head_ids.insert(head.head_id.clone()) {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': duplicate head id '{}'",
+                    head.head_id
+                )));
+            }
+            if !zone_keys.insert(head.zone_key.clone()) {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': duplicate head zone '{}'",
+                    head.zone_key
+                )));
+            }
+            let zone = manifest.zone(&head.zone_key).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': unknown zone '{}'",
+                    head.zone_key
+                ))
+            })?;
+            if zone.kind != SpaceKind::Indoor {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': head '{}' zone '{}' is not an indoor zone",
+                    head.head_id, head.zone_key
+                )));
+            }
+            if zone.conditioning != Conditioning::Conditioned {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': head '{}' zone '{}' is not a conditioned zone",
+                    head.head_id, head.zone_key
+                )));
+            }
+            for (axis, fraction) in [
+                ("heating", head.fraction_heat_load_served),
+                ("cooling", head.fraction_cool_load_served),
+            ] {
+                if !fraction.is_finite()
+                    || !(HEAD_FRACTION_MIN..=HEAD_FRACTION_MAX).contains(&fraction)
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "mini_split_systems entry '{identity}': head '{}' declares {axis} load fraction {fraction}; v1 requires 1.0 on both axes",
+                        head.head_id
+                    )));
+                }
+            }
+            for (axis, capacity) in [
+                ("heating", head.heating_capacity_w),
+                ("cooling", head.cooling_capacity_w),
+            ] {
+                if let Some(capacity) = capacity
+                    && (!capacity.is_finite() || capacity <= 0.0)
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "mini_split_systems entry '{identity}': head '{}' {axis} capacity must be finite and positive, got {capacity}",
+                        head.head_id
+                    )));
+                }
+            }
+            for (field, value, disabled_setpoint_c) in [
+                (
+                    "heating_setpoint_c",
+                    head.heating_setpoint_c,
+                    HEATING_DISABLED_SETPOINT_C,
+                ),
+                (
+                    "cooling_setpoint_c",
+                    head.cooling_setpoint_c,
+                    COOLING_DISABLED_SETPOINT_C,
+                ),
+                (
+                    "setpoint.heating_setpoint_c",
+                    head.setpoint.heating_setpoint_c,
+                    HEATING_DISABLED_SETPOINT_C,
+                ),
+                (
+                    "setpoint.cooling_setpoint_c",
+                    head.setpoint.cooling_setpoint_c,
+                    COOLING_DISABLED_SETPOINT_C,
+                ),
+            ] {
+                if let Some(value) = value
+                    && setpoint_value_is_implausible(value, disabled_setpoint_c)
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "mini_split_systems entry '{identity}': head '{}' {field} {value} is outside the plausible setpoint band",
+                        head.head_id
+                    )));
+                }
+            }
+            for (field, flat, nested, nested_source) in [
+                (
+                    "heating_setpoint_c",
+                    head.heating_setpoint_c,
+                    head.setpoint.heating_setpoint_c,
+                    head.setpoint.heating_setpoint_source.is_some(),
+                ),
+                (
+                    "cooling_setpoint_c",
+                    head.cooling_setpoint_c,
+                    head.setpoint.cooling_setpoint_c,
+                    head.setpoint.cooling_setpoint_source.is_some(),
+                ),
+            ] {
+                if flat.is_some() && (nested.is_some() || nested_source) {
+                    return Err(HaresError::Dwelling(format!(
+                        "mini_split_systems entry '{identity}': head '{}': declare either {field} or a nested setpoint value/source, not both",
+                        head.head_id
+                    )));
+                }
+            }
+            let raw = RawHead {
+                head_id: head.head_id.clone(),
+                zone_key: head.zone_key.clone(),
+                heating_capacity_w: head.heating_capacity_w,
+                cooling_capacity_w: head.cooling_capacity_w,
+                rated_shr: head.rated_shr,
+                fan_power_w: head.fan_power_w,
+                airflow_m3_s: head.airflow_m3_s,
+                fraction_heat_load_served: head.fraction_heat_load_served,
+                fraction_cool_load_served: head.fraction_cool_load_served,
+                setpoint: head.setpoint.clone(),
+                deadband_c: head.deadband_c,
+                priority: head.priority,
+                latent_degradation_gamma: head.latent_degradation_gamma,
+            };
+            validate_manifest_head(&raw, index).map_err(|err| {
+                HaresError::Dwelling(format!("mini_split_systems entry '{identity}': {err}"))
+            })?;
+        }
+        let outdoor = &system.outdoor;
+        let cooling_axis = raw_axis_value(
+            outdoor.cooling.rating,
+            outdoor.cooling.rated_capacity_w,
+            outdoor.cooling.vrf_sys_curve.clone(),
+            outdoor.cooling.multispeed_stages.clone(),
+        )
+        .map_err(|err| {
+            HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': cooling: {err}"
+            ))
+        })?;
+        let heating_axis = raw_axis_value(
+            outdoor.heating.rating,
+            outdoor.heating.rated_capacity_w,
+            outdoor.heating.vrf_sys_curve.clone(),
+            outdoor.heating.multispeed_stages.clone(),
+        )
+        .map_err(|err| {
+            HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': heating: {err}"
+            ))
+        })?;
+        for (label, value) in [("cooling", &cooling_axis), ("heating", &heating_axis)] {
+            let axis: RawOutdoorAxis = serde_json::from_value(value.clone()).map_err(|err| {
+                HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {label} axis: {err}"
+                ))
+            })?;
+            validate_manifest_axis(&axis, &format!("Multi Head Mini Split {label}")).map_err(
+                |err| HaresError::Dwelling(format!("mini_split_systems entry '{identity}': {err}")),
+            )?;
+        }
+        // A manifest axis is pending autosize only when it declares a rating
+        // without fixing rated_capacity_w: explicit VRF and multispeed axes
+        // always carry concrete capacities.
+        let axis_pending =
+            |axis: &ManifestMiniSplitAxis| axis.rating.is_some() && axis.rated_capacity_w.is_none();
+        let pending_heating = system
+            .heads
+            .iter()
+            .any(|head| head.heating_capacity_w.is_none())
+            || axis_pending(&outdoor.heating);
+        let pending_cooling = system
+            .heads
+            .iter()
+            .any(|head| head.cooling_capacity_w.is_none())
+            || axis_pending(&outdoor.cooling);
+        for (axis, declared, pending) in [
+            ("heating", outdoor.autosize_heating, pending_heating),
+            ("cooling", outdoor.autosize_cooling, pending_cooling),
+        ] {
+            if let Some(declared) = declared
+                && declared != pending
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {axis} autosize flag {declared} contradicts the declared capacities (pending autosize: {pending})"
+                )));
+            }
+        }
+        for (name, value) in [
+            (
+                "piping_correction_factor_cooling",
+                outdoor.piping_correction_factor_cooling,
+            ),
+            (
+                "piping_correction_factor_heating",
+                outdoor.piping_correction_factor_heating,
+            ),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value <= 0.0)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {name} must be finite and positive, got {value}"
+                )));
+            }
+        }
+        if let Some(value) = outdoor.min_mode_switch_time_s
+            && (!value.is_finite() || !(0.0..=MAX_MODE_SWITCH_TIME_S).contains(&value))
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': min_mode_switch_time_s must be finite in [0.0, {MAX_MODE_SWITCH_TIME_S}], got {value}"
+            )));
+        }
+        for (name, value) in [
+            ("pan_heater_w", outdoor.pan_heater_w),
+            ("crankcase_heater_w", outdoor.crankcase_heater_w),
+        ] {
+            if let Some(value) = value
+                && (!value.is_finite() || value < 0.0)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {name} must be finite and >= 0.0, got {value}"
+                )));
+            }
+        }
+        for (name, value) in [
+            ("pan_heater_temp_c", outdoor.pan_heater_temp_c),
+            ("crankcase_max_temp_c", outdoor.crankcase_max_temp_c),
+            (
+                "min_oat_compressor_cooling_c",
+                outdoor.min_oat_compressor_cooling_c,
+            ),
+            ("max_oat_heating_c", outdoor.max_oat_heating_c),
+        ] {
+            if let Some(value) = value
+                && !value.is_finite()
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': {name} must be finite, got {value}"
+                )));
+            }
+        }
+        if let Some(curve) = outdoor.crankcase_capacity_curve_coeffs
+            && curve.iter().any(|value| !value.is_finite())
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': crankcase_capacity_curve_coeffs must be finite"
+            )));
+        }
+        if let Some(value) = outdoor.design_combination_ratio
+            && (!value.is_finite()
+                || !(COMBINATION_RATIO_MIN..=COMBINATION_RATIO_MAX).contains(&value))
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': design_combination_ratio must be in [{COMBINATION_RATIO_MIN}, {COMBINATION_RATIO_MAX}], got {value}"
+            )));
+        }
+        if let Some(defrost) = &outdoor.defrost {
+            hares_equipment::hvac::multi_head::config::MultiHeadMiniSplitConfig::validate_defrost(
+                defrost,
+            )
+            .map_err(|err| {
+                HaresError::Dwelling(format!(
+                    "mini_split_systems entry '{identity}': defrost: {err}"
+                ))
+            })?;
+        }
+        for (name, curve) in [
+            ("cr_curve_cooling", &outdoor.cr_curve_cooling),
+            ("cr_curve_heating", &outdoor.cr_curve_heating),
+        ] {
+            if let Some(curve) = curve {
+                curve
+                    .validate(&format!("Multi Head Mini Split {name}"))
+                    .map_err(|err| {
+                        HaresError::Dwelling(format!(
+                            "mini_split_systems entry '{identity}': {err}"
+                        ))
+                    })?;
+            }
+        }
+        if let Some(value) = outdoor.num_compressors
+            && value != 1
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': v1 requires exactly one outdoor compressor, got {value}"
+            )));
+        }
+        if outdoor.heat_recovery == Some(true) {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': v1 does not support simultaneous heat recovery"
+            )));
+        }
+        if let Some(condenser) = outdoor.condenser_type
+            && condenser != hares_equipment::CondenserType::AirCooled
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': v1 supports only an air-cooled condenser"
+            )));
+        }
+        if outdoor.integrated_electric_backup == Some(true) {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': v1 does not support integrated electric backup"
+            )));
+        }
+        if outdoor.continuous_fan == Some(true) {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': v1 does not support a continuous-fan contract"
+            )));
+        }
+        if let Some(hares_equipment::ModePriority::MasterZone { master_head_id }) =
+            &outdoor.mode_priority
+            && !head_ids.contains(master_head_id.as_str())
+        {
+            return Err(HaresError::Dwelling(format!(
+                "mini_split_systems entry '{identity}': ModePriority MasterZone names unknown master head '{master_head_id}'"
+            )));
+        }
+    }
+    Ok(())
+}

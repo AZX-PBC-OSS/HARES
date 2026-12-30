@@ -61,15 +61,18 @@ impl From<&ControlSignal> for PriorityTier {
     /// |---------------|-------------------------------------------------------------------------|
     /// | Safety (3)    | (reserved — no signal maps here)                                        |
     /// | Grid (2)      | DemandResponse, CurtailmentPercent, ReactiveSetpoint, ReactiveModeRelease, PowerFactorSetpoint, InverterPriorityMode, PowerLimit |
-    /// | UserOverride (1) | ThermalSetpoint, HumiditySetpoint, ModeOverride, ModeOverrideRelease, ThermalSetpointDelta |
-    /// | Schedule (0)  | PowerSetpoint, ChargePowerLimit, SOCTarget, DutyCycle, LoadFraction, UsageMultiplier, GridConnect, SelfConsumption, ProtocolNative, IdealCapacity, IdealCapacityModeOverride, EvPlugIn, EvDrive, EvAwayCharge, EvSetReadyBy, EvClearReadyBy, EventDelay, MaxCapacityFraction, NonHvacZoneInput |
+    /// | UserOverride (1) | ThermalSetpoint, ZoneThermalSetpoint, HumiditySetpoint, ModeOverride, ModeOverrideRelease, ZoneModeOverride, ThermalSetpointDelta, ZoneThermalSetpointDelta |
+    /// | Schedule (0)  | PowerSetpoint, ChargePowerLimit, SOCTarget, DutyCycle, LoadFraction, UsageMultiplier, GridConnect, SelfConsumption, ProtocolNative, IdealCapacity, IdealCapacityForZone, IdealCapacityModeOverride, EvPlugIn, EvDrive, EvAwayCharge, EvSetReadyBy, EvClearReadyBy, EventDelay, MaxCapacityFraction, NonHvacZoneInput |
     fn from(signal: &ControlSignal) -> Self {
         match signal {
             ControlSignal::ThermalSetpoint { .. }
+            | ControlSignal::ZoneThermalSetpoint { .. }
             | ControlSignal::HumiditySetpoint { .. }
             | ControlSignal::ModeOverride { .. }
             | ControlSignal::ModeOverrideRelease
-            | ControlSignal::ThermalSetpointDelta { .. } => PriorityTier::UserOverride,
+            | ControlSignal::ZoneModeOverride { .. }
+            | ControlSignal::ThermalSetpointDelta { .. }
+            | ControlSignal::ZoneThermalSetpointDelta { .. } => PriorityTier::UserOverride,
 
             ControlSignal::DemandResponse { .. }
             | ControlSignal::CurtailmentPercent { .. }
@@ -88,6 +91,7 @@ impl From<&ControlSignal> for PriorityTier {
             | ControlSignal::SelfConsumption { .. }
             | ControlSignal::ProtocolNative { .. }
             | ControlSignal::IdealCapacity { .. }
+            | ControlSignal::IdealCapacityForZone(_)
             | ControlSignal::IdealCapacityModeOverride { .. }
             | ControlSignal::EvPlugIn { .. }
             | ControlSignal::EvDrive { .. }
@@ -279,19 +283,34 @@ mod tier_mapping_tests {
     use super::*;
     use crate::ControlSignalConstructors;
     use hares_types::{
-        ControlSignal, DRLevel, EvConnectionState, IdealCapacityMode, InverterPriority,
-        OperatingMode, ProtocolId, ZoneId,
+        ControlSignal, DRLevel, EvConnectionState, IdealCapacityMode, IdealZoneCapacity,
+        InverterPriority, OperatingMode, ProtocolId, ZoneId,
     };
 
     #[test]
     fn user_override_signals_map_to_user_override_tier() {
-        let signals: [ControlSignal; 4] = [
+        let signals: [ControlSignal; 7] = [
             ControlSignal::thermal_setpoint(Some(20.0), Some(24.0), Some(1.0)),
             ControlSignal::humidity_setpoint(0.45, Some(0.30), Some(0.60)),
             ControlSignal::mode_override(OperatingMode::Off),
             ControlSignal::ThermalSetpointDelta {
                 heating_delta_c: Some(2.0),
                 cooling_delta_c: Some(-2.0),
+            },
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(2),
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(2),
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(2),
+                mode: Some(OperatingMode::Cooling),
             },
         ];
         for s in &signals {
@@ -327,7 +346,7 @@ mod tier_mapping_tests {
 
     #[test]
     fn schedule_signals_map_to_schedule_tier() {
-        let signals: [ControlSignal; 19] = [
+        let signals: [ControlSignal; 20] = [
             ControlSignal::power_setpoint(3.0, None),
             ControlSignal::ChargePowerLimit {
                 max_charge_w: Some(2500.0),
@@ -342,6 +361,11 @@ mod tier_mapping_tests {
                 capacity_w: 3500.0,
                 degraded: false,
             },
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(2),
+                capacity_w: 3500.0,
+                degraded: false,
+            }),
             ControlSignal::IdealCapacityModeOverride {
                 mode: IdealCapacityMode::On,
             },
@@ -376,7 +400,7 @@ mod tier_mapping_tests {
     fn every_variant_is_covered_by_the_tier_mapping() {
         // If this test compiles, the exhaustive match covers all variants.
         // We construct every variant to prove the match arms compile.
-        let all: [ControlSignal; 31] = [
+        let all: [ControlSignal; 35] = [
             ControlSignal::thermal_setpoint(Some(20.0), Some(24.0), Some(1.0)),
             ControlSignal::humidity_setpoint(0.45, Some(0.30), Some(0.60)),
             ControlSignal::power_setpoint(3.0, None),
@@ -428,6 +452,26 @@ mod tier_mapping_tests {
             },
             ControlSignal::ReactiveModeRelease,
             ControlSignal::usage_multiplier(2.0),
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(2),
+                capacity_w: 3500.0,
+                degraded: false,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(2),
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(2),
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(2),
+                mode: Some(OperatingMode::Heating),
+            },
         ];
 
         let mut tiers_seen = std::collections::HashSet::new();
@@ -456,8 +500,8 @@ mod tier_mapping_tests {
 
         assert_eq!(
             all.len(),
-            31,
-            "verify the array has exactly 31 elements, one per ControlSignal variant"
+            35,
+            "verify the array has exactly 35 elements, one per ControlSignal variant"
         );
     }
 

@@ -42,6 +42,22 @@ pub enum DefrostStrategy {
     Resistive,
 }
 
+/// Which defrost power and multiplier formulation a heat pump applies.
+///
+/// Both models share the outdoor-coil frost primitives and the EnergyPlus
+/// capacity/power multiplier equations; they differ in whether the legacy
+/// fixed `defrost_power_w` term rides the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum DefrostPowerModel {
+    /// Single-head HARES/EnergyPlus DX-coil defrost, including the legacy
+    /// fixed `defrost_power_w` term.
+    #[default]
+    SingleHeadHares,
+    /// EnergyPlus `CalcVRFCondenser` defrost: the shared multipliers and
+    /// reverse-cycle/resistive draws without the legacy fixed power term.
+    VrfEnergyPlus,
+}
+
 /// Full defrost configuration including control mode and strategy.
 ///
 /// Embedded in `HeatPumpHeaterConfig` via `#[serde(flatten)]`, following the
@@ -209,7 +225,7 @@ impl DefrostConfig {
     /// - `defrost_power_w` negative or non-finite
     /// - `defrost_time_fraction` outside [0.0, 1.0]
     /// - `max_oat_defrost_c` outside [-30.0, 21.0]
-    /// - `resistive_defrost_capacity_w` < 0
+    /// - `resistive_defrost_capacity_w` < 0 or non-finite
     /// - `resistive_defrost_zone_fraction` outside [0.0, 1.0]
     /// - `Resistive` strategy with `resistive_defrost_capacity_w == 0.0`
     ///   (a resistive defrost heater with zero capacity is a config error)
@@ -239,9 +255,10 @@ impl DefrostConfig {
                 self.max_oat_defrost_c
             ));
         }
-        if self.resistive_defrost_capacity_w < 0.0 {
+        if !self.resistive_defrost_capacity_w.is_finite() || self.resistive_defrost_capacity_w < 0.0
+        {
             return Err(format!(
-                "resistive_defrost_capacity_w must be >= 0, got {}",
+                "resistive_defrost_capacity_w must be finite and >= 0, got {}",
                 self.resistive_defrost_capacity_w
             ));
         }
@@ -749,6 +766,27 @@ fn eval_reverse_cycle_defrost_eir(
     Ok(hares_physics::biquadratic::biquadratic(&c, wb, db).max(0.0))
 }
 
+/// Outdoor coil temperature [C] assumed by the DOE-2.1E frost model:
+/// `0.82 * T_outdoor - 8.589`, the shared `T_coil` primitive for single-head
+/// and VRF defrost.
+#[must_use]
+pub(crate) fn frost_coil_temperature_c(outdoor_db_c: f64) -> f64 {
+    DEFROST_COIL_TEMP_SLOPE * outdoor_db_c + DEFROST_COIL_TEMP_OFFSET_C
+}
+
+/// Humidity-ratio difference across the outdoor coil [kg/kg], the shared
+/// `delta_omega` primitive for single-head and VRF defrost.
+#[must_use]
+pub(crate) fn frost_delta_omega(
+    outdoor_db_c: f64,
+    outdoor_humidity_ratio: f64,
+    pressure_pa: f64,
+) -> f64 {
+    let coil_temp_c = frost_coil_temperature_c(outdoor_db_c);
+    let omega_sat_coil = humidity_ratio_from_twb(coil_temp_c, coil_temp_c, pressure_pa);
+    (outdoor_humidity_ratio - omega_sat_coil).max(DEFROST_MIN_DELTA_HUMIDITY_RATIO)
+}
+
 /// Evaluate defrost adjustments for the current timestep.
 ///
 /// The per-step inputs are the fields of [`DefrostInputs`]; see that type
@@ -756,11 +794,22 @@ fn eval_reverse_cycle_defrost_eir(
 /// the reverse-cycle EIR curve needs `inlet_wb_c`; a missing value is an error
 /// rather than a silently substituted default. When the predicate is `false`
 /// the wet-bulb is never read and `None` is the expected input.
+///
+/// This is the single-head path (`DefrostPowerModel::SingleHeadHares`).
 pub fn evaluate_defrost(
     config: &DefrostConfig,
     inputs: DefrostInputs,
 ) -> crate::Result<DefrostResult> {
-    let weather = evaluate_defrost_weather(config, inputs, false)?;
+    evaluate_defrost_with_model(config, inputs, DefrostPowerModel::SingleHeadHares)
+}
+
+/// Evaluate defrost adjustments for the current timestep under `model`.
+pub fn evaluate_defrost_with_model(
+    config: &DefrostConfig,
+    inputs: DefrostInputs,
+    model: DefrostPowerModel,
+) -> crate::Result<DefrostResult> {
+    let weather = evaluate_defrost_weather_for_model(config, inputs, false, model)?;
     Ok(weather.resolve(config, inputs.current_capacity_w, inputs.runtime_fraction))
 }
 
@@ -778,6 +827,21 @@ pub(crate) fn evaluate_defrost_weather(
     inputs: DefrostInputs,
     continuing_discrete_event: bool,
 ) -> crate::Result<DefrostWeatherEval> {
+    evaluate_defrost_weather_for_model(
+        config,
+        inputs,
+        continuing_discrete_event,
+        DefrostPowerModel::SingleHeadHares,
+    )
+}
+
+/// Model-aware counterpart of [`evaluate_defrost_weather`].
+pub(crate) fn evaluate_defrost_weather_for_model(
+    config: &DefrostConfig,
+    inputs: DefrostInputs,
+    continuing_discrete_event: bool,
+    model: DefrostPowerModel,
+) -> crate::Result<DefrostWeatherEval> {
     let DefrostInputs {
         outdoor_db_c,
         outdoor_humidity_ratio,
@@ -794,11 +858,8 @@ pub(crate) fn evaluate_defrost_weather(
         return Ok(DefrostWeatherEval::inactive());
     }
 
-    // Shared coil temperature and delta-humidity computation used by both modes.
-    let coil_out_temp_c = DEFROST_COIL_TEMP_SLOPE * outdoor_db_c + DEFROST_COIL_TEMP_OFFSET_C;
-    let omega_sat_coil = humidity_ratio_from_twb(coil_out_temp_c, coil_out_temp_c, pressure_pa);
-    let delta_omega =
-        (outdoor_humidity_ratio - omega_sat_coil).max(DEFROST_MIN_DELTA_HUMIDITY_RATIO);
+    // Shared frost primitives used by both control modes and both power models.
+    let delta_omega = frost_delta_omega(outdoor_db_c, outdoor_humidity_ratio, pressure_pa);
 
     match config.control {
         DefrostControl::OnDemand => {
@@ -853,7 +914,10 @@ pub(crate) fn evaluate_defrost_weather(
                 power_multiplier,
                 q_defrost_w,
                 runtime_scaled_power_w,
-                fixed_power_w: config.defrost_power_w,
+                fixed_power_w: match model {
+                    DefrostPowerModel::SingleHeadHares => config.defrost_power_w,
+                    DefrostPowerModel::VrfEnergyPlus => 0.0,
+                },
             })
         }
 
@@ -912,7 +976,10 @@ pub(crate) fn evaluate_defrost_weather(
                 power_multiplier,
                 q_defrost_w,
                 runtime_scaled_power_w,
-                fixed_power_w: config.defrost_power_w * time_fraction,
+                fixed_power_w: match model {
+                    DefrostPowerModel::SingleHeadHares => config.defrost_power_w * time_fraction,
+                    DefrostPowerModel::VrfEnergyPlus => 0.0,
+                },
             })
         }
     }
@@ -2881,5 +2948,161 @@ mod defrost_tests {
         assert!((cop - 2.264_763_164).abs() < 1e-6);
         assert!(raw_coil_heat_w > post_melt_heat_w);
         assert!(total_power_w > ordinary_compressor_power_w);
+    }
+
+    #[test]
+    fn shared_frost_primitives_match_the_doe_coil_model() {
+        assert_eq!(
+            frost_coil_temperature_c(0.0).to_bits(),
+            (-8.589_f64).to_bits()
+        );
+        assert!((frost_coil_temperature_c(10.0) - (-0.389)).abs() < 1e-12);
+        let delta = frost_delta_omega(0.0, 0.004, P_PA);
+        assert!(
+            (delta - 0.002_187_740_048).abs() < 1e-9,
+            "delta was {delta}"
+        );
+        let saturated = frost_delta_omega(0.0, 0.0, P_PA);
+        assert_eq!(saturated, DEFROST_MIN_DELTA_HUMIDITY_RATIO);
+    }
+
+    #[test]
+    fn single_head_model_matches_the_legacy_evaluator_bit_for_bit() {
+        let timed = timed_config();
+        let on_demand = DefrostConfig {
+            defrost_power_w: 125.0,
+            ..on_demand_config()
+        };
+        for (cfg, outdoor_db_c, humidity_ratio, inlet_wb_c) in [
+            (on_demand, 0.0, 0.005, None),
+            (timed, 0.0, 0.004, None),
+            (timed, 2.0, 0.01, Some(18.0)),
+        ] {
+            let inputs = DefrostInputs {
+                outdoor_db_c,
+                outdoor_humidity_ratio: humidity_ratio,
+                pressure_pa: P_PA,
+                inlet_wb_c,
+                rated_capacity_w: 8_000.0,
+                current_capacity_w: 6_000.0,
+                runtime_fraction: 0.6,
+            };
+            let legacy = super::evaluate_defrost(&cfg, inputs).expect("legacy defrost evaluates");
+            let modeled =
+                evaluate_defrost_with_model(&cfg, inputs, DefrostPowerModel::SingleHeadHares)
+                    .expect("SingleHeadHares defrost evaluates");
+            assert_eq!(legacy.active, modeled.active);
+            assert_eq!(
+                legacy.time_fraction.to_bits(),
+                modeled.time_fraction.to_bits()
+            );
+            assert_eq!(
+                legacy.capacity_multiplier.to_bits(),
+                modeled.capacity_multiplier.to_bits()
+            );
+            assert_eq!(
+                legacy.power_multiplier.to_bits(),
+                modeled.power_multiplier.to_bits()
+            );
+            assert_eq!(legacy.q_defrost_w.to_bits(), modeled.q_defrost_w.to_bits());
+            assert_eq!(
+                legacy.extra_power_w.to_bits(),
+                modeled.extra_power_w.to_bits()
+            );
+        }
+    }
+
+    #[test]
+    fn vrf_energy_plus_matches_the_energyplus_defrost_multipliers() {
+        let base = on_demand_config();
+        let inputs = |outdoor_db_c, outdoor_humidity_ratio| DefrostInputs {
+            outdoor_db_c,
+            outdoor_humidity_ratio,
+            pressure_pa: P_PA,
+            inlet_wb_c: None,
+            rated_capacity_w: 10_000.0,
+            current_capacity_w: 6_000.0,
+            runtime_fraction: 1.0,
+        };
+
+        let on_demand = evaluate_defrost_with_model(
+            &base,
+            inputs(0.0, 0.004),
+            DefrostPowerModel::VrfEnergyPlus,
+        )
+        .expect("on-demand VRF defrost evaluates");
+        let on_demand_delta = frost_delta_omega(0.0, 0.004, P_PA);
+        let expected_fraction = 1.0 / (1.0 + 0.01446 / on_demand_delta);
+        assert_eq!(
+            on_demand.time_fraction.to_bits(),
+            expected_fraction.to_bits()
+        );
+        assert_eq!(
+            on_demand.capacity_multiplier.to_bits(),
+            (0.875 * (1.0 - expected_fraction))
+                .clamp(0.0, 1.0)
+                .to_bits()
+        );
+        assert_eq!(
+            on_demand.power_multiplier.to_bits(),
+            (0.954 * (1.0 - expected_fraction))
+                .clamp(0.0, 1.0)
+                .to_bits()
+        );
+        assert!((on_demand.time_fraction - 0.131_413_635_826).abs() < 1e-6);
+        assert!((on_demand.capacity_multiplier - 0.760_013_068_652).abs() < 1e-6);
+        assert!((on_demand.power_multiplier - 0.828_631_391_422).abs() < 1e-6);
+
+        let timed = DefrostConfig {
+            control: DefrostControl::Timed,
+            defrost_time_fraction: 0.058_333,
+            max_oat_defrost_c: DEFROST_ENABLE_TEMP_C,
+            ..base
+        };
+        let timed_result = evaluate_defrost_with_model(
+            &timed,
+            inputs(0.0, 0.004),
+            DefrostPowerModel::VrfEnergyPlus,
+        )
+        .expect("timed VRF defrost evaluates");
+        assert!((timed_result.capacity_multiplier - 0.674_189_860_600).abs() < 1e-9);
+        assert!((timed_result.power_multiplier - 0.820_256_875_234).abs() < 1e-9);
+
+        // High delta-omega drives both timed linear multipliers negative; the
+        // [0, 1] safety clamps hold them at zero.
+        let clamped = evaluate_defrost_with_model(
+            &timed,
+            inputs(0.0, 0.04),
+            DefrostPowerModel::VrfEnergyPlus,
+        )
+        .expect("clamped timed VRF defrost evaluates");
+        let delta_omega = frost_delta_omega(0.0, 0.04, P_PA);
+        assert!(0.909 - 107.33 * delta_omega < 0.0);
+        assert!(0.90 - 36.45 * delta_omega < 0.0);
+        assert_eq!(clamped.capacity_multiplier, 0.0);
+        assert_eq!(clamped.power_multiplier, 0.0);
+    }
+
+    #[test]
+    fn vrf_energy_plus_omits_the_legacy_fixed_defrost_power() {
+        let cfg = DefrostConfig {
+            defrost_power_w: 250.0,
+            ..on_demand_config()
+        };
+        let inputs = DefrostInputs {
+            outdoor_db_c: 0.0,
+            outdoor_humidity_ratio: 0.005,
+            pressure_pa: P_PA,
+            inlet_wb_c: None,
+            rated_capacity_w: 8_000.0,
+            current_capacity_w: 6_000.0,
+            runtime_fraction: 1.0,
+        };
+        let hares = evaluate_defrost_with_model(&cfg, inputs, DefrostPowerModel::SingleHeadHares)
+            .expect("single-head defrost evaluates");
+        let vrf = evaluate_defrost_with_model(&cfg, inputs, DefrostPowerModel::VrfEnergyPlus)
+            .expect("VRF defrost evaluates");
+        assert_eq!(hares.extra_power_w - 250.0, vrf.extra_power_w);
+        assert!(hares.extra_power_w > vrf.extra_power_w);
     }
 }

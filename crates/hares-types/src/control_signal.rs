@@ -161,6 +161,24 @@ pub const COOLING_SETPOINT_DOMAIN: NumericDomain = NumericDomain::Inclusive {
 /// A unit fraction, `[0, 1]`.
 pub const UNIT_INTERVAL_DOMAIN: NumericDomain = NumericDomain::Inclusive { min: 0.0, max: 1.0 };
 
+/// Ideal-capacity request for one zone of a multi-zone equipment unit.
+///
+/// The zone-scoped twin of [`ControlSignal::IdealCapacity`]: the same finite
+/// capacity value and degraded flag, addressed to a specific [`ZoneId`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IdealZoneCapacity {
+    /// The zone the capacity request targets.
+    pub zone: ZoneId,
+    /// Required signed ideal capacity `[W]`: positive for heating, negative
+    /// for cooling, and zero for no delivery.
+    pub capacity_w: f64,
+    /// True when the ideal capacity value is a degraded fallback
+    /// (last-good capacity used after consecutive solver failures).
+    /// False for normal, converged solver output.
+    #[serde(default)]
+    pub degraded: bool,
+}
+
 /// Typed external control signals consumed by equipment models.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ControlSignal {
@@ -345,6 +363,29 @@ pub enum ControlSignal {
     UsageMultiplier {
         multiplier: f64,
     },
+    /// Zone-scoped ideal-capacity request for one zone of a multi-zone unit.
+    IdealCapacityForZone(IdealZoneCapacity),
+    /// Zone-scoped absolute thermostat override for one zone of a multi-zone
+    /// unit; the fields and bounds match [`ControlSignal::ThermalSetpoint`].
+    ZoneThermalSetpoint {
+        zone: ZoneId,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        deadband_c: Option<f64>,
+    },
+    /// Zone-scoped relative setpoint adjustment for one zone of a multi-zone
+    /// unit; the fields and bounds match [`ControlSignal::ThermalSetpointDelta`].
+    ZoneThermalSetpointDelta {
+        zone: ZoneId,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    },
+    /// Zone-scoped mode override for one zone of a multi-zone unit. `None`
+    /// releases the zone head's mode override back to normal control.
+    ZoneModeOverride {
+        zone: ZoneId,
+        mode: Option<OperatingMode>,
+    },
 }
 
 /// Inverter priority mode for smart inverter Watt/Var/CPF dispatch.
@@ -402,6 +443,7 @@ bitflags! {
         const MAX_CAPACITY_FRACTION = 1 << 24;
         const NON_HVAC_ZONE_INPUT = 1 << 25;
         const USAGE_MULTIPLIER = 1 << 26;
+        const ZONE_SCOPED_CONTROL = 1 << 27;
     }
 }
 
@@ -455,37 +497,23 @@ impl ControlSignal {
                 heating_setpoint_c,
                 cooling_setpoint_c,
                 deadband_c,
-            } => {
-                if let Some(h) = heating_setpoint_c
-                    && !HEATING_SETPOINT_DOMAIN.contains(*h)
-                {
-                    return Err(HaresError::Control(format!(
-                        "ThermalSetpoint heating_setpoint_c invalid: {h}, expected [-50, 100] °C"
-                    )));
-                }
-                if let Some(c) = cooling_setpoint_c
-                    && !COOLING_SETPOINT_DOMAIN.contains(*c)
-                {
-                    return Err(HaresError::Control(format!(
-                        "ThermalSetpoint cooling_setpoint_c invalid: {c}, expected [0, 60] °C"
-                    )));
-                }
-                validate_thermal_setpoint_deadband(
-                    *heating_setpoint_c,
-                    *cooling_setpoint_c,
-                    *deadband_c,
-                )?;
-                if let (Some(h), Some(c), Some(db)) =
-                    (heating_setpoint_c, cooling_setpoint_c, deadband_c)
-                    && c - h < *db
-                {
-                    return Err(HaresError::Control(format!(
-                        "ThermalSetpoint: the cooling-heating gap {} °C (heating {h}, cooling {c}) \
-                         is below deadband_c {db} °C",
-                        c - h
-                    )));
-                }
-            }
+            } => validate_thermal_setpoint_signal(
+                "ThermalSetpoint",
+                *heating_setpoint_c,
+                *cooling_setpoint_c,
+                *deadband_c,
+            )?,
+            Self::ZoneThermalSetpoint {
+                zone: _,
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c,
+            } => validate_thermal_setpoint_signal(
+                "ZoneThermalSetpoint",
+                *heating_setpoint_c,
+                *cooling_setpoint_c,
+                *deadband_c,
+            )?,
             Self::HumiditySetpoint {
                 target_rh,
                 min_rh,
@@ -700,40 +728,28 @@ impl ControlSignal {
             Self::IdealCapacity {
                 capacity_w,
                 degraded: _,
-            } => {
-                if !FINITE_DOMAIN.contains(*capacity_w) {
-                    return Err(HaresError::Control(format!(
-                        "IdealCapacity capacity_w must be finite, got {capacity_w}"
-                    )));
-                }
+            } => validate_finite_capacity("IdealCapacity", *capacity_w)?,
+            Self::IdealCapacityForZone(IdealZoneCapacity { capacity_w, .. }) => {
+                validate_finite_capacity("IdealCapacityForZone", *capacity_w)?;
             }
             Self::ThermalSetpointDelta {
                 heating_delta_c,
                 cooling_delta_c,
-            } => {
-                if let Some(d) = heating_delta_c
-                    && !(NumericDomain::Inclusive {
-                        min: -20.0,
-                        max: 20.0,
-                    })
-                    .contains(*d)
-                {
-                    return Err(HaresError::Control(format!(
-                        "ThermalSetpointDelta heating_delta_c invalid: {d}, expected ±20 °C"
-                    )));
-                }
-                if let Some(d) = cooling_delta_c
-                    && !(NumericDomain::Inclusive {
-                        min: -20.0,
-                        max: 20.0,
-                    })
-                    .contains(*d)
-                {
-                    return Err(HaresError::Control(format!(
-                        "ThermalSetpointDelta cooling_delta_c invalid: {d}, expected ±20 °C"
-                    )));
-                }
-            }
+            } => validate_thermal_setpoint_delta_signal(
+                "ThermalSetpointDelta",
+                *heating_delta_c,
+                *cooling_delta_c,
+            )?,
+            Self::ZoneThermalSetpointDelta {
+                zone: _,
+                heating_delta_c,
+                cooling_delta_c,
+            } => validate_thermal_setpoint_delta_signal(
+                "ZoneThermalSetpointDelta",
+                *heating_delta_c,
+                *cooling_delta_c,
+            )?,
+            Self::ZoneModeOverride { .. } => {}
             Self::IdealCapacityModeOverride { .. } => {}
             Self::EvPlugIn { .. } => {}
             Self::EvDrive { energy_j } => {
@@ -835,8 +851,94 @@ impl ControlSignal {
             Self::NonHvacZoneInput { .. } => ControlCapabilities::NON_HVAC_ZONE_INPUT,
             Self::ReactiveModeRelease => ControlCapabilities::REACTIVE_SETPOINT,
             Self::UsageMultiplier { .. } => ControlCapabilities::USAGE_MULTIPLIER,
+            Self::IdealCapacityForZone(_) => {
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::IDEAL_CAPACITY
+            }
+            Self::ZoneThermalSetpoint { .. } => {
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::THERMAL_SETPOINT
+            }
+            Self::ZoneThermalSetpointDelta { .. } => {
+                ControlCapabilities::ZONE_SCOPED_CONTROL
+                    | ControlCapabilities::THERMAL_SETPOINT_DELTA
+            }
+            Self::ZoneModeOverride { .. } => {
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::MODE_OVERRIDE
+            }
         }
     }
+}
+
+/// Validate the setpoint fields shared by [`ControlSignal::ThermalSetpoint`]
+/// and [`ControlSignal::ZoneThermalSetpoint`].
+fn validate_thermal_setpoint_signal(
+    variant: &str,
+    heating_setpoint_c: Option<f64>,
+    cooling_setpoint_c: Option<f64>,
+    deadband_c: Option<f64>,
+) -> Result<(), HaresError> {
+    if let Some(h) = heating_setpoint_c
+        && !HEATING_SETPOINT_DOMAIN.contains(h)
+    {
+        return Err(HaresError::Control(format!(
+            "{variant} heating_setpoint_c invalid: {h}, expected [-50, 100] °C"
+        )));
+    }
+    if let Some(c) = cooling_setpoint_c
+        && !COOLING_SETPOINT_DOMAIN.contains(c)
+    {
+        return Err(HaresError::Control(format!(
+            "{variant} cooling_setpoint_c invalid: {c}, expected [0, 60] °C"
+        )));
+    }
+    validate_thermal_setpoint_deadband(heating_setpoint_c, cooling_setpoint_c, deadband_c)?;
+    if let (Some(h), Some(c), Some(db)) = (heating_setpoint_c, cooling_setpoint_c, deadband_c)
+        && c - h < db
+    {
+        return Err(HaresError::Control(format!(
+            "{variant}: the cooling-heating gap {} °C (heating {h}, cooling {c}) \
+             is below deadband_c {db} °C",
+            c - h
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the relative setpoint deltas shared by
+/// [`ControlSignal::ThermalSetpointDelta`] and
+/// [`ControlSignal::ZoneThermalSetpointDelta`].
+fn validate_thermal_setpoint_delta_signal(
+    variant: &str,
+    heating_delta_c: Option<f64>,
+    cooling_delta_c: Option<f64>,
+) -> Result<(), HaresError> {
+    for (field, delta) in [
+        ("heating_delta_c", heating_delta_c),
+        ("cooling_delta_c", cooling_delta_c),
+    ] {
+        if let Some(d) = delta
+            && !(NumericDomain::Inclusive {
+                min: -20.0,
+                max: 20.0,
+            })
+            .contains(d)
+        {
+            return Err(HaresError::Control(format!(
+                "{variant} {field} invalid: {d}, expected ±20 °C"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the finite capacity field shared by [`ControlSignal::IdealCapacity`]
+/// and [`ControlSignal::IdealCapacityForZone`].
+fn validate_finite_capacity(variant: &str, capacity_w: f64) -> Result<(), HaresError> {
+    if !FINITE_DOMAIN.contains(capacity_w) {
+        return Err(HaresError::Control(format!(
+            "{variant} capacity_w must be finite, got {capacity_w}"
+        )));
+    }
+    Ok(())
 }
 
 /// Canonicalize a signed zero to `+0.0`, leaving every other value unchanged.
@@ -978,10 +1080,30 @@ mod tests {
             },
             ControlSignal::ReactiveModeRelease,
             ControlSignal::UsageMultiplier { multiplier: 2.0 },
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(1),
+                capacity_w: 0.0,
+                degraded: false,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(1),
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(1),
+                heating_delta_c: None,
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(1),
+                mode: None,
+            },
         ];
         // The list is an enumeration witness: one entry per ControlSignal
         // variant, so a new variant cannot slip past the round-trip.
-        assert_eq!(signals.len(), 31, "one entry per ControlSignal variant");
+        assert_eq!(signals.len(), 35, "one entry per ControlSignal variant");
 
         for signal in signals {
             let json = serde_json::to_string(&signal).expect("serialize signal");
@@ -1702,6 +1824,26 @@ mod tests {
             },
             ControlSignal::ReactiveModeRelease,
             ControlSignal::UsageMultiplier { multiplier: 2.0 },
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(2),
+                capacity_w: 1500.0,
+                degraded: true,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(2),
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: Some(1.0),
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(2),
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: Some(-1.0),
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(2),
+                mode: Some(OperatingMode::Heating),
+            },
         ];
         for (index, signal) in signals.iter().enumerate() {
             let encoded = postcard::to_allocvec(signal).expect("postcard serialize");
@@ -2095,5 +2237,236 @@ mod tests {
             protocol: ProtocolId(1),
             payload: vec![1, 2, 3],
         });
+    }
+
+    #[test]
+    fn zone_scoped_signals_serde_defaults_and_optional_mode_round_trip() {
+        let default_degraded: IdealZoneCapacity =
+            serde_json::from_str(r#"{"zone":7,"capacity_w":1500.0}"#)
+                .expect("degraded defaults to false");
+        assert!(!default_degraded.degraded);
+
+        let signal = ControlSignal::ZoneModeOverride {
+            zone: ZoneId(5),
+            mode: Some(OperatingMode::Heating),
+        };
+        let json = serde_json::to_string(&signal).expect("serialize signal");
+        let decoded: ControlSignal = serde_json::from_str(&json).expect("deserialize signal");
+        assert_eq!(decoded, signal);
+    }
+
+    #[test]
+    fn zone_thermal_setpoint_matches_its_legacy_twin_bounds() {
+        let cases = [
+            (None, None, None),
+            (Some(20.0), Some(24.0), Some(1.0)),
+            (Some(-50.0), Some(60.0), None),
+            (Some(-51.0), None, None),
+            (Some(101.0), None, None),
+            (None, Some(-1.0), None),
+            (None, Some(61.0), None),
+            (Some(f64::NAN), None, None),
+            (None, Some(f64::INFINITY), None),
+            (Some(20.0), None, Some(-0.1)),
+            (Some(20.0), None, Some(44.5)),
+            (Some(20.0), None, Some(f64::NAN)),
+            (Some(22.0), Some(23.0), Some(2.0)),
+            (None, None, Some(1.0)),
+        ];
+        for (heating, cooling, deadband) in cases {
+            let legacy = ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: heating,
+                cooling_setpoint_c: cooling,
+                deadband_c: deadband,
+            };
+            let zoned = ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(9),
+                heating_setpoint_c: heating,
+                cooling_setpoint_c: cooling,
+                deadband_c: deadband,
+            };
+            assert_eq!(
+                zoned.validate_numeric_bounds().is_ok(),
+                legacy.validate_numeric_bounds().is_ok(),
+                "zone and legacy setpoints must agree on ({heating:?}, {cooling:?}, {deadband:?})"
+            );
+        }
+        let err = ControlSignal::ZoneThermalSetpoint {
+            zone: ZoneId(9),
+            heating_setpoint_c: Some(101.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        }
+        .validate_numeric_bounds()
+        .expect_err("out-of-range heating setpoint rejected");
+        assert!(
+            err.to_string()
+                .contains("ZoneThermalSetpoint heating_setpoint_c invalid"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn zone_thermal_setpoint_delta_matches_its_legacy_twin_bounds() {
+        let cases = [
+            (None, None),
+            (Some(0.0), Some(0.0)),
+            (Some(-20.0), Some(20.0)),
+            (Some(20.1), None),
+            (Some(-20.1), None),
+            (None, Some(20.1)),
+            (None, Some(-20.1)),
+            (Some(f64::NAN), None),
+            (None, Some(f64::INFINITY)),
+        ];
+        for (heating_delta, cooling_delta) in cases {
+            let legacy = ControlSignal::ThermalSetpointDelta {
+                heating_delta_c: heating_delta,
+                cooling_delta_c: cooling_delta,
+            };
+            let zoned = ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(9),
+                heating_delta_c: heating_delta,
+                cooling_delta_c: cooling_delta,
+            };
+            assert_eq!(
+                zoned.validate_numeric_bounds().is_ok(),
+                legacy.validate_numeric_bounds().is_ok(),
+                "zone and legacy deltas must agree on ({heating_delta:?}, {cooling_delta:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn zone_ideal_capacity_and_mode_override_match_their_legacy_twins() {
+        for capacity_w in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let legacy = ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded: false,
+            };
+            let zoned = ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(1),
+                capacity_w,
+                degraded: false,
+            });
+            assert!(legacy.validate_numeric_bounds().is_err());
+            assert!(zoned.validate_numeric_bounds().is_err());
+        }
+        for capacity_w in [0.0, -1.0, 5000.0] {
+            assert_ok(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(1),
+                capacity_w,
+                degraded: false,
+            }));
+        }
+        assert_ok(&ControlSignal::ZoneModeOverride {
+            zone: ZoneId(1),
+            mode: Some(OperatingMode::Cooling),
+        });
+        assert_ok(&ControlSignal::ZoneModeOverride {
+            zone: ZoneId(1),
+            mode: None,
+        });
+    }
+
+    #[test]
+    fn zone_scoped_signals_require_zone_bit_and_family_bit_together() {
+        assert_eq!(ControlCapabilities::ZONE_SCOPED_CONTROL.bits(), 1 << 27);
+        let signals = [
+            (
+                ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                    zone: ZoneId(1),
+                    capacity_w: 1000.0,
+                    degraded: false,
+                }),
+                ControlCapabilities::IDEAL_CAPACITY,
+            ),
+            (
+                ControlSignal::ZoneThermalSetpoint {
+                    zone: ZoneId(1),
+                    heating_setpoint_c: Some(20.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                },
+                ControlCapabilities::THERMAL_SETPOINT,
+            ),
+            (
+                ControlSignal::ZoneThermalSetpointDelta {
+                    zone: ZoneId(1),
+                    heating_delta_c: Some(1.0),
+                    cooling_delta_c: None,
+                },
+                ControlCapabilities::THERMAL_SETPOINT_DELTA,
+            ),
+            (
+                ControlSignal::ZoneModeOverride {
+                    zone: ZoneId(1),
+                    mode: Some(OperatingMode::Heating),
+                },
+                ControlCapabilities::MODE_OVERRIDE,
+            ),
+        ];
+        for (signal, family) in signals {
+            let required = signal.required_capability();
+            assert_eq!(
+                required,
+                ControlCapabilities::ZONE_SCOPED_CONTROL | family,
+                "{signal:?}"
+            );
+            assert!(
+                ensure_signal_supported(ControlCapabilities::ZONE_SCOPED_CONTROL | family, &signal)
+                    .is_ok()
+            );
+            assert!(
+                ensure_signal_supported(family, &signal).is_err(),
+                "the family bit alone must not admit a zone-scoped signal: {signal:?}"
+            );
+            assert!(
+                ensure_signal_supported(ControlCapabilities::ZONE_SCOPED_CONTROL, &signal).is_err(),
+                "the zone bit alone must not admit a zone-scoped signal: {signal:?}"
+            );
+            assert!(
+                ensure_signal_supported(
+                    ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::POWER_SETPOINT,
+                    &signal,
+                )
+                .is_err(),
+                "a mismatched family bit must not admit a zone-scoped signal: {signal:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_capability_set_rejects_every_zone_scoped_signal() {
+        let legacy = ControlCapabilities::all() & !ControlCapabilities::ZONE_SCOPED_CONTROL;
+        let zone = ZoneId(1);
+        let signals = [
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone,
+                capacity_w: 1000.0,
+                degraded: false,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone,
+                mode: Some(OperatingMode::Heating),
+            },
+        ];
+        for signal in signals {
+            assert!(
+                ensure_signal_supported(legacy, &signal).is_err(),
+                "legacy equipment must reject {signal:?}"
+            );
+        }
     }
 }

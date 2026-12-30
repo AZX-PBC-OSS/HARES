@@ -26,6 +26,7 @@ pub(super) mod hvac_core;
 pub(super) mod ideal_cooling;
 pub mod ideal_hvac;
 pub(super) mod latent_degradation;
+pub mod multi_head;
 pub mod oa_damper;
 pub(crate) mod reactive;
 pub(super) mod speed_control;
@@ -42,7 +43,7 @@ pub use curve_config::{
     HvacStageCurveBoundsConfig, HvacStageCurvesConfig,
 };
 pub use equivalent_battery::EquivalentBatteryModel;
-pub use heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostStrategy};
+pub use heat_pump::defrost::{DefrostConfig, DefrostControl, DefrostPowerModel, DefrostStrategy};
 pub use heat_pump_config::{
     HeatPumpCommonConfig, HeatPumpConfig, HeatPumpCoolerConfig, HeatPumpHeaterConfig,
 };

@@ -94,7 +94,10 @@ from ._hares import (
     ModelCorrectionValidity,
     ModelValidity,
     MSHPCooler,
+    MSHPHead,
     MSHPHeater,
+    MSHPOutdoorUnit,
+    MultiHeadMiniSplit,
     NaturalVentilationConfig,
     OperatingMode,
     OutputVariable,
@@ -207,6 +210,20 @@ from ._hares_types import (
     HvacStageCurveBounds,
     HvacStageCurves,
     HvacStageTable,
+    MshpCapacityAllocationName,
+    MshpCombinationRatioCurve,
+    MshpDefrostControlName,
+    MshpDefrostStrategyName,
+    MshpHeadSummary,
+    MshpModePriorityName,
+    MshpMultispeedAxis,
+    MshpOutdoorAxis,
+    MshpOutdoorAxisSummary,
+    MshpOutdoorModelName,
+    MshpSpeedControlModeName,
+    MshpStageTable,
+    MshpVrfCurveSummary,
+    MshpVrfSysCurveAxis,
     NaturalVentilationModeName,
     NaturalVentilationSchedule,
     NaturalVentilationScheduleKindName,
@@ -229,7 +246,7 @@ from ._hares_types import (
     ZoneRoleName,
 )
 
-type BlueprintEquipmentInput = (
+type _LiveBlueprintEquipmentInput = (
     GasFurnace
     | ElectricFurnace
     | AirConditioner
@@ -254,8 +271,10 @@ type BlueprintEquipmentInput = (
     | PortableHeater
 )
 
+type BlueprintEquipmentInput = _LiveBlueprintEquipmentInput | MultiHeadMiniSplit
+
 type EquipmentInput = (
-    BlueprintEquipmentInput
+    _LiveBlueprintEquipmentInput
     | Battery
     | PV
     | EV
@@ -383,10 +402,27 @@ __all__ = [
     "IslandTransfer",
     "LutType",
     "MSHPCooler",
+    "MSHPHead",
     "MSHPHeater",
+    "MSHPOutdoorUnit",
     "Mode",
     "ModelCorrectionValidity",
     "ModelValidity",
+    "MshpCapacityAllocationName",
+    "MshpCombinationRatioCurve",
+    "MshpDefrostControlName",
+    "MshpDefrostStrategyName",
+    "MshpHeadSummary",
+    "MshpModePriorityName",
+    "MshpMultispeedAxis",
+    "MshpOutdoorAxis",
+    "MshpOutdoorAxisSummary",
+    "MshpOutdoorModelName",
+    "MshpSpeedControlModeName",
+    "MshpStageTable",
+    "MshpVrfCurveSummary",
+    "MshpVrfSysCurveAxis",
+    "MultiHeadMiniSplit",
     "NaturalVentilationConfig",
     "NaturalVentilationModeName",
     "NaturalVentilationSchedule",

@@ -530,26 +530,64 @@ fn plan_equipment_columns(
         .collect()
 }
 
-/// Resolve each equipment's EndUse aggregate electric-power column index:
-/// positional, one entry per equipment in vector order (`record_step` zips
-/// it against the equipment vector, accumulating every member's power into
-/// its end-use's single column). The column is the equipment's TYPED end
-/// use's aggregate: the rollup groups by the descriptor's declared end
-/// use, never by the name string. The positional contract is why the map
-/// must be re-derived whenever the equipment vector changes mid-run: a
-/// remove that shifts the vector would otherwise leave every survivor
-/// writing into its departed neighbour's end-use aggregate. Shared by
-/// assembly, the fresh-schema rebuild, and the frozen-schema
+/// One equipment's end-use aggregate electric-power bindings, positional in
+/// the equipment vector (`record_step` zips it against the equipment).
+///
+/// Single-end-use equipment books its whole meter to its descriptor's one
+/// aggregate column. Dual-mode HVAC equipment splits the meter across the
+/// heating and cooling aggregates through
+/// [`Equipment::electric_power_for_end_use`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndUseAggregateSlot {
+    /// The single aggregate column of the equipment's descriptor end use.
+    Single(Option<usize>),
+    /// A dual-mode HVAC unit's heating and cooling aggregate columns.
+    DualHvac {
+        heating: Option<usize>,
+        cooling: Option<usize>,
+    },
+}
+
+impl EndUseAggregateSlot {
+    /// Every resolved column slot this binding claims.
+    pub fn slot_indices(&self) -> impl Iterator<Item = usize> {
+        let (first, second) = match *self {
+            Self::Single(slot) => (slot, None),
+            Self::DualHvac { heating, cooling } => (heating, cooling),
+        };
+        first.into_iter().chain(second)
+    }
+}
+
+/// Resolve each equipment's EndUse aggregate electric-power column indices:
+/// positional, one entry per equipment in vector order. Single-end-use
+/// equipment binds its descriptor end use's aggregate; dual-mode HVAC
+/// equipment binds both the heating and cooling aggregates. The rollup
+/// groups by the declared end use, never by the name string. The positional
+/// contract is why the map must be re-derived whenever the equipment vector
+/// changes mid-run: a remove that shifts the vector would otherwise leave
+/// every survivor writing into its departed neighbour's end-use aggregate.
+/// Shared by assembly, the fresh-schema rebuild, and the frozen-schema
 /// re-derivation so the three cannot drift.
 fn build_end_use_aggregate_indices(
     equipment: &[&dyn Equipment],
     column_index: &HashMap<String, usize>,
-) -> Vec<Option<usize>> {
+) -> Vec<EndUseAggregateSlot> {
     equipment
         .iter()
         .map(|eq| {
-            let col_name = end_use_electric_power_column(&eq.descriptor().end_use);
-            column_index.get(&col_name).copied()
+            if eq.is_dual_mode_hvac() {
+                let heating = column_index
+                    .get(&end_use_electric_power_column(&EndUse::HVAC_HEATING))
+                    .copied();
+                let cooling = column_index
+                    .get(&end_use_electric_power_column(&EndUse::HVAC_COOLING))
+                    .copied();
+                EndUseAggregateSlot::DualHvac { heating, cooling }
+            } else {
+                let col_name = end_use_electric_power_column(&eq.descriptor().end_use);
+                EndUseAggregateSlot::Single(column_index.get(&col_name).copied())
+            }
         })
         .collect()
 }
@@ -732,9 +770,9 @@ pub struct OutputRowBindings {
     pub dwelling: DwellingColumns,
     /// Output columns of each equipment, in equipment-vector order.
     pub equipment: Vec<EquipmentColumns>,
-    /// End-use aggregate electric-power column of each equipment, in
+    /// End-use aggregate electric-power column bindings of each equipment, in
     /// equipment-vector order.
-    pub end_use_aggregates: Vec<Option<usize>>,
+    pub end_use_aggregates: Vec<EndUseAggregateSlot>,
     /// The Battery aggregate a hybrid books its grid-facing flow and DC
     /// charging into. Kept beside the PV slot so a report projection that
     /// lacks the balancing PV column can retain net-battery semantics.
@@ -981,8 +1019,7 @@ pub fn build_output_row_bindings(
     let mut always_valid_slots: Vec<usize> = end_use_aggregates
         .iter()
         .take(equipment.len())
-        .flatten()
-        .copied()
+        .flat_map(EndUseAggregateSlot::slot_indices)
         .collect();
     if has_hvac {
         always_valid_slots.extend(
@@ -1073,7 +1110,7 @@ fn build_island_component_columns(
 fn claimed_slots(
     dwelling: &DwellingColumns,
     equipment: &[EquipmentColumns],
-    end_use_aggregates: &[Option<usize>],
+    end_use_aggregates: &[EndUseAggregateSlot],
 ) -> std::collections::HashSet<usize> {
     let mut claimed = std::collections::HashSet::new();
     claimed.extend(dwelling.total_electric);
@@ -1093,7 +1130,11 @@ fn claimed_slots(
         claimed.extend(cols.runtime_fraction.as_ref().map(|col| col.column));
         claimed.extend(cols.latent_gains.as_ref().map(|col| col.column));
     }
-    claimed.extend(end_use_aggregates.iter().flatten());
+    claimed.extend(
+        end_use_aggregates
+            .iter()
+            .flat_map(EndUseAggregateSlot::slot_indices),
+    );
     claimed
 }
 
@@ -1205,6 +1246,16 @@ pub struct DoorwayColumns {
     pub moisture_flow: Option<usize>,
 }
 
+/// The three per-zone multi-head HVAC columns of one zone, pre-resolved at
+/// roster freeze. Every slot is `None` when the catalogue did not emit the
+/// multi-head block (no dual-mode HVAC equipment on the roster).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MultiHeadZoneColumns {
+    pub electric: Option<usize>,
+    pub unmet_heating: Option<usize>,
+    pub unmet_cooling: Option<usize>,
+}
+
 /// Pre-resolved zone column indices for `record_step`: the per-zone
 /// infiltration, interior-LWR and HVAC attribution columns, each a table
 /// of `(zone, column)` pairs sorted by zone id so a lookup is a binary
@@ -1252,6 +1303,9 @@ pub struct ZoneColumnCaches {
     pub setpoint_columns: Vec<(ZoneId, ZoneSetpointColumns)>,
     /// `(zone, columns)` per-zone envelope gains, sorted by zone id.
     pub envelope_columns: Vec<(ZoneId, ZoneEnvelopeColumns)>,
+    /// `(zone, columns)` per-zone multi-head HVAC telemetry columns, sorted by
+    /// zone id. Empty when no dual-mode HVAC equipment is on the roster.
+    pub multi_head_columns: Vec<(ZoneId, MultiHeadZoneColumns)>,
     /// Per-connection doorway flow columns in configured order.
     pub doorway_columns: Vec<DoorwayColumns>,
 }
@@ -1282,6 +1336,12 @@ impl ZoneColumnCaches {
     /// The relative-humidity column of `zone`, or `None` when it has none.
     pub fn relative_humidity_column(&self, zone: ZoneId) -> Option<usize> {
         lookup_zone_column(&self.relative_humidity_columns, zone).copied()
+    }
+
+    /// The multi-head HVAC column slots of `zone`, or `None` when the
+    /// catalogue emitted none for it.
+    pub fn multi_head_columns(&self, zone: ZoneId) -> Option<MultiHeadZoneColumns> {
+        lookup_zone_column(&self.multi_head_columns, zone).copied()
     }
 }
 
@@ -1369,6 +1429,7 @@ pub fn build_zone_column_caches_with_meta(
     let mut relative_humidity_columns = Vec::new();
     let mut setpoint_columns = Vec::new();
     let mut envelope_columns = Vec::new();
+    let mut multi_head_columns = Vec::new();
     let mut zone_env_indices = Vec::with_capacity(sorted_zone_ids.len());
     let mut zone_temp_col_indices = Vec::with_capacity(sorted_zone_ids.len());
     let mut zone_floor_areas = Vec::with_capacity(sorted_zone_ids.len());
@@ -1427,6 +1488,17 @@ pub fn build_zone_column_caches_with_meta(
                     fixed_cooling_c,
                 },
             ));
+            let multi_head = MultiHeadZoneColumns {
+                electric: resolve(format!("Multi-Head HVAC Electric Power - {label} (W)")),
+                unmet_heating: resolve(format!("Multi-Head Unmet Heating - {label} (W)")),
+                unmet_cooling: resolve(format!("Multi-Head Unmet Cooling - {label} (W)")),
+            };
+            if multi_head.electric.is_some()
+                || multi_head.unmet_heating.is_some()
+                || multi_head.unmet_cooling.is_some()
+            {
+                multi_head_columns.push((zone_id, multi_head));
+            }
             envelope_columns.push((
                 zone_id,
                 ZoneEnvelopeColumns {
@@ -1498,6 +1570,7 @@ pub fn build_zone_column_caches_with_meta(
         relative_humidity_columns,
         setpoint_columns,
         envelope_columns,
+        multi_head_columns,
         doorway_columns,
     }
 }
@@ -1696,6 +1769,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 
@@ -2317,6 +2391,8 @@ mod tests {
                         id: d.id,
                         fuel: d.fuel,
                         end_use: d.end_use.clone(),
+                        declared_end_uses: eq.declared_end_uses().to_vec(),
+                        is_dual_mode_hvac: eq.is_dual_mode_hvac(),
                         core_capabilities: d.core_capabilities,
                         telemetry: d.telemetry_fields.clone(),
                         has_integrated_dc_pv: eq.has_integrated_dc_pv(),
@@ -2415,6 +2491,12 @@ mod tests {
                     fuel: s.fuel_type,
                     end_use: hares_equipment::class_declared_surface(&s.name)
                         .map_or(hares_types::EndUse::OTHER, |surface| surface.end_use),
+                    declared_end_uses: hares_equipment::class_declared_surface(&s.name)
+                        .map_or(vec![hares_types::EndUse::OTHER], |surface| {
+                            surface.declared_end_uses
+                        }),
+                    is_dual_mode_hvac: hares_equipment::class_declared_surface(&s.name)
+                        .is_some_and(|surface| surface.is_dual_mode_hvac),
                     core_capabilities: hares_equipment::class_declared_surface(&s.name)
                         .map_or(hares_types::CoreCapabilities::default(), |surface| {
                             surface.core_capabilities

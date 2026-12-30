@@ -54,7 +54,10 @@ pub use draw_profile::{
     combined_daily_hot_water_l, distribution_daily_hot_water_l, fixture_daily_hot_water_l,
     normalize_draw_profile,
 };
-pub use dx_stage_table::{HvacStageTable, declares_autosize};
+pub use dx_stage_table::{
+    HvacStageTable, declares_autosize, multi_head_stage_table_from_effective_config,
+    multi_head_stage_table_from_spec,
+};
 pub use envelope_lut::{
     EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupFilters, EnvelopeLookupResult,
     EnvelopeLutError, EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy,
@@ -157,8 +160,9 @@ pub use weather::{
 pub use zone_manifest::{
     CONDITIONED_AREA_TOLERANCE,
     DEFAULT_DOORWAY_DISCHARGE_COEFF as MANIFEST_DOORWAY_DISCHARGE_COEFF, ManifestDoorway,
-    ManifestHvacBinding, ManifestMaterialLayer, ManifestOccupancy, ManifestPartition, ManifestZone,
-    ManifestZoneLoad, ManifestZoneSetpoints, OCCUPANCY_SHARE_TOLERANCE,
-    ZONE_MANIFEST_SCHEMA_VERSION, ZoneManifest, apply_zone_manifest, parse_zone_manifest,
-    parse_zone_manifest_str,
+    ManifestHvacBinding, ManifestMaterialLayer, ManifestMiniSplitAxis, ManifestMiniSplitHead,
+    ManifestMiniSplitOutdoor, ManifestMiniSplitSystem, ManifestOccupancy, ManifestPartition,
+    ManifestZone, ManifestZoneLoad, ManifestZoneSetpoints, OCCUPANCY_SHARE_TOLERANCE,
+    ZONE_MANIFEST_SCHEMA_VERSION, ZoneManifest, apply_manifest_mini_split_systems,
+    apply_zone_manifest, parse_zone_manifest, parse_zone_manifest_str,
 };

@@ -1042,6 +1042,9 @@ fn typed_schema(type_name: &str) -> Result<SchemaCheck, TypedPayloadError> {
         "Electric Baseboard" => Ok(check::<ElectricBaseboardConfig>),
         "Ideal HVAC" => Ok(check::<IdealHvacConfig>),
         "Central AC" => Ok(check::<CentralAirConditionerConfig>),
+        "Multi Head Mini Split" => {
+            Ok(check::<crate::hvac::multi_head::config::MultiHeadMiniSplitConfig>)
+        }
         "Room AC" => Ok(check::<RoomAcConfig>),
         "Dehumidifier" => Ok(check::<DehumidifierConfig>),
         "ASHP Heater" | "MSHP Heater" | "GSHP Heater" | "WSHP Heater" => {

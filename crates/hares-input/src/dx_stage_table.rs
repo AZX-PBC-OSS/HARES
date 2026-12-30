@@ -418,6 +418,197 @@ fn rating_from_params(
         })
 }
 
+/// Extract the read-only multi-head stage summary from a resolved
+/// `Multi Head Mini Split` spec, or `None` for any other equipment class.
+///
+/// A concrete typed config summarizes its resolved axes and heads; a spec
+/// still pending autosize summarizes the resolved ratio ladder with
+/// `autosize` set on each pending axis, `rated_capacity_w = 0.0` and
+/// `rated_eir = None` on a pending outdoor axis, empty `stage_capacities_w`
+/// with populated `capacity_ratios`, and `0.0` placeholder head capacities
+/// where the build has not sized them yet.
+///
+/// # Errors
+///
+/// Returns [`HaresError::Equipment`] when a composite spec's typed payload or
+/// raw parameters are malformed.
+pub fn multi_head_stage_table_from_spec(
+    spec: &crate::EquipmentSpec,
+) -> Result<Option<hares_equipment::MultiHeadStageTable>, HaresError> {
+    use crate::hpxml::multi_head::{
+        MULTI_HEAD_MINI_SPLIT_NAME, RawOutdoorAxis, raw_axis_from_value, raw_heads_from_params,
+    };
+    use hares_equipment::{
+        MultiHeadHeadSummary, MultiHeadOutdoorAxisSummary, MultiHeadOutdoorModelKind,
+        MultiHeadStageTable, OutdoorPerformanceModel,
+    };
+    if spec.name != MULTI_HEAD_MINI_SPLIT_NAME {
+        return Ok(None);
+    }
+    if let Some(config) = spec.typed_config.as_ref() {
+        return multi_head_stage_table_from_effective_config(spec, config);
+    }
+    let (autosize_heating, autosize_cooling) = composed_multi_head_autosize(spec);
+    let raw_heads = raw_heads_from_params(&spec.parameters).map_err(|err| {
+        HaresError::Equipment(format!(
+            "equipment '{}': invalid Multi Head Mini Split heads: {err}",
+            spec.effective_instance_name()
+        ))
+    })?;
+    let heads = raw_heads
+        .iter()
+        .map(|head| MultiHeadHeadSummary {
+            head_id: head.head_id.clone(),
+            zone_key: head.zone_key.clone(),
+            heating_capacity_w: head.heating_capacity_w.unwrap_or(0.0),
+            cooling_capacity_w: head.cooling_capacity_w.unwrap_or(0.0),
+            rated_shr: head.rated_shr,
+            fan_power_w: head.fan_power_w,
+            priority: head.priority,
+        })
+        .collect();
+    let axis_summary = |key: &str,
+                        autosize: bool|
+     -> Result<MultiHeadOutdoorAxisSummary, HaresError> {
+        let value = spec.parameters.get(key).ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "equipment '{}': Multi Head Mini Split is missing its {key} outdoor axis",
+                spec.effective_instance_name()
+            ))
+        })?;
+        let raw =
+            raw_axis_from_value(value, &format!("Multi Head Mini Split {key}")).map_err(|err| {
+                HaresError::Equipment(format!(
+                    "equipment '{}': {err}",
+                    spec.effective_instance_name()
+                ))
+            })?;
+        match raw {
+            RawOutdoorAxis::VrfSysCurve(config) => Ok(hares_equipment::axis_summary(
+                &OutdoorPerformanceModel::VrfSysCurve(config),
+                autosize,
+            )),
+            RawOutdoorAxis::MultispeedStages(raw) => {
+                if let Some(capacities) = raw.stage_capacities_w.clone() {
+                    let model = hares_equipment::MultispeedOutdoorAxisConfig {
+                        stage_capacities_w: capacities,
+                        stage_eirs: raw.stage_eirs,
+                        speed_control_mode: raw.speed_control_mode,
+                        plf_cd: raw.plf_cd,
+                        min_plr: raw.min_plr,
+                        curves: raw.curves,
+                    };
+                    return Ok(hares_equipment::axis_summary(
+                        &OutdoorPerformanceModel::MultispeedStages(model),
+                        autosize,
+                    ));
+                }
+                let ratios = raw.stage_capacity_ratios.unwrap_or_default();
+                let top = ratios.last().copied().unwrap_or(0.0);
+                let capacity_ratios = ratios
+                    .iter()
+                    .map(|ratio| if top > 0.0 { ratio / top } else { 0.0 })
+                    .collect();
+                Ok(MultiHeadOutdoorAxisSummary {
+                    model: MultiHeadOutdoorModelKind::MultispeedStages,
+                    rated_capacity_w: 0.0,
+                    rated_eir: None,
+                    stage_capacities_w: Vec::new(),
+                    capacity_ratios,
+                    stage_eirs: raw.stage_eirs,
+                    speed_control_mode: Some(raw.speed_control_mode),
+                    curve_summary: None,
+                    autosize: true,
+                })
+            }
+            RawOutdoorAxis::Rating(_) => Err(HaresError::Equipment(format!(
+                "equipment '{}': {key} axis still declares an unresolved rating",
+                spec.effective_instance_name()
+            ))),
+        }
+    };
+    let cooling = axis_summary("cooling", autosize_cooling)?;
+    let heating = axis_summary("heating", autosize_heating)?;
+    Ok(Some(MultiHeadStageTable {
+        cooling,
+        heating,
+        heads,
+    }))
+}
+
+/// Extract the multi-head stage summary from a spec's effective merged config.
+///
+/// # Errors
+///
+/// Returns [`HaresError::Equipment`] when the effective config is not a valid
+/// typed `Multi Head Mini Split` payload.
+pub fn multi_head_stage_table_from_effective_config(
+    spec: &crate::EquipmentSpec,
+    effective_config: &EquipmentConfig,
+) -> Result<Option<hares_equipment::MultiHeadStageTable>, HaresError> {
+    use crate::hpxml::multi_head::MULTI_HEAD_MINI_SPLIT_NAME;
+    if spec.name != MULTI_HEAD_MINI_SPLIT_NAME {
+        return Ok(None);
+    }
+    let ConfigPayload::Typed {
+        type_name, data, ..
+    } = &effective_config.payload
+    else {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': a Multi Head Mini Split requires a typed configuration",
+            spec.effective_instance_name()
+        )));
+    };
+    if type_name != MULTI_HEAD_MINI_SPLIT_NAME {
+        return Err(HaresError::Equipment(format!(
+            "equipment '{}': effective config type '{type_name}' is not Multi Head Mini Split",
+            spec.effective_instance_name()
+        )));
+    }
+    let config: hares_equipment::MultiHeadMiniSplitConfig = serde_json::from_value(data.clone())
+        .map_err(|err| {
+            HaresError::Equipment(format!(
+                "equipment '{}': invalid Multi Head Mini Split typed payload: {err}",
+                spec.effective_instance_name()
+            ))
+        })?;
+    let mut table = hares_equipment::MultiHeadStageTable::from_config(&config);
+    let (autosize_heating, autosize_cooling) = composed_multi_head_autosize(spec);
+    table.heating.autosize = autosize_heating;
+    table.cooling.autosize = autosize_cooling;
+    Ok(Some(table))
+}
+
+/// The multi-head autosize provenance the composition recorded, as
+/// `(autosize_heating, autosize_cooling)`.
+///
+/// Autosize provenance belongs to the composition that ran before the
+/// dwelling-level override merge: the pre-override typed payload is the
+/// source when the composition built one, and the pending raw parameter
+/// flags otherwise. Dwelling-level overrides merge only into the separate
+/// effective config, so they cannot rewrite it.
+fn composed_multi_head_autosize(spec: &crate::EquipmentSpec) -> (bool, bool) {
+    let typed = spec
+        .typed_config
+        .as_ref()
+        .and_then(|config| match &config.payload {
+            ConfigPayload::Typed {
+                type_name,
+                data: Value::Object(map),
+                ..
+            } if type_name == crate::hpxml::multi_head::MULTI_HEAD_MINI_SPLIT_NAME => Some(map),
+            _ => None,
+        });
+    let flag = |key: &str| match typed {
+        Some(map) => map.get(key).and_then(Value::as_bool),
+        None => spec.parameters.get(key).and_then(Value::as_bool),
+    };
+    (
+        flag("autosize_heating").unwrap_or(false),
+        flag("autosize_cooling").unwrap_or(false),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,6 +635,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 

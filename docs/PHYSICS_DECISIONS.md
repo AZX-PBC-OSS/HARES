@@ -6728,15 +6728,16 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-11 and `CHECKPOINT_VERSION` is 42 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
+11 and `CHECKPOINT_VERSION` is 43 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
 rejected at load with a version-mismatch error and no migration path. The
-global versions advanced to 11 and 42 to persist sorted step-start doorway
+global versions advanced to 11 and 43 to persist sorted step-start doorway
 mixing records, per-zone metrics plan/accumulators, per-zone mechanical
-ventilation flows, and the live ventilation roster's shared balance and
-direction, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
+ventilation flows, the live ventilation roster's shared balance and direction,
+and the multi-head per-zone metric inputs and accumulators, with the operator
+factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
@@ -7122,7 +7123,7 @@ Pinning tests: `crates/hares-core/src/dwelling/autosize.rs`,
 `crates/hares-core/tests/autosize_from_config.rs`, and
 `crates/hares-core/tests/multizone_end_to_end.rs`.
 
-## Multi-zone persistence and the Python zone-label fix are versioned at thermal snapshot 11 and checkpoint 42
+## Multi-zone persistence and the Python zone-label fix are versioned at thermal snapshot 11 and checkpoint 43
 
 `ThermalSnapshot` schema version `11` persists the sorted step-start doorway
 mixing records (connection identity, endpoints, frozen sensible conductance,
@@ -7133,14 +7134,15 @@ coupling and input-phase state. Restore validates
 the records and flows before mutating state and rebuilds the doorway operator
 factorization deterministically, so the first post-restore simultaneous
 ideal-HVAC solve reproduces the continuous run bit for bit.
-`DwellingCheckpoint` version `42` carries that snapshot together with the
-roster-frozen per-zone metrics plan and accumulators, with the pinned
+`DwellingCheckpoint` version `43` carries that snapshot together with the
+roster-frozen per-zone metrics plan and accumulators, including the multi-head
+per-zone metric inputs and accumulators, with the pinned
 checkpoint schema digest re-pinned and the fuzz checkpoint seeds refreshed;
-`THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 42`, while
-`HARESFS\0 ENVELOPE_VERSION` stays `3` and no per-equipment checkpoint version
-changes for multi-zone state. Checkpoints written at thermal schema 10 or
-earlier or checkpoint version 41 or earlier are rejected with a
-version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
+`THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 43`, while
+`HARESFS\0 ENVELOPE_VERSION` advances from `3` to `4` and no existing
+per-equipment checkpoint version changes for multi-zone state. Checkpoints
+written at thermal schema 10 or earlier or checkpoint version 42 or earlier
+are rejected with a version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
 floating unconditioned indoor zones out of comfort and unmet accounting, score
 unserved conditioned zones with zero available capacity, and report
 `worst_zone_unmet_load_hours` as the maximum eligible conditioned zone's
@@ -7179,3 +7181,228 @@ Pinning tests: `crates/hares-envelope/src/thermal_solver/snapshot.rs`,
 `crates/hares-python/src/py_dwelling.rs`,
 `crates/hares-python/src/py_fleet.rs`, and
 `tests/python/test_gym_batch_step.py`.
+
+## Multi-head mini-splits evaluate one shared outdoor condenser across canonically ordered indoor heads
+
+The `"Multi Head Mini Split"` composite is one equipment instance with one
+shared variable-speed outdoor condenser and `N >= 2` indoor heads bound to
+distinct conditioned indoor zones. Its descriptor labels its end use by the
+active (or last non-off) outdoor mode (`HVAC_HEATING` or `HVAC_COOLING`).
+Mode-sensitive `ByEndUse` broadcasts reach it only in that mode, while
+thermostat-setpoint broadcasts can address either served axis. It declares
+both `HVAC_HEATING` and `HVAC_COOLING` as dual end uses. Heads are
+sorted once at construction by `(ZoneId, head_id)`
+and every calculation, port deposit, telemetry write, residual attribution and
+checkpoint blob follows that order, so declaration-order permutations are
+bitwise identical. The composite's outdoor and head state, including its HVAC
+controller metadata and each head's configured switching band, is persisted in one
+equipment-local `MULTI_HEAD_MSHP_CHECKPOINT_VERSION = 2` blob inside the
+existing opaque equipment checkpoint; validation decodes and checks the whole
+canonical topology, outdoor-mode enum invariants, finite values, bounded
+fractions, defrost tracker and version before any field mutates, so a
+mismatched version or malformed blob fails closed with a typed equipment error
+naming the equipment and head and leaves the composite unchanged.
+
+Each timestep runs the same ordered sequence into pre-allocated scratch and
+commits state and ports atomically only after every value validates finite.
+Stage 1 resolves each head's schedule, runtime setpoints/overrides and
+thermostat FSM; every calling head publishes an `IdealTarget { zone, target_c,
+axis }` and `SolverFeedbackActor` solves all active zone targets jointly,
+failing closed when a calling head receives no `IdealCapacityForZone` or the
+joint result omits a requested zone. Stage 2 solves each active head's
+fan-aware coil capacity: heating in closed form `Q + F(Q) = D` with `F(Q) =
+P_fan * Q / Q_max`, and cooling by at most 40 bounded bisection iterations on
+`Q * SHR(Q) - F(Q) = D` with tolerance `max(1e-6 W, 1e-9 * D)` and a `1e-5 W`
+jitter allowance around the coil SHR solve; endpoint saturation leaves the
+remainder as unmet demand. At off-nominal voltage, the fan-heat term uses the
+same voltage-scaled served fan power as the fan meter. Stage 3 arbitrates the
+outdoor mode from the
+original sensible heating and cooling demands before SHR inflation: summed
+sensible demand for `LoadPriority`, calling-head counts for
+`ZoneCountPriority`, and the named master head for `MasterZone` (zero master
+demand selects `Off`), with exact positive ties resolving to the lowest
+canonical calling head. Stage 4 computes load-weighted entering dry-bulb and
+wet-bulb temperatures from pre-outdoor-limit active head requests and composes
+the shared outdoor defrost. Stage 5 evaluates the selected outdoor model.
+
+For `VrfSysCurve` the evaluation follows the EnergyPlus `CalcVRFCondenser`
+ordering: `CAPFT` and `EIRFT` evaluate over `(entering air, outdoor dry bulb)`
+with optional high-outdoor curves selected at `outdoor_temp_boundary_c`;
+available capacity is `rated_capacity * f_cr * CAPFT * M_cap` on heating (and
+without `M_cap` on cooling), then `Q_eff = Q_avail * F_max`. The pre-cap raw
+PLR is `(sum Q_cap / piping_factor) / Q_eff`, multiplied on heating by
+`(1 + Q_defrost_load / Q_eff)` and never clamped before high-curve selection.
+For positive raw PLR, `C = min(1, PLR_raw / min_plr)`, `PLR_eval =
+clamp(PLR_raw, min_plr, 1.5)`, `PLF = clamp(plf_fplr(C), 0.7, 1.0)` and `RTF =
+min(1, C / PLF)`. The clamp keeps every cubic evaluation inside the `[0, 1.5]`
+domain its validator proved safe while `plr_raw` is reported unclamped.
+`eir_fplr_high` is selected strictly when raw PLR exceeds
+`1.0`, otherwise `eir_fplr_low`. Compressor power is `rated_capacity *
+rated_eir * CAPFT * EIRFT * EIRFPLR(PLR_eval) * RTF * M_defrost_power`
+with no `f_cr` factor in rated compressor power, and defrost power is its base
+draw times `RTF`. `f_cr` scales available outdoor capacity only. Non-finite
+available capacity fails closed; zero effective capacity reports full unmet
+demand and zero compressor power rather than manufacturing a finite PLR. The
+mode is `Off` only when real electrical, reactive, and thermal flows are all
+zero; parasitic draw keeps the requested mode active instead of producing an
+active mode with zero flows.
+Entering temperatures are not recomputed after allocation. A positive external
+`PowerLimit` first scales available capacity, active draw and `RTF` before
+allocation; its post-allocation active-plus-fan closure then scales allocated
+delivery, active draw and `RTF` once more if needed, before final head SHR and
+unmet residuals are evaluated.
+
+Stage 6 allocates the deliverable head capacity through a closed
+`CapacityAllocationPolicy`: `WaterFilling` is the default and reproduces
+EnergyPlus `LimitCoilCapacity` by equalizing the common cap across active
+requests, `PriorityOrder` allocates sequentially in `(priority, ZoneId,
+head_id)` order, and `ProRata` scales every active request proportionally.
+All policies satisfy `0 <= Q_del_i <= Q_cap_i` and `sum(Q_del_i) =
+min(sum(Q_cap_i), available)`. Stage 7 reevaluates final head fan power,
+cooling SHR (with optional Henderson-Rengarajan cycling latent degradation at
+the shared `RTF`) and sensible delivery, deposits per-zone thermal and humidity
+ports in canonical order, and records exact net-sensible unmet heating and
+cooling demand, including full original demand on mode-suppressed heads.
+Stage 8 evaluates single outdoor crankcase and pan-heater parasitics (below),
+ZIP voltage scaling once, and component-specific residual attribution. Shared
+active power (`compressor + defrost`) attributes by delivered coil share,
+falling back to rated capacity across active-mode calling heads during a
+zero-delivery discrete defrost event; shared standby power (`crankcase + pan`)
+attributes by rated capacity across all heads in the last non-off mode
+(heating before any active step), including mode-suppressed heads; per-head
+fans are directly owned. In each shared group the last canonical positive
+weight head `k*` receives the residual `max(0, meter - prefix)` for real power
+(and the signed residual for reactive power), while inactive heads receive
+exact `0.0`. The end-use electric channels split the meter exactly: an active
+non-off mode books the whole meter to its active channel and exact `0.0` to
+the inactive channel, while standby books to the last non-off channel. The
+defrost `capacity_reduction_factor` multiplies the active defrost capacity
+multiplier, and `resistive_defrost_zone_fraction` must be `0.0` (positive
+values fail closed because outdoor resistive zone leakage is not modelled).
+The electrical meter written to the single port and to
+`CoreOutput` carries identical `f64` bits, per-head electric sums close on the
+meter within `1e-12 W`, and `CoreOutput` thermal output equals the signed sum
+of per-zone thermal output. Stage 9 commits the state, defrost tracker and
+ports only after every staged value is finite.
+
+Pinning tests: `crates/hares-equipment/src/hvac/multi_head/tests.rs`,
+`crates/hares-equipment/src/hvac/multi_head/physics.rs`,
+`crates/hares-equipment/src/hvac/multi_head/allocation.rs`,
+`crates/hares-equipment/src/hvac/multi_head/controls.rs`,
+`crates/hares-core/tests/multi_head_runtime.rs`,
+`crates/hares-core/tests/multi_head_inputs.rs`, and
+`crates/hares-core/tests/whole_step_allocation.rs`.
+
+## The multi-head combination-ratio envelope and `min_plr` are explicit HARES decisions
+
+The `Multi Head Mini Split` combination ratio is recomputed from final
+capacities on each axis as `CR_m = sum(head rated_m) / outdoor_rated_m`. HARES
+fails closed when `CR_m` is outside the residential engineering envelope
+`[0.50, 1.50]` and emits one initialization advisory warning when it lies in
+`(1.30, 1.50]`. This envelope is a HARES residential engineering decision, not
+a universal EnergyPlus bound.
+
+The EnergyPlus VRF Engineering Reference defines the combination-ratio factor
+for `CR >= 1.0` as `max(1.0, cubic(CR))`, whereas the vendored `SizeVRF`
+routine calls `CurveValue` directly with no inline lower clamp and relies on
+optional input-file curve output limits (such as `[1.0, 1.2]` cooling and
+`[1.0, 1.023]` heating in `DOAToVRF.idf`). HARES evaluates the correction as
+follows: with no correction curve or `CR < 1.0`, `f_cr = 1.0`; with a curve
+and `CR >= 1.0`, the declared input domain must contain `CR` (a domain miss
+fails closed), the finite cubic is evaluated, the curve's own declared
+optional `output_min`/`output_max` limits apply (any `output_max` must be
+`>= 1.0`, and there is no universal `1.2` default), and then the Raustad /
+Engineering Reference lower floor `max(1.0, value)` applies. A lower-clamp
+activation or a unity-point deviation `|f_cr(1.0) - 1.0| > 0.05` emits one
+bounded diagnostic warning per axis. The named cooling preset
+`[0.618055, 0.381945, 0.0, 0.0]` with limits `[1.0, 1.2]` and the heating
+preset `[0.96034, 0.03966, 0.0, 0.0]` with limits `[1.0, 1.023]` reproduce
+the reference witnesses `1.1145835` and `1.011898` at `CR = 1.3`. The factor
+scales available outdoor capacity only, never rated compressor power.
+
+Outdoor autosizing follows EnergyPlus `SizeVRF`: each autosized head is sized
+from its own zone's simultaneous multi-zone design-day load with the existing
+oversizing factors, and an autosized outdoor axis takes the terminal sum
+`sum(head rated_m) / CR_design` with `CR_design` defaulting to `1.0` and
+validated in `[0.50, 1.50]`. It is never divided by the piping correction
+factor. Actual post-capacity combination ratios are validated only after all
+head and outdoor capacities are final, and the strict typed-config rebuild
+preserves every resolved curve, bound, stage ratio, EIR, SHR, speed mode and
+`plf_cd` bitwise.
+
+`min_plr` precedence is explicit configuration first; otherwise a custom
+outdoor stage table uses its lowest-to-top stage capacity ratio when below
+`1.0`; the documented fallback default is `0.25`, explicitly a HARES MSHP
+policy default rather than a universal EnergyPlus default. The
+`MultispeedStages` outdoor model accepts only a continuous speed-control mode
+(`MultiSpeedInterpolated` or `VariableSpeedIdeal`; single- and two-speed
+modes fail closed in v1) and at least three non-decreasing stages. Its stage
+capacities include `f_cr`, per-stage `CAPFT`, defrost capacity multiplier and
+`F_max`; the operating request is clamped to `Q_op = min(Q_cond_req,
+Q_avail_top)` so power never extrapolates above the top stage, and `Q_min =
+max(Q_avail_stage0, min_plr * Q_avail_top)` separates bracketing with `RTF =
+1` from Stage-0 PLF cycling with `RTF = min(1, C / PLF)`. Using residential
+single-split mini-split curves in `MultispeedStages` mode emits one
+consolidated initialization warning per outdoor axis naming it as a
+multi-head inverter proxy rather than manufacturer VRF system curves.
+
+Pinning tests: `crates/hares-equipment/src/hvac/multi_head/config.rs`,
+`crates/hares-equipment/src/hvac/multi_head/physics.rs`,
+`crates/hares-equipment/src/hvac/multi_head/stage_table.rs`,
+`crates/hares-core/src/dwelling/autosize.rs`, and
+`crates/hares-core/tests/multi_head_inputs.rs`.
+
+## Multi-head cold-standby parasitics, discrete defrost, and the reversal lock are HARES extensions
+
+EnergyPlus VRF returns early at zero terminal load and therefore models no
+cold-standby outdoor parasitics. HARES models one outdoor crankcase heater on
+the single compressor (default `15 W` below `0 C`, scaled by `(1 - RTF)` and an
+optional quadratic temperature factor) and one condensate pan heater owned
+once by the heating-capable outdoor unit (default `150 W` below `0 C`,
+configurable to `0 W` for pure EnergyPlus VRF parity, not scaled by `RTF` or
+head count). Both are zeroed when the electrical bus is de-energized and are
+scaled by resistive `V_pu^2` and the availability fraction. An idle outdoor
+unit that still draws parasitics publishes `OperatingMode::Standby`, not
+`Off`, because the core-output contract forbids non-zero flows in `Off` mode;
+the standby draw attributes by rated-capacity weights over all heads in the
+last non-off mode, while the active draw keeps its delivered-capacity weights.
+The `space_fraction` residual attribution semantics and exact meter/port bit
+identity described above are HARES conventions shared with the other classes.
+
+The composite uses the shared frost core with the `VrfEnergyPlus` defrost power
+model, which omits the legacy single-head `defrost_power_w` term. The field
+must therefore be `0.0`; any nonzero value fails closed rather than silently
+changing no physics. On-demand
+`M_cap = 0.875 * (1 - f)` and `M_power = 0.954 * (1 - f)`; timed `M_cap =
+clamp(0.909 - 107.33 * delta_omega, 0, 1)` and `M_power = clamp(0.90 - 36.45
+* delta_omega, 0, 1)`, with the `[0, 1]` clamps documented as HARES safety
+guards. Continuous defrost is the `VrfSysCurve` default. The existing discrete
+`DefrostCycleTracker` is supported as an optional extension: it advances once
+per `step()` and, between events, re-normalizes the averaged weather derate
+onto the non-defrost active fraction (`capacity = 0.875 * capacity_reduction_factor`
+and `power = 0.954` for `OnDemand`; `capacity =
+clamp(M_cap / (1 - f), 0, 1) * capacity_reduction_factor` and `power =
+max(M_power / (1 - f), 0)` for `Timed`), which is explicitly a HARES
+coarse-step extension rather than EnergyPlus event-level parity. Reverse-cycle defrost load enters heating raw PLR multiplicatively and
+is never subtracted a second time from available capacity; the base defrost
+power is scaled by the shared condenser `RTF` exactly once.
+
+The mode reversal lock defaults to `300 s` and is validated in `[0.0, 3600.0]`,
+with `0.0` disabling it for EnergyPlus parity. The timer advances strictly
+once in `step()`, continuing while the outdoor unit is `Off`; entering `Off`
+is immediate and does not reset it; restarting the same non-off mode is
+immediate; an opposite-mode request while the timer is below the lock holds
+the previous non-off mode if any head still has demand in that mode and
+otherwise holds `Off`, preventing an intervening `Off` step from bypassing the
+lock; the timer resets only when an actual `Heating <-> Cooling` reversal
+commits. Heads demanding the rejected mode are mode-suppressed with zero
+delivery and full original sensible demand recorded as unmet, and the mode,
+timer, last non-off mode and defrost tracker all ride the composite's atomic
+checkpoint blob so mid-reversal and mid-defrost restores are bitwise
+continuous.
+
+Pinning tests: `crates/hares-equipment/src/hvac/multi_head/tests.rs`,
+`crates/hares-equipment/src/hvac/multi_head/step.rs`,
+`crates/hares-equipment/src/hvac/multi_head/controls.rs`,
+`crates/hares-equipment/src/hvac/multi_head/checkpoint.rs`, and
+`crates/hares-core/tests/multi_head_runtime.rs`.

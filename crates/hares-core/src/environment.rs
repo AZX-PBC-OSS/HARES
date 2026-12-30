@@ -3018,7 +3018,11 @@ fn initial_zones(
         let has_setpoints = building.heating_weekday_setpoints_c.is_some()
             || building.heating_weekend_setpoints_c.is_some()
             || building.cooling_weekday_setpoints_c.is_some()
-            || building.cooling_weekend_setpoints_c.is_some();
+            || building.cooling_weekend_setpoints_c.is_some()
+            || building
+                .zones
+                .iter()
+                .any(|zone| zone.heating_setpoint_c.is_some() || zone.cooling_setpoint_c.is_some());
         if !has_setpoints {
             for (idx, zone_state) in zones.iter().enumerate() {
                 let zone = &building.zones[idx];

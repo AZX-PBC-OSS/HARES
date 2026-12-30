@@ -108,6 +108,7 @@ fn fan_spec(ventilation: serde_json::Value) -> EquipmentSpec {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 

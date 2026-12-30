@@ -11,12 +11,14 @@ import pytest
 from conftest import (
     HARES_DEFAULTS,
     HPXML,
+    MULTI_HEAD_HPXML,
     ROOT,
     SCHEDULE,
     WEATHER,
     equipment_telemetry,
     make_dwelling,
     make_hybrid_battery,
+    multi_head_manifest,
 )
 
 import hares
@@ -2217,7 +2219,7 @@ STORAGE_WATER_HEATER_LABELS = frozenset(
 
 def _autosizable_spec_cases(
     autosized: bool,
-) -> list[tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]]:
+) -> list[tuple[str, Callable[[str], hares.EquipmentInput]]]:
     """Every autosizable typed spec wrapper in fixed or autosized mode."""
 
     def capacity(value: float) -> float | None:
@@ -2388,7 +2390,7 @@ def _autosizable_spec_cases(
 
 
 def _appliance_cases() -> list[
-    tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]
+    tuple[str, Callable[[str], hares.EquipmentInput]]
 ]:
     return [
         (
@@ -2575,39 +2577,95 @@ def _exercise_indirect_tank_live_case(
     )
 
 
+def _multi_head_candidate(name: str) -> hares.BlueprintEquipmentInput:
+    outdoor = hares.MSHPOutdoorUnit(
+        cooling={"rating": {"kind": "SEER2", "value": 18.0}, "rated_capacity_w": 8000.0},
+        heating={"rating": {"kind": "HSPF2", "value": 9.0}, "rated_capacity_w": 8000.0},
+    )
+    heads = [
+        hares.MSHPHead(
+            "h_liv",
+            "living",
+            rated_shr=0.8,
+            fan_power_w=30.0,
+            heating_capacity_w=3000.0,
+            cooling_capacity_w=3000.0,
+        ),
+        hares.MSHPHead(
+            "h_bed",
+            "bedroom",
+            rated_shr=0.8,
+            fan_power_w=25.0,
+            heating_capacity_w=2500.0,
+            cooling_capacity_w=2500.0,
+        ),
+    ]
+    return hares.MultiHeadMiniSplit(name, outdoor, heads)
+
+
+def _assert_blueprint_accepts(bp, label, maker) -> str:
+    for name in list(bp.equipment_names()):
+        bp.remove_equipment(name)
+    candidate = maker("Blueprint Candidate")
+    bp.add_equipment(candidate)
+    assert "Blueprint Candidate" in bp.equipment_names(), label
+    resolved = bp.validate()
+    assert any(
+        entry["name"] == "Blueprint Candidate" for entry in resolved["equipment"]
+    ), label
+    return type(candidate).__name__
+
+
 def test_blueprint_add_equipment_accepts_every_blueprint_input_class():
+    import types
     import typing
 
+    def _flatten(alias: object) -> set[object]:
+        value = getattr(alias, "__value__", alias)
+        if typing.get_origin(value) is typing.Union or isinstance(
+            value, types.UnionType
+        ):
+            members: set[object] = set()
+            for member in typing.get_args(value):
+                members |= _flatten(member)
+            return members
+        return {value}
+
     expected = {
-        cls.__name__
-        for cls in typing.get_args(hares.BlueprintEquipmentInput.__value__)
+        str(getattr(cls, "__name__", cls))
+        for cls in _flatten(hares.BlueprintEquipmentInput)
     }
+    config = hares.SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=300,
+        time_res=60,
+        master_seed=0,
+    )
     bp = hares.DwellingBlueprint.from_hpxml(
         HPXML,
         SCHEDULE,
         WEATHER,
         defaults=str(HARES_DEFAULTS),
         bldg_id=42,
-        config=hares.SimulationConfig(
-            start_time="2019-01-01T00:00:00",
-            duration=300,
-            time_res=60,
-            master_seed=0,
-        ),
+        config=config,
     )
     seen: set[str] = set()
     for label, maker in _autosizable_spec_cases(True) + _appliance_cases():
-        for name in list(bp.equipment_names()):
-            bp.remove_equipment(name)
-        candidate = maker("Blueprint Candidate")
-        bp.add_equipment(candidate)
-        assert "Blueprint Candidate" in bp.equipment_names(), label
-        resolved = bp.validate()
-        assert any(
-            entry["name"] == "Blueprint Candidate"
-            for entry in resolved["equipment"]
-        ), label
-        seen.add(type(candidate).__name__)
+        seen.add(_assert_blueprint_accepts(bp, label, maker))
+    multi_bp = hares.DwellingBlueprint.from_hpxml(
+        str(MULTI_HEAD_HPXML),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=config,
+        zone_manifest=multi_head_manifest(),
+    )
+    seen.add(
+        _assert_blueprint_accepts(
+            multi_bp, "MultiHeadMiniSplit", _multi_head_candidate
+        )
+    )
     assert seen == expected
 
 

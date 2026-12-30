@@ -552,6 +552,7 @@ pub fn rebuild_hvac_typed_config(
             try_build_heat_pump_cooler_config(name, params, duct_params, false)
         }
         "Dehumidifier" => try_build_dehumidifier_config(name, params),
+        "Multi Head Mini Split" => super::multi_head::build_multi_head_typed_config(name, params),
         other => Err(HpxmlError::Parse(
             format!("rebuild_hvac_typed_config called with unrecognized equipment name '{other}'")
                 .into(),
@@ -684,6 +685,9 @@ pub fn resolve_dx_spec_with_defaults(
     defaults: &DefaultsStore,
     warnings: &mut Vec<Warning>,
 ) -> std::result::Result<(), HpxmlError> {
+    if super::multi_head::is_multi_head_mini_split(&spec.name) {
+        return super::multi_head::resolve_multi_head_spec_with_defaults(spec, defaults, warnings);
+    }
     let Some(axis) = DxAxis::for_equipment(&spec.name) else {
         return Ok(());
     };
@@ -2122,7 +2126,7 @@ pub(crate) fn speed_control_mode_from_params(
     }
 }
 
-fn schedule_source_from_params(
+pub(crate) fn schedule_source_from_params(
     name: &str,
     params: &Map<String, Value>,
     prefix: &str,
@@ -2138,7 +2142,7 @@ fn schedule_source_from_params(
     }
 }
 
-fn static_setpoint_from_source(source: &Option<ScheduleSourceConfig>) -> Option<f64> {
+pub(crate) fn static_setpoint_from_source(source: &Option<ScheduleSourceConfig>) -> Option<f64> {
     match source {
         Some(ScheduleSourceConfig::Constant(v)) => Some(*v),
         Some(ScheduleSourceConfig::DailyProfile { weekday, .. }) => Some(weekday[0]),
@@ -2240,7 +2244,7 @@ fn secondary_pf_from_params(
 
 /// Reject negative or non-finite HPXML fan/auxiliary power inputs fail-closed,
 /// preserving `0.0` (for gravity furnaces or equipment without auxiliary draw).
-fn validate_non_negative_hpxml_power(
+pub(crate) fn validate_non_negative_hpxml_power(
     value: f64,
     path: &'static str,
     system_kind: &'static str,
@@ -2347,7 +2351,7 @@ fn furnace_fan_power_from_params(
 
 /// Extract `SetpointReconciliation` records from the resolved params map,
 /// if any strictly inverted hours reconciled to their midpoint during parsing.
-fn extract_setpoints_reconciled(
+pub(crate) fn extract_setpoints_reconciled(
     params: &Map<String, Value>,
 ) -> Option<Vec<SetpointReconciliation>> {
     params
@@ -2378,7 +2382,7 @@ fn validate_rebuild_hvac_controller(
 /// this channel, so a malformed value cannot occur; a programmatic or
 /// non-HPXML rebuild that never carries the key resolves to the fully
 /// unspecified default.
-fn extract_hvac_controller(params: &Map<String, Value>) -> HvacControllerMetadata {
+pub(crate) fn extract_hvac_controller(params: &Map<String, Value>) -> HvacControllerMetadata {
     params
         .get("hvac_controller")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -3985,11 +3989,10 @@ fn zone_type_to_ashrae152_str(zone: &Zone, building: &Building) -> super::Result
 /// reverse-cycle defaults only where the caller has not already specified them;
 /// the advanced model is not implemented and fails closed with the system's
 /// identity.
-fn apply_air_source_defrost_policy(
-    heater_params: &mut Map<String, Value>,
+pub(super) fn air_source_defrost_config(
     model: Option<DefrostModelType>,
     system_id: &str,
-) -> std::result::Result<(), HpxmlError> {
+) -> std::result::Result<DefrostConfig, HpxmlError> {
     match model {
         Some(DefrostModelType::Advanced) => Err(HpxmlError::InvalidField {
             path: "SoftwareInfo/extension/SimulationControl/AdvancedResearchFeatures/DefrostModelType",
@@ -4000,19 +4003,31 @@ fn apply_air_source_defrost_policy(
                      the element"
                 .into(),
         }),
-        None | Some(DefrostModelType::Standard) => {
-            heater_params
-                .entry("defrost_control".to_string())
-                .or_insert_with(|| json!("Timed"));
-            heater_params
-                .entry("defrost_strategy".to_string())
-                .or_insert_with(|| json!("ReverseCycle"));
-            heater_params
-                .entry("defrost_time_fraction".to_string())
-                .or_insert_with(|| json!(DEFAULT_DEFROST_TIME_FRACTION));
-            Ok(())
-        }
+        None | Some(DefrostModelType::Standard) => Ok(DefrostConfig {
+            control: hares_equipment::DefrostControl::Timed,
+            strategy: hares_equipment::DefrostStrategy::ReverseCycle,
+            defrost_time_fraction: DEFAULT_DEFROST_TIME_FRACTION,
+            ..DefrostConfig::default()
+        }),
     }
+}
+
+fn apply_air_source_defrost_policy(
+    heater_params: &mut Map<String, Value>,
+    model: Option<DefrostModelType>,
+    system_id: &str,
+) -> std::result::Result<(), HpxmlError> {
+    let policy = air_source_defrost_config(model, system_id)?;
+    heater_params
+        .entry("defrost_control".to_string())
+        .or_insert_with(|| json!(policy.control));
+    heater_params
+        .entry("defrost_strategy".to_string())
+        .or_insert_with(|| json!(policy.strategy));
+    heater_params
+        .entry("defrost_time_fraction".to_string())
+        .or_insert_with(|| json!(policy.defrost_time_fraction));
+    Ok(())
 }
 
 pub(super) fn resolve_hvac(
@@ -4040,7 +4055,10 @@ pub(super) fn resolve_hvac(
     // attaches both sidecars, and autosize rebuilds re-read them from
     // spec.parameters.
     let zone_controls = collect_zone_hvac_controls(building, details)?;
-    let control_params = if zone_controls.is_none() {
+    let control_params = if matches!(
+        zone_controls,
+        super::zone_controls::ZoneHvacControls::LegacyGlobal
+    ) {
         let mut params = parse_hvac_setpoint_params(details)?;
         params.push((
             "hvac_controller".to_string(),
@@ -4078,6 +4096,17 @@ pub(super) fn resolve_hvac(
     let mut cooling_fractions: Vec<(String, f64, Option<u16>)> = Vec::new();
 
     for (heating_idx, heating) in heating_nodes.iter().enumerate() {
+        if let Some(extension) = heating.child(&EXTENSION)
+            && extension.child(&MULTI_HEAD_MINI_SPLIT).is_some()
+        {
+            let heating_id = element_id(heating).unwrap_or_else(|| "unknown".to_string());
+            return Err(HpxmlError::Parse(
+                format!(
+                    "HeatingSystem '{heating_id}': a MultiHeadMiniSplit extension is only supported under a HeatPump, not a HeatingSystem"
+                )
+                .into(),
+            ));
+        }
         let system = super::hvac_values::extract_system(heating, HvacSystemKind::HeatingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(heating, &HEATING_SYSTEM_FUEL)
@@ -4198,17 +4227,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, heating, true, false, false)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => heating_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => heating_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
         }
         if name == "Ideal HVAC"
@@ -4327,6 +4360,17 @@ pub(super) fn resolve_hvac(
     let cooling_start = specs.len();
 
     for (cooling_idx, cooling) in cooling_nodes.iter().enumerate() {
+        if let Some(extension) = cooling.child(&EXTENSION)
+            && extension.child(&MULTI_HEAD_MINI_SPLIT).is_some()
+        {
+            let cooling_id = element_id(cooling).unwrap_or_else(|| "unknown".to_string());
+            return Err(HpxmlError::Parse(
+                format!(
+                    "CoolingSystem '{cooling_id}': a MultiHeadMiniSplit extension is only supported under a HeatPump, not a CoolingSystem"
+                )
+                .into(),
+            ));
+        }
         let system = super::hvac_values::extract_system(cooling, HvacSystemKind::CoolingSystem)?;
         let fuel = super::xml_helpers::parse_fuel(
             child_text(cooling, &COOLING_SYSTEM_FUEL)
@@ -4488,17 +4532,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => cooling_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => cooling_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, false, true)?;
         }
         // Room AC and MSHP Cooler are ductless — skip duct params.
@@ -4588,6 +4636,48 @@ pub(super) fn resolve_hvac(
         };
 
         let hp_sys_id = element_id(heat_pump);
+        if let Some(extension) = heat_pump.child(&EXTENSION)
+            && extension.child(&MULTI_HEAD_MINI_SPLIT).is_some()
+        {
+            super::multi_head::resolve_multi_head_heat_pump(
+                building, heat_pump, &system, defaults, warnings, specs,
+            )?;
+            let resolved = specs.last().expect("multi-head resolution pushes one spec");
+            let head_declarations = super::multi_head::multi_head_spec_heads(resolved)?;
+            let parent_id = resolved
+                .system_id
+                .clone()
+                .unwrap_or_else(|| "Multi Head Mini Split".to_string());
+            for head in &head_declarations {
+                let zone_index = building.zone_index_by_key(&head.zone_key).ok_or_else(|| {
+                    HpxmlError::Parse(
+                        format!(
+                            "equipment '{parent_id}': head zone '{}' matches no declared zone",
+                            head.zone_key
+                        )
+                        .into(),
+                    )
+                })?;
+                let zone_id = Some(u16::try_from(zone_index + 1).map_err(|_| {
+                    HpxmlError::Parse(
+                        format!("zone '{}' exceeds the u16 zone range", head.zone_key).into(),
+                    )
+                })?);
+                heating_fractions.push((
+                    parent_id.clone(),
+                    head.fraction_heat_load_served,
+                    zone_id,
+                ));
+                cooling_fractions.push((
+                    parent_id.clone(),
+                    head.fraction_cool_load_served,
+                    zone_id,
+                ));
+            }
+            heating_sys_ids.push((parent_id.clone(), None));
+            cooling_sys_ids.push((parent_id, None));
+            continue;
+        }
         let (hp_zone_id, hp_zone_key) =
             resolve_equipment_zone(building, heat_pump, cooler_name, true)?;
         let heating_active = system.fraction_heat_load_served.unwrap_or(1.0) > 0.0;
@@ -4847,17 +4937,21 @@ pub(super) fn resolve_hvac(
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
         let loop_control_params: &[(String, Value)] = match &zone_controls {
-            Some(profiles) => hp_zone_key
+            super::zone_controls::ZoneHvacControls::ExplicitPerZone(profiles) => hp_zone_key
                 .as_ref()
                 .and_then(|key| profiles.get(key))
                 .map(Vec::as_slice)
                 .unwrap_or(&[]),
-            None => &control_params,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+            | super::zone_controls::ZoneHvacControls::ManifestReplacedEmpty => &control_params,
         };
         for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        if zone_controls.is_none() {
+        if matches!(
+            zone_controls,
+            super::zone_controls::ZoneHvacControls::LegacyGlobal
+        ) {
             apply_building_setpoint_profiles(building, &mut params, true, true)?;
         }
         if heat_pump_type != "mini-split" {
@@ -5233,7 +5327,11 @@ fn canonical_hvac_cooling_name(
 /// axis for autosizing when the HPXML omitted it. The scoped reader has
 /// already rejected a malformed or non-finite value or an unrecognised unit,
 /// so a present capacity is always a finite wattage here.
-fn insert_capacity_param(params: &mut Map<String, Value>, capacity_w: Option<f64>, key: &str) {
+pub(crate) fn insert_capacity_param(
+    params: &mut Map<String, Value>,
+    capacity_w: Option<f64>,
+    key: &str,
+) {
     match capacity_w {
         Some(capacity_w) => {
             params.insert(key.to_string(), json!(capacity_w));
@@ -5380,7 +5478,7 @@ fn insert_capacity_retention_params(
 /// * `has_heating` — `true` for `HeatingSystem` and `HeatPump`.
 /// * `has_cooling` — `true` for `CoolingSystem` and `HeatPump`.
 /// * `has_backup` — `true` only for `HeatPump`.
-fn insert_autosizing_params(
+pub(crate) fn insert_autosizing_params(
     params: &mut Map<String, Value>,
     node: &XmlNode,
     has_heating: bool,
@@ -5471,7 +5569,7 @@ fn insert_autosizing_params(
 /// cooling conversions, and routes each metric to its channel. A `CEER` rating
 /// is a room-AC metric: it converts through `CEER * 1.01` with a warning on a
 /// room AC and is rejected on every other cooling system.
-fn insert_efficiency_params(
+pub(crate) fn insert_efficiency_params(
     params: &mut Map<String, Value>,
     system: &HvacSystem,
     channel: EfficiencyChannel,
@@ -6018,7 +6116,7 @@ fn apply_default_hvac_speed_fallback(
 
 /// Write number_of_speeds and speed_control_mode into params (the shared
 /// body when a fallback speed is determined or defaulted).
-fn set_speed_fallback(params: &mut Map<String, Value>, n_speeds: usize) {
+pub(crate) fn set_speed_fallback(params: &mut Map<String, Value>, n_speeds: usize) {
     params.insert("number_of_speeds".to_string(), json!(n_speeds));
     params.insert(
         "speed_control_mode".to_string(),
@@ -6513,7 +6611,7 @@ fn apply_multispeed_parameters(
 /// caller-declared curve family, its parent bounds, or a measured scalar EIR
 /// untouched.
 #[allow(clippy::too_many_arguments)]
-fn apply_multispeed_parameters_with_curve_emission(
+pub(crate) fn apply_multispeed_parameters_with_curve_emission(
     params: &mut Map<String, Value>,
     defaults: &DefaultsStore,
     equipment_name: &str,

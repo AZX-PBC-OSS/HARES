@@ -77,8 +77,8 @@ use hares_envelope::{
 };
 use hares_equipment::{
     ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, DerUpdate, Equipment,
-    EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, OcvTable,
-    RegularGridInterpolator, SetpointReconciliation, UNegTable,
+    EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, EquipmentZoneBindings,
+    IdealTarget, OcvTable, RegularGridInterpolator, SetpointReconciliation, UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, EquipmentSpec, InputSource, PvPanelDefaults,
@@ -453,6 +453,15 @@ fn equipment_zone_capacitance_j_per_k(
     if *end_use != hares_types::EndUse::HVAC_HEATING
         && *end_use != hares_types::EndUse::HVAC_COOLING
     {
+        return Ok(None);
+    }
+    if matches!(
+        &config.payload,
+        hares_equipment::ConfigPayload::Typed { type_name, .. }
+            if type_name == "Multi Head Mini Split"
+    ) {
+        // The composite serves several zones through its head list; its
+        // single-valued config sidecar has no per-zone capacitance role.
         return Ok(None);
     }
     let zone_id = match config.zone_id()? {
@@ -2060,6 +2069,10 @@ pub struct Dwelling {
     /// holds the autosized ladder while leaving `ResolvedModel` and the
     /// checkpoint schema untouched.
     hvac_stage_tables: HashMap<String, hares_input::HvacStageTable>,
+    /// Post-autosize multi-head stage summaries keyed by equipment display
+    /// name: the read-only inspection surface
+    /// [`Dwelling::multi_head_stage_table`] serves.
+    multi_head_stage_tables: HashMap<String, hares_equipment::MultiHeadStageTable>,
     equipment: Vec<Box<dyn Equipment>>,
     /// The effective post-preparation `EquipmentSpec` each live built-in
     /// equipment was constructed from, keyed by display name. The live spec
@@ -2433,6 +2446,10 @@ pub struct Dwelling {
     /// snapshot, compared against the Step 2a committed state to trigger the
     /// Step 2c reconciliation. Reused across steps; never checkpointed.
     hvac_interlock_snapshot: Vec<step_pipeline::HvacInterlockSnapshot>,
+    /// Reused per-step scratch for the current ideal-target list read from an
+    /// indoor HVAC unit during the interlock comparison, so multi-target
+    /// comparisons stay allocation-free.
+    hvac_interlock_target_scratch: Vec<IdealTarget>,
     /// Previous-step zone temperatures for ActorInterest::ZoneTemperatureDelta.
     /// Empty on the very first step (all interests trigger).
     prev_zone_temps: HashMap<ZoneId, f64>,
@@ -3870,6 +3887,8 @@ fn assemble_from_blueprint_with_seed(
     // value.
     let electrical_service = bp.electrical_service;
     let mut hvac_stage_tables: HashMap<String, hares_input::HvacStageTable> = HashMap::new();
+    let mut multi_head_stage_tables: HashMap<String, hares_equipment::MultiHeadStageTable> =
+        HashMap::new();
     // One config generation per equipment: the merged config (the spec's
     // typed payload with the dwelling-level overrides applied and validated
     // against the typed struct; a blueprint-added spec's own parameters
@@ -3889,6 +3908,11 @@ fn assemble_from_blueprint_with_seed(
             &merged_cfg,
             hvac_autosize[spec_index],
         )?;
+        if let Some(table) =
+            hares_input::multi_head_stage_table_from_effective_config(spec, &merged_cfg)?
+        {
+            multi_head_stage_tables.insert(spec.effective_instance_name().to_string(), table);
+        }
         prepared_configs.push(design_airflow::PreparedAirflowConfig {
             spec_index,
             config: merged_cfg,
@@ -4284,6 +4308,7 @@ fn assemble_from_blueprint_with_seed(
         resolved,
         electrical_service,
         hvac_stage_tables,
+        multi_head_stage_tables,
         failed: false,
         restored_from_checkpoint: false,
         // The site's standard-time offset, resolved with the site location
@@ -4404,6 +4429,7 @@ fn assemble_from_blueprint_with_seed(
         step_close_windows_for_hvac: false,
         step_hvac_delivery_call: false,
         hvac_interlock_snapshot: Vec::new(),
+        hvac_interlock_target_scratch: Vec::with_capacity(4),
         prev_zone_temps: HashMap::with_capacity(zone_count),
         prior_zone_temps: HashMap::with_capacity(zone_count),
         prev_price_signal: PriceSignal::default(),
@@ -5152,6 +5178,17 @@ impl Dwelling {
     #[must_use]
     pub fn hvac_stage_table(&self, name: &str) -> Option<hares_input::HvacStageTable> {
         self.hvac_stage_tables.get(name).cloned()
+    }
+
+    /// The post-autosize multi-head stage summary of the
+    /// `Multi Head Mini Split` equipment named `name`, or `None` for any other
+    /// class.
+    #[must_use]
+    pub fn multi_head_stage_table(
+        &self,
+        name: &str,
+    ) -> Option<hares_equipment::MultiHeadStageTable> {
+        self.multi_head_stage_tables.get(name).cloned()
     }
 
     /// The dwelling's aggregate real-power voltage response, without
@@ -5994,6 +6031,12 @@ impl Dwelling {
                     _ => {}
                 }
             }
+            for (zone_idx, zone_id) in zone_ids.iter().enumerate() {
+                if let Some((heating_c, cooling_c)) = eq.per_zone_setpoints_c(*zone_id) {
+                    setpoint_heat_c[zone_idx] = heating_c;
+                    setpoint_cool_c[zone_idx] = cooling_c;
+                }
+            }
         }
 
         // BTreeMaps keep actor and channel iteration deterministic; a
@@ -6635,35 +6678,39 @@ impl Dwelling {
     /// The per-zone setpoint the telemetry snapshot reports: the zone
     /// temperature as the base, overridden by the LAST equipment in
     /// dwelling order whose zone matches, that holds a setpoint and runs
-    /// the matching operating mode.
+    /// the matching operating mode or reports an explicit per-zone setpoint.
     fn zone_setpoint_c(&self, id: ZoneId, side: SetpointSide) -> Result<f64> {
         let mut value = self.zone_temperature_c(id)?;
         for eq in &self.equipment {
-            if eq.descriptor().zone != Some(id) {
-                continue;
+            if eq.descriptor().zone == Some(id) {
+                let co = eq.core_output();
+                if let Some(sp) = co.state.setpoint_c {
+                    let heating = matches!(
+                        co.state.operating_mode,
+                        Some(
+                            hares_types::OperatingMode::Heating
+                                | hares_types::OperatingMode::HeatingHP
+                                | hares_types::OperatingMode::HeatingER
+                                | hares_types::OperatingMode::HeatingHPAndER
+                        )
+                    );
+                    let cooling = matches!(
+                        co.state.operating_mode,
+                        Some(hares_types::OperatingMode::Cooling)
+                    );
+                    if matches!(side, SetpointSide::Heat) && heating {
+                        value = sp;
+                    }
+                    if matches!(side, SetpointSide::Cool) && cooling {
+                        value = sp;
+                    }
+                }
             }
-            let co = eq.core_output();
-            let Some(sp) = co.state.setpoint_c else {
-                continue;
-            };
-            let heating = matches!(
-                co.state.operating_mode,
-                Some(
-                    hares_types::OperatingMode::Heating
-                        | hares_types::OperatingMode::HeatingHP
-                        | hares_types::OperatingMode::HeatingER
-                        | hares_types::OperatingMode::HeatingHPAndER
-                )
-            );
-            let cooling = matches!(
-                co.state.operating_mode,
-                Some(hares_types::OperatingMode::Cooling)
-            );
-            if matches!(side, SetpointSide::Heat) && heating {
-                value = sp;
-            }
-            if matches!(side, SetpointSide::Cool) && cooling {
-                value = sp;
+            if let Some((heating_c, cooling_c)) = eq.per_zone_setpoints_c(id) {
+                value = match side {
+                    SetpointSide::Heat => heating_c,
+                    SetpointSide::Cool => cooling_c,
+                };
             }
         }
         Ok(value)
@@ -6872,6 +6919,65 @@ impl Dwelling {
             &self.ports,
             Some(self.clock.current_step()),
         )
+    }
+
+    /// Verify one successful multi-zone HVAC equipment step against its own
+    /// per-zone port delta. Each bound zone's HVAC thermal port delta must
+    /// match the equipment's reported per-zone thermal output, including a
+    /// mode-suppressed head that reports zero. Failed equipment is skipped
+    /// because its ports were rolled back; single-zone equipment keeps the
+    /// aggregate check in [`Self::verify_equipment_thermal_consistency`].
+    fn verify_per_zone_thermal_consistency(&self, idx: usize) -> Result<()> {
+        if self.step_failed.get(idx).copied().unwrap_or(false) {
+            return Ok(());
+        }
+        let eq = &self.equipment[idx];
+        let EquipmentZoneBindings::Many(zones) = eq.zone_bindings() else {
+            return Ok(());
+        };
+        let descriptor = eq.descriptor();
+        if descriptor.end_use != EndUse::HVAC_HEATING && descriptor.end_use != EndUse::HVAC_COOLING
+        {
+            return Ok(());
+        }
+        debug_assert_eq!(self.ports.thermal.len(), self.rollback_ports.thermal.len());
+        for &zone in zones {
+            let port_total: f64 = self
+                .ports
+                .thermal
+                .iter()
+                .zip(&self.rollback_ports.thermal)
+                .filter(|(after, _)| after.zone == zone)
+                .map(|(after, before)| {
+                    [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
+                        .into_iter()
+                        .map(|category| {
+                            let after = after.sensible_for_category(category)
+                                + after.radiant_for_category(category)
+                                + after.latent_for_category(category);
+                            let before = before.sensible_for_category(category)
+                                + before.radiant_for_category(category)
+                                + before.latent_for_category(category);
+                            after - before
+                        })
+                        .sum::<f64>()
+                })
+                .sum();
+            let equip_total = eq.per_zone_thermal_output_w(zone).unwrap_or(0.0);
+            let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
+            let diff = (port_total - equip_total).abs();
+            if diff > tolerance {
+                return Err(HaresError::InvalidState(format!(
+                    "HVAC per-zone thermal consistency at step {} for '{}' zone {}: HVAC port \
+                     total {port_total:.6} W does not match equipment per-zone thermal_output_w \
+                     {equip_total:.6} W (diff {diff:.6} W)",
+                    self.clock.current_step(),
+                    descriptor.name,
+                    zone.0,
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Drains and returns the warnings accumulated since the previous
@@ -8149,7 +8255,11 @@ impl Dwelling {
                 .bindings
                 .end_use_aggregates
                 .iter()
-                .map(|slot| slot.map(|s| s.to_string()))
+                .map(|slot| {
+                    slot.slot_indices()
+                        .map(|s| s.to_string())
+                        .collect::<Vec<_>>()
+                })
                 .collect::<Vec<_>>(),
             self.roster
                 .recording
@@ -11027,6 +11137,8 @@ destination = "memory"
         deposited_thermal_w: f64,
         additional_deliveries: Vec<(ZoneId, f64)>,
         ports: Vec<PortDeclaration>,
+        multi_zone_bindings: Option<Vec<ZoneId>>,
+        per_zone_reported: Option<Vec<(ZoneId, f64)>>,
     }
 
     #[cfg(test)]
@@ -11060,12 +11172,24 @@ destination = "memory"
                     PortDeclaration::electrical(),
                     PortDeclaration::thermal(ZoneId(1)),
                 ],
+                multi_zone_bindings: None,
+                per_zone_reported: None,
             }
         }
 
         fn with_zone_delivery(mut self, zone: ZoneId, delivered_w: f64) -> Self {
             self.additional_deliveries.push((zone, delivered_w));
             self.ports.push(PortDeclaration::thermal(zone));
+            self
+        }
+
+        fn with_multi_zone_bindings(mut self, zones: Vec<ZoneId>) -> Self {
+            self.multi_zone_bindings = Some(zones);
+            self
+        }
+
+        fn with_per_zone_report(mut self, reported: Vec<(ZoneId, f64)>) -> Self {
+            self.per_zone_reported = Some(reported);
             self
         }
     }
@@ -11160,6 +11284,27 @@ destination = "memory"
             _signal: &ControlSignal,
         ) -> std::result::Result<(), hares_types::HaresError> {
             Ok(())
+        }
+
+        fn zone_bindings(&self) -> EquipmentZoneBindings<'_> {
+            match &self.multi_zone_bindings {
+                Some(zones) => EquipmentZoneBindings::Many(zones),
+                None => EquipmentZoneBindings::Single(self.descriptor.zone.unwrap_or(ZoneId(1))),
+            }
+        }
+
+        fn per_zone_thermal_output_w(&self, zone: ZoneId) -> Option<f64> {
+            match &self.per_zone_reported {
+                Some(reported) => reported
+                    .iter()
+                    .find(|(candidate, _)| *candidate == zone)
+                    .map(|(_, value)| *value),
+                None => self
+                    .core_output
+                    .flows
+                    .thermal_output_w
+                    .filter(|_| self.descriptor.zone == Some(zone)),
+            }
         }
     }
 
@@ -11923,6 +12068,80 @@ destination = "memory"
             err.to_string().contains("HVAC thermal consistency"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn thermal_consistency_per_zone_passes_for_matched_suppressed_heads() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("MultiHead", 1_000.0, 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 1_000.0), (ZoneId(2), 0.0)]);
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init multi-zone equipment");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+
+        dwelling
+            .run_timestep(false)
+            .expect("the served head matches its zone port and the suppressed head reports zero");
+    }
+
+    #[test]
+    fn thermal_consistency_per_zone_catches_offsetting_zone_mismatch() {
+        let mut dwelling = cz4a_with_metrics(false);
+        // Both zones deposit 1000 W (aggregate 2000 W, matching the reported
+        // total), but the per-zone reports swap the zones' shares: the legacy
+        // aggregate check would accept this, the per-zone check must not.
+        let mut eq = ThermalPortEquipment::new("MultiHead", 1_000.0, 2_000.0)
+            .with_zone_delivery(ZoneId(2), 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 2_000.0), (ZoneId(2), 0.0)]);
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init multi-zone equipment");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+
+        let err = dwelling
+            .run_timestep(false)
+            .expect_err("a per-zone mismatch that cancels in the aggregate must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("HVAC per-zone thermal consistency")
+                && message.contains("zone 1")
+                && message.contains("diff 1000.000000 W"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn thermal_consistency_per_zone_skips_failed_equipment() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("MultiHead", 1_000.0, 2_000.0)
+            .with_zone_delivery(ZoneId(2), 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 2_000.0), (ZoneId(2), 0.0)]);
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init multi-zone equipment");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+        dwelling.rollback_ports.copy_into(&dwelling.ports);
+        for (zone, w) in [(ZoneId(1), 1_000.0), (ZoneId(2), 1_000.0)] {
+            dwelling
+                .ports
+                .accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: w,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    category: ThermalCategory::HvacHeating,
+                })
+                .expect("thermal port deposit");
+        }
+        assert!(
+            dwelling.verify_per_zone_thermal_consistency(0).is_err(),
+            "the live mismatch fails when the equipment did not fail"
+        );
+        dwelling.step_failed[0] = true;
+        dwelling
+            .verify_per_zone_thermal_consistency(0)
+            .expect("a failed equipment step is skipped by the per-zone check");
     }
 
     #[test]
@@ -15651,6 +15870,7 @@ occupancy = 1.0
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");

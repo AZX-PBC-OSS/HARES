@@ -25,6 +25,12 @@ pub type EquipmentFactory =
 pub struct ClassDeclaredSurface {
     /// The class's declared end use.
     pub end_use: EndUse,
+    /// The class's declared end uses for the aggregate rollup, in declaration
+    /// order (dual-mode HVAC declares both heating and cooling).
+    pub declared_end_uses: Vec<EndUse>,
+    /// Whether the class is a dual-mode HVAC unit serving both heating and
+    /// cooling end uses.
+    pub is_dual_mode_hvac: bool,
     /// The class's declared core-output capabilities.
     pub core_capabilities: CoreCapabilities,
     /// The class's declared telemetry fields (the heat-pump-heater
@@ -58,6 +64,8 @@ pub fn class_declared_surface(class: &str) -> Option<ClassDeclaredSurface> {
                         class.to_string(),
                         ClassDeclaredSurface {
                             end_use: d.end_use.clone(),
+                            declared_end_uses: eq.declared_end_uses().to_vec(),
+                            is_dual_mode_hvac: eq.is_dual_mode_hvac(),
                             core_capabilities: d.core_capabilities,
                             telemetry: d.telemetry_fields.clone(),
                         },
@@ -158,6 +166,8 @@ pub const CANONICAL_EQUIPMENT_NAMES: &[&str] = &[
     "WSHP Cooler",
     // HVAC – ideal
     "Ideal HVAC",
+    // HVAC - multi-head / VRF
+    "Multi Head Mini Split",
     // Water heaters
     "Gas Water Heater",
     "Resistance Water Heater",
@@ -246,6 +256,7 @@ impl EquipmentRegistry {
         crate::hvac::dehumidifier::register_with_registry(&mut registry);
         crate::hvac::heat_pump::register_with_registry(&mut registry);
         crate::hvac::ideal_hvac::register_with_registry(&mut registry);
+        crate::hvac::multi_head::register_with_registry(&mut registry);
         crate::water_heater::register_with_registry(&mut registry);
         crate::battery::register_with_registry(&mut registry);
         crate::pv::register_with_registry(&mut registry);
@@ -634,6 +645,16 @@ fn class_declared_surface_matches_the_constructed_descriptors() {
             surface.telemetry, d.telemetry_fields,
             "'{class}' declared telemetry must match the constructed descriptor"
         );
+        assert_eq!(
+            surface.declared_end_uses,
+            eq.declared_end_uses(),
+            "'{class}' declared end uses must match the constructed equipment"
+        );
+        assert_eq!(
+            surface.is_dual_mode_hvac,
+            eq.is_dual_mode_hvac(),
+            "'{class}' dual-mode flag must match the constructed equipment"
+        );
     }
     // An unknown class declares nothing.
     assert_eq!(class_declared_surface("Television"), None);
@@ -746,8 +767,8 @@ pub fn unavailable_period_rows(class: &str) -> &'static [UnavailableRow] {
         // HVAC cooling equipment
         "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler" | "GSHP Cooler"
         | "WSHP Cooler" => rows!("space_cooling", OUTAGE_OR_NO_COOLING),
-        // The ideal unit serves both axes by mode.
-        "Ideal HVAC" => IDEAL_ROWS,
+        // The ideal unit and the multi-head composite serve both axes by mode.
+        "Ideal HVAC" | "Multi Head Mini Split" => IDEAL_ROWS,
         "Dehumidifier" => rows!("dehumidifier", OUTAGE_ONLY),
         // Water heaters: the setpoint holds 2 C through the period, so
         // standby losses continue.

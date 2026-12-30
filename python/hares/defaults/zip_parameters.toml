@@ -26,6 +26,18 @@ iq = -23.71
 pq = 9.93
 pf = 0.84
 
+# HARES extension: composite multi-head mini-split draws through compressor
+# inverters in both modes; heat-pump compressor motor class (pf 0.84),
+# values from [ashp_heater].
+[multi_head_mini_split]
+zp = 0.72
+ip = -0.98
+pp = 1.26
+zq = 14.78
+iq = -23.71
+pq = 9.93
+pf = 0.84
+
 [electric_baseboard]
 zp = 0.92
 ip = 0.10

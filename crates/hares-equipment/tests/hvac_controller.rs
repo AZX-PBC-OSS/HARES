@@ -29,6 +29,8 @@ struct HvacClassSpec {
     supports_remote_dr: bool,
     simple_heating_dr_timer: bool,
     cooling_unit: bool,
+    multi_zone: bool,
+    live_continuity: bool,
 }
 
 const THERMOSTAT_HVAC_CLASSES: &[HvacClassSpec] = &[
@@ -37,102 +39,144 @@ const THERMOSTAT_HVAC_CLASSES: &[HvacClassSpec] = &[
         supports_remote_dr: true,
         simple_heating_dr_timer: true,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Electric Furnace",
         supports_remote_dr: true,
         simple_heating_dr_timer: true,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Gas Furnace",
         supports_remote_dr: true,
         simple_heating_dr_timer: true,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Electric Boiler",
         supports_remote_dr: true,
         simple_heating_dr_timer: true,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Gas Boiler",
         supports_remote_dr: true,
         simple_heating_dr_timer: true,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Air Conditioner",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Room AC",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "Heat Pump Heater",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "ASHP Heater",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "MSHP Heater",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "GSHP Heater",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "WSHP Heater",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "ASHP Cooler",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "MSHP Cooler",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "GSHP Cooler",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
     },
     HvacClassSpec {
         class: "WSHP Cooler",
         supports_remote_dr: true,
         simple_heating_dr_timer: false,
         cooling_unit: true,
+        multi_zone: false,
+        live_continuity: true,
+    },
+    HvacClassSpec {
+        class: "Multi Head Mini Split",
+        supports_remote_dr: true,
+        simple_heating_dr_timer: false,
+        cooling_unit: false,
+        multi_zone: true,
+        live_continuity: false,
     },
     HvacClassSpec {
         class: "Ideal HVAC",
         supports_remote_dr: false,
         simple_heating_dr_timer: false,
         cooling_unit: false,
+        multi_zone: false,
+        live_continuity: true,
     },
 ];
 
@@ -144,6 +188,19 @@ fn hvac_env(zone_temp_c: f64, cooling_unit: bool) -> EnvironmentState {
     } else {
         env.weather.outdoor_temp_c = 5.0;
         env.weather.outdoor_wet_bulb_c = 3.0;
+    }
+    env
+}
+
+fn hvac_env_for(spec: &HvacClassSpec, zone_temp_c: f64) -> EnvironmentState {
+    let mut env = hvac_env(zone_temp_c, spec.cooling_unit);
+    if spec.multi_zone {
+        env.zones.push(hares_types::ZoneState::new(
+            hares_types::ZoneId(2),
+            zone_temp_c,
+            0.008,
+            200.0,
+        ));
     }
     env
 }
@@ -160,6 +217,16 @@ fn hvac_config(class: &str, metadata: HvacControllerMetadata) -> EquipmentConfig
             hares_types::Conditioning::Conditioned,
         ))
         .expect("unique zone record");
+    if class == "Multi Head Mini Split" {
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                hares_types::ZoneId(2),
+                "bedroom",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique bedroom zone record");
+    }
     cfg.zone_map = Some(zone_map);
     cfg.hvac_controller = metadata;
     cfg
@@ -189,10 +256,7 @@ fn step_unit(eq: &mut dyn Equipment, env: &EnvironmentState, secs: u64) {
 fn thermostat_hvac_classes_delegate_controller_init_prepare_apply_and_restore() {
     let registry = EquipmentRegistry::new();
     for spec in THERMOSTAT_HVAC_CLASSES {
-        let env = hvac_env(
-            if spec.cooling_unit { 26.0 } else { 20.0 },
-            spec.cooling_unit,
-        );
+        let env = hvac_env_for(spec, if spec.cooling_unit { 26.0 } else { 20.0 });
         let init_remote = if spec.supports_remote_dr {
             RemoteDrAddressability::Addressable
         } else {
@@ -358,10 +422,7 @@ fn dr_capable_hvac_classes_gate_active_curtailment_and_allow_releases_after_down
         .iter()
         .filter(|spec| spec.supports_remote_dr)
     {
-        let env = hvac_env(
-            if spec.cooling_unit { 27.0 } else { 18.0 },
-            spec.cooling_unit,
-        );
+        let env = hvac_env_for(spec, if spec.cooling_unit { 27.0 } else { 18.0 });
         let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
         let mut eq = init_unit(&registry, spec.class, &cfg, &env);
 
@@ -484,36 +545,42 @@ fn checkpoint_round_trip_preserves_event_band_configured_band_and_dr_timer() {
     let registry = EquipmentRegistry::new();
 
     for spec in THERMOSTAT_HVAC_CLASSES {
-        let neutral_env = hvac_env(22.0, spec.cooling_unit);
+        let neutral_env = hvac_env_for(spec, 22.0);
         // Zone temperature inside the 3.0 C event band (turn-on 17.6 C / 26.4 C)
         // but outside the 1.5 C configured band (turn-on 18.8 C / 25.2 C).
-        let band_test_env = hvac_env(
-            if spec.cooling_unit { 25.8 } else { 18.0 },
-            spec.cooling_unit,
-        );
-        let deep_env = hvac_env(
-            if spec.cooling_unit { 28.0 } else { 17.0 },
-            spec.cooling_unit,
-        );
+        let band_test_env = hvac_env_for(spec, if spec.cooling_unit { 25.8 } else { 18.0 });
+        let deep_env = hvac_env_for(spec, if spec.cooling_unit { 28.0 } else { 17.0 });
         let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
 
         let mut continuous = init_unit(&registry, spec.class, &cfg, &neutral_env);
-        let event_signal = if spec.cooling_unit {
-            ControlSignal::ThermalSetpoint {
+        let event_signals: Vec<ControlSignal> = if spec.cooling_unit {
+            vec![ControlSignal::ThermalSetpoint {
                 heating_setpoint_c: None,
                 cooling_setpoint_c: Some(24.0),
                 deadband_c: Some(3.0),
-            }
+            }]
+        } else if spec.multi_zone {
+            [1u16, 2]
+                .into_iter()
+                .map(|zone| ControlSignal::ZoneThermalSetpoint {
+                    zone: hares_types::ZoneId(zone),
+                    heating_setpoint_c: Some(20.0),
+                    cooling_setpoint_c: None,
+                    deadband_c: Some(3.0),
+                })
+                .collect()
         } else {
-            ControlSignal::ThermalSetpoint {
+            vec![ControlSignal::ThermalSetpoint {
                 heating_setpoint_c: Some(20.0),
                 cooling_setpoint_c: None,
                 deadband_c: Some(3.0),
-            }
+            }]
         };
-        continuous
-            .apply_control(&event_signal)
-            .unwrap_or_else(|err| panic!("{}: event band must apply: {err}", spec.class));
+        for event_signal in &event_signals {
+            continuous
+                .apply_control(event_signal)
+                .unwrap_or_else(|err| panic!("{}: event band must apply: {err}", spec.class));
+        }
 
         let controller_update = HvacControllerUpdate {
             smart_thermostat: Some(true),
@@ -597,9 +664,22 @@ fn checkpoint_round_trip_preserves_event_band_configured_band_and_dr_timer() {
             "{}: checkpointed 3.0 C event band stays in force until release (got {mode_under_event:?})",
             spec.class
         );
-        event_band_restore
-            .apply_control(&ControlSignal::thermal_release())
-            .unwrap();
+        let releases: Vec<ControlSignal> = if spec.multi_zone {
+            [1u16, 2]
+                .into_iter()
+                .map(|zone| ControlSignal::ZoneThermalSetpoint {
+                    zone: hares_types::ZoneId(zone),
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
+                    deadband_c: None,
+                })
+                .collect()
+        } else {
+            vec![ControlSignal::thermal_release()]
+        };
+        for release in &releases {
+            event_band_restore.apply_control(release).unwrap();
+        }
         let mode_after_release = event_band_restore.update_control(&band_test_env);
         assert!(
             is_calling(mode_after_release),
@@ -637,12 +717,17 @@ fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
         deadband_c: Some(1.0),
     };
     for spec in THERMOSTAT_HVAC_CLASSES {
-        let env = hvac_env(
-            if spec.cooling_unit { 27.0 } else { 18.0 },
-            spec.cooling_unit,
-        );
+        let env = hvac_env_for(spec, if spec.cooling_unit { 27.0 } else { 18.0 });
         let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
         let mut donor = init_unit(&registry, spec.class, &cfg, &env);
+        if !spec.live_continuity {
+            assert!(
+                donor.capture_continuity_state().is_none(),
+                "{}: v1 live replace fails closed, so no continuity state is captured",
+                spec.class
+            );
+            continue;
+        }
         donor
             .apply_control(&signal)
             .unwrap_or_else(|err| panic!("{}: donor setpoint signal rejected: {err}", spec.class));

@@ -29,9 +29,11 @@
 //! for that axis (the per-zone setpoint columns are emitted from verbosity
 //! 7). A missing required column fails closed with
 //! [`MetricsError::MissingRequiredColumn`] naming the zone, label, and
-//! minimum verbosity. A verbosity-7 report carries every required column and
-//! scores bit-identically to the in-run metrics; a verbosity-2 report lacks
-//! setpoints and is refused.
+//! minimum verbosity. A verbosity-7 report carries every legacy required
+//! column and scores bit-identically to the in-run metrics. Multi-head zones
+//! also require an explicit named selection of their three per-zone
+//! multi-head columns, whose verbosity-9 tier is outside every report preset.
+//! A verbosity-2 report lacks setpoints and is refused.
 
 use std::collections::BTreeMap;
 
@@ -420,6 +422,27 @@ pub struct ZoneMetrics {
     pub unmet_cooling_hours: Option<f64>,
     /// Per-zone envelope component loads, when the per-zone columns exist.
     pub envelope_loads_kwh: Option<ZoneEnvelopeLoadsKwh>,
+    /// Multi-head HVAC metered electric energy attributed to the zone `[kWh]`,
+    /// including the head's standby share. Populated only for zones served by
+    /// a dual-mode multi-head system; every other zone serializes no field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hvac_electric_kwh: Option<f64>,
+    /// Multi-head HVAC delivered heating energy `[kWh]`, from the existing
+    /// per-zone delivered accumulator. Populated only for multi-head zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hvac_heating_delivered_kwh: Option<f64>,
+    /// Multi-head HVAC delivered cooling energy `[kWh]`, from the existing
+    /// per-zone delivered accumulator. Populated only for multi-head zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hvac_cooling_delivered_kwh: Option<f64>,
+    /// Multi-head HVAC unmet sensible heating demand `[kWh]`. Populated only for
+    /// multi-head zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmet_heating_kwh: Option<f64>,
+    /// Multi-head HVAC unmet sensible cooling demand `[kWh]`. Populated only for
+    /// multi-head zones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmet_cooling_kwh: Option<f64>,
 }
 
 /// Input metadata for one multi-zone metrics entry, supplied by the dwelling
@@ -436,6 +459,9 @@ pub struct ZoneMetricSpec {
     pub has_heating_setpoint: bool,
     /// Whether this zone has a declared or equipment-supplied cooling setpoint.
     pub has_cooling_setpoint: bool,
+    /// Whether a dual-mode multi-head HVAC unit serves this zone, gating the
+    /// five optional multi-head `ZoneMetrics` fields.
+    pub multi_head: bool,
 }
 
 /// Resolved per-zone envelope input slots for a multi-zone metrics plan.
@@ -471,11 +497,25 @@ pub struct ZoneMetricInputs {
     pub floor_area_m2: f64,
     pub is_conditioned: bool,
     pub served_by_hvac: bool,
+    #[serde(default)]
+    pub multi_head: bool,
     pub deadband_c: f64,
     pub temperature_slot: usize,
     pub heating: AxisSetpointSnapshot,
     pub cooling: AxisSetpointSnapshot,
     pub envelope: ZoneEnvelopeSlots,
+    /// Per-zone `Multi-Head HVAC Electric Power` column slot, required for a
+    /// multi-head zone and absent otherwise.
+    #[serde(default)]
+    pub multi_head_hvac_electric: Option<usize>,
+    /// Per-zone `Multi-Head Unmet Heating` column slot, required for a
+    /// multi-head zone and absent otherwise.
+    #[serde(default)]
+    pub multi_head_unmet_heating: Option<usize>,
+    /// Per-zone `Multi-Head Unmet Cooling` column slot, required for a
+    /// multi-head zone and absent otherwise.
+    #[serde(default)]
+    pub multi_head_unmet_cooling: Option<usize>,
 }
 
 /// Per-zone metrics accumulator state, one entry per resolved zone input.
@@ -509,6 +549,15 @@ pub struct ZoneMetricAccumulatorSnapshot {
     pub envelope_interzone_partition_j: f64,
     #[serde(default)]
     pub envelope_interzone_sensible_j: f64,
+    /// Multi-head HVAC metered electric energy attributed to the zone `[J]`.
+    #[serde(default)]
+    pub hvac_electric_j: f64,
+    /// Multi-head HVAC unmet sensible heating demand `[J]`.
+    #[serde(default)]
+    pub unmet_heating_j: f64,
+    /// Multi-head HVAC unmet sensible cooling demand `[J]`.
+    #[serde(default)]
+    pub unmet_cooling_j: f64,
 }
 
 /// Final simulation metrics.
@@ -832,8 +881,8 @@ impl MetricsInputPlan {
     /// given directly: the table feed's constructor, carrying the config
     /// field's value the caller read (`None` resolves to
     /// [`DEFAULT_SETPOINT_DEADBAND_C`], as-in-run). The equipment end-use
-    /// table is the catalogue's (`Catalogue::equipment_end_uses`): the
-    /// classification of the per-equipment columns into end uses is the
+    /// table is the catalogue's [`Catalogue::equipment_declared_end_uses`]:
+    /// the classification of the per-equipment columns into end uses is the
     /// declaration's, never the column name's.
     ///
     /// # Errors
@@ -1222,6 +1271,7 @@ impl MetricsInputPlan {
                     || old.zone_id != new.zone_id
                     || old.floor_area_m2.to_bits() != new.floor_area_m2.to_bits()
                     || old.is_conditioned != new.is_conditioned
+                    || old.multi_head != new.multi_head
                     || old.deadband_c.to_bits() != new.deadband_c.to_bits()
                 {
                     return Err(MetricsError::IncompatiblePlan(format!(
@@ -1233,6 +1283,9 @@ impl MetricsInputPlan {
                     || old.heating != new.heating
                     || old.cooling != new.cooling
                     || old.envelope != new.envelope
+                    || old.multi_head_hvac_electric != new.multi_head_hvac_electric
+                    || old.multi_head_unmet_heating != new.multi_head_unmet_heating
+                    || old.multi_head_unmet_cooling != new.multi_head_unmet_cooling
                 {
                     return Err(MetricsError::IncompatiblePlan(format!(
                         "zone metrics input slots changed for zone '{}'",
@@ -1498,6 +1551,22 @@ impl MetricsSnapshot {
                 if !value.is_finite() {
                     return Err(MetricsError::Snapshot(format!(
                         "zone_accumulators[{i}].{field} is not finite: {value}"
+                    )));
+                }
+            }
+            for (field, value) in [
+                ("hvac_electric_j", zone.hvac_electric_j),
+                ("unmet_heating_j", zone.unmet_heating_j),
+                ("unmet_cooling_j", zone.unmet_cooling_j),
+            ] {
+                if !value.is_finite() {
+                    return Err(MetricsError::Snapshot(format!(
+                        "zone_accumulators[{i}].{field} is not finite: {value}"
+                    )));
+                }
+                if value < 0.0 {
+                    return Err(MetricsError::Snapshot(format!(
+                        "zone_accumulators[{i}].{field} is negative: {value}"
                     )));
                 }
             }
@@ -2088,6 +2157,12 @@ impl MetricsCalculator {
         Ok(restored)
     }
 
+    /// The plan this calculator is accumulating against.
+    #[must_use]
+    pub fn plan(&self) -> &MetricsInputPlan {
+        &self.plan
+    }
+
     /// Evolves this calculator onto a rebuilt input plan against an extended
     /// producer surface, leaving the source calculator untouched: the clone
     /// carries the new plan only once the plan proves compatible. Every
@@ -2447,6 +2522,20 @@ impl MetricsCalculator {
                 envelope.interzone_sensible,
                 &mut accumulator.envelope_interzone_sensible_j,
             );
+            if zone.multi_head {
+                accumulate_slot(
+                    zone.multi_head_hvac_electric,
+                    &mut accumulator.hvac_electric_j,
+                );
+                accumulate_slot(
+                    zone.multi_head_unmet_heating,
+                    &mut accumulator.unmet_heating_j,
+                );
+                accumulate_slot(
+                    zone.multi_head_unmet_cooling,
+                    &mut accumulator.unmet_cooling_j,
+                );
+            }
         }
         if partial_row {
             self.setpoint_partial_row_count += 1;
@@ -2901,6 +2990,27 @@ impl MetricsCalculator {
                     let unmet = unmet_load_hours.unwrap_or(0.0);
                     worst = Some(worst.map_or(unmet, |current: f64| current.max(unmet)));
                 }
+                let (
+                    hvac_electric_kwh,
+                    hvac_heating_delivered_kwh,
+                    hvac_cooling_delivered_kwh,
+                    unmet_heating_kwh,
+                    unmet_cooling_kwh,
+                ) = if zone.multi_head {
+                    (
+                        Some(kwh(accumulator.hvac_electric_j)),
+                        zone.envelope
+                            .hvac_heating
+                            .map(|_| kwh(accumulator.envelope_hvac_heating_j)),
+                        zone.envelope
+                            .hvac_cooling
+                            .map(|_| kwh(accumulator.envelope_hvac_cooling_j)),
+                        Some(kwh(accumulator.unmet_heating_j)),
+                        Some(kwh(accumulator.unmet_cooling_j)),
+                    )
+                } else {
+                    (None, None, None, None, None)
+                };
                 zone_metrics.insert(
                     zone.zone_key.clone(),
                     ZoneMetrics {
@@ -2917,6 +3027,11 @@ impl MetricsCalculator {
                         unmet_heating_hours,
                         unmet_cooling_hours,
                         envelope_loads_kwh,
+                        hvac_electric_kwh,
+                        hvac_heating_delivered_kwh,
+                        hvac_cooling_delivered_kwh,
+                        unmet_heating_kwh,
+                        unmet_cooling_kwh,
                     },
                 );
             }
@@ -3138,8 +3253,10 @@ fn naive_local_clock(local_ms: i64) -> String {
 /// for that axis (the per-zone setpoint columns are emitted from verbosity
 /// 7); a missing required column returns
 /// [`MetricsError::MissingRequiredColumn`] naming the zone, label, and
-/// minimum verbosity. A verbosity-7 report carries every required column and
-/// scores bit-identically to the in-run metrics.
+/// minimum verbosity. A verbosity-7 report carries every legacy required
+/// column and scores bit-identically to the in-run metrics. Multi-head zones
+/// also require an explicit named selection of their three per-zone
+/// multi-head columns, whose verbosity-9 tier is outside every report preset.
 ///
 /// # Errors
 ///
@@ -3339,7 +3456,7 @@ pub fn metrics_from_table_with_guards(
     let plan = MetricsInputPlan::build_from_names_with_zones(
         &names,
         setpoint_deadband_c,
-        catalogue.equipment_end_uses(),
+        catalogue.equipment_declared_end_uses(),
         catalogue.zone_metric_specs(),
     )?;
     let mut calculator = MetricsCalculator::for_coverage_year_with_guards(
@@ -3439,6 +3556,40 @@ fn build_zone_metric_inputs(
                 &[&format!("Runtime Cooling Setpoint - {label} (C)")],
             )?,
         };
+        let multi_head_slots = if zone.multi_head {
+            Some((
+                required_slot(
+                    available,
+                    &format!("Multi-Head HVAC Electric Power - {label} (W)"),
+                )?,
+                required_slot(
+                    available,
+                    &format!("Multi-Head Unmet Heating - {label} (W)"),
+                )?,
+                required_slot(
+                    available,
+                    &format!("Multi-Head Unmet Cooling - {label} (W)"),
+                )?,
+            ))
+        } else {
+            None
+        };
+        let hvac_heating_slot_name = format!("HVAC Heating Delivered - {label} (W)");
+        let hvac_cooling_slot_name = format!("HVAC Cooling Delivered - {label} (W)");
+        let (hvac_heating, hvac_cooling) = if zone.multi_head {
+            // A multi-head zone's five-field metrics contract requires both
+            // delivered columns, so an absent slot fails closed at plan build
+            // instead of fabricating 0.0 kWh at finish.
+            (
+                Some(required_slot(available, &hvac_heating_slot_name)?),
+                Some(required_slot(available, &hvac_cooling_slot_name)?),
+            )
+        } else {
+            (
+                optional_slot(available, &[&hvac_heating_slot_name])?,
+                optional_slot(available, &[&hvac_cooling_slot_name])?,
+            )
+        };
         let envelope = ZoneEnvelopeSlots {
             window_solar: optional_slot(
                 available,
@@ -3472,14 +3623,8 @@ fn build_zone_metric_inputs(
                 available,
                 &[&format!("Internal Heat Gain - {label} (W)")],
             )?,
-            hvac_heating: optional_slot(
-                available,
-                &[&format!("HVAC Heating Delivered - {label} (W)")],
-            )?,
-            hvac_cooling: optional_slot(
-                available,
-                &[&format!("HVAC Cooling Delivered - {label} (W)")],
-            )?,
+            hvac_heating,
+            hvac_cooling,
             interzone_partition: optional_slot(
                 available,
                 &[&format!("Interzone Partition Heat Gain - {label} (W)")],
@@ -3513,6 +3658,13 @@ fn build_zone_metric_inputs(
                 )));
             }
         }
+        let (multi_head_hvac_electric, multi_head_unmet_heating, multi_head_unmet_cooling) =
+            match multi_head_slots {
+                Some((electric, unmet_heating, unmet_cooling)) => {
+                    (Some(electric), Some(unmet_heating), Some(unmet_cooling))
+                }
+                None => (None, None, None),
+            };
         inputs.push(ZoneMetricInputs {
             zone_key: zone.zone_key.clone(),
             display_name: zone.display_name.clone(),
@@ -3520,11 +3672,15 @@ fn build_zone_metric_inputs(
             floor_area_m2: zone.floor_area_m2,
             is_conditioned: zone.is_conditioned,
             served_by_hvac: zone.served_by_hvac,
+            multi_head: zone.multi_head,
             deadband_c,
             temperature_slot,
             heating,
             cooling,
             envelope,
+            multi_head_hvac_electric,
+            multi_head_unmet_heating,
+            multi_head_unmet_cooling,
         });
     }
     inputs.sort_by_key(|input| input.zone_id);
@@ -4355,6 +4511,7 @@ mod tests {
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);
         let result = plan_for(&schema, &test_config(None));
@@ -7260,6 +7417,7 @@ mod tests {
                 served_by_hvac: true,
                 has_heating_setpoint: true,
                 has_cooling_setpoint: true,
+                multi_head: false,
             },
             ZoneMetricSpec {
                 zone_key: "study".to_string(),
@@ -7270,6 +7428,7 @@ mod tests {
                 served_by_hvac: false,
                 has_heating_setpoint: true,
                 has_cooling_setpoint: true,
+                multi_head: false,
             },
             ZoneMetricSpec {
                 zone_key: "sunroom".to_string(),
@@ -7280,6 +7439,7 @@ mod tests {
                 served_by_hvac: false,
                 has_heating_setpoint: false,
                 has_cooling_setpoint: false,
+                multi_head: false,
             },
         ]
     }
@@ -7299,6 +7459,46 @@ mod tests {
             "Wall Heat Gain - Living (W)",
         ]
     }
+
+    fn multi_head_zone_metric_test_specs() -> Vec<ZoneMetricSpec> {
+        let mut specs = zone_metric_test_specs();
+        specs[0].multi_head = true;
+        specs
+    }
+
+    fn multi_head_zone_metric_test_columns() -> Vec<String> {
+        let mut available: Vec<String> = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        available.extend(
+            [
+                "HVAC Heating Delivered - Living (W)",
+                "HVAC Cooling Delivered - Living (W)",
+                "Multi-Head HVAC Electric Power - Living (W)",
+                "Multi-Head Unmet Heating - Living (W)",
+                "Multi-Head Unmet Cooling - Living (W)",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        available
+    }
+
+    fn multi_head_zone_metric_test_plan() -> MetricsInputPlan {
+        MetricsInputPlan::build_from_names_with_zones(
+            &multi_head_zone_metric_test_columns(),
+            Some(0.0),
+            &[],
+            &multi_head_zone_metric_test_specs(),
+        )
+        .expect("the multi-head zone plan builds")
+    }
+
+    const MULTI_HEAD_ZONE_METRIC_TEST_ROW: [f64; 16] = [
+        0.0, 21.0, 22.0, 50.0, 20.0, 24.0, 20.0, 24.0, 20.0, 24.0, 100.0, 2000.0, 0.0, 1000.0,
+        500.0, 0.0,
+    ];
 
     fn zone_metric_calculator(specs: &[ZoneMetricSpec]) -> MetricsCalculator {
         let available: Vec<String> = zone_metric_test_columns()
@@ -7456,6 +7656,7 @@ mod tests {
                 served_by_hvac: true,
                 has_heating_setpoint: has_heating,
                 has_cooling_setpoint: has_cooling,
+                multi_head: false,
             }];
             let mut available: Vec<String> = vec![
                 TOTAL_ELECTRIC_POWER_KW.to_string(),
@@ -7582,6 +7783,7 @@ mod tests {
             served_by_hvac: false,
             has_heating_setpoint: false,
             has_cooling_setpoint: false,
+            multi_head: false,
         }];
         let mut only_unconditioned = zone_metric_calculator(&unconditioned);
         only_unconditioned
@@ -7835,7 +8037,7 @@ mod tests {
         assert_eq!(restored.snapshot(), snapshot);
         assert_eq!(
             restored.finish().expect("restored metrics finish"),
-            source.finish().expect("source metrics finish")
+            source.clone().finish().expect("source metrics finish")
         );
     }
 
@@ -7951,5 +8153,201 @@ mod tests {
         assert_eq!(living.mean_temp_c, None);
         assert_eq!(living.min_temp_c, None);
         assert_eq!(living.max_temp_c, None);
+    }
+
+    #[test]
+    fn multi_head_zone_metrics_populate_five_fields_only_for_multi_head_zones() {
+        let mut calculator = MetricsCalculator::new(
+            multi_head_zone_metric_test_plan(),
+            3600,
+            &test_config(Some(0.0)),
+        )
+        .expect("calculator builds");
+        calculator
+            .accumulate_row(&MULTI_HEAD_ZONE_METRIC_TEST_ROW)
+            .expect("the multi-head row accumulates");
+        let metrics = calculator.finish().expect("metrics finish");
+
+        let living = metrics.zone_metrics.get("living").expect("living metrics");
+        assert_eq!(living.hvac_electric_kwh, Some(1.0));
+        assert_eq!(living.hvac_heating_delivered_kwh, Some(2.0));
+        assert_eq!(living.hvac_cooling_delivered_kwh, Some(0.0));
+        assert_eq!(living.unmet_heating_kwh, Some(0.5));
+        assert_eq!(living.unmet_cooling_kwh, Some(0.0));
+        let living_json = serde_json::to_value(living).expect("living metrics serialize");
+        for field in [
+            "hvac_electric_kwh",
+            "hvac_heating_delivered_kwh",
+            "hvac_cooling_delivered_kwh",
+            "unmet_heating_kwh",
+            "unmet_cooling_kwh",
+        ] {
+            assert!(
+                living_json.get(field).is_some(),
+                "a multi-head zone serializes {field}: {living_json}"
+            );
+        }
+
+        let study = metrics.zone_metrics.get("study").expect("study metrics");
+        assert_eq!(study.hvac_electric_kwh, None);
+        assert_eq!(study.hvac_heating_delivered_kwh, None);
+        assert_eq!(study.hvac_cooling_delivered_kwh, None);
+        assert_eq!(study.unmet_heating_kwh, None);
+        assert_eq!(study.unmet_cooling_kwh, None);
+        let study_json = serde_json::to_value(study).expect("study metrics serialize");
+        for field in [
+            "hvac_electric_kwh",
+            "hvac_heating_delivered_kwh",
+            "hvac_cooling_delivered_kwh",
+            "unmet_heating_kwh",
+            "unmet_cooling_kwh",
+        ] {
+            assert!(
+                study_json.get(field).is_none(),
+                "a non-multi-head zone omits {field}: {study_json}"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_head_zone_metrics_plan_requires_the_three_columns() {
+        let specs = multi_head_zone_metric_test_specs();
+        let available: Vec<String> = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let err = MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+            .expect_err("a multi-head zone without its columns fails closed");
+        assert!(matches!(err, MetricsError::MissingRequiredColumn(_)));
+        assert!(
+            err.to_string()
+                .contains("Multi-Head HVAC Electric Power - Living (W)"),
+            "the failure names the missing multi-head column: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_head_zone_metrics_plan_requires_delivered_energy_columns() {
+        let specs = multi_head_zone_metric_test_specs();
+        for omitted in [
+            "HVAC Heating Delivered - Living (W)",
+            "HVAC Cooling Delivered - Living (W)",
+        ] {
+            let available: Vec<String> = multi_head_zone_metric_test_columns()
+                .into_iter()
+                .filter(|name| name != omitted)
+                .collect();
+            let err =
+                MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                    .expect_err("a multi-head zone missing a delivered column fails closed");
+            assert!(
+                matches!(err, MetricsError::MissingRequiredColumn(_)),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains(omitted), "{err}");
+        }
+    }
+
+    #[test]
+    fn multi_head_zone_accumulators_validate_and_round_trip() {
+        let mut source = MetricsCalculator::new(
+            multi_head_zone_metric_test_plan(),
+            3600,
+            &test_config(Some(0.0)),
+        )
+        .expect("calculator builds");
+        source
+            .accumulate_row(&MULTI_HEAD_ZONE_METRIC_TEST_ROW)
+            .expect("the multi-head row accumulates");
+        let snapshot = source.snapshot();
+        let accumulator = &snapshot.accumulators.zone_accumulators[0];
+        assert_eq!(accumulator.hvac_electric_j, 3_600_000.0);
+        assert_eq!(accumulator.unmet_heating_j, 1_800_000.0);
+        assert_eq!(accumulator.unmet_cooling_j, 0.0);
+        let json = serde_json::to_string(&snapshot).expect("snapshot serializes");
+        let decoded: MetricsSnapshot = serde_json::from_str(&json).expect("snapshot decodes");
+        let restored = source.restored(&decoded).expect("snapshot restores");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(
+            restored.finish().expect("restored metrics finish"),
+            source.clone().finish().expect("source metrics finish")
+        );
+
+        for (field, mutate) in [
+            (
+                "hvac_electric_j",
+                (|zone: &mut ZoneMetricAccumulatorSnapshot| zone.hvac_electric_j = -1.0)
+                    as fn(&mut ZoneMetricAccumulatorSnapshot),
+            ),
+            (
+                "unmet_heating_j",
+                |zone: &mut ZoneMetricAccumulatorSnapshot| zone.unmet_heating_j = f64::NAN,
+            ),
+            (
+                "unmet_cooling_j",
+                |zone: &mut ZoneMetricAccumulatorSnapshot| zone.unmet_cooling_j = -0.5,
+            ),
+        ] {
+            let mut bad = snapshot.clone();
+            mutate(&mut bad.accumulators.zone_accumulators[0]);
+            let err = source
+                .restored(&bad)
+                .expect_err("a negative or non-finite multi-head accumulator is refused");
+            assert!(
+                err.to_string().contains(field),
+                "the refusal names {field}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn evolve_plan_rejects_changed_multi_head_zone_metadata_or_slots() {
+        let specs = multi_head_zone_metric_test_specs();
+        let names = multi_head_zone_metric_test_columns();
+        let plan = MetricsInputPlan::build_from_names_with_zones(&names, Some(0.0), &[], &specs)
+            .expect("the multi-head plan builds");
+        let source =
+            MetricsCalculator::new(plan, 3600, &test_config(Some(0.0))).expect("calculator builds");
+        let before = source.snapshot();
+
+        let mut changed_meta = specs.clone();
+        changed_meta[0].multi_head = false;
+        let mut names_without_multi_head = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        names_without_multi_head.extend(
+            [
+                "HVAC Heating Delivered - Living (W)",
+                "HVAC Cooling Delivered - Living (W)",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        let plan = MetricsInputPlan::build_from_names_with_zones(
+            &names_without_multi_head,
+            Some(0.0),
+            &[],
+            &changed_meta,
+        )
+        .expect("the non-multi-head plan builds");
+        let err = source
+            .evolve_plan(plan)
+            .expect_err("a zone's multi-head metadata change must refuse");
+        assert!(matches!(err, MetricsError::IncompatiblePlan(_)));
+        assert_eq!(source.snapshot(), before);
+
+        let mut moved_names = names.clone();
+        // Swap two multi-head-only inputs so the legacy envelope and setpoint
+        // comparisons cannot make this refusal pass vacuously.
+        moved_names.swap(13, 14);
+        let plan =
+            MetricsInputPlan::build_from_names_with_zones(&moved_names, Some(0.0), &[], &specs)
+                .expect("the moved-slot plan builds");
+        let err = source
+            .evolve_plan(plan)
+            .expect_err("a multi-head slot move must refuse");
+        assert!(matches!(err, MetricsError::IncompatiblePlan(_)));
+        assert_eq!(source.snapshot(), before);
     }
 }

@@ -583,6 +583,44 @@ impl std::fmt::Debug for NonHvacZoneId {
     }
 }
 
+/// Zone selector for a zone-scoped `Signal` variant.
+#[derive(Clone, Copy)]
+pub struct ZoneScopedId(u16);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for ZoneScopedId {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        strict_u16(&value, "Signal zone-scoped variant: zone").map(Self)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for ZoneScopedId {
+    type Target = PyInt;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.0.into_pyobject(py)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &ZoneScopedId {
+    type Target = PyInt;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.0.into_pyobject(py)
+    }
+}
+
+impl std::fmt::Debug for ZoneScopedId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Strongly typed signal variants.
 #[pyclass(name = "Signal", from_py_object)]
 #[derive(Clone, Debug)]
@@ -694,6 +732,26 @@ pub enum PySignal {
     NonHvacZoneInput {
         zone: NonHvacZoneId,
         watts: f64,
+    },
+    IdealCapacityForZone {
+        zone: ZoneScopedId,
+        capacity_w: f64,
+        degraded: bool,
+    },
+    ZoneThermalSetpoint {
+        zone: ZoneScopedId,
+        heating_c: Option<f64>,
+        cooling_c: Option<f64>,
+        deadband_c: Option<f64>,
+    },
+    ZoneThermalSetpointDelta {
+        zone: ZoneScopedId,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    },
+    ZoneModeOverride {
+        zone: ZoneScopedId,
+        mode: Option<PyMode>,
     },
 }
 
@@ -893,6 +951,39 @@ impl PySignal {
                 zone: hares_types::ZoneId(zone.0),
                 watts,
             },
+            PySignal::IdealCapacityForZone {
+                zone,
+                capacity_w,
+                degraded,
+            } => ControlSignal::IdealCapacityForZone(hares_types::IdealZoneCapacity {
+                zone: hares_types::ZoneId(zone.0),
+                capacity_w,
+                degraded,
+            }),
+            PySignal::ZoneThermalSetpoint {
+                zone,
+                heating_c,
+                cooling_c,
+                deadband_c,
+            } => ControlSignal::ZoneThermalSetpoint {
+                zone: hares_types::ZoneId(zone.0),
+                heating_setpoint_c: heating_c,
+                cooling_setpoint_c: cooling_c,
+                deadband_c,
+            },
+            PySignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c,
+                cooling_delta_c,
+            } => ControlSignal::ZoneThermalSetpointDelta {
+                zone: hares_types::ZoneId(zone.0),
+                heating_delta_c,
+                cooling_delta_c,
+            },
+            PySignal::ZoneModeOverride { zone, mode } => ControlSignal::ZoneModeOverride {
+                zone: hares_types::ZoneId(zone.0),
+                mode: mode.map(PyMode::into_operating_mode),
+            },
         };
         Ok(result)
     }
@@ -1041,6 +1132,35 @@ impl From<&ControlSignal> for PySignal {
             ControlSignal::NonHvacZoneInput { zone, watts } => PySignal::NonHvacZoneInput {
                 zone: NonHvacZoneId(zone.0),
                 watts: *watts,
+            },
+            ControlSignal::IdealCapacityForZone(ideal) => PySignal::IdealCapacityForZone {
+                zone: ZoneScopedId(ideal.zone.0),
+                capacity_w: ideal.capacity_w,
+                degraded: ideal.degraded,
+            },
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c,
+                cooling_setpoint_c,
+                deadband_c,
+            } => PySignal::ZoneThermalSetpoint {
+                zone: ZoneScopedId(zone.0),
+                heating_c: *heating_setpoint_c,
+                cooling_c: *cooling_setpoint_c,
+                deadband_c: *deadband_c,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c,
+                cooling_delta_c,
+            } => PySignal::ZoneThermalSetpointDelta {
+                zone: ZoneScopedId(zone.0),
+                heating_delta_c: *heating_delta_c,
+                cooling_delta_c: *cooling_delta_c,
+            },
+            ControlSignal::ZoneModeOverride { zone, mode } => PySignal::ZoneModeOverride {
+                zone: ZoneScopedId(zone.0),
+                mode: mode.map(PyMode::from),
             },
         }
     }
@@ -1716,6 +1836,55 @@ impl PySignal {
             capacity_w,
             degraded: false,
         }
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, capacity_w, degraded=false))]
+    fn ideal_capacity_for_zone(
+        zone: &Bound<'_, PyAny>,
+        capacity_w: f64,
+        degraded: bool,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::ideal_capacity_for_zone(
+            zone, capacity_w, degraded,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_c=None, cooling_c=None, deadband_c=None))]
+    fn zone_thermal_setpoint(
+        zone: &Bound<'_, PyAny>,
+        heating_c: Option<f64>,
+        cooling_c: Option<f64>,
+        deadband_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_thermal_setpoint(
+            zone, heating_c, cooling_c, deadband_c,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, heating_delta_c=None, cooling_delta_c=None))]
+    fn zone_thermal_setpoint_delta(
+        zone: &Bound<'_, PyAny>,
+        heating_delta_c: Option<f64>,
+        cooling_delta_c: Option<f64>,
+    ) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_thermal_setpoint_delta(
+            zone,
+            heating_delta_c,
+            cooling_delta_c,
+        )?;
+        Ok(PySignal::from(&signal.signal))
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (zone, mode))]
+    fn zone_mode_override(zone: &Bound<'_, PyAny>, mode: Option<PyMode>) -> PyResult<Self> {
+        let signal = crate::py_control::PyControlSignal::zone_mode_override(zone, mode)?;
+        Ok(PySignal::from(&signal.signal))
     }
 
     #[staticmethod]
@@ -2671,7 +2840,7 @@ mod tests {
     fn every_control_signal_round_trips_through_py_signal() {
         use hares_types::{
             DRLevel, DutyCycleComponent as RustDutyCycleComponent, EvConnectionState,
-            IdealCapacityMode, InverterPriority, ZoneId,
+            IdealCapacityMode, IdealZoneCapacity, InverterPriority, ZoneId,
         };
 
         let signals = vec![
@@ -2761,6 +2930,30 @@ mod tests {
             ControlSignal::NonHvacZoneInput {
                 zone: ZoneId(3),
                 watts: 250.0,
+            },
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone: ZoneId(4),
+                capacity_w: 3200.0,
+                degraded: true,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone: ZoneId(4),
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: Some(1.0),
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone: ZoneId(5),
+                heating_delta_c: Some(1.5),
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(5),
+                mode: Some(OperatingMode::Cooling),
+            },
+            ControlSignal::ZoneModeOverride {
+                zone: ZoneId(5),
+                mode: None,
             },
         ];
 

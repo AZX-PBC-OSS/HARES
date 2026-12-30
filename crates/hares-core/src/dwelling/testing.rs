@@ -32,6 +32,8 @@ pub(super) struct TestEquipment {
     /// Optional HVAC controller metadata for dispatch tests covering the
     /// remote demand-response addressability contract.
     pub(super) hvac_controller: Option<ResolvedHvacController>,
+    /// Optional multi-zone HVAC service for zone-scoped dispatch tests.
+    pub(super) served_hvac_zones: Option<&'static [ZoneId]>,
 }
 
 impl TestEquipment {
@@ -71,6 +73,7 @@ impl TestEquipment {
             thermostat_axes: None,
             thermostat_setpoint_state: None,
             hvac_controller: None,
+            served_hvac_zones: None,
         }
     }
 }
@@ -176,9 +179,24 @@ impl Equipment for TestEquipment {
                 self.last_dr_level = Some(*level);
                 self.telemetry.insert("last_dr_level", *level as u8 as f64);
             }
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(setpoint_c),
+                ..
+            } => {
+                self.telemetry
+                    .insert(format!("zone_{}_heating_setpoint_c", zone.0), *setpoint_c);
+            }
             _ => {}
         }
         Ok(())
+    }
+
+    fn serves_hvac_zone(&self, zone: ZoneId) -> bool {
+        self.served_hvac_zones.map_or_else(
+            || self.descriptor.zone == Some(zone) && self.descriptor.end_use.is_hvac(),
+            |zones| zones.contains(&zone),
+        )
     }
 
     fn is_initialized(&self) -> bool {

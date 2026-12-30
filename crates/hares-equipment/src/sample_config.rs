@@ -21,6 +21,10 @@ use crate::hvac::heating_config::{
     ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, GasBoilerConfig,
     GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
+use crate::hvac::multi_head::{
+    CombinationRatioCurveConfig, HeadConfig, MultiHeadMiniSplitConfig, OutdoorPerformanceModel,
+    VrfSysCurveAxisConfig,
+};
 use crate::protocol_bridge::config::ProtocolBridgeConfig;
 use crate::water_heater::wh_config::{
     ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig, HeatPumpWaterHeaterConfig,
@@ -145,6 +149,101 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 secondary_pf: None,
             },
         ),
+        "Multi Head Mini Split" => {
+            let vrf_cooling = VrfSysCurveAxisConfig {
+                rated_capacity_w: 5_000.0,
+                rated_eir: 0.28,
+                cap_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                eir_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                outdoor_temp_boundary_c: None,
+                cap_ft_high: None,
+                eir_ft_high: None,
+                eir_fplr_low: [0.462_812_3, -1.040_240_6, 2.174_909_97, -0.597_481_7],
+                eir_fplr_high: None,
+                plf_fplr: [0.85, 0.15, 0.0],
+                min_plr: 0.25,
+            };
+            let vrf_heating = VrfSysCurveAxisConfig {
+                rated_capacity_w: 6_000.0,
+                rated_eir: 0.34,
+                cap_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                eir_ft: [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                outdoor_temp_boundary_c: None,
+                cap_ft_high: None,
+                eir_ft_high: None,
+                eir_fplr_low: [0.140_009_3, 0.641_500_2, 0.133_904_7, 0.084_585_9],
+                eir_fplr_high: None,
+                plf_fplr: [0.85, 0.15, 0.0],
+                min_plr: 0.25,
+            };
+            typed_alias_config(
+                class,
+                MultiHeadMiniSplitConfig {
+                    equipment_id: None,
+                    heads: vec![
+                        HeadConfig {
+                            head_id: "head_living".to_string(),
+                            zone_key: "conditioned".into(),
+                            heating_capacity_w: 3_500.0,
+                            cooling_capacity_w: 3_000.0,
+                            rated_shr: 0.75,
+                            fan_power_w: 40.0,
+                            airflow_m3_s: Some(0.14),
+                            fraction_heat_load_served: 1.0,
+                            fraction_cool_load_served: 1.0,
+                            setpoint: HvacSetpointConfig::default(),
+                            deadband_c: Some(1.0),
+                            priority: None,
+                            latent_degradation_gamma: 0.0,
+                        },
+                        HeadConfig {
+                            head_id: "head_bedroom".to_string(),
+                            zone_key: "bedroom".into(),
+                            heating_capacity_w: 3_500.0,
+                            cooling_capacity_w: 3_000.0,
+                            rated_shr: 0.75,
+                            fan_power_w: 40.0,
+                            airflow_m3_s: Some(0.14),
+                            fraction_heat_load_served: 1.0,
+                            fraction_cool_load_served: 1.0,
+                            setpoint: HvacSetpointConfig::default(),
+                            deadband_c: Some(1.0),
+                            priority: None,
+                            latent_degradation_gamma: 0.0,
+                        },
+                    ],
+                    cooling: OutdoorPerformanceModel::VrfSysCurve(vrf_cooling),
+                    heating: OutdoorPerformanceModel::VrfSysCurve(vrf_heating),
+                    piping_correction_factor_cooling: 1.0,
+                    piping_correction_factor_heating: 1.0,
+                    mode_priority: crate::hvac::multi_head::ModePriority::LoadPriority,
+                    min_mode_switch_time_s: 300.0,
+                    capacity_allocation_policy:
+                        crate::hvac::multi_head::CapacityAllocationPolicy::WaterFilling,
+                    defrost: DefrostConfig {
+                        defrost_discrete_cycle: false,
+                        ..DefrostConfig::on_demand(1.0, 0.0)
+                    },
+                    crankcase_heater_w: 15.0,
+                    crankcase_max_temp_c: 0.0,
+                    crankcase_capacity_curve_coeffs: None,
+                    pan_heater_w: 150.0,
+                    pan_heater_temp_c: 0.0,
+                    design_combination_ratio: 1.0,
+                    cr_curve_cooling: Some(CombinationRatioCurveConfig::cooling_preset()),
+                    cr_curve_heating: Some(CombinationRatioCurveConfig::heating_preset()),
+                    min_oat_compressor_cooling_c: None,
+                    max_oat_heating_c: None,
+                    num_compressors: 1,
+                    heat_recovery: false,
+                    condenser_type: crate::hvac::multi_head::CondenserType::AirCooled,
+                    integrated_electric_backup: false,
+                    continuous_fan: false,
+                    autosize_heating: false,
+                    autosize_cooling: false,
+                },
+            )
+        }
         "Air Conditioner" => typed_alias_config(
             class,
             CentralAirConditionerConfig {
@@ -789,6 +888,7 @@ pub fn override_fields_for_class(class: &str) -> Option<Vec<hares_types::FieldSc
         "Electric Baseboard" => <ElectricBaseboardConfig as DescribeFields>::fields(),
         "Gas Boiler" => <GasBoilerConfig as DescribeFields>::fields(),
         "Electric Boiler" => <ElectricBoilerConfig as DescribeFields>::fields(),
+        "Multi Head Mini Split" => <MultiHeadMiniSplitConfig as DescribeFields>::fields(),
         "Air Conditioner" => <CentralAirConditionerConfig as DescribeFields>::fields(),
         "Room AC" => <RoomAcConfig as DescribeFields>::fields(),
         "Dehumidifier" => <DehumidifierConfig as DescribeFields>::fields(),

@@ -35,6 +35,7 @@ fn spec_with_raw_equipment_id(id: Value) -> EquipmentSpec {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     }
 }
 
@@ -94,6 +95,7 @@ fn malformed_equipment_id_in_the_typed_payload_is_left_untouched() {
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
         zone_key: None,
+        head_zone_keys: Vec::new(),
     };
     assign_equipment_ids(std::slice::from_mut(&mut spec));
     let ConfigPayload::Typed { data, .. } = &spec.typed_config.expect("typed config").payload
@@ -154,6 +156,7 @@ fn null_equipment_id_is_classified_absent_and_gets_an_assigned_id() {
                 hvac_cooling_sequence_rank: None,
                 hvac_is_backup: false,
                 zone_key: None,
+                head_zone_keys: Vec::new(),
             }
         }),
     ] {

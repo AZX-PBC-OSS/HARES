@@ -555,6 +555,7 @@ mod tests {
             cooling_setpoint_source: None,
             electrical_bus_id: None,
             zone_key: None,
+            head_zone_keys: Vec::new(),
         }
     }
 

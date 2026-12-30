@@ -716,6 +716,146 @@ class HvacStageTable(TypedDict):
 
 
 # ---------------------------------------------------------------------------
+# Multi-head mini-split configuration and stage summary
+# ---------------------------------------------------------------------------
+
+MshpModePriorityName = Literal["load_priority", "zone_count_priority", "master_zone"]
+MshpCapacityAllocationName = Literal["water_filling", "pro_rata", "priority_order"]
+MshpDefrostControlName = Literal["on_demand", "timed", "disabled"]
+MshpDefrostStrategyName = Literal["reverse_cycle", "resistive"]
+MshpSpeedControlModeName = Literal["multi_speed_interpolated", "variable_speed"]
+MshpOutdoorModelName = Literal["vrf_sys_curve", "multispeed_stages"]
+
+
+class MshpVrfSysCurveAxis(TypedDict):
+    """One explicit EnergyPlus VRF system-curve outdoor axis.
+
+    ``rated_capacity_w`` and ``rated_eir`` are required; the curve arrays and
+    part-load parameters default to the typed composite model's values.
+    """
+
+    rated_capacity_w: float
+    rated_eir: float
+    cap_ft: NotRequired[list[float]]
+    eir_ft: NotRequired[list[float]]
+    outdoor_temp_boundary_c: NotRequired[float | None]
+    cap_ft_high: NotRequired[list[float] | None]
+    eir_ft_high: NotRequired[list[float] | None]
+    eir_fplr_low: NotRequired[list[float]]
+    eir_fplr_high: NotRequired[list[float] | None]
+    plf_fplr: NotRequired[list[float]]
+    min_plr: NotRequired[float]
+
+
+class MshpMultispeedAxis(TypedDict):
+    """One resolved multi-speed outdoor stage axis.
+
+    ``stage_capacities_w`` and ``stage_eirs`` are required and length-matched;
+    a v1 multi-head axis needs at least three non-decreasing stages. Cooling
+    SHR is governed per indoor head (``rated_shr``); outdoor ``curves`` accept
+    temperature (``capacity_ft``, ``eir_ft``) and part-load (``plf_fplr``)
+    curves only (no flow-fraction curves or bounds).
+    """
+
+    stage_capacities_w: list[float]
+    stage_eirs: list[float]
+    speed_control_mode: NotRequired[MshpSpeedControlModeName]
+    plf_cd: NotRequired[float]
+    min_plr: NotRequired[float | None]
+    curves: NotRequired[HvacCurveSet | None]
+
+
+class MshpOutdoorAxis(TypedDict):
+    """One multi-head outdoor performance axis declaration.
+
+    Exactly one of ``rating``, ``vrf_sys_curve``, or ``multispeed_stages`` is
+    required. ``rated_capacity_w`` accompanies ``rating``: omitted leaves the
+    axis autosized, supplied fixes the outdoor capacity.
+    """
+
+    rating: NotRequired[HvacRating]
+    rated_capacity_w: NotRequired[float | None]
+    vrf_sys_curve: NotRequired[MshpVrfSysCurveAxis]
+    multispeed_stages: NotRequired[MshpMultispeedAxis]
+
+
+class MshpCombinationRatioCurve(TypedDict):
+    """One cubic combination-ratio capacity-correction curve."""
+
+    coeffs: list[float]
+    input_min: NotRequired[float]
+    input_max: NotRequired[float]
+    output_min: NotRequired[float | None]
+    output_max: NotRequired[float | None]
+
+
+class MshpVrfCurveSummary(TypedDict):
+    """Resolved VRF curve coefficients reported by a multi-head stage table."""
+
+    cap_ft: list[float]
+    eir_ft: list[float]
+    cap_ft_high: list[float] | None
+    eir_ft_high: list[float] | None
+    outdoor_temp_boundary_c: float | None
+    eir_fplr_low: list[float]
+    eir_fplr_high: list[float] | None
+    plf_fplr: list[float]
+    min_plr: float
+
+
+class MshpOutdoorAxisSummary(TypedDict):
+    """One outdoor axis of the ``MshpStageTable`` summary.
+
+    While the axis is deferred to autosizing (pre-build inspection),
+    ``rated_capacity_w`` is ``0.0``, ``rated_eir`` is ``None``, and
+    ``stage_capacities_w`` is empty while ``capacity_ratios`` carries the
+    resolved ratio ladder; ``autosize`` is then ``True``.
+    """
+
+    model: MshpOutdoorModelName
+    rated_capacity_w: float
+    rated_eir: float | None
+    stage_capacities_w: list[float]
+    capacity_ratios: list[float]
+    stage_eirs: list[float]
+    speed_control_mode: MshpSpeedControlModeName | None
+    curve_summary: MshpVrfCurveSummary | None
+    autosize: bool
+
+
+class MshpHeadSummary(TypedDict):
+    """One ordered indoor-head entry of the ``MshpStageTable`` summary.
+
+    While a head's capacity is deferred to autosizing (pre-build inspection),
+    ``heating_capacity_w`` and ``cooling_capacity_w`` are ``0.0`` placeholders
+    rather than real ratings; the axis ``autosize`` flag names the deferral.
+    """
+
+    head_id: str
+    zone_key: str
+    heating_capacity_w: float
+    cooling_capacity_w: float
+    rated_shr: float
+    fan_power_w: float
+    priority: int | None
+
+
+class MshpStageTable(TypedDict):
+    """The resolved multi-head stage/curve summary.
+
+    Read from ``DwellingBlueprint.multi_head_stage_table``,
+    ``DwellingBlueprintRef.multi_head_stage_table``, and
+    ``Dwelling.multi_head_stage_table``. An outdoor capacity pending autosizing
+    reports empty ``stage_capacities_w`` before the build and final capacities
+    after autosizing. Head-only autosizing retains explicit outdoor stages.
+    """
+
+    cooling: MshpOutdoorAxisSummary
+    heating: MshpOutdoorAxisSummary
+    heads: list[MshpHeadSummary]
+
+
+# ---------------------------------------------------------------------------
 # DER grid-code configuration
 # ---------------------------------------------------------------------------
 
