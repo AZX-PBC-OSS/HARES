@@ -586,6 +586,13 @@ extra feature flags to match production configuration. Debug builds use
 lower optimisation and additional debug assertions, so they are not
 representative of production performance.
 
+The opt-in external EnergyPlus runtime and memory benchmark lives in
+`scripts/bench_energyplus.py` with its fixture manifest under
+`benchmarks/eplus/`. It is a separate, hermetic harness with no CI wall-clock
+gate and no EnergyPlus binary required for its default tests; see
+[External EnergyPlus Runtime and Memory Benchmark](eplus-benchmark.md) for the
+protocol, fixture table, weather reconstruction caveat and limitations.
+
 ---
 
 ## Key Reference Documentation

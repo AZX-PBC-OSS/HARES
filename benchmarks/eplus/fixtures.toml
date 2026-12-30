@@ -1,0 +1,225 @@
+schema_version = 1
+
+[toolchains.eplus_24_2_os_3_9]
+energyplus_version = "24.2.0"
+openstudio_version = "3.9.0"
+openstudio_hpxml_version = "1.9.1"
+
+[[fixtures]]
+id = "resstock_2025_1_bldg0008590"
+source = "resstock_2025_1"
+modes = ["matched_hpxml", "published_idf_replay"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2018-01-01T00:00:00-06:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "actual"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_amy2018_epw"
+
+[fixtures.files]
+hpxml = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0008590/home.xml", sha256 = "694c93d423199b9969517f5e3fe79f70e625f8c15b2b573d1a664fc762d7558b" }
+schedule = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0008590/in.schedules.csv", sha256 = "3168b1c8247ec50270d4e214e2f469d473cc2678e2cfeed5ad2531a8dea8c05d" }
+weather = { root = "resstock_cache", path = "2025.1/weather/G4802010_2018.csv", sha256 = "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1" }
+idf = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0008590/in.idf", sha256 = "965bde39154d7a8f64cfc87b068b438c3b86c77032aa143f01f0bd95cae452e7" }
+osm = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0008590/in.osm", sha256 = "e4b684ccf9736037341470fd4ad5b2154a0ecc0910e93390dd5efc964696f099" }
+published_truth = { root = "eplus_timeseries_cache", path = "2025.1/upgrade=0/state=TX/8590-0.parquet", sha256 = "efcaa4828bbb89383518b6d3f5a53f73aa9d515663692314a36b0904505ce3e2" }
+
+[fixtures.site]
+name = "Houston Intercontin_TX"
+state_province = "TX"
+country = "USA"
+source = "Reconstructed ResStock AMY2018 public CSV"
+wmo = "722430"
+latitude_deg = 29.99
+longitude_deg = -95.36
+utc_offset_h = -6.0
+elevation_m = 32.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
+
+[[fixtures]]
+id = "resstock_2025_1_bldg0000079"
+source = "resstock_2025_1"
+modes = ["matched_hpxml", "published_idf_replay"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2018-01-01T00:00:00-07:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "actual"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_amy2018_epw"
+
+[fixtures.files]
+hpxml = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0000079/home.xml", sha256 = "7b91b31f8a83021a1d89619d018f5d9a7132f21d75976f249515240efd5be9fa" }
+schedule = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0000079/in.schedules.csv", sha256 = "66ccb41d2bfcbe4c546f87982dea81e41d2facd0a802d65fde71a13b8daac26c" }
+weather = { root = "resstock_cache", path = "2025.1/weather/G0400130_2018.csv", sha256 = "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3" }
+idf = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0000079/in.idf", sha256 = "062bde9cb3ddeae6f562d4e845ee815b81de0e8ac6a2614a3de36eb77c951679" }
+osm = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0000079/in.osm", sha256 = "1af6bb3fad67e3e79fe3c27cae9b8904a190616a0bb54ead99cba434842afe14" }
+published_truth = { root = "eplus_timeseries_cache", path = "2025.1/upgrade=0/state=AZ/79-0.parquet", sha256 = "15a9107c249c0963d0d98bc5ac8973994e8c677f9f7c129796c0b8b05069dd93" }
+
+[fixtures.site]
+name = "Phoenix Sky Harbor_AZ"
+state_province = "AZ"
+country = "USA"
+source = "Reconstructed ResStock AMY2018 public CSV"
+wmo = "722780"
+latitude_deg = 33.44
+longitude_deg = -111.99
+utc_offset_h = -7.0
+elevation_m = 346.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
+
+[[fixtures]]
+id = "resstock_2025_1_bldg0007014"
+source = "resstock_2025_1"
+modes = ["matched_hpxml", "published_idf_replay"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2018-01-01T00:00:00-05:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "actual"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_amy2018_epw"
+
+[fixtures.files]
+hpxml = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0007014/home.xml", sha256 = "87865b4ea7c4155ff2a2e1860ef3f466bf352bf8b76968089c70d83ca0ecacf5" }
+schedule = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0007014/in.schedules.csv", sha256 = "4b43ef3915d6306a12c76fc368a19f50690dfe14398ac9ffbf76ed58ab753996" }
+weather = { root = "resstock_cache", path = "2025.1/weather/G2400050_2018.csv", sha256 = "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2" }
+idf = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0007014/in.idf", sha256 = "3e274040fa86987b8eb3aec41c4138f6f0829b6828b0558c9eb7812106a4c180" }
+osm = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0007014/in.osm", sha256 = "507deae7febe77f8375a3c8f033c7cdf4b4455b4e67e3bfd75add55a2fe09f86" }
+published_truth = { root = "eplus_timeseries_cache", path = "2025.1/upgrade=0/state=MD/7014-0.parquet", sha256 = "699bf0db75ab639a93bfa6735efc01d38e88eede4e7809b849721e2ee876c75d" }
+
+[fixtures.site]
+name = "Baltimore Washingto_MD"
+state_province = "MD"
+country = "USA"
+source = "Reconstructed ResStock AMY2018 public CSV"
+wmo = "724060"
+latitude_deg = 39.17
+longitude_deg = -76.68
+utc_offset_h = -5.0
+elevation_m = 47.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
+
+[[fixtures]]
+id = "resstock_2025_1_bldg0048767"
+source = "resstock_2025_1"
+modes = ["matched_hpxml", "published_idf_replay"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2018-01-01T00:00:00-08:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "actual"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_amy2018_epw"
+
+[fixtures.files]
+hpxml = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0048767/home.xml", sha256 = "d4f1fba1f72875a23437a2da893606ecbf62711604c8009169fc8158486a6210" }
+schedule = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0048767/in.schedules.csv", sha256 = "dc262fc6556fc067495b4f9f3bbc7b52e7f4bf9d3fd7a1327291537fa8e98492" }
+weather = { root = "resstock_cache", path = "2025.1/weather/G0600370_2018.csv", sha256 = "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3" }
+idf = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0048767/in.idf", sha256 = "86da091dfb3cafeb0d1836b9455cd23fbd3bcc6f9aa714fc0c9bc309a4333f06" }
+osm = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0048767/in.osm", sha256 = "c85564029d9348f5e9f2c386fa0d347aa732dfe72e056ad538da64904bb1eff7" }
+published_truth = { root = "eplus_timeseries_cache", path = "2025.1/upgrade=0/state=CA/48767-0.parquet", sha256 = "1771d5b8ce1376260f97761fd5a1bf6dd74a77c88c0d11cbda701b484e432bb2" }
+
+[fixtures.site]
+name = "La Usc Downtown Cam_CA"
+state_province = "CA"
+country = "USA"
+source = "Reconstructed ResStock AMY2018 public CSV"
+wmo = "722956"
+latitude_deg = 34.03
+longitude_deg = -118.3
+utc_offset_h = -8.0
+elevation_m = 56.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
+
+[[fixtures]]
+id = "resstock_2025_1_bldg0462437"
+source = "resstock_2025_1"
+modes = ["matched_hpxml", "published_idf_replay"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2018-01-01T00:00:00-07:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "actual"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_amy2018_epw"
+
+[fixtures.files]
+hpxml = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0462437/home.xml", sha256 = "32227734dcf2f9da12a47c355a67bb2e2c283b8e6eb74e92117d5faacfae6524" }
+schedule = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0462437/in.schedules.csv", sha256 = "11f2e4b70aec7b6cf8332a520de56e9d09007b1e72b1c8e92a69460cf60aeb39" }
+weather = { root = "resstock_cache", path = "2025.1/weather/G0400130_2018.csv", sha256 = "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3" }
+idf = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0462437/in.idf", sha256 = "ae75e611bf4cc0a2c51486629ae868488d23c28af5ee0c5a7c02fd4d879ef44a" }
+osm = { root = "resstock_cache", path = "2025.1/upgrade=0/bldg0462437/in.osm", sha256 = "4da98f4995466adcc3414ae73536c128a4e2d102f17602d5b9ebddb2d18e071b" }
+published_truth = { root = "eplus_timeseries_cache", path = "2025.1/upgrade=0/state=AZ/462437-0.parquet", sha256 = "ad131c04688641eb8225ba31571fa273e205527ff1af0b386b0f87337b690410" }
+
+[fixtures.site]
+name = "Phoenix Sky Harbor_AZ"
+state_province = "AZ"
+country = "USA"
+source = "Reconstructed ResStock AMY2018 public CSV"
+wmo = "722780"
+latitude_deg = 33.44
+longitude_deg = -111.99
+utc_offset_h = -7.0
+elevation_m = 346.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
+
+[[fixtures]]
+id = "nzertf_y1"
+source = "nzertf"
+modes = ["matched_hpxml"]
+toolchain = "eplus_24_2_os_3_9"
+start_time = "2001-01-01T00:00:00-05:00"
+duration_days = 365
+time_res_s = 900
+weather_year = "typical"
+output_mode = "annual_and_timestep"
+weather_provenance = "reconstructed_nzertf_hybrid_epw"
+
+[fixtures.files]
+hpxml = { root = "calibration", path = "data/real_homes/nzertf_y1.xml", sha256 = "7daf89f5bbb63d1a8f8f5f6e5305474bf683ab1400528b89067e9a29d3a32ff6" }
+schedule = { root = "calibration", path = "data/real_homes/nzertf_y1_sched.csv", sha256 = "061751215b093c6fc92a038d528936a3280d3ec5df4eb0f0f044229553c63074" }
+weather = { root = "real_homes_cache", path = "year1/nzertf_y1_weather_hybrid.csv", sha256 = "31fd8fa5aee55bda23a78c956ea784cc47b56024c828e8a68a9aac7514fca7aa" }
+
+[fixtures.site]
+name = "USA_MD_Gaithersburg"
+state_province = "MD"
+country = "USA"
+source = "Synthesized NZERTF Year 1 measurements and ERA5"
+wmo = ""
+latitude_deg = 39.13
+longitude_deg = -77.22
+utc_offset_h = -5.0
+elevation_m = 134.0
+
+[fixtures.warmup]
+loads_tolerance = 0.04
+temperature_tolerance_c = 0.4
+min_days = 1
+max_days = 40
