@@ -9,7 +9,7 @@
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
   │ Exterior longwave radiation (sky)      │ Yes   │ Yes     │ HARES uses EnergyPlus sky view factor formula                                                            │
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
-  │ Interior longwave radiation (surfaces) │ Yes   │ Yes     │ HARES adds linearised mode for state-space embedding                                                     │
+  │ Interior longwave radiation (surfaces) │ Yes   │ Yes     │ HARES adds exact-T^4 correction/Jacobian row factors over the baked linearised state-space mode          │
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤
   │ Wall/roof conduction (RC network)      │ Yes   │ Yes     │ Both use multi-layer RC; HARES supports up to 12 layers                                                  │
   ├────────────────────────────────────────┼───────┼─────────┼──────────────────────────────────────────────────────────────────────────────────────────────────────────┤

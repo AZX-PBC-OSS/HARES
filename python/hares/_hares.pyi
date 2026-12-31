@@ -139,6 +139,9 @@ from ._hares_types import (
     NaturalVentilationScheduleKindName as NaturalVentilationScheduleKindName,
 )
 from ._hares_types import (
+    PhysicsProfileName as PhysicsProfileName,
+)
+from ._hares_types import (
     ResolvedDer1547Dict as ResolvedDer1547Dict,
 )
 from ._hares_types import (
@@ -164,6 +167,9 @@ from ._hares_types import (
 )
 from ._hares_types import (
     ResolvedParameterDict as ResolvedParameterDict,
+)
+from ._hares_types import (
+    ResolvedPhysicsDict as ResolvedPhysicsDict,
 )
 from ._hares_types import (
     ResolvedZoneDict as ResolvedZoneDict,
@@ -4706,7 +4712,11 @@ class SimulationConfig:
     criteria, `WarmupConfig()`); an explicit `warmup=None` disables the
     warm-up; a `WarmupConfig(...)` sets the criteria. (The getter reads
     `WarmupConfig | None` only: it cannot distinguish the omitted
-    keyword's default from an explicit default `WarmupConfig()`.)"""
+    keyword's default from an explicit default `WarmupConfig()`.)
+
+    `physics_profile` selects the physics fidelity profile: `"accurate"`
+    (the default exact interior exchange) or the explicitly provisional
+    `"fast"` opt-in, which carries no measured parity claim."""
 
     def __init__(
         self,
@@ -4735,6 +4745,7 @@ class SimulationConfig:
         weather_year: str = ...,
         grid: GridServiceConfig | None = ...,
         strict_envelope_lut: bool = ...,
+        physics_profile: PhysicsProfileName = "accurate",
         **unexpected: object,
     ) -> None: ...
     @property
@@ -4813,6 +4824,12 @@ class SimulationConfig:
     def strict_envelope_lut(self) -> bool: ...
     @strict_envelope_lut.setter
     def strict_envelope_lut(self, value: bool) -> None: ...
+    @property
+    def physics_profile(self) -> PhysicsProfileName:
+        """The physics fidelity profile: ``"accurate"`` (default) or the
+        provisional, explicitly opted-in ``"fast"`` (no parity claim)."""
+    @physics_profile.setter
+    def physics_profile(self, value: PhysicsProfileName) -> None: ...
     @property
     def site_location(self) -> SiteLocationOverride: ...
     @site_location.setter
@@ -5755,7 +5772,13 @@ class Fleet:
         *,
         alignment: Alignment | None = ...,
         master_seed: int | None = ...,
-    ) -> Fleet: ...
+        physics_profile: PhysicsProfileName = "accurate",
+    ) -> Fleet:
+        """Build a fleet from ResStock metadata and the unpacked buildings
+        directory. ``physics_profile`` names the profile every built home
+        runs: ``"accurate"`` (the default exact interior exchange) or the
+        explicitly provisional ``"fast"`` opt-in (no measured parity
+        claim); an unknown token raises ``ValueError`` naming both labels."""
     def simulate(
         self,
         report: FleetReport,
@@ -6223,8 +6246,10 @@ class DwellingBlueprint:
         ``Dwelling.resolved_model()`` returns, including ``electrical_service``
         (the uniform seven-key ``ResolvedElectricalServiceDict``), each
         equipment's live metadata (``inverter_capacity_va``, ``der_1547`` and
-        ``hvac_controller``, one ``ResolvedEquipmentDict`` per equipment), and
-        the assembly's construction-time ``warnings``."""
+        ``hvac_controller``, one ``ResolvedEquipmentDict`` per equipment),
+        ``physics`` (the built solver's effective profile and
+        interior-exchange models as a ``ResolvedPhysicsDict``), and the
+        assembly's construction-time ``warnings``."""
     def catalogue(self) -> Catalogue: ...
     def build(self) -> Dwelling: ...
     def __repr__(self) -> str: ...
@@ -6325,7 +6350,10 @@ class Dwelling:
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
-        has no operable windows and no explicit ``no_vent`` override), ``site``,
+        has no operable windows and no explicit ``no_vent`` override),
+        ``physics`` (the built solver's effective profile and
+        interior-exchange models as a ``ResolvedPhysicsDict``, with no
+        duplicate top-level ``physics_profile`` key), ``site``,
         ``clock`` (the run's
         first step's local wall clock, the site offset, the step and the
         simulated step count of the configured horizon), ``setpoints`` (the

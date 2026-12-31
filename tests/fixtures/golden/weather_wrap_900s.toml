@@ -3,6 +3,7 @@ features = []
 defaults = "python/hares/defaults"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-12-30T00:00:00-07:00"
 duration = 345600
 time_res = 900

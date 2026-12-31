@@ -75,6 +75,7 @@ fn config(bldg_id: i64, master_seed: u64, scenario_seed: Option<u64>) -> Dwellin
                 weather_year: hares_input::WeatherYear::Actual,
                 warmup: hares_input::Warmup::default(),
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             bldg_id,

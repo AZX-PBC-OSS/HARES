@@ -641,8 +641,15 @@ fn ashp_dwelling_with_setpoint_raise(
     outdoor_c: f64,
     overrides: serde_json::Value,
 ) -> (tempfile::TempDir, Dwelling) {
-    let (dir, mut dwelling) =
-        hvac_assembled::build_with_overrides(&assembled_ashp_hpxml(), outdoor_c, overrides);
+    // The 4 C cold-start deadband places the initial zone far enough below
+    // setpoint that the step-0 ideal load calls the backup element while the
+    // heat pump alone still lifts the zone during the subsequent lockout.
+    let (dir, mut dwelling) = hvac_assembled::build_with_overrides_and_deadband(
+        &assembled_ashp_hpxml(),
+        outdoor_c,
+        overrides,
+        4.0,
+    );
     dwelling
         .add_actor(Box::new(OneShotActor::new(
             "er_setpoint_raise",
@@ -926,6 +933,7 @@ fn hpwh_fixture_dwelling(time_res: chrono::Duration, duration: chrono::Duration)
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             1,

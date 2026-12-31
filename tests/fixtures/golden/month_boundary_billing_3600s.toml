@@ -7,6 +7,7 @@ file = "tests/fixtures/golden/flat_tariff.json"
 zone = "America/Denver"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-25T00:00:00-07:00"
 duration = 1036800
 time_res = 3600

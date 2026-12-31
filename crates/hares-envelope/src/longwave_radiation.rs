@@ -412,24 +412,356 @@ impl ScriptFCoefficients {
 
     /// Like `net_flux_w` but writes into a caller-owned buffer.
     pub fn net_flux_w_into(&self, t_surfaces_c: &[f64], buf: &mut Vec<f64>) {
-        let n = self.e_sigma_a.len();
         buf.clear();
-        if n == 0
-            || t_surfaces_c.len() != n
-            || self.total_ea <= 0.0
-            || t_surfaces_c.iter().any(|t| !t.is_finite())
+        buf.resize(t_surfaces_c.len(), 0.0);
+        self.net_flux_w_into_slice(t_surfaces_c, buf);
+    }
+
+    /// Exact-minus-linearised interior longwave net-flux correction per
+    /// surface (W), relative to the baked 293.15 K StarMesh linearisation.
+    ///
+    /// Uses the caller's precomputed `area_emissivity` (`A * eps`) and
+    /// `linear_h_area` (`h_r(eps, 293.15 K) * A`) factors so the hot path
+    /// computes the exact T^4 flux and its linearised reference in one
+    /// allocation-free pass. Invalid shapes or non-finite temperatures write
+    /// zeros.
+    #[inline(always)]
+    pub(crate) fn exact_correction_w_into_slice(
+        &self,
+        area_emissivity: &[f64],
+        linear_h_area: &[f64],
+        t_surfaces_c: &[f64],
+        out: &mut [f64],
+    ) {
+        if self.e_sigma_a.len() == 6
+            && area_emissivity.len() == 6
+            && linear_h_area.len() == 6
+            && t_surfaces_c.len() == 6
+            && out.len() == 6
         {
-            buf.resize(t_surfaces_c.len(), 0.0);
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            self.exact_correction_fixed::<6>(area, linear, temps, out);
+            return;
+        }
+        if self.e_sigma_a.len() == 13
+            && area_emissivity.len() == 13
+            && linear_h_area.len() == 13
+            && t_surfaces_c.len() == 13
+            && out.len() == 13
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            self.exact_correction_fixed::<13>(area, linear, temps, out);
+            return;
+        }
+        if self.e_sigma_a.len() == 14
+            && area_emissivity.len() == 14
+            && linear_h_area.len() == 14
+            && t_surfaces_c.len() == 14
+            && out.len() == 14
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            self.exact_correction_fixed::<14>(area, linear, temps, out);
+            return;
+        }
+        self.exact_correction_impl(area_emissivity, linear_h_area, t_surfaces_c, out);
+    }
+
+    /// Exact-minus-linearised correction with the per-surface derivative row
+    /// factors: `jacobian[i][j] = diag[i] * delta_ij + weight[i] * d_total[j]
+    ///   - linear[i] * ea_weight[j]`. The caller can project this rank-two
+    ///     Jacobian onto a response basis without materialising the full matrix.
+    #[inline(always)]
+    pub(crate) fn exact_correction_and_row_factors_w_into_slice(
+        &self,
+        area_emissivity: &[f64],
+        linear_h_area: &[f64],
+        t_surfaces_c: &[f64],
+        out: &mut [f64],
+        diag: &mut [f64],
+        d_total: &mut [f64],
+    ) {
+        let n = self.e_sigma_a.len();
+        if n == 6
+            && area_emissivity.len() == 6
+            && linear_h_area.len() == 6
+            && t_surfaces_c.len() == 6
+            && out.len() == 6
+            && diag.len() == 6
+            && d_total.len() == 6
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            let diag = diag.try_into().expect("length checked above");
+            let d_total = d_total.try_into().expect("length checked above");
+            self.exact_correction_and_row_factors_fixed::<6>(
+                area, linear, temps, out, diag, d_total,
+            );
+            return;
+        }
+        if n == 13
+            && area_emissivity.len() == 13
+            && linear_h_area.len() == 13
+            && t_surfaces_c.len() == 13
+            && out.len() == 13
+            && diag.len() == 13
+            && d_total.len() == 13
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            let diag = diag.try_into().expect("length checked above");
+            let d_total = d_total.try_into().expect("length checked above");
+            self.exact_correction_and_row_factors_fixed::<13>(
+                area, linear, temps, out, diag, d_total,
+            );
+            return;
+        }
+        if n == 14
+            && area_emissivity.len() == 14
+            && linear_h_area.len() == 14
+            && t_surfaces_c.len() == 14
+            && out.len() == 14
+            && diag.len() == 14
+            && d_total.len() == 14
+        {
+            let area = area_emissivity.try_into().expect("length checked above");
+            let linear = linear_h_area.try_into().expect("length checked above");
+            let temps = t_surfaces_c.try_into().expect("length checked above");
+            let out = out.try_into().expect("length checked above");
+            let diag = diag.try_into().expect("length checked above");
+            let d_total = d_total.try_into().expect("length checked above");
+            self.exact_correction_and_row_factors_fixed::<14>(
+                area, linear, temps, out, diag, d_total,
+            );
+            return;
+        }
+        self.exact_correction_and_row_factors_impl(
+            area_emissivity,
+            linear_h_area,
+            t_surfaces_c,
+            out,
+            diag,
+            d_total,
+        );
+    }
+
+    fn exact_correction_and_row_factors_fixed<const N: usize>(
+        &self,
+        area_emissivity: &[f64; N],
+        linear_h_area: &[f64; N],
+        t_surfaces_c: &[f64; N],
+        out: &mut [f64; N],
+        diag: &mut [f64; N],
+        d_total: &mut [f64; N],
+    ) {
+        let esa: &[f64; N] = self
+            .e_sigma_a
+            .as_slice()
+            .try_into()
+            .expect("coefficient count matches enclosure");
+        let weights: &[f64; N] = self
+            .radiosity_weights
+            .as_slice()
+            .try_into()
+            .expect("weight count matches enclosure");
+        if self.total_ea <= 0.0 || t_surfaces_c.iter().any(|t| !t.is_finite()) {
+            out.fill(0.0);
+            diag.fill(0.0);
+            d_total.fill(0.0);
+            return;
+        }
+        let mut total_out = 0.0_f64;
+        let mut weighted_temp = 0.0_f64;
+        for i in 0..N {
+            let t_c = t_surfaces_c[i];
+            let j_out = esa[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
+            out[i] = j_out;
+            total_out += j_out;
+            weighted_temp += area_emissivity[i] * t_c;
+            let t_k = t_c + CELSIUS_TO_KELVIN;
+            let t3 = t_k * t_k * t_k;
+            let four_esa_t3 = 4.0 * esa[i] * t3;
+            d_total[i] = four_esa_t3;
+            diag[i] = linear_h_area[i] - four_esa_t3;
+        }
+        let t_mrt = weighted_temp / self.total_ea;
+        for i in 0..N {
+            let exact = total_out * weights[i] - out[i];
+            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
+            out[i] = exact - linear;
+        }
+    }
+
+    fn exact_correction_and_row_factors_impl(
+        &self,
+        area_emissivity: &[f64],
+        linear_h_area: &[f64],
+        t_surfaces_c: &[f64],
+        out: &mut [f64],
+        diag: &mut [f64],
+        d_total: &mut [f64],
+    ) {
+        let n = self.e_sigma_a.len();
+        let valid = n > 0
+            && area_emissivity.len() == n
+            && linear_h_area.len() == n
+            && t_surfaces_c.len() == n
+            && out.len() == n
+            && diag.len() == n
+            && d_total.len() == n
+            && self.total_ea > 0.0
+            && t_surfaces_c.iter().all(|t| t.is_finite());
+        if !valid {
+            out.fill(0.0);
+            diag.fill(0.0);
+            d_total.fill(0.0);
+            return;
+        }
+        let mut total_out = 0.0_f64;
+        let mut weighted_temp = 0.0_f64;
+        for i in 0..n {
+            let t_c = t_surfaces_c[i];
+            let j_out = self.e_sigma_a[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
+            out[i] = j_out;
+            total_out += j_out;
+            weighted_temp += area_emissivity[i] * t_c;
+            let t_k = t_c + CELSIUS_TO_KELVIN;
+            let t3 = t_k * t_k * t_k;
+            let four_esa_t3 = 4.0 * self.e_sigma_a[i] * t3;
+            d_total[i] = four_esa_t3;
+            diag[i] = linear_h_area[i] - four_esa_t3;
+        }
+        let t_mrt = weighted_temp / self.total_ea;
+        for i in 0..n {
+            let exact = total_out * self.radiosity_weights[i] - out[i];
+            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
+            out[i] = exact - linear;
+        }
+    }
+
+    /// Per-surface radiosity weights `A_i * eps_i / sum(A * eps)`.
+    #[must_use]
+    pub(crate) fn radiosity_weights(&self) -> &[f64] {
+        &self.radiosity_weights
+    }
+
+    /// Total enclosure emissivity-area factor `sum(A * eps)`.
+    #[must_use]
+    pub(crate) fn total_ea(&self) -> f64 {
+        self.total_ea
+    }
+
+    fn exact_correction_fixed<const N: usize>(
+        &self,
+        area_emissivity: &[f64; N],
+        linear_h_area: &[f64; N],
+        t_surfaces_c: &[f64; N],
+        out: &mut [f64; N],
+    ) {
+        let esa: &[f64; N] = self
+            .e_sigma_a
+            .as_slice()
+            .try_into()
+            .expect("coefficient count matches enclosure");
+        let weights: &[f64; N] = self
+            .radiosity_weights
+            .as_slice()
+            .try_into()
+            .expect("weight count matches enclosure");
+        if self.total_ea <= 0.0 || t_surfaces_c.iter().any(|t| !t.is_finite()) {
+            out.fill(0.0);
+            return;
+        }
+        let mut total_out = 0.0_f64;
+        let mut weighted_temp = 0.0_f64;
+        for i in 0..N {
+            let t_c = t_surfaces_c[i];
+            let j_out = esa[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
+            out[i] = j_out;
+            total_out += j_out;
+            weighted_temp += area_emissivity[i] * t_c;
+        }
+        let t_mrt = weighted_temp / self.total_ea;
+        for i in 0..N {
+            let exact = total_out * weights[i] - out[i];
+            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
+            out[i] = exact - linear;
+        }
+    }
+
+    fn exact_correction_impl(
+        &self,
+        area_emissivity: &[f64],
+        linear_h_area: &[f64],
+        t_surfaces_c: &[f64],
+        out: &mut [f64],
+    ) {
+        let n = self.e_sigma_a.len();
+        let valid = n > 0
+            && area_emissivity.len() == n
+            && linear_h_area.len() == n
+            && t_surfaces_c.len() == n
+            && out.len() == n
+            && self.total_ea > 0.0
+            && t_surfaces_c.iter().all(|t| t.is_finite());
+        if !valid {
+            out.fill(0.0);
             return;
         }
 
         let mut total_out = 0.0_f64;
-        for (&esa, &t_c) in self.e_sigma_a.iter().zip(t_surfaces_c.iter()) {
+        let mut weighted_temp = 0.0_f64;
+        for i in 0..n {
+            let t_c = t_surfaces_c[i];
+            let j_out = self.e_sigma_a[i] * fourth_power(t_c + CELSIUS_TO_KELVIN);
+            out[i] = j_out;
+            total_out += j_out;
+            weighted_temp += area_emissivity[i] * t_c;
+        }
+        let t_mrt = weighted_temp / self.total_ea;
+        for i in 0..n {
+            let exact = total_out * self.radiosity_weights[i] - out[i];
+            let linear = linear_h_area[i] * (t_mrt - t_surfaces_c[i]);
+            out[i] = exact - linear;
+        }
+    }
+
+    /// Like [`Self::net_flux_w_into`] but writes into a fixed-size caller
+    /// slice, so a preallocated hot-path scratch never changes length or
+    /// allocates.
+    pub fn net_flux_w_into_slice(&self, t_surfaces_c: &[f64], out: &mut [f64]) {
+        let n = self.e_sigma_a.len();
+        if n == 0 || t_surfaces_c.len() != n || out.len() != n {
+            out.fill(0.0);
+            return;
+        }
+        if self.total_ea <= 0.0 || t_surfaces_c.iter().any(|t| !t.is_finite()) {
+            out.fill(0.0);
+            return;
+        }
+
+        let mut total_out = 0.0_f64;
+        for (slot, (&esa, &t_c)) in out
+            .iter_mut()
+            .zip(self.e_sigma_a.iter().zip(t_surfaces_c.iter()))
+        {
             let j_out = esa * fourth_power(t_c + CELSIUS_TO_KELVIN);
-            buf.push(j_out);
+            *slot = j_out;
             total_out += j_out;
         }
-        for (qi, &w) in buf.iter_mut().zip(self.radiosity_weights.iter()) {
+        for (qi, &w) in out.iter_mut().zip(self.radiosity_weights.iter()) {
             *qi = total_out * w - *qi;
         }
     }
@@ -497,14 +829,28 @@ pub fn interior_longwave_linearised_w_into(
     buf: &mut Vec<f64>,
 ) {
     buf.clear();
+    buf.resize(surfaces.len(), 0.0);
+    interior_longwave_linearised_w_into_slice(surfaces, t_surfaces_c, t_zone_c, buf);
+}
+
+/// Like [`interior_longwave_linearised_w_into`] but writes into a fixed-size
+/// caller slice, so a preallocated hot-path scratch never resizes or
+/// allocates.
+pub fn interior_longwave_linearised_w_into_slice(
+    surfaces: &[InteriorSurface],
+    t_surfaces_c: &[f64],
+    t_zone_c: f64,
+    out: &mut [f64],
+) {
     let n = surfaces.len();
-    if n == 0 {
+    if n == 0 || t_surfaces_c.len() != n || out.len() != n {
+        out.fill(0.0);
         return;
     }
 
     let total_ea: f64 = surfaces.iter().map(|s| s.area_m2 * s.emissivity).sum();
-    if total_ea <= 0.0 {
-        buf.resize(n, 0.0);
+    if !(total_ea.is_finite() && total_ea > 0.0) || t_surfaces_c.iter().any(|t| !t.is_finite()) {
+        out.fill(0.0);
         return;
     }
     let t_mrt: f64 = surfaces
@@ -514,15 +860,10 @@ pub fn interior_longwave_linearised_w_into(
         .sum::<f64>()
         / total_ea;
 
-    buf.extend(
-        surfaces
-            .iter()
-            .zip(t_surfaces_c.iter())
-            .map(|(s, &t_surf)| {
-                let h_r = linearised_h_r(s.emissivity, t_zone_c);
-                h_r * s.area_m2 * (t_mrt - t_surf)
-            }),
-    );
+    for ((slot, s), &t_surf) in out.iter_mut().zip(surfaces.iter()).zip(t_surfaces_c.iter()) {
+        let h_r = linearised_h_r(s.emissivity, t_zone_c);
+        *slot = h_r * s.area_m2 * (t_mrt - t_surf);
+    }
 }
 
 #[cfg(test)]
@@ -1155,6 +1496,34 @@ mod tests {
             f.abs() < 1e-9,
             "downward-facing floor SVF should be 0.0, got {f}"
         );
+    }
+
+    #[test]
+    fn tilt_180_exterior_longwave_exchanges_with_ground_at_air_temperature() {
+        // ASHRAE 140 raised floor: the downward-facing floor sees the
+        // surrounding ground at the ambient/outdoor air temperature and no
+        // sky. The 4-component model's F_sky(180) = 0 and beta(180) = 0
+        // collapse the flux to the ground-at-air-temperature term.
+        let t_air = 5.0_f64;
+        let t_surface = 15.0_f64;
+        let surface = ExteriorSurface {
+            area_m2: 48.0,
+            emissivity: 0.9,
+            sky_view_factor: sky_view_factor(180.0),
+            beta: beta_factor(180.0),
+        };
+        let expected = 0.9
+            * STEFAN_BOLTZMANN
+            * 48.0
+            * ((t_air + CELSIUS_TO_KELVIN).powi(4) - (t_surface + CELSIUS_TO_KELVIN).powi(4));
+        for t_sky in [-40.0_f64, 5.0, 30.0] {
+            let q = exterior_longwave_w(&surface, t_sky, t_air, t_surface);
+            assert!(
+                (q - expected).abs() < 1e-9,
+                "tilt-180 flux with sky {t_sky} C must equal the ground-at-air \
+                 term {expected:.9} W, got {q:.9} W"
+            );
+        }
     }
 
     #[test]

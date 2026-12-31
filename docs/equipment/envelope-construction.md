@@ -72,8 +72,23 @@ pub struct Boundary {
     pub solar_absorptance: Option<f64>,
     pub emittance: Option<f64>,
     pub tilt_deg: Option<f64>,
+    pub exterior_override: Option<BoundaryExteriorOverride>,
 }
 ```
+
+`BoundaryExteriorOverride` carries optional exterior-face overrides for solar
+absorptance, emittance, `Outdoor` convective roughness (`VeryRough`, `Rough`,
+`MediumRough`, `MediumSmooth`, `Smooth`, or `VerySmooth`), and local wind
+factor; absent fields keep the shared boundary optics, the material-derived
+roughness, and the terrain/height-corrected wind factor. The convective
+roughness and local wind factor apply only to `Outdoor` exterior films.
+Emittance applies to `Outdoor` and inter-zone faces. Solar absorptance applies
+to `Outdoor` faces; an inter-zone solar override is rejected at assembly under
+the default StarMesh interior-longwave method because its exterior face has
+no StarMesh solar enclosure, and is supported only by the experimental
+ScriptF path. Synthetic boundary TOML tables expose the same four fields as
+`exterior_solar_absorptance`, `exterior_emittance`, `exterior_roughness`, and
+`exterior_wind_factor`.
 
 ### Material Layer Struct
 
@@ -411,9 +426,11 @@ longwave). The conductance residual `(U_live - U_base) * A` enters the
 full-column Woodbury coupling on the window zone column against the
 site-average baseline, the sky correction scales by `U_live / h_out_live`, and
 window exterior conduction diagnostics carry the owning window's
-`surface_id` and add only that surface's residual, so `window_heat_gain_w`
-reports `U_live * A * (T_out - T_zone)` without folding a sibling window's
-residual into a partial diagnostic. An inter-zone window's steady-state
+`surface_id` and add only that surface's residual, without folding a sibling
+window's residual into a partial diagnostic. The full `window_heat_gain_w`
+also includes the dynamic ISO 15099 interior convection and exact-T^4
+interior longwave corrections at the committed glass and zone temperatures.
+An inter-zone window's steady-state
 diagnostic instead uses the adjacent zone's solved air temperature, not
 outdoor weather. Design-day sizing
 uses the site-average baseline `u_base` because the sizing API takes no

@@ -194,6 +194,7 @@ mod tests {
             weather_year: Default::default(),
             warmup: hares_input::Warmup::Disabled,
             strict_envelope_lut: false,
+            physics_profile: hares_input::PhysicsProfile::default(),
         }
     }
 

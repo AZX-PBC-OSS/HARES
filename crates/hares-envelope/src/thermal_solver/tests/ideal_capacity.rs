@@ -5,6 +5,11 @@
 //! for unit tests (`cfg(test)`) and the `profiling` feature.
 
 use super::*;
+use crate::{
+    InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
+    WindowInteriorConvectionSurface,
+};
+use hares_types::THERMAL;
 
 fn prepared_single_zone(
     env: &EnvironmentState,
@@ -382,41 +387,11 @@ fn directed_projection_recomputes_after_active_model_switch() {
 }
 
 #[test]
-fn directed_identity_coupled_roots_match_legacy_and_skip_non_delivering_targets() {
-    let env = env_for_temp(20.0, 10.0);
-    let ports = empty_single_zone_ports();
-    let mut solver = prepared_single_zone(&env, &ports, one_zone_solver(&env));
-    solver.diag_coupling_buf = vec![(0, 0.01, 0.0)];
-    let zone = ZoneId(1);
-    let mut reference = solver.clone();
-
-    let expected_heat = reference.solve_ideal_capacity_for_target(zone, 21.0);
-    let heat = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Heating(21.0));
-    assert!(heat > 0.0);
-    assert_eq!(heat.to_bits(), expected_heat.to_bits());
-
-    let expected_cool = reference.solve_ideal_capacity_for_target(zone, 19.0);
-    let cool = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Cooling(19.0));
-    assert!(cool < 0.0);
-    assert_eq!(cool.to_bits(), expected_cool.to_bits());
-
-    let skipped = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Cooling(21.0));
-    assert_eq!(skipped, 0.0);
-    let counters = solver.ideal_capacity_counters();
-    assert_eq!(counters.roots_skipped, 1);
-    assert_eq!(counters.roots_solved, 2);
-    assert_eq!(counters.free_float_projections, 1);
-}
-
-#[test]
-fn directed_floor_buoyancy_never_skips_cooling_and_still_skips_heating() {
+fn directed_interior_convection_folds_two_sided_targets() {
     let env = env_for_temp(24.0, 24.0);
     let ports = empty_single_zone_ports();
     let config = ThermalSolverConfig {
-        floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+        interior_convection_surfaces: vec![discrete_floor_surface()],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
     let mut solver = ThermalSolver::new(
@@ -456,16 +431,19 @@ fn directed_floor_buoyancy_never_skips_cooling_and_still_skips_heating() {
     assert_eq!(counters.roots_solved, 1);
     assert_eq!(counters.floor_folds, 1);
 
-    // A heating bound below the pre-fold free-float temperature is proven
-    // non-delivering even with the monotone floor fold.
+    // Interior convection is two-sided, so a heating bound below the
+    // pre-fold free-float temperature still resolves the full root through
+    // the fold instead of being skipped as a monotone floor fold would be.
     let skipped = solver
         .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Heating(11.0));
     assert_eq!(skipped, 0.0);
-    assert_eq!(solver.ideal_capacity_counters().roots_skipped, 1);
-    assert_eq!(solver.ideal_capacity_counters().floor_folds, 1);
+    let counters = solver.ideal_capacity_counters();
+    assert_eq!(counters.roots_skipped, 0);
+    assert_eq!(counters.roots_solved, 2);
+    assert_eq!(counters.floor_folds, 2);
 
-    // An in-band pair with floor buoyancy skips the heating root and still
-    // pays the cooling root, matching the legacy band selection bitwise.
+    // An in-band pair with interior convection folds both roots and matches
+    // the legacy band selection bitwise.
     let before = solver.ideal_capacity_counters();
     let mut band_reference = solver.clone();
     let expected_band = band_reference.solve_ideal_capacity_for_target(zone, target);
@@ -479,9 +457,9 @@ fn directed_floor_buoyancy_never_skips_cooling_and_still_skips_heating() {
     assert!(band < 0.0);
     assert_eq!(band.to_bits(), expected_band.to_bits());
     let after = solver.ideal_capacity_counters();
-    assert_eq!(after.roots_skipped, before.roots_skipped + 1);
-    assert_eq!(after.roots_solved, before.roots_solved + 1);
-    assert_eq!(after.floor_folds, before.floor_folds + 1);
+    assert_eq!(after.roots_skipped, before.roots_skipped);
+    assert_eq!(after.roots_solved, before.roots_solved + 2);
+    assert_eq!(after.floor_folds, before.floor_folds + 2);
 }
 
 fn two_zone_shortcut_solver(env: &EnvironmentState) -> ThermalSolver {
@@ -570,8 +548,165 @@ fn joint_mixed_active_and_inactive_requests_run_the_full_sensitivity_solve() {
     assert_eq!(counters.joint_sensitivity_responses, 2);
 }
 
+fn window_exchange_config(
+    multi_zone: bool,
+    zone_input_col: usize,
+    surface_input_col: usize,
+) -> ThermalSolverConfig {
+    ThermalSolverConfig {
+        indoor_zone_id: ZoneId(1),
+        multi_zone,
+        interior_exchange: InteriorExchangeConfig {
+            radiation_surfaces: vec![InteriorRadiationSurface {
+                input_col: surface_input_col,
+                area_m2: 10.0,
+                emissivity: 0.9,
+                r_th_k_w: 0.01,
+                temp_from_state: vec![(0, 2.0)],
+                temp_from_ext: Vec::new(),
+                cross_surface_inputs: Vec::new(),
+            }],
+            radiation_enclosures: vec![InteriorRadiationEnclosure {
+                surface_start: 0,
+                surface_len: 1,
+            }],
+            window_surfaces: vec![WindowInteriorConvectionSurface {
+                zone_id: ZoneId(1),
+                zone_state_row: 0,
+                zone_input_col,
+                surface_input_col,
+                radiation_surface_index: 0,
+                diagnostic_index: None,
+                area_m2: 10.0,
+                tilt_deg: 90.0,
+                height_m: 1.2,
+                h_static_w_m2_k: 0.1,
+            }],
+        },
+        ..ThermalSolverConfig::new(ZoneId(1))
+    }
+}
+
+fn single_zone_window_exchange_solver(env: &EnvironmentState) -> ThermalSolver {
+    let model = StateSpaceModel::from_discrete(
+        DMatrix::from_row_slice(1, 1, &[0.5]),
+        DMatrix::from_row_slice(1, 2, &[0.003, 0.0]),
+        DMatrix::from_row_slice(1, 1, &[1.0]),
+        DMatrix::zeros(1, 2),
+    )
+    .unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+        zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
+        ..StateSpaceWiring::default()
+    };
+    let mut solver = ThermalSolver::new(
+        model,
+        wiring,
+        window_exchange_config(false, 0, 1),
+        60.0,
+        env,
+        20.0,
+    )
+    .unwrap();
+    solver.x = DVector::from_vec(vec![20.0]);
+    solver
+}
+
+fn two_zone_window_exchange_solver(env: &EnvironmentState) -> ThermalSolver {
+    let model = StateSpaceModel::from_discrete(
+        DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+        DMatrix::from_row_slice(2, 4, &[0.0, 0.003, 0.0, 0.0, 0.0, 0.0, 0.003, 0.0]),
+        DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]),
+        DMatrix::zeros(2, 4),
+    )
+    .unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+        zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+        zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+        ..StateSpaceWiring::default()
+    };
+    let mut solver = ThermalSolver::new(
+        model,
+        wiring,
+        window_exchange_config(true, 1, 3),
+        60.0,
+        env,
+        20.0,
+    )
+    .unwrap();
+    solver.x = DVector::from_vec(vec![20.0, 20.0]);
+    solver
+}
+
 #[test]
-fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_floor_buoyancy() {
+fn joint_inactive_shortcut_accounts_for_dynamic_window_exchange() {
+    let env = env_for_temp(20.0, 10.0);
+    let mut ports = two_zone_ports();
+    let mut solver = two_zone_window_exchange_solver(&env);
+    solver.prepare_inputs(&ports, &env).unwrap();
+
+    // The linearized free response is 10 C, inside this band. The warmer
+    // glass transfers heat into the zone and takes the exact response above
+    // its cooling bound, so the all-inactive shortcut must not return zero.
+    let requests = [crate::IdealCapacityRequest::band(ZoneId(1), 9.5, 10.5)];
+    let mut caps = Vec::new();
+    solver
+        .solve_ideal_capacities_for_targets(&requests, &mut caps)
+        .unwrap();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        caps[0].1 < 0.0,
+        "the exact window exchange requires cooling, got {:?}",
+        caps[0]
+    );
+
+    ports.thermal[0].add(caps[0].1, 0.0, 0.0, ThermalCategory::HvacCooling);
+    let mut update = DomainUpdate::empty(THERMAL);
+    solver.integrate(&ports, &env, &mut update).unwrap();
+    let actual_c = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(zone, _)| *zone == ZoneId(1))
+        .map(|(_, temp)| *temp)
+        .unwrap();
+    assert!(
+        (actual_c - 10.5).abs() < 2e-9,
+        "the joint exact solve must land on the cooling bound, got {actual_c} C"
+    );
+}
+
+#[test]
+fn directed_band_accounts_for_dynamic_window_exchange() {
+    let env = env_for_temp(20.0, 10.0);
+    let ports = empty_single_zone_ports();
+    let mut solver = single_zone_window_exchange_solver(&env);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let mut reference = solver.clone();
+    let expected = reference.solve_ideal_capacity_for_target(ZoneId(1), 10.5);
+    assert!(
+        expected < 0.0,
+        "the full exact solve must require cooling, got {expected}"
+    );
+
+    let actual = solver.solve_ideal_capacity_for_target_directed(
+        ZoneId(1),
+        crate::IdealCapacityTarget::Band {
+            heating_c: 9.5,
+            cooling_c: 10.5,
+        },
+    );
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "the directed band must not skip the exact window-cooling root"
+    );
+}
+
+#[test]
+fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_interior_convection() {
     let env = env_for_temp(20.0, 10.0);
     let empty_ports = two_zone_ports();
 
@@ -613,7 +748,7 @@ fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_floor_buoyancy() {
     let floor_config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
         multi_zone: true,
-        floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+        interior_convection_surfaces: vec![discrete_floor_surface()],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
     let mut floor_solver = ThermalSolver::new(

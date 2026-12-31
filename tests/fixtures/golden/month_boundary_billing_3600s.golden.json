@@ -1,9 +1,10 @@
 {
   "kind": "dwelling",
+  "physics_profile": "accurate",
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "9e91c310c03b2f33acfa0263b171dc3eb2ff189b95e8eabd1091b8d1febec9f0",
-  "git_head": "447ce4713c2b601fddbe54edc2f93a94af701a5e",
+  "git_head": "01e1d1877794b1cde5f5df27dc5496fbc20f3a58",
   "git_dirty": false,
   "metrics": [
     {
@@ -29,8 +30,8 @@
         "value": null
       },
       "efficiency.hvac_heating_cop": {
-        "bits": "0x4035a32adb131bae",
-        "value": 21.637372677006788
+        "bits": "0x4035a32adb131bb3",
+        "value": 21.637372677006805
       },
       "efficiency.hvac_heating_runtime_fraction": {
         "bits": "0x3fef000000000000",
@@ -42,20 +43,20 @@
       },
       "envelope_loads_kwh": {
         "duct_loss_kwh": {
-          "bits": "0x4063843aff6462ef",
-          "value": 156.1322018585847
+          "bits": "0x40628fb792dfd178",
+          "value": 148.49115890230655
         },
         "hvac_cooling_kwh": {
           "bits": "0x0000000000000000",
           "value": 0.0
         },
         "hvac_heating_kwh": {
-          "bits": "0x4088348614f5ec10",
-          "value": 774.5654696667352
+          "bits": "0x40870544bf49d954",
+          "value": 736.6585679788063
         },
         "infiltration_kwh": {
-          "bits": "0xc03c289cf9d3508a",
-          "value": -28.158645261850815
+          "bits": "0xc03c2770cd7044c3",
+          "value": -28.15406497946675
         },
         "interior_lwr_kwh": {
           "bits": "0x0000000000000000",
@@ -66,20 +67,20 @@
           "value": 132.82920156303777
         },
         "internal_mass_kwh": {
-          "bits": "0x4027a4b8b2182581",
-          "value": 11.821721616218158
+          "bits": "0x402799cf19114131",
+          "value": 11.800408156734735
         },
         "opaque_conduction_kwh": {
-          "bits": "0xc073e451511874f2",
-          "value": -318.2698527293534
+          "bits": "0xc080a8c6e05391c3",
+          "value": -533.0971075562342
         },
         "ventilation_kwh": {
-          "bits": "0xc069907336d116fe",
-          "value": -204.51406422460417
+          "bits": "0xc0698ff74acb1760",
+          "value": -204.49893703142425
         },
         "window_conduction_kwh": {
-          "bits": "0xc06868f628d37362",
-          "value": -195.28004876421898
+          "bits": "0xc067ca9b0036fc0f",
+          "value": -190.3314210008543
         },
         "window_solar_kwh": {
           "bits": "0x4049965447365046",
@@ -91,8 +92,8 @@
         "value": 0.0
       },
       "grid_interaction_metrics.peak_import_kw": {
-        "bits": "0x4014e1c46be8e9cf",
-        "value": 5.2204758511456495
+        "bits": "0x4014db97090a8297",
+        "value": 5.214443341509329
       },
       "metrics_reliability": "Reliable",
       "nan_step_count": 0,
@@ -102,8 +103,8 @@
           "value": 0.05
         },
         "hvac_heating": {
-          "bits": "0x3fd58d68ea372c1f",
-          "value": 0.33675597069367486
+          "bits": "0x3fd52156ce6faed5",
+          "value": 0.33015985641280327
         },
         "lighting": {
           "bits": "0x3fd9e7f78154ffd3",
@@ -126,21 +127,21 @@
           "value": 0.01995
         },
         "water_heating": {
-          "bits": "0x3ff6822da0edd853",
-          "value": 1.4067817961017866
+          "bits": "0x3ff6822e79db366f",
+          "value": 1.4067826042186444
         }
       },
       "peak_power_kw.rolling.peak_15min_kw": {
-        "bits": "0x4014e1c46be8e9cf",
-        "value": 5.2204758511456495
+        "bits": "0x4014db97090a8297",
+        "value": 5.214443341509329
       },
       "peak_power_kw.rolling.peak_30min_kw": {
-        "bits": "0x4014e1c46be8e9cf",
-        "value": 5.2204758511456495
+        "bits": "0x4014db97090a8297",
+        "value": 5.214443341509329
       },
       "peak_power_kw.rolling.peak_60min_kw": {
-        "bits": "0x4014e1c46be8e9cf",
-        "value": 5.2204758511456495
+        "bits": "0x4014db97090a8297",
+        "value": 5.214443341509329
       },
       "renewable_energy_fraction": {
         "bits": null,
@@ -159,16 +160,16 @@
         "value": 288.0
       },
       "total_energy_kwh.gross_consumption_kwh": {
-        "bits": "0x4076a8ad71b49222",
-        "value": 362.5423447660015
+        "bits": "0x40768ca807f5fca6",
+        "value": 360.79102321709286
       },
       "total_energy_kwh.gross_pv_generation_kwh": {
         "bits": "0x0000000000000000",
         "value": 0.0
       },
       "total_energy_kwh.net_energy_kwh": {
-        "bits": "0x4076a8ad71b49222",
-        "value": 362.5423447660015
+        "bits": "0x40768ca807f5fca6",
+        "value": 360.79102321709286
       },
       "total_energy_kwh.per_end_use": {
         "hvac_cooling": {
@@ -176,8 +177,8 @@
           "value": 14.4
         },
         "hvac_heating": {
-          "bits": "0x4041e616ef6d9329",
-          "value": 35.797574928763716
+          "bits": "0x404105d81674f75f",
+          "value": 34.045656973946045
         },
         "lighting": {
           "bits": "0x40462ea580f78f52",
@@ -200,8 +201,8 @@
           "value": 5.7456
         },
         "water_heating": {
-          "bits": "0x4060ea467b2d64e6",
-          "value": 135.32110365739862
+          "bits": "0x4060ea4b5dee60ce",
+          "value": 135.3217000633071
         }
       },
       "unmet_load_hours": {
@@ -282,9 +283,9 @@
         },
         {
           "name": "energy_charge_usd",
-          "digest": "58e6d7fe42e9596d324ef7c106de67897d51b7536effebcc617b6d3673c0daf9",
+          "digest": "5e42cd3ee3910e8c451800ca8e6a79482ca27219e4e6c2126deaae0468b04e4a",
           "blocks": [
-            "58e6d7fe42e9596d324ef7c106de67897d51b7536effebcc617b6d3673c0daf9"
+            "5e42cd3ee3910e8c451800ca8e6a79482ca27219e4e6c2126deaae0468b04e4a"
           ]
         },
         {
@@ -310,23 +311,23 @@
         },
         {
           "name": "net_bill_usd",
-          "digest": "742b626dbb41648560d08adacf329fe4b1470fe70f9ce1ff93c2e0586ae66f3f",
+          "digest": "e1da556b28c618445615e40aad73e4eea821db6366dfcb0564ab1085a6cb4361",
           "blocks": [
-            "742b626dbb41648560d08adacf329fe4b1470fe70f9ce1ff93c2e0586ae66f3f"
+            "e1da556b28c618445615e40aad73e4eea821db6366dfcb0564ab1085a6cb4361"
           ]
         },
         {
           "name": "peak_demand_kw",
-          "digest": "13fa2946829efed58d3eb1b7f3b927b693e5b877b87d2a93a97a66a125a19772",
+          "digest": "5e4657dd144750c724eb2b9f76e9664b5ac5dec0903f28286b25b3cfa8a4784d",
           "blocks": [
-            "13fa2946829efed58d3eb1b7f3b927b693e5b877b87d2a93a97a66a125a19772"
+            "5e4657dd144750c724eb2b9f76e9664b5ac5dec0903f28286b25b3cfa8a4784d"
           ]
         },
         {
           "name": "total_import_kwh",
-          "digest": "2d616c78866a2fa467fe66dff0f7c04af5757b2e7b49ad01067c3fed987a84ac",
+          "digest": "9cf0fe4aacc2732bdf6eb5186eb6bc2e53a5b150b02f77d65937fdd3177f66ca",
           "blocks": [
-            "2d616c78866a2fa467fe66dff0f7c04af5757b2e7b49ad01067c3fed987a84ac"
+            "9cf0fe4aacc2732bdf6eb5186eb6bc2e53a5b150b02f77d65937fdd3177f66ca"
           ]
         },
         {
@@ -509,29 +510,29 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "0c4c395d7ed2a2fa34ef51de1533b11c9c816a07c99d7059c91985fbed57a394",
+          "digest": "04624c6f4267fbdb4c7a3bde9c4f6ad2be5511cd26e272834b433671fff892d6",
           "blocks": [
-            "be30d1deca50966a19d604557ebd6c3a2bdb537d312e9ab049ed0db4e227aeee",
-            "739fa79d07be26847561c45c32ed6ffb7919b48ae577908092787f21ef2b96b6",
-            "fb58006069ce671c0f1f896eda53ef51df9f54b7886ee7780951e09acaa84f25"
+            "844524c7e82b74593145886c900633463f4ea1aaf9d58e7c3ef69800c479cb50",
+            "3083c22ca7f41a52ea1098f29d926c8e804f71a9bd28f4acdd800a34a49e2171",
+            "ce105a32b3c68efbb2f73430a0cbf371cbdea338f0581e3bbdb958102042580a"
           ]
         },
         {
           "name": "Total Gas Power (therms/hour)",
-          "digest": "021325e0b46a36b72207c855b46ee1933109f98cdb80820545d68aecf1e04839",
+          "digest": "fbb2a17b801d5a7f5bf739c0ea201c40a736129debddcc0c70af6675c1755489",
           "blocks": [
-            "aff0b2facc2da84b77d95d028e1b135a95c4cec090649da261011f8c7c021c5f",
-            "eafd87398ae7986bdaa120a629f167e5ae37486a54cb105177c99538021ea92e",
-            "8a8d42946e3796bf9d4341b3e89d18714075a54ebb635a9da5e1f4e8d40b95d1"
+            "c96e8cb66ca91e7e48560f0fae548cb3eff3787cc5b56450b1867e4a1997b5e1",
+            "66ea1c1e2207dbe202ae70945b0b05b64601fd11981da7c0b4808690a7c65d5f",
+            "1a13f2cd5ff8f16f68469570b9e9c128ae6fb0980f2943dfb6f4f3a261fa1156"
           ]
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "a8ff80d92ffc44a4de0041288fba0486923fe68e5d6862702c17a3f47fd65ad9",
+          "digest": "915eb720fb6ce42611a7e8891bb2eacd9be633e00986131afd3cfde7c78e30ad",
           "blocks": [
-            "27f399f82b504f41e7d71abb5ea390fd6edae8d9ae17fd465b87ec6526a715df",
-            "62e4e0d730697ef68bd4bf1ed90727865d4d4fe61f394d45fdad490fd207319f",
-            "482389c49ed625630d5b3c2bc883524043bd6b1d6b73dfd3585deeda8fe3cfe9"
+            "12fd2e5bdf6a8dbf2a1cdeb8bb335754148b99d41257c66ef59ef8b0714bb832",
+            "54a3a19ddd7c2325e1561ce3f194d3ab7d04061202b675e2d588429e810cb4f1",
+            "61ec941bbc11247505c7b827fd618ac2a37473db52b983f15886b40967cd850e"
           ]
         },
         {
@@ -545,29 +546,29 @@
         },
         {
           "name": "Temperature - Indoor (C)",
-          "digest": "3758ed6d95ed5f66b1bd0258f3414a4b5c1531fe42cb9c459de52ebbd77e4a58",
+          "digest": "611b3e567603a948a76932ebe637072847f63e18173276aa563bbe99555cc614",
           "blocks": [
-            "b6f71d5606fd7eb299d595d0aff910c563002844fa50080192d5e6d5e9b3e539",
-            "25338f5332770cd3d55cfdb42dbfeb8128beb5de5fff323ca3cc84f95cee8acc",
-            "7708f21c6e7fb17e8c0b871370733b287dfe59d77748c1abe78947a2371f2867"
+            "0e59508c864d1e851c98cf8058466f615bdcecee6ca785ed8ae4bc1c23d57fe4",
+            "2dd3f2ab5aadfd07243d6258c3b43d3b632b72fd709b0b78e224efa6e7e0788d",
+            "d6503f2ab2fa22d6a3e222d320d0e6ef568258d9c8752ac7b8bfee9c8835b884"
           ]
         },
         {
           "name": "Gas Furnace Electric Power (kW)",
-          "digest": "a5ddbbb53cbea10cf8bb17e45b2b61aeba7dd0ee8a8ff3dd23bcd2826c1fb952",
+          "digest": "1b24613e0a9af9ca9a520739d85a642381a71fe00c74f7c0f9e945e9fd891393",
           "blocks": [
-            "931f5731953c29971e7a2797751760ea888da850c1d63bfd6a8c85e2639554ae",
-            "d55303d17a09e529e128761629b7362284ea8aa78478c09cecb69ffe01dee9bf",
-            "8f082931fb16aa9e907f69b7b4af1f3bc8af33ea855fb2fc6c0577901b862a36"
+            "74158f7a296327bde87563117c413595a3f577f18d248940681b42916244a446",
+            "1267f5b185b125de38168379b6c14a1a6de33bab80350098d3ab9b002fd2fcf9",
+            "b18d6993d6d2afc2bc74b0fd2aab409310d80966886fd10330748f76feb05166"
           ]
         },
         {
           "name": "Gas Furnace Gas Power (therms/hour)",
-          "digest": "021325e0b46a36b72207c855b46ee1933109f98cdb80820545d68aecf1e04839",
+          "digest": "fbb2a17b801d5a7f5bf739c0ea201c40a736129debddcc0c70af6675c1755489",
           "blocks": [
-            "aff0b2facc2da84b77d95d028e1b135a95c4cec090649da261011f8c7c021c5f",
-            "eafd87398ae7986bdaa120a629f167e5ae37486a54cb105177c99538021ea92e",
-            "8a8d42946e3796bf9d4341b3e89d18714075a54ebb635a9da5e1f4e8d40b95d1"
+            "c96e8cb66ca91e7e48560f0fae548cb3eff3787cc5b56450b1867e4a1997b5e1",
+            "66ea1c1e2207dbe202ae70945b0b05b64601fd11981da7c0b4808690a7c65d5f",
+            "1a13f2cd5ff8f16f68469570b9e9c128ae6fb0980f2943dfb6f4f3a261fa1156"
           ]
         },
         {
@@ -581,11 +582,11 @@
         },
         {
           "name": "Electric Resistance Water Heater Electric Power (kW)",
-          "digest": "5d3d4d7372a5decba4f937d0e8e3a47de32b7795916597a8d590185319d9ef77",
+          "digest": "66254e5d3f9f9493b255222ab6a6d5c0405d06273fe78e99335d8ef1dcefe620",
           "blocks": [
-            "684c06df23489c926648e536f15dbb340ecb8d492cd32ad1ef4d6c9ae983955c",
-            "119f108bab60cc33b573cc8070400d3bea35edbc0ae7afb27a791cefb040a7ec",
-            "31d2bb70879e84a7b5386c8bd160657447c830df6c412012b50814581f6a5a20"
+            "750f05535b1768f832e0ed157e079fd1fab04de52771b56dbc4f78791d4a207e",
+            "1c852f3ab729024a405f11d9936a31d4ad36ca71558c249537fa9cff8e4fa1d3",
+            "da215f83aabf3609abc81dbafdb91e2c569c841f50e0fd7e42954320996b3c97"
           ]
         },
         {
@@ -680,11 +681,11 @@
         },
         {
           "name": "HVAC Heating End Use Electric Power (kW)",
-          "digest": "a5ddbbb53cbea10cf8bb17e45b2b61aeba7dd0ee8a8ff3dd23bcd2826c1fb952",
+          "digest": "1b24613e0a9af9ca9a520739d85a642381a71fe00c74f7c0f9e945e9fd891393",
           "blocks": [
-            "931f5731953c29971e7a2797751760ea888da850c1d63bfd6a8c85e2639554ae",
-            "d55303d17a09e529e128761629b7362284ea8aa78478c09cecb69ffe01dee9bf",
-            "8f082931fb16aa9e907f69b7b4af1f3bc8af33ea855fb2fc6c0577901b862a36"
+            "74158f7a296327bde87563117c413595a3f577f18d248940681b42916244a446",
+            "1267f5b185b125de38168379b6c14a1a6de33bab80350098d3ab9b002fd2fcf9",
+            "b18d6993d6d2afc2bc74b0fd2aab409310d80966886fd10330748f76feb05166"
           ]
         },
         {
@@ -698,11 +699,11 @@
         },
         {
           "name": "Water Heating End Use Electric Power (kW)",
-          "digest": "5d3d4d7372a5decba4f937d0e8e3a47de32b7795916597a8d590185319d9ef77",
+          "digest": "66254e5d3f9f9493b255222ab6a6d5c0405d06273fe78e99335d8ef1dcefe620",
           "blocks": [
-            "684c06df23489c926648e536f15dbb340ecb8d492cd32ad1ef4d6c9ae983955c",
-            "119f108bab60cc33b573cc8070400d3bea35edbc0ae7afb27a791cefb040a7ec",
-            "31d2bb70879e84a7b5386c8bd160657447c830df6c412012b50814581f6a5a20"
+            "750f05535b1768f832e0ed157e079fd1fab04de52771b56dbc4f78791d4a207e",
+            "1c852f3ab729024a405f11d9936a31d4ad36ca71558c249537fa9cff8e4fa1d3",
+            "da215f83aabf3609abc81dbafdb91e2c569c841f50e0fd7e42954320996b3c97"
           ]
         },
         {
@@ -752,11 +753,11 @@
         },
         {
           "name": "Temperature - Attic (C)",
-          "digest": "26030be09b72b931c59a30259f353bcc888e61d2e017b29016cd3a35c5619224",
+          "digest": "20855d597754f55bfdaba8fbf08602a59ada76847403ecb46e92efd8ef0f4b74",
           "blocks": [
-            "460c8abd30f0bc1b59bbca50e8988c53881b0605c524e169887db17155fc4a6d",
-            "9a449ca75036e40ef6a1f76a32745166bb4ff9b4db0e75b0c6938539471e2755",
-            "ed61bc84d1525d75c5c029f8b5605ef06ce2953c3d8ffc6cf3933301a822b464"
+            "1d257f6343a99459d0953be5c794de4aa4661bba384348ccba9f4e541d48ef1a",
+            "de842ce7d7cd36c02585274810d45e7e9b7985182af8f0c734c19c27ea8e32e1",
+            "2eb26af71b9ada5ba501403f80fc77b1ef47503cfcb3b7185fd1e04ac42e98a8"
           ]
         },
         {
@@ -971,21 +972,21 @@
     "discarded_state_energy_wh": 0.0,
     "energy_closure": {
       "system": {
-        "delivered_end_use_wh": 1065375.5174062385,
-        "residual_wh": 4.256435204297304e-10,
-        "stored_delta_wh": -6420.982063132329,
-        "tolerance_gross_wh": 11075754.522838918
+        "delivered_end_use_wh": 1019828.2202735511,
+        "residual_wh": -2.9831426218152046e-10,
+        "stored_delta_wh": -7083.0145148426645,
+        "tolerance_gross_wh": 10919738.223642217
       },
       "zones": [
         {
-          "delivered_end_use_wh": 909243.3155476537,
+          "delivered_end_use_wh": 871337.0613712441,
           "zone": 1,
-          "zone_air_stored_wh": -226.93945725963226
+          "zone_air_stored_wh": -232.23292919526762
         },
         {
-          "delivered_end_use_wh": 156132.20185858494,
+          "delivered_end_use_wh": 148491.15890230675,
           "zone": 2,
-          "zone_air_stored_wh": -1248.9203250526075
+          "zone_air_stored_wh": -1249.1323905529923
         }
       ]
     },
@@ -1001,8 +1002,8 @@
         "residuals": {
           "cooling_load": 0.0,
           "heating_load": 0.0,
-          "max_temperature_c": 0.012004067572704002,
-          "min_temperature_c": 0.020822170902772275,
+          "max_temperature_c": 0.010925980385835032,
+          "min_temperature_c": 0.019278478737370985,
           "worst_zone": 2
         }
       }

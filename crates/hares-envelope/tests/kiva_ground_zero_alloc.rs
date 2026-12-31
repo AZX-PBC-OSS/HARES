@@ -8,8 +8,8 @@
 use std::collections::HashMap;
 
 use hares_envelope::{
-    FloorBuoyancySurface, GroundDomainInitialization, GroundDriver, GroundInterface,
-    GroundInterfaceReconstruction, InfiltrationMethod, InteriorLwrMethod, InteriorLwrZoneConfig,
+    GroundDomainInitialization, GroundDriver, GroundInterface, GroundInterfaceReconstruction,
+    InfiltrationMethod, InteriorConvectionSurface, InteriorLwrMethod, InteriorLwrZoneConfig,
     InteriorSurfaceInfo, KivaGroundDomainConfig, OutputMapping, StateSpaceModel, StateSpaceWiring,
     ThermalSolver, ThermalSolverConfig,
 };
@@ -168,15 +168,14 @@ fn cross_source_kiva_zero_alloc_solver() -> (ThermalSolver, hares_types::Environ
                 cross_sources: vec![(2, 0.5)],
             }),
         }],
-        floor_buoyancy_surfaces: vec![FloorBuoyancySurface {
+        interior_convection_surfaces: vec![InteriorConvectionSurface {
             surface_input_col: 1,
             zone_state_row: 0,
             zone_input_col: 2,
             diagnostic_index: None,
             area_m2: 48.0,
-            c_up_w_m2_k43: 1.52,
+            tilt_deg: 180.0,
             h_static_w_m2_k: 0.948,
-            x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: vec![(0, 1.0)],
             temp_from_ext: Vec::new(),

@@ -13,12 +13,11 @@ use hares_envelope::boundary_rc::{
 };
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, ExteriorSurfaceInfo,
-    FilmCoefficientModel, FloorBuoyancySurface, GroundDomainInitialization, GroundDomainSnapshot,
-    GroundDriver, GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod,
-    InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSurfaceInfo,
-    KivaGroundDomainConfig, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
-    ThermalSolverConfig, ThermalSolverError,
+    GroundDomainInitialization, GroundDomainSnapshot, GroundDriver, GroundInterface,
+    GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionSurface,
+    InteriorLwrZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig, OutputMapping,
+    StateSpaceModel, StateSpaceWiring, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase,
+    ThermalSnapshot, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
 };
 use hares_physics::kiva_2d::{
     DailyWeather, FoundationFace, GroundDomain2DConfig, HarmonicWeather, InitializationMode,
@@ -138,15 +137,10 @@ fn build_solver_with_face(
         face,
         below_grade_depth_m,
         extra_domain,
-        false,
         1.0,
     )
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test fixture builder assembles the solver's independent configuration dimensions"
-)]
 fn build_solver_with_face_and_tarp(
     interface_path: InterfacePath,
     with_infiltration: bool,
@@ -154,7 +148,6 @@ fn build_solver_with_face_and_tarp(
     face: FoundationFace,
     below_grade_depth_m: f64,
     extra_domain: Option<(GroundDomain2DConfig, f64)>,
-    per_step_tarp: bool,
     first_domain_wind_factor: f64,
 ) -> Result<(ThermalSolver, EnvironmentState, FixtureInfo), ThermalSolverError> {
     let zone_inputs = vec![ZoneInput {
@@ -197,7 +190,7 @@ fn build_solver_with_face_and_tarp(
         precomputed_rc: Vec::new(),
         exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: fallback_r,
-        r_film_interior_m2_k_w: if per_step_tarp { 1.0 } else { 0.12 },
+        r_film_interior_m2_k_w: 0.12,
         r_film_exterior_m2_k_w: 0.0,
         framing_factor: None,
         interior_emissivity: 0.9,
@@ -246,27 +239,6 @@ fn build_solver_with_face_and_tarp(
         node_index: rc.node_index.clone(),
     };
     let diag = &diagnostics.boundaries[0];
-    let convection_injection = if per_step_tarp {
-        let info = rc
-            .layer_info
-            .get(&0)
-            .expect("TARP fixture needs an RC node");
-        Some(InteriorConvectionInjection {
-            surface_state_index: rc.node_index[&info.inner_node],
-            zone_state_index: zone_state_row,
-            area_m2: boundary_area_m2,
-            tilt_deg: if face == FoundationFace::Floor {
-                180.0
-            } else {
-                90.0
-            },
-            static_r_film_int_m2_k_w: diag.r_film_int_m2_k_w,
-            c_surface_j_k: rc.node_capacitances[&info.inner_node],
-            c_zone_j_k: zone_caps[0],
-        })
-    } else {
-        None
-    };
     let (state_index, conductance_w_k) = match interface_path {
         InterfacePath::OuterNode => {
             let info = rc.layer_info.get(&0).expect("outer node info");
@@ -349,12 +321,6 @@ fn build_solver_with_face_and_tarp(
             conductance_w_k,
             reconstruction,
         }],
-        film_coefficient_model: if per_step_tarp {
-            FilmCoefficientModel::PerStepTarp
-        } else {
-            FilmCoefficientModel::AshraeSimple
-        },
-        interior_convection_injections: convection_injection.into_iter().collect(),
         ..ThermalSolverConfig::new(ZONE)
     };
     config.ground_domains = ground_domains;
@@ -544,31 +510,6 @@ fn kiva_wall_interface_remains_stable_and_closes_energy_across_multi_step_runs()
 }
 
 #[test]
-fn kiva_interface_rejects_diagonal_convection_correction_at_construction() {
-    let result = build_solver_with_face_and_tarp(
-        InterfacePath::OuterNode,
-        false,
-        InitializationKind::ApproximateHarmonic,
-        FoundationFace::Floor,
-        0.0,
-        None,
-        true,
-        1.0,
-    );
-    let err = match result {
-        Ok(_) => panic!("PerStepTarp must not combine with KivaInterface ground coupling"),
-        Err(err) => err,
-    };
-    assert!(
-        matches!(err, ThermalSolverError::Configuration(_)),
-        "the rejection must be a typed configuration error: {err:?}"
-    );
-    let message = err.to_string();
-    assert!(message.contains("KivaInterface"), "{message}");
-    assert!(message.contains("PerStepTarp"), "{message}");
-}
-
-#[test]
 fn prepare_and_ideal_capacity_solves_leave_kiva_state_unchanged_until_integrate() {
     let (mut solver, env, _) = build_solver(
         InterfacePath::OuterNode,
@@ -694,7 +635,6 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
             FoundationFace::Wall,
             2.0,
             None,
-            false,
             1.0e308,
         )
         .unwrap()
@@ -708,7 +648,6 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
         FoundationFace::Wall,
         2.0,
         None,
-        false,
         1.0,
     )
     .unwrap();
@@ -1179,16 +1118,15 @@ fn build_cross_source_kiva_solver(
         GroundDomainInitialization::ApproximateHarmonic(harmonic_constant(10.0)),
         1.0,
     );
-    let floor_buoyancy_surfaces = if with_floor_buoyancy {
-        vec![FloorBuoyancySurface {
+    let interior_convection_surfaces = if with_floor_buoyancy {
+        vec![InteriorConvectionSurface {
             surface_input_col: 1,
             zone_state_row: 0,
             zone_input_col: 2,
             diagnostic_index: None,
             area_m2: AREA_M2,
-            c_up_w_m2_k43: 1.52,
+            tilt_deg: 180.0,
             h_static_w_m2_k: 0.948,
-            x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: vec![(0, 1.0)],
             temp_from_ext: Vec::new(),
@@ -1261,7 +1199,7 @@ fn build_cross_source_kiva_solver(
         interior_lwr_method: InteriorLwrMethod::ScriptF,
         exterior_surfaces,
         interior_lwr_zones: vec![lwr_zone],
-        floor_buoyancy_surfaces,
+        interior_convection_surfaces,
         ground_domains: vec![setup],
         ground_interfaces: vec![GroundInterface {
             driver,

@@ -7,6 +7,8 @@ weather_dir = "tests/fixtures/resstock/2025.1/weather"
 version = "2025.1"
 duration = 172800
 
+physics_profile = "accurate"
+
 [fleet]
 frequency = "hourly"
 selection = "verbosity-2"

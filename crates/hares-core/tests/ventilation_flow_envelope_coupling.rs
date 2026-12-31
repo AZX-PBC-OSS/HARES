@@ -311,6 +311,39 @@ fn prepared_duct_context_carries_the_configured_mechanical_direction() {
     }
 }
 
+/// An HPXML dwelling has no scheduled-combination declaration, so its
+/// unbalanced fan keeps the quadrature airflow combination through the real
+/// document and equipment assembly path.
+#[test]
+fn hpxml_unbalanced_ventilation_defaults_to_quadrature_combination() {
+    let mut dwelling = hpxml_dwelling(
+        &ventilation_fan_block("exhaust only", ""),
+        fixture_weather(FIXTURE_WINTER_EPW),
+        WINTER_MONTH,
+        WINTER_START_DAY,
+        1,
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .config()
+            .ventilation
+            .scheduled_combination,
+        hares_envelope::ScheduledVentilationCombination::Quadrature
+    );
+
+    dwelling.step().expect("the unbalanced fan step succeeds");
+    let gains = dwelling.thermal_solver().component_gains();
+    assert!(gains.forced_vent_m3_s > 0.0);
+    let natural = gains.raw_infiltration_m3_s + gains.natural_vent_m3_s;
+    let expected = (natural * natural + gains.forced_vent_m3_s * gains.forced_vent_m3_s).sqrt();
+    assert!(
+        (gains.total_airflow_m3_s - expected).abs() < 1e-12,
+        "HPXML must retain quadrature flow {expected} m3/s, got {} m3/s",
+        gains.total_airflow_m3_s
+    );
+}
+
 /// A fan stopped by control for this step contributes no mechanical flow to
 /// this step's prepared duct context. The context must not retain the prior
 /// running step's effective flow until after ideal-capacity evaluation.

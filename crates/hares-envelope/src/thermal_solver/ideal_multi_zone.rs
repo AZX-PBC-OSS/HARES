@@ -1,11 +1,11 @@
 //! Simultaneous multi-zone ideal-HVAC capacity back-solve.
 //!
 //! The coupled multi-zone solve reuses the step's fixed coupling operator
-//! factorization (full-column Woodbury or PerStepTarp diagonal) and the
-//! doorway Green's operator to form the exact `K x K` zone-temperature
-//! sensitivity matrix `S`. All active targets are then solved together with a
-//! preallocated pivoted general solver, so conductive partitions and doorway
-//! mixing are accounted for exactly in one step.
+//! factorization (full-column Woodbury) and the doorway Green's operator to
+//! form the exact `K x K` zone-temperature sensitivity matrix `S`. All active
+//! targets are then solved together with a preallocated pivoted general
+//! solver, so conductive partitions and doorway mixing are accounted for
+//! exactly in one step.
 
 use hares_types::ZoneId;
 
@@ -77,10 +77,10 @@ impl IdealCapacityRequest {
     }
 }
 
-const TARGET_KIND_HEATING: u8 = 0;
-const TARGET_KIND_FIXED: u8 = 1;
-const TARGET_KIND_BAND: u8 = 2;
-const TARGET_KIND_COOLING: u8 = 3;
+pub(super) const TARGET_KIND_HEATING: u8 = 0;
+pub(super) const TARGET_KIND_FIXED: u8 = 1;
+pub(super) const TARGET_KIND_BAND: u8 = 2;
+pub(super) const TARGET_KIND_COOLING: u8 = 3;
 
 fn decompose_target(target: IdealCapacityTarget) -> (u8, f64, f64) {
     match target {
@@ -376,10 +376,10 @@ impl ThermalSolver {
     fn joint_background_prefix(&mut self) -> Result<(), ThermalSolverError> {
         let mut late_delta_applied = false;
         {
-            let base_background = if self.config.floor_buoyancy_surfaces.is_empty() {
+            let base_background = if !self.config.has_nonlinear_interior_exchange() {
                 &self.last_u
             } else {
-                &self.floor_buoyancy_pre_u
+                &self.interior_convection_pre_u
             };
             self.ideal_background_buf.copy_from(base_background);
             if self.input_phase == ThermalInputPhase::Prepared {
@@ -468,8 +468,10 @@ impl ThermalSolver {
         if self.ideal_response_buf.len() != n_states {
             self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
         }
-        if self.ideal_floor_trial_u.len() != input_dim {
-            self.ideal_floor_trial_u = nalgebra::DVector::zeros(input_dim).into();
+        if self.config.has_nonlinear_interior_exchange()
+            && self.ideal_convection_trial_u.len() != input_dim
+        {
+            self.ideal_convection_trial_u = nalgebra::DVector::zeros(input_dim).into();
         }
 
         // Raw uncoupled next state with every requested zone input column
@@ -547,15 +549,15 @@ impl ThermalSolver {
             self.ideal_neutral_buf[pos] = non_port_w + non_hvac_w;
         }
 
-        let floor_count = self.config.floor_buoyancy_surfaces.len();
+        let convection_surface_count = self.config.interior_convection_surfaces.len();
         // Zero-extra-work all-inactive shortcut: with no fixed request, no
-        // floor-buoyancy surface, exactly-zero neutral buffers (bitwise), and
-        // every base temperature already inside its one-sided or band
+        // nonlinear interior exchange, exactly-zero neutral buffers (bitwise),
+        // and every base temperature already inside its one-sided or band
         // inactive region, the full active set starts empty, the first
         // system solve returns the neutral buffers unchanged, and the success
         // loop publishes zero for every request. Return that same result
         // before paying for sensitivity responses or the active-set loop.
-        let all_inactive = floor_count == 0
+        let all_inactive = !self.config.has_nonlinear_interior_exchange()
             && (0..request_count).all(|pos| self.ideal_neutral_buf[pos].to_bits() == 0)
             && (0..request_count).all(|pos| {
                 let base_temp = self.ideal_base_temps[pos];
@@ -635,11 +637,17 @@ impl ThermalSolver {
                 self.ideal_gain_matrix[row_pos * request_count + col_pos] = sensitivity;
             }
             self.ideal_response_buf = response;
+            if self.config.interior_exchange.is_active() {
+                self.store_multi_zone_response_rows(col_pos);
+            }
         }
 
-        if floor_count > 0 {
-            self.compute_ideal_floor_coefficients(request_count, floor_count)?;
-            self.ideal_floor_flux.fill(0.0);
+        if convection_surface_count > 0 {
+            self.compute_ideal_convection_coefficients(request_count, convection_surface_count)?;
+            self.ideal_convection_flux.fill(0.0);
+        }
+        if self.config.interior_exchange.is_active() {
+            return self.solve_joint_exact_capacities(request_count, out);
         }
 
         for pos in 0..request_count {
@@ -652,7 +660,8 @@ impl ThermalSolver {
             };
         }
 
-        let max_iterations = 2 * request_count + 4 + if floor_count > 0 { 36 } else { 0 };
+        let max_iterations =
+            2 * request_count + 4 + if convection_surface_count > 0 { 36 } else { 0 };
         for iteration in 0..=max_iterations {
             self.solve_active_band_system(request_count)?;
             self.evaluate_joint_final_temps(request_count);
@@ -711,8 +720,8 @@ impl ThermalSolver {
                     _ => {}
                 }
             }
-            let floor_changed = if floor_count > 0 {
-                self.compute_ideal_floor_fluxes(request_count, floor_count)?
+            let floor_changed = if convection_surface_count > 0 {
+                self.compute_ideal_convection_fluxes(request_count, convection_surface_count)?
             } else {
                 false
             };
@@ -775,11 +784,12 @@ impl ThermalSolver {
                         * self.ideal_neutral_buf[col_pos];
                 }
             }
-            let floor_count = self.config.floor_buoyancy_surfaces.len();
-            if floor_count > 0 {
-                for surface in 0..floor_count {
-                    rhs -= self.ideal_floor_coeff[row_pos * floor_count + surface]
-                        * self.ideal_floor_flux[surface];
+            let convection_surface_count = self.config.interior_convection_surfaces.len();
+            if convection_surface_count > 0 {
+                for surface in 0..convection_surface_count {
+                    rhs -= self.ideal_convection_coeff
+                        [row_pos * convection_surface_count + surface]
+                        * self.ideal_convection_flux[surface];
                 }
             }
             self.ideal_rhs_buf[p] = rhs;
@@ -823,30 +833,30 @@ impl ThermalSolver {
     }
 
     fn evaluate_joint_final_temps(&mut self, request_count: usize) {
-        let floor_count = self.config.floor_buoyancy_surfaces.len();
+        let convection_surface_count = self.config.interior_convection_surfaces.len();
         for row_pos in 0..request_count {
             let mut value = self.ideal_base_temps[row_pos];
             for col_pos in 0..request_count {
                 value += self.ideal_gain_matrix[row_pos * request_count + col_pos]
                     * self.ideal_capacities[col_pos];
             }
-            for surface in 0..floor_count {
-                value += self.ideal_floor_coeff[row_pos * floor_count + surface]
-                    * self.ideal_floor_flux[surface];
+            for surface in 0..convection_surface_count {
+                value += self.ideal_convection_coeff[row_pos * convection_surface_count + surface]
+                    * self.ideal_convection_flux[surface];
             }
             self.ideal_final_temps[row_pos] = value;
         }
     }
 
-    fn compute_ideal_floor_coefficients(
+    fn compute_ideal_convection_coefficients(
         &mut self,
         request_count: usize,
-        floor_count: usize,
+        convection_surface_count: usize,
     ) -> Result<(), ThermalSolverError> {
         let n_states = self.model.state_dim();
-        for surface_index in 0..floor_count {
+        for surface_index in 0..convection_surface_count {
             let (zone_input_col, surface_input_col) = {
-                let surface = &self.config.floor_buoyancy_surfaces[surface_index];
+                let surface = &self.config.interior_convection_surfaces[surface_index];
                 (surface.zone_input_col, surface.surface_input_col)
             };
             let mut raw = std::mem::take(&mut self.ideal_raw_buf);
@@ -867,7 +877,7 @@ impl ThermalSolver {
             if let Err(err) = result {
                 self.ideal_response_buf = response;
                 return Err(ThermalSolverError::IdealCapacitySolveFailed {
-                    detail: format!("floor-buoyancy transfer response failed: {err}"),
+                    detail: format!("interior-convection transfer response failed: {err}"),
                 });
             }
             for row_pos in 0..request_count {
@@ -881,47 +891,48 @@ impl ThermalSolver {
                 let coeff = (model.c().row(output_idx) * &*response)[0]
                     + model.d()[(output_idx, zone_input_col)]
                     - model.d()[(output_idx, surface_input_col)];
-                self.ideal_floor_coeff[row_pos * floor_count + surface_index] = coeff;
+                self.ideal_convection_coeff[row_pos * convection_surface_count + surface_index] =
+                    coeff;
             }
             self.ideal_response_buf = response;
         }
         Ok(())
     }
 
-    fn compute_ideal_floor_fluxes(
+    fn compute_ideal_convection_fluxes(
         &mut self,
         request_count: usize,
-        floor_count: usize,
+        convection_surface_count: usize,
     ) -> Result<bool, ThermalSolverError> {
-        let mut trial = std::mem::take(&mut self.ideal_floor_trial_u);
+        let mut trial = std::mem::take(&mut self.ideal_convection_trial_u);
         trial.copy_from(&self.ideal_background_buf);
         for pos in 0..request_count {
             let zone_idx = self.ideal_order[pos];
             let (_, input_col, _) = self.zone_solve_indices[zone_idx];
             trial[input_col] = self.ideal_capacities[pos];
         }
-        let result = self.floor_buoyancy_fluxes(&trial);
-        self.ideal_floor_trial_u = trial;
+        let result = self.interior_convection_fluxes(&trial);
+        self.ideal_convection_trial_u = trial;
         if let Err(err) = result {
             return Err(ThermalSolverError::IdealCapacitySolveFailed {
-                detail: format!("floor-buoyancy projection failed: {err}"),
+                detail: format!("interior-convection projection failed: {err}"),
             });
         }
         let mut changed = false;
-        for surface in 0..floor_count {
-            let next = self.floor_buoyancy_flux_buf[surface];
+        for surface in 0..convection_surface_count {
+            let next = self.interior_convection_flux_buf[surface];
             if !next.is_finite() {
                 return Err(ThermalSolverError::IdealCapacitySolveFailed {
-                    detail: format!("floor-buoyancy flux {next} is non-finite"),
+                    detail: format!("interior-convection flux {next} is non-finite"),
                 });
             }
-            if (next - self.ideal_floor_flux[surface]).abs() > 1e-9 {
+            if (next - self.ideal_convection_flux[surface]).abs() > 1e-9 {
                 changed = true;
             }
-            self.ideal_floor_flux_next[surface] = next;
+            self.ideal_convection_flux_next[surface] = next;
         }
-        self.ideal_floor_flux[..floor_count]
-            .copy_from_slice(&self.ideal_floor_flux_next[..floor_count]);
+        self.ideal_convection_flux[..convection_surface_count]
+            .copy_from_slice(&self.ideal_convection_flux_next[..convection_surface_count]);
         Ok(changed)
     }
 }

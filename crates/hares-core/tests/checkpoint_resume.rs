@@ -79,6 +79,7 @@ fn sim_config() -> SimulationConfig {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     config.validate().expect("config validates");
     config
@@ -1140,6 +1141,7 @@ fn full_year_kiva_sim_config() -> SimulationConfig {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     config.validate().expect("the full-year config validates");
     config
@@ -1200,7 +1202,7 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
         let checkpoint = continuous
             .save_checkpoint()
             .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
-        assert_eq!(checkpoint.format_version, 44, "{kind}: checkpoint version");
+        assert_eq!(checkpoint.format_version, 45, "{kind}: checkpoint version");
         assert_eq!(
             checkpoint.thermal.schema_version, 11,
             "{kind}: snapshot schema"
@@ -1318,7 +1320,7 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=44"),
+            && message.contains("expected=45"),
         "the refusal names both versions: {message}"
     );
     assert_eq!(
@@ -1337,7 +1339,7 @@ fn kiva_full_year_rejects_a_v42_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=42")
-            && message.contains("expected=44"),
+            && message.contains("expected=45"),
         "the JSON gate names both versions: {message}"
     );
 }

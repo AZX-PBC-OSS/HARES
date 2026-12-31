@@ -14,11 +14,16 @@ mod dispatcher;
 pub(crate) mod envelope_lut;
 mod live_spec;
 mod loop_allocator;
+mod physics_plan;
+mod physics_wiring;
 mod premise_zip;
 mod recording;
 mod roster;
 pub(crate) mod sequential_hvac;
+mod solver_boundary;
 mod solver_builder;
+#[cfg(test)]
+mod solver_test_fixtures;
 mod state_transfer;
 mod step_pipeline;
 mod surface_geometry;
@@ -2785,6 +2790,7 @@ impl Dwelling {
             weather_year: hares_input::WeatherYear::default(),
             warmup: hares_input::Warmup::default(),
             strict_envelope_lut: false,
+            physics_profile: hares_input::PhysicsProfile::default(),
         };
 
         let config = DwellingConfig {
@@ -2922,6 +2928,7 @@ impl Dwelling {
             .map_err(|err| HaresError::Io(err.to_string()))?;
 
         let schedule_result = build_synthetic_schedule(&config)?;
+        let weather = build_synthetic_weather(&config, path)?;
         let zone_manifest = synthetic_zone_manifest(&config)?;
         let hpxml_building = build_synthetic_building(
             &config,
@@ -2930,7 +2937,6 @@ impl Dwelling {
             schedule_result.ventilation_flow_schedule_col,
             zone_manifest.as_ref(),
         )?;
-        let weather = build_synthetic_weather(&config, path)?;
         // The `[natural_ventilation]` table, resolved into the canonical
         // control config and stored under the reserved override key so the
         // synthetic path shares the HPXML assembly and read-back exactly. A
@@ -4207,6 +4213,7 @@ fn assemble_from_blueprint_with_seed(
             infiltration: solvers.resolved_infiltration.clone(),
             doorways: resolved_doorways,
             natural_ventilation: solvers.resolved_natural_ventilation.clone(),
+            physics: solvers.resolved_physics,
             site: bp.site_location,
             // Filled after assembly finishes (including actor
             // registration), so every construction-time warning is in
@@ -9928,6 +9935,7 @@ destination = "memory"
                     weather_year: hares_input::WeatherYear::default(),
                     warmup: hares_input::Warmup::Disabled,
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 Some(serde_json::json!({
                     "Battery": {"bms_mode": "{\"SelfConsumption\": {\"min_soc\": 0.1, \
@@ -16138,6 +16146,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         let zone_map = super::zone_role_map(&building).expect("building zones form one zone map");
@@ -24534,6 +24544,7 @@ latent_gain_fraction = 0.08
                     weather_year: hares_input::WeatherYear::default(),
                     warmup,
                     strict_envelope_lut: false,
+                    physics_profile: hares_input::PhysicsProfile::default(),
                 },
                 None,
                 1,
@@ -24549,10 +24560,11 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: after the net-area material layers and live window exterior
-    /// film physics its day-temperature residual separates at 0.2 C versus
-    /// 0.1 C, so the looser tolerance stops earlier. The measured day counts
-    /// are pinned exactly for the combined operator.
+    /// 900FF: after the net-area material layers, live window exterior film,
+    /// and unified two-sided interior TARP convection physics its
+    /// day-temperature residual separates at 0.2 C versus 0.1 C, so the looser
+    /// tolerance stops earlier. The measured day counts are pinned exactly for
+    /// the combined operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -24586,8 +24598,8 @@ latent_gain_fraction = 0.08
         let days_at_02 = bestest_days(0.2);
         let days_at_01 = bestest_days(0.1);
         assert_eq!(
-            days_at_02, 10,
-            "the temperature tolerance 0.2 accepts the day-10 residuals"
+            days_at_02, 9,
+            "the temperature tolerance 0.2 accepts the day-9 residuals"
         );
         assert_eq!(
             days_at_01, 11,
@@ -24954,6 +24966,7 @@ latent_gain_fraction = 0.08
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             };
             DwellingConfig {
                 hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),
@@ -26055,12 +26068,11 @@ occupancy = 1.0
         );
     }
 
-    /// An uncoupled dwelling propagates a NaN sensible gain into the zone
-    /// temperature during warm-up, and the step pipeline's
-    /// `zone_temperature_nan` invariant fires for the unconditioned warm-up
-    /// zone.
+    /// An uncoupled StarMesh dwelling propagates a NaN sensible gain into the
+    /// zone temperature during warm-up and fails closed at the interior
+    /// exchange prediction before the invalid state can be integrated.
     #[test]
-    fn nan_zone_temperature_during_warmup_fails_uncoupled_pipeline_invariant() {
+    fn nan_sensible_gain_during_warmup_fails_interior_exchange_projection() {
         let mut dwelling = Dwelling::from_toml_config_with_reports(
             &bestest_fixture_path("195.toml"),
             Some(Vec::new()),
@@ -26080,12 +26092,8 @@ occupancy = 1.0
             .expect_err("a NaN zone temperature during warm-up must fail the run");
 
         assert!(
-            matches!(
-                &err,
-                HaresError::InvariantViolation { check_name, .. }
-                    if *check_name == "zone_temperature_nan"
-            ),
-            "the warm-up pipeline must trip zone_temperature_nan, got: {err:?}"
+            matches!(&err, HaresError::Envelope(message) if message.contains("interior exchange prediction") && message.contains("non-finite")),
+            "the interior exchange prediction must reject the non-finite state: {err:?}"
         );
     }
 

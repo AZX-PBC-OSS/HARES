@@ -20,8 +20,12 @@ use hares_envelope::boundary_rc::{
 };
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnosticInfo, ExteriorSurfaceInfo, FloatingSurfaceSchurMap,
-    FloorBuoyancySurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NodeId, OutputMapping,
-    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
+    GroundDomainInitialization, InfiltrationMethod, InteriorConvectionSurface,
+    InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, KivaGroundDomainConfig,
+    NaturalVentilationConfig, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig, WindowInteriorConvectionSurface, WindowSolarProperties,
+    star_mesh_window_interior_convection_w_m2_k,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -249,18 +253,15 @@ pub fn floor_buoyancy_solver_with_window_column(
     };
 
     let tilt_deg = 180.0_f64;
-    let abs_cos = libm::cos(tilt_deg.to_radians()).abs();
-    let c_up = 9.482 / (7.238 - abs_cos);
     let h_static = 0.948;
-    let surface = FloorBuoyancySurface {
+    let surface = InteriorConvectionSurface {
         surface_input_col: surface_col,
         zone_state_row: zone_row,
         zone_input_col: zone_col,
         diagnostic_index: Some(0),
         area_m2,
-        c_up_w_m2_k43: c_up,
+        tilt_deg: 180.0,
         h_static_w_m2_k: h_static,
-        x_thresh_k: (h_static / c_up).powi(3),
         r_th_k_w: schur.r_th_k_w,
         temp_from_state: schur.state_weights.clone(),
         temp_from_ext: schur.ext_weights.clone(),
@@ -310,7 +311,7 @@ pub fn floor_buoyancy_solver_with_window_column(
         } else {
             Vec::new()
         },
-        floor_buoyancy_surfaces: if enable_buoyancy {
+        interior_convection_surfaces: if enable_buoyancy {
             vec![surface]
         } else {
             Vec::new()
@@ -648,4 +649,427 @@ pub fn warm_zone_above_slab(
             )
             .unwrap();
     }
+}
+
+/// A three-radiating-surface StarMesh enclosure fixture: two opaque
+/// precomputed-RC surfaces with Schur maps plus one conditioned exterior
+/// window glass node (simple-window U-factor decomposition) for the exact-T^4
+/// longwave and ISO 15099 window-convection projections.
+///
+/// The window's interior film uses the simple-window combined `h_si` so the
+/// assembled glass node carries `star_mesh_window_interior_convection_w_m2_k`
+/// as its static convection film, matching the production construction.
+pub struct InteriorExchangeFixture {
+    pub surface_cols: [usize; 3],
+    pub zone_col: usize,
+    pub zone_row: usize,
+}
+
+pub fn interior_exchange_solver(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    enable_exchange: bool,
+    enable_tarp: bool,
+) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    interior_exchange_solver_with_ach(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        enable_exchange,
+        enable_tarp,
+        None,
+    )
+}
+
+pub fn interior_exchange_solver_with_ach(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    enable_exchange: bool,
+    enable_tarp: bool,
+    ach: Option<f64>,
+) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        enable_exchange,
+        enable_tarp,
+        InteriorExchangeFixtureOptions {
+            ach,
+            ..Default::default()
+        },
+    )
+    .expect("solver init")
+}
+
+/// The enclosure fixture with a ground domain whose grade wind overflows only
+/// under non-zero wind, failing the integrate phase after prepare succeeds.
+pub fn interior_exchange_solver_with_failing_ground(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+) -> (ThermalSolver, EnvironmentState, InteriorExchangeFixture) {
+    interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        InteriorExchangeFixtureOptions {
+            failing_ground: true,
+            ..Default::default()
+        },
+    )
+    .expect("solver init")
+}
+
+/// Constructs the same production-shaped fixture with a caller-supplied
+/// initial window-zone humidity, for construction-time environment validation.
+pub fn interior_exchange_solver_with_initial_humidity(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    humidity_ratio: f64,
+) -> Result<ThermalSolver, hares_envelope::ThermalSolverError> {
+    let (solver, _, _) = interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        InteriorExchangeFixtureOptions {
+            initial_humidity: Some(humidity_ratio),
+            ..Default::default()
+        },
+    )?;
+    Ok(solver)
+}
+
+/// Constructs the same fixture with a caller-supplied initial site pressure,
+/// for construction-time window-film environment validation.
+pub fn interior_exchange_solver_with_initial_pressure(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    pressure_pa: f64,
+) -> Result<ThermalSolver, hares_envelope::ThermalSolverError> {
+    let (solver, _, _) = interior_exchange_solver_with_ach_and_failing_ground(
+        dt_s,
+        zone_init_c,
+        outdoor_temp_c,
+        true,
+        true,
+        InteriorExchangeFixtureOptions {
+            initial_pressure_pa: Some(pressure_pa),
+            ..Default::default()
+        },
+    )?;
+    Ok(solver)
+}
+
+#[derive(Default)]
+struct InteriorExchangeFixtureOptions {
+    ach: Option<f64>,
+    failing_ground: bool,
+    initial_humidity: Option<f64>,
+    initial_pressure_pa: Option<f64>,
+}
+
+fn interior_exchange_solver_with_ach_and_failing_ground(
+    dt_s: f64,
+    zone_init_c: f64,
+    outdoor_temp_c: f64,
+    enable_exchange: bool,
+    enable_tarp: bool,
+    options: InteriorExchangeFixtureOptions,
+) -> Result<
+    (ThermalSolver, EnvironmentState, InteriorExchangeFixture),
+    hares_envelope::ThermalSolverError,
+> {
+    let InteriorExchangeFixtureOptions {
+        ach,
+        failing_ground,
+        initial_humidity,
+        initial_pressure_pa,
+    } = options;
+    let zone_caps = derive_zone_capacitances(
+        &[ZoneInput {
+            floor_area_m2: Some(24.0),
+            volume_m3: Some(64.8),
+            temperature_capacitance_multiplier: TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
+        }],
+        hares_physics::constants::SEA_LEVEL_PRESSURE_PA,
+    )
+    .unwrap();
+
+    let opaque_r_film = 1.0 / 0.948;
+    let window_h_si = 7.344;
+    let window_r_film = 1.0 / window_h_si;
+    let window_r_film_ext = 0.03_f64;
+    let window_u_factor = 3.0_f64;
+    let window_r_glass = (1.0 / window_u_factor - window_r_film - window_r_film_ext).max(0.0);
+    let window_area = 6.0;
+
+    let boundaries = vec![
+        BoundaryInput {
+            area_m2: 20.0,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![],
+            precomputed_rc: vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 1.0,
+                    capacitance_kj_m2_k: 0.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.25,
+                    capacitance_kj_m2_k: 12.0,
+                },
+            ],
+            fallback_r_m2_k_w: 2.5,
+            r_film_interior_m2_k_w: opaque_r_film,
+            r_film_exterior_m2_k_w: 0.06,
+            framing_factor: None,
+            exterior_extra_r_m2_k_w: 0.0,
+            interior_emissivity: 0.9,
+            exterior_emissivity: 0.9,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        },
+        BoundaryInput {
+            area_m2: 12.0,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![],
+            precomputed_rc: vec![
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 1.6,
+                    capacitance_kj_m2_k: 0.0,
+                },
+                PrecomputedRCLayer {
+                    resistance_m2_k_w: 0.3,
+                    capacitance_kj_m2_k: 30.0,
+                },
+            ],
+            fallback_r_m2_k_w: 2.5,
+            r_film_interior_m2_k_w: opaque_r_film,
+            r_film_exterior_m2_k_w: 0.06,
+            framing_factor: None,
+            exterior_extra_r_m2_k_w: 0.0,
+            interior_emissivity: 0.9,
+            exterior_emissivity: 0.9,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        },
+        BoundaryInput {
+            area_m2: window_area,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![],
+            precomputed_rc: vec![],
+            fallback_r_m2_k_w: window_r_glass,
+            r_film_interior_m2_k_w: window_r_film,
+            r_film_exterior_m2_k_w: window_r_film_ext,
+            framing_factor: None,
+            exterior_extra_r_m2_k_w: 0.0,
+            interior_emissivity: hares_envelope::EMISSIVITY_WINDOW,
+            exterior_emissivity: hares_envelope::EMISSIVITY_WINDOW,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        },
+    ];
+
+    let (rc, _) = hares_envelope::assemble_building_rc_with_schur_targets(
+        &boundaries,
+        1,
+        &zone_caps,
+        InteriorLwrMethod::StarMesh,
+        Some(&[0, 1, 2]),
+    )
+    .expect("enclosure RC assembly");
+    let maps: Vec<FloatingSurfaceSchurMap> = (0..3)
+        .map(|idx| {
+            rc.surface_schur_maps
+                .get(&idx)
+                .unwrap_or_else(|| panic!("boundary {idx} carries a surface Schur map"))
+                .clone()
+        })
+        .collect();
+
+    let n_states = rc.a_c.nrows();
+    let n_ext = rc.b_ext.ncols();
+    let surface_cols = [n_ext, n_ext + 1, n_ext + 2];
+    let zone_col = n_ext + 3;
+    let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 4);
+    for row in 0..n_states {
+        for col in 0..n_ext {
+            b_c[(row, col)] = rc.b_ext[(row, col)];
+        }
+    }
+    let mut c_by_row = vec![0.0_f64; n_states];
+    for (node, &row) in &rc.node_index {
+        c_by_row[row] = rc.node_capacitances[node];
+    }
+    for (boundary_idx, &col) in surface_cols.iter().enumerate() {
+        for &(row, weight) in &maps[boundary_idx].state_weights {
+            b_c[(row, col)] = weight / c_by_row[row];
+        }
+    }
+    let zone_row = rc.zone_state_rows[0];
+    let c_zone = c_by_row[zone_row];
+    b_c[(zone_row, zone_col)] = 1.0 / c_zone;
+
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(zone_row, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&rc.a_c, &b_c, dt_s, &mapping).unwrap();
+
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, zone_row)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, zone_col)]),
+        outdoor_temp_input_indices: rc.outdoor_col.into_iter().collect(),
+        ground_temp_input_indices: vec![],
+        ground_drivers: vec![],
+        indoor_temp_input_indices: vec![],
+        solar_input_indices: HashMap::new(),
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        node_capacitances: rc.node_capacitances.clone(),
+        node_index: rc.node_index.clone(),
+    };
+
+    let radiation_surfaces: Vec<InteriorRadiationSurface> = boundaries
+        .iter()
+        .enumerate()
+        .map(|(boundary_idx, boundary)| {
+            let cross_surface_inputs = maps[boundary_idx]
+                .cross_r_th_k_w
+                .iter()
+                .filter_map(|&(sibling, weight)| {
+                    (sibling < surface_cols.len()).then_some((surface_cols[sibling], weight))
+                })
+                .collect();
+            InteriorRadiationSurface {
+                input_col: surface_cols[boundary_idx],
+                area_m2: boundary.area_m2,
+                emissivity: boundary.interior_emissivity,
+                r_th_k_w: maps[boundary_idx].r_th_k_w,
+                temp_from_state: maps[boundary_idx].state_weights.clone(),
+                temp_from_ext: maps[boundary_idx].ext_weights.clone(),
+                cross_surface_inputs,
+            }
+        })
+        .collect();
+    let window_surfaces = vec![WindowInteriorConvectionSurface {
+        zone_id: ZONE,
+        zone_state_row: zone_row,
+        zone_input_col: zone_col,
+        surface_input_col: surface_cols[2],
+        radiation_surface_index: 2,
+        diagnostic_index: None,
+        area_m2: window_area,
+        tilt_deg: 90.0,
+        height_m: NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M,
+        h_static_w_m2_k: star_mesh_window_interior_convection_w_m2_k(window_h_si),
+    }];
+    let interior_exchange = if enable_exchange {
+        InteriorExchangeConfig {
+            radiation_surfaces,
+            radiation_enclosures: vec![InteriorRadiationEnclosure {
+                surface_start: 0,
+                surface_len: 3,
+            }],
+            window_surfaces,
+        }
+    } else {
+        InteriorExchangeConfig::default()
+    };
+    let interior_convection_surfaces = if enable_tarp {
+        (0..2)
+            .map(|boundary_idx| InteriorConvectionSurface {
+                surface_input_col: surface_cols[boundary_idx],
+                zone_state_row: zone_row,
+                zone_input_col: zone_col,
+                diagnostic_index: None,
+                area_m2: boundaries[boundary_idx].area_m2,
+                tilt_deg: if boundary_idx == 0 { 90.0 } else { 180.0 },
+                h_static_w_m2_k: 0.948,
+                r_th_k_w: maps[boundary_idx].r_th_k_w,
+                temp_from_state: maps[boundary_idx].state_weights.clone(),
+                temp_from_ext: maps[boundary_idx].ext_weights.clone(),
+                cross_surface_inputs: maps[boundary_idx]
+                    .cross_r_th_k_w
+                    .iter()
+                    .filter_map(|&(sibling, weight)| {
+                        (sibling < surface_cols.len()).then_some((surface_cols[sibling], weight))
+                    })
+                    .collect(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        interior_exchange,
+        interior_convection_surfaces,
+        infiltration: ach
+            .map(|ach| (ZONE, InfiltrationMethod::Ach { ach }))
+            .into_iter()
+            .collect(),
+        ground_domains: if failing_ground {
+            vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0e308,
+            }]
+        } else {
+            Vec::new()
+        },
+        ..ThermalSolverConfig::new(ZONE)
+    };
+
+    let mut env = floor_buoyancy_env(zone_init_c, 10.0);
+    env.weather.outdoor_temp_c = outdoor_temp_c;
+    env.weather.sky_temp_c = outdoor_temp_c - 5.0;
+    env.weather.ground_temp_c = 10.0;
+    env.time_res = chrono::Duration::milliseconds((dt_s * 1000.0) as i64);
+    if let Some(humidity_ratio) = initial_humidity {
+        env.zones[0].humidity_ratio = humidity_ratio;
+    }
+    if let Some(pressure_pa) = initial_pressure_pa {
+        env.weather.pressure_kpa = pressure_pa / 1000.0;
+    }
+    let solver = ThermalSolver::new(model, wiring, config, dt_s, &env, zone_init_c)?;
+    Ok((
+        solver,
+        env,
+        InteriorExchangeFixture {
+            surface_cols,
+            zone_col,
+            zone_row,
+        },
+    ))
 }

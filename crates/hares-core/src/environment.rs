@@ -294,6 +294,7 @@ impl StepWeatherEvaluator {
             weather_meta.longitude = site_location.longitude_deg;
             weather_meta.elevation_m = site_location.elevation_m;
             weather_meta.timezone_offset_h = site_location.utc_offset_h;
+            weather_meta.timezone_source = hares_input::WeatherTimezoneSource::Explicit;
             weather_meta.has_embedded_location = true;
         }
         validate_resolved_weather_site(&weather_meta)?;
@@ -439,6 +440,7 @@ impl StepWeatherEvaluator {
         weather_meta.longitude = site_location.longitude_deg;
         weather_meta.elevation_m = site_location.elevation_m;
         weather_meta.timezone_offset_h = site_location.utc_offset_h;
+        weather_meta.timezone_source = hares_input::WeatherTimezoneSource::Explicit;
         weather_meta.has_embedded_location = true;
         validate_resolved_weather_site(&weather_meta)?;
 
@@ -4491,6 +4493,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -4706,6 +4709,7 @@ mod tests {
             }],
             boundaries: vec![
                 Boundary {
+                    exterior_override: None,
                     id: "south-wall".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -4735,6 +4739,7 @@ mod tests {
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
+                    exterior_override: None,
                     id: "north-wall".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -4810,6 +4815,8 @@ mod tests {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     }
 
@@ -6378,6 +6385,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7437,6 +7445,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7506,6 +7515,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7587,6 +7597,7 @@ mod tests {
                 station_wmo: None,
                 dst_dates: WeatherDstDates::Absent,
                 pressure_source: hares_input::PressureSource::Explicit,
+                timezone_source: hares_input::WeatherTimezoneSource::Explicit,
             },
             design_conditions: None,
             stamps: Vec::new(),
@@ -7671,6 +7682,7 @@ mod tests {
                     station_wmo: None,
                     dst_dates: WeatherDstDates::Absent,
                     pressure_source: hares_input::PressureSource::Explicit,
+                    timezone_source: hares_input::WeatherTimezoneSource::Explicit,
                 },
                 design_conditions: None,
                 stamps: Vec::new(),
@@ -8104,6 +8116,7 @@ mod tests {
             let mut b = building(Some(21.0));
             // Add an exterior wall with no azimuth.
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "wall-no-az".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 15.0,
@@ -8185,6 +8198,7 @@ mod tests {
         let building = {
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "roof-no-az".to_string(),
                 boundary_type: BoundaryType::Roof,
                 area_m2: 80.0,
@@ -8242,6 +8256,7 @@ mod tests {
         let building = {
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "interior-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 10.0,
@@ -8301,6 +8316,7 @@ mod tests {
             // Keep the existing south and north walls, add an omni wall.
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "omni-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,

@@ -8,15 +8,30 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use super::cases::ACTIVE_CASES;
+
 #[derive(Debug, Deserialize)]
 struct FixtureConfig {
     boundaries: Option<Vec<BoundaryConfig>>,
+    windows: Option<Vec<WindowConfig>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct BoundaryConfig {
     id: String,
+    solar_absorptance: Option<f64>,
+    emittance: Option<f64>,
+    exterior_solar_absorptance: Option<f64>,
+    exterior_emittance: Option<f64>,
+    exterior_roughness: Option<String>,
+    exterior_wind_factor: Option<f64>,
     material_layers: Vec<MaterialLayerConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowConfig {
+    u_factor_w_m2_k: f64,
+    shgc: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,10 +41,6 @@ struct MaterialLayerConfig {
     density_kg_m3: f64,
     specific_heat_j_kg_k: f64,
 }
-
-const ACTIVE_CASES: [&str; 10] = [
-    "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
-];
 
 const LIGHTWEIGHT_CASES: [&str; 6] = ["195", "395", "600", "600ff", "640", "650"];
 
@@ -154,12 +165,20 @@ fn active_fixtures_assemble_with_gross_south_wall_and_rural_terrain() {
             "{case}: the assembled solver carries no exterior surfaces"
         );
         for surface in surfaces {
-            assert!(
-                surface.local_wind_factor > 0.60,
-                "{case}: surface {} has local_wind_factor {:.4}, below the rural terrain range",
-                surface.surface_id,
-                surface.local_wind_factor
-            );
+            if surface.tilt_deg == 180.0 {
+                assert_eq!(
+                    surface.local_wind_factor, 0.0,
+                    "{case}: raised-floor underside surface {} must be wind-sheltered",
+                    surface.surface_id
+                );
+            } else {
+                assert!(
+                    surface.local_wind_factor > 0.60,
+                    "{case}: surface {} has local_wind_factor {:.4}, below the rural terrain range",
+                    surface.surface_id,
+                    surface.local_wind_factor
+                );
+            }
         }
     }
 }
@@ -247,15 +266,17 @@ fn glazed_walls_assemble_rc_capacitance_at_net_opaque_area() {
 /// The six lightweight cases carry the corrected 25 mm timber floor layer
 /// (ASHRAE 140 Table 5-2 / 7-1 and NREL BESTEST-GSR: 650 kg/m3, 1200 J/(kg K)):
 /// 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W resistance,
-/// and 936,000 J/K assembled at the 48 m2 floor area. The whole floor stack
-/// carries 1,421,291.52 J/K including the 1.003 m insulation layer.
+/// and 936,000 J/K assembled at the 48 m2 floor area. The 1.003 m underfloor
+/// insulation declares the Table 5-2 footnote b minimum 0/0 density and
+/// specific heat, so the whole floor stack carries the timber-only
+/// 936,000 J/K.
 #[test]
 fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
     const TIMBER_R_M2K_W: f64 = 0.025 / 0.140;
     const TIMBER_AREAL_CAPACITY_J_M2K: f64 = 19_500.0;
     const FLOOR_AREA_M2: f64 = 48.0;
     const ASSEMBLED_TIMBER_CAPACITY_J_K: f64 = TIMBER_AREAL_CAPACITY_J_M2K * FLOOR_AREA_M2;
-    const FULL_STACK_CAPACITY_J_K: f64 = FLOOR_AREA_M2 * (1.003 * 12.0 * 840.0 + 19_500.0);
+    const FULL_STACK_CAPACITY_J_K: f64 = FLOOR_AREA_M2 * 19_500.0;
 
     for case in LIGHTWEIGHT_CASES {
         let boundaries = load_fixture_boundaries(case);
@@ -263,6 +284,18 @@ fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
             .iter()
             .find(|b| b.id == "floor")
             .unwrap_or_else(|| panic!("{case}: fixture has no floor boundary"));
+        let insulation = floor
+            .material_layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: floor declares no material layers"));
+        assert_eq!(
+            insulation.density_kg_m3, 0.0,
+            "{case}: underfloor insulation declares the Table 5-2 footnote b minimum 0 kg/m3"
+        );
+        assert_eq!(
+            insulation.specific_heat_j_kg_k, 0.0,
+            "{case}: underfloor insulation declares the Table 5-2 footnote b minimum 0 J/(kg K)"
+        );
         let timber = floor
             .material_layers
             .last()
@@ -336,17 +369,191 @@ fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
     }
 }
 
+/// Every active fixture declares and assembles the ASHRAE 140 Table 5-2
+/// footnote b minimum `0/0` density and specific heat on its underfloor
+/// insulation layer, lightweight and heavyweight alike.
+#[test]
+fn active_fixtures_assemble_massless_underfloor_insulation() {
+    for case in ACTIVE_CASES {
+        let boundaries = load_fixture_boundaries(case);
+        let floor = boundaries
+            .iter()
+            .find(|b| b.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: fixture has no floor boundary"));
+        let insulation = floor
+            .material_layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: floor declares no material layers"));
+        assert!(
+            matches!(insulation.thickness_m, 1.003 | 1.007),
+            "{case}: underfloor insulation thickness {} m",
+            insulation.thickness_m
+        );
+        assert_eq!(
+            insulation.conductivity_w_m_k, 0.040,
+            "{case}: underfloor insulation conductivity"
+        );
+        assert_eq!(
+            insulation.density_kg_m3, 0.0,
+            "{case}: underfloor insulation density is the Table 5-2 footnote b minimum 0"
+        );
+        assert_eq!(
+            insulation.specific_heat_j_kg_k, 0.0,
+            "{case}: underfloor insulation specific heat is the Table 5-2 footnote b minimum 0"
+        );
+
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved_floor = dwelling
+            .resolved_model()
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no floor boundary"));
+        let resolved_insulation = resolved_floor
+            .layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: resolved floor has no insulation layer"));
+        assert_eq!(
+            resolved_insulation.c_j_m2k, 0.0,
+            "{case}: the assembled underfloor insulation has zero capacitance"
+        );
+        assert_rel_close(
+            resolved_insulation.r_m2k_w,
+            insulation.thickness_m / insulation.conductivity_w_m_k,
+            1e-9,
+            &format!("{case}: assembled underfloor insulation resistance"),
+        );
+    }
+}
+
+/// ASHRAE 140's opaque radiative properties. The Case 600 family (Table
+/// 5-2 and 140-2023 Section 7's fabric tables) declares solar absorptance
+/// 0.6 and IR emittance 0.9 on every opaque boundary. The in-depth pair
+/// declares exterior solar absorptance 0.1 on the above-grade walls and
+/// roof (ASHRAE 140-2017 Table B1-3), with the pair's IR emittance: 0.1 on
+/// every face of Case 195 (5.2.3.2.1/5.2.3.4.1) and 0.9 on every face of
+/// Case 395. The floor's stored `solar_absorptance`/`emittance` pair is its
+/// interior-face optics (interior floor absorptance 0.6, emittance per case);
+/// its exterior face carries the separate raised-floor override with zero
+/// underside solar absorptance and the standard's emittance.
+fn expected_boundary_optics(case: &str, boundary: &BoundaryConfig) -> (f64, f64) {
+    let is_floor = boundary.id == "floor";
+    match (case, is_floor) {
+        ("195", true) => (0.6, 0.1),
+        ("195", false) => (0.1, 0.1),
+        ("395", false) => (0.1, 0.9),
+        _ => (0.6, 0.9),
+    }
+}
+
+/// Every active fixture declares the standard's boundary optics explicitly
+/// (no silent 0.70/0.90 fallbacks) and the transparent fixtures keep the
+/// calculated clear double-pane glazing values: U 3.0 W/(m2 K) and the
+/// fixture's rounded SHGC 0.769 (Table 5-11 prints 0.76989). A dropped floor optic falls back
+/// to the EnergyPlus defaults (absorptance 0.70, emittance 0.90) and
+/// distorts the interior shortwave split and the star-mesh radiation
+/// without any assembly error.
+#[test]
+fn active_fixtures_declare_standard_boundary_optics_and_glazing() {
+    for case in ACTIVE_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read fixture {case}: {err}"));
+        let config: FixtureConfig = toml::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {case}.toml: {err}"));
+        let boundaries = config
+            .boundaries
+            .expect("fixture must declare [[boundaries]]");
+        for boundary in &boundaries {
+            let (absorptance, emittance) = expected_boundary_optics(case, boundary);
+            assert_eq!(
+                boundary.solar_absorptance,
+                Some(absorptance),
+                "{case}: boundary {} carries solar_absorptance {:?}, not the standard's {absorptance}",
+                boundary.id,
+                boundary.solar_absorptance
+            );
+            assert_eq!(
+                boundary.emittance,
+                Some(emittance),
+                "{case}: boundary {} carries emittance {:?}, not the standard's {emittance}",
+                boundary.id,
+                boundary.emittance
+            );
+            if boundary.id == "floor" {
+                assert_eq!(
+                    boundary.exterior_solar_absorptance,
+                    Some(0.0),
+                    "{case}: the raised-floor underside absorbs no solar"
+                );
+                assert_eq!(
+                    boundary.exterior_emittance,
+                    Some(emittance),
+                    "{case}: the raised-floor exterior emittance is the standard's {emittance}"
+                );
+                assert_eq!(
+                    boundary.exterior_wind_factor,
+                    Some(0.0),
+                    "{case}: the raised-floor underside is wind-sheltered"
+                );
+            }
+            if matches!(
+                boundary.id.as_str(),
+                "south-wall" | "north-wall" | "east-wall" | "west-wall" | "roof" | "floor"
+            ) {
+                assert_eq!(
+                    boundary.exterior_roughness.as_deref(),
+                    Some("Rough"),
+                    "{case}: ASHRAE 140 Table 5-6 declares {} Rough",
+                    boundary.id
+                );
+            }
+        }
+
+        // The windowless in-depth controls declare no windows at all; the
+        // eight transparent fixtures pin the calculated clear double-pane
+        // pair (ASHRAE 140 Table 5-11) on every window.
+        if matches!(case, "195" | "395") {
+            assert!(
+                config.windows.is_none_or(|windows| windows.is_empty()),
+                "{case}: the windowless in-depth control declares no [[windows]]"
+            );
+            continue;
+        }
+        let windows = config
+            .windows
+            .unwrap_or_else(|| panic!("{case}: the transparent fixture must declare [[windows]]"));
+        assert!(
+            !windows.is_empty(),
+            "{case}: the transparent fixture declares at least one window"
+        );
+        for window in &windows {
+            assert_eq!(
+                window.u_factor_w_m2_k, 3.0,
+                "{case}: ASHRAE 140 Table 5-11's calculated double-pane U-factor is 3.0"
+            );
+            assert_eq!(
+                window.shgc, 0.769,
+                "{case}: the fixture's rounded Table 5-11 double-pane SHGC is 0.769"
+            );
+        }
+    }
+}
+
 /// The corrected timber capacitance pushes the 25 mm layer across the diurnal
 /// RC split threshold: its 0.178571 m2 K/W and 19,500 J/(m2 K) resolve into
-/// two sub-layers instead of one. The 1.003 m insulation layer's ten
-/// sub-layers condense to the five-node band-limited ladder, so the
-/// lightweight floor carries seven capacitance-bearing RC nodes in total
-/// (six before the corrected timber).
+/// two sub-layers instead of one. The 1.003 m underfloor insulation declares
+/// the Table 5-2 footnote b 0/0 minimum, whose zero-capacitance node the
+/// assembly conservatively floors at `MIN_CAPACITANCE_J_K = 1,000 J/K`; the
+/// lightweight floor therefore carries three RC nodes: the timber's two
+/// diurnal sub-layers plus the floored insulation node.
 #[test]
 #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-fn lightweight_floor_timber_resolves_to_two_diurnal_rc_nodes() {
-    const EXPECTED_FLOOR_RC_NODES: usize = 7;
-    const FULL_STACK_CAPACITY_J_K: f64 = 48.0 * (1.003 * 12.0 * 840.0 + 19_500.0);
+fn lightweight_floor_carries_the_timber_sublayers_and_floored_insulation_node() {
+    const EXPECTED_FLOOR_RC_NODES: usize = 3;
+    const FULL_STACK_CAPACITY_J_K: f64 = 48.0 * 19_500.0;
 
     for case in LIGHTWEIGHT_CASES {
         let path = fixture_root().join(format!("{case}.toml"));
@@ -442,4 +649,139 @@ fn active_fixtures_assemble_the_standard_roof_resistance_and_capacitance() {
             &format!("{case}: assembled roof capacitance"),
         );
     }
+}
+
+/// Every active fixture's production solver builder wires the exact-T^4
+/// StarMesh longwave enclosure and the dynamic ISO 15099 window-convection
+/// surfaces from the same floating-node Schur maps and unified 0.84 glass
+/// emissivity. Windowless in-depth controls wire no window surfaces, and
+/// windows never enter the opaque TARP convection list.
+#[test]
+fn star_mesh_wires_exact_longwave_and_unified_window_interior_convection() {
+    for case in ACTIVE_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read fixture {case}: {err}"));
+        let fixture: FixtureConfig = toml::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {case}.toml: {err}"));
+        let fixture_windows = fixture.windows.map(|windows| windows.len()).unwrap_or(0);
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("{case}: assembles: {err}"));
+        let cfg = dwelling.thermal_solver().config();
+        let exchange = &cfg.interior_exchange;
+
+        assert!(
+            exchange.is_active(),
+            "{case}: the StarMesh conditioned enclosure must configure interior exchange surfaces"
+        );
+        let covered: usize = exchange
+            .radiation_enclosures
+            .iter()
+            .map(|enclosure| enclosure.surface_len)
+            .sum();
+        assert_eq!(
+            covered,
+            exchange.radiation_surfaces.len(),
+            "{case}: enclosures must partition the radiation surface list"
+        );
+        assert!(
+            cfg.interior_lwr_zones.is_empty(),
+            "{case}: StarMesh mode must not also register the legacy ScriptF zone path"
+        );
+        assert_eq!(
+            exchange.window_surfaces.len(),
+            fixture_windows,
+            "{case}: every conditioned exterior window must register a window exchange surface"
+        );
+        let mut window_cols = std::collections::HashSet::new();
+        for window in &exchange.window_surfaces {
+            let radiation = &exchange.radiation_surfaces[window.radiation_surface_index];
+            assert_eq!(
+                radiation.input_col, window.surface_input_col,
+                "{case}: the window entry must name the same glass-node input column as its \
+                 radiation surface"
+            );
+            assert_eq!(
+                radiation.emissivity,
+                hares_envelope::EMISSIVITY_WINDOW,
+                "{case}: the window radiation surface must keep the unified 0.84 emissivity"
+            );
+            assert_eq!(window.zone_id, cfg.indoor_zone_id);
+            assert_eq!(window.tilt_deg, 90.0, "{case}: vertical window tilt");
+            assert_eq!(
+                window.height_m,
+                hares_envelope::NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M,
+                "{case}: a fixture without an explicit window height takes the general default"
+            );
+            assert!(
+                window.h_static_w_m2_k > 0.0,
+                "{case}: the window static convection film must be positive"
+            );
+            assert!(
+                window_cols.insert(window.surface_input_col),
+                "{case}: each window glass node carries its own input column"
+            );
+            assert!(
+                cfg.interior_convection_surfaces
+                    .iter()
+                    .all(|surface| surface.surface_input_col != window.surface_input_col),
+                "{case}: glazing must not register in the opaque TARP convection list"
+            );
+        }
+        for surface in &cfg.interior_convection_surfaces {
+            for &window_col in &window_cols {
+                assert!(
+                    surface
+                        .cross_surface_inputs
+                        .iter()
+                        .any(|(col, _)| *col == window_col),
+                    "{case}: opaque TARP surface {} must see window glass-node column \
+                     {window_col} in its backward-Euler reconstruction",
+                    surface.surface_input_col
+                );
+            }
+        }
+    }
+}
+
+/// A configured window height replaces the general 1.2192 m default in the
+/// ISO 15099 metadata, while an undeclared sibling window keeps the default.
+#[test]
+fn configured_window_height_reaches_the_window_exchange_metadata() {
+    let source =
+        std::fs::read_to_string(fixture_root().join("600.toml")).expect("read Case 600 fixture");
+    let epw = fixture_root()
+        .join("../../../data/examples/USA_CO_Denver.epw")
+        .canonicalize()
+        .expect("canonicalize Denver EPW");
+    let patched = source
+        .replacen(
+            "[[windows]]\nid = \"south-window-1\"\n",
+            "[[windows]]\nid = \"south-window-1\"\nheight_m = 2.0\n",
+            1,
+        )
+        .replace(
+            "epw_path = \"../../../data/examples/USA_CO_Denver.epw\"",
+            &format!("epw_path = \"{}\"", epw.display()),
+        );
+    assert_ne!(
+        patched, source,
+        "the fixture text must carry the window block and EPW path"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("600-window-height.toml");
+    std::fs::write(&path, patched).expect("write patched fixture");
+    let dwelling = hares_core::Dwelling::from_toml_config(&path)
+        .unwrap_or_else(|err| panic!("height fixture assembles: {err}"));
+    let windows = &dwelling
+        .thermal_solver()
+        .config()
+        .interior_exchange
+        .window_surfaces;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].height_m, 2.0);
+    assert_eq!(
+        windows[1].height_m,
+        hares_envelope::NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M
+    );
 }

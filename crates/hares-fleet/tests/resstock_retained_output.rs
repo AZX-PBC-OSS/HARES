@@ -22,6 +22,7 @@ fn fleet() -> hares_fleet::Fleet {
         Some(chrono::Duration::seconds(3600)),
         &root.join("python/hares/defaults"),
         None,
+        None,
     )
     .expect("fleet construction")
 }

@@ -381,6 +381,7 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::ElevationDerived,
+            timezone_source: crate::WeatherTimezoneSource::Placeholder,
         }),
         WeatherFormat::External => Err(WeatherError::Validation(
             "external weather has no weather file header".to_string(),
@@ -826,6 +827,33 @@ pub enum PressureSource {
     ElevationDerived,
 }
 
+/// Provenance of the UTC offset in a [`WeatherTimeSeries`].
+///
+/// A consumer that resolves the site itself must know whether
+/// `WeatherMeta::timezone_offset_h` is an explicit value (file header, caller
+/// override, or synthetic site input), a coordinate-derived value that
+/// synthetic weather generated for its own solar clock, or a parse-time
+/// placeholder. In the latter two cases the site resolver must not treat the
+/// offset as a weather-file source; it resolves the offset from its own site
+/// coordinates with the usual provenance instead.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WeatherTimezoneSource {
+    /// `timezone_offset_h` is an authoritative declared value, such as an
+    /// EPW/TMY3/PSM3 header field or a synthetic site's explicit
+    /// `utc_offset_h`.
+    Explicit,
+    /// `timezone_offset_h` was derived from coordinates for generated weather
+    /// when the caller declared no explicit UTC offset. The site resolver
+    /// ignores it and resolves the offset from its own coordinates.
+    CoordinateDerived,
+    /// `timezone_offset_h` is a placeholder rather than a declared value: the
+    /// `0.0` written by a header-only ResStock CSV read (the format has no
+    /// embedded location) or by a site-only metadata placeholder. The site
+    /// resolver ignores it and resolves the offset from its own site
+    /// coordinates.
+    Placeholder,
+}
+
 /// Metadata extracted from an EPW header.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WeatherMeta {
@@ -894,6 +922,10 @@ pub struct WeatherMeta {
     /// Required and non-defaulted: every producer must state its provenance,
     /// and `has_embedded_location` is orthogonal and never substitutes for it.
     pub pressure_source: PressureSource,
+    /// Whether `timezone_offset_h` is authoritative, coordinate-derived, or a
+    /// placeholder. Required and non-defaulted, parallel to
+    /// `pressure_source`.
+    pub timezone_source: WeatherTimezoneSource,
 }
 
 /// Addressable weather columns.
@@ -2635,6 +2667,7 @@ mod tests {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::Explicit,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         }
     }
 

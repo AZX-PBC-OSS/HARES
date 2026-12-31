@@ -4,6 +4,7 @@ import os
 import subprocess
 import sys
 from datetime import datetime
+from typing import Any, cast
 
 import polars as pl
 import pytest
@@ -104,6 +105,58 @@ def test_simulation_plan_two_segments_same_equipment():
     assert len(results) > 0
     segments = sorted(results["segment"].unique().to_list())
     assert segments == [0, 1], f"Expected segments [0, 1], got {segments}"
+
+
+def test_simulation_plan_preserves_one_physics_profile_across_segments():
+    """The plan builds every segment from one SimulationConfig carry, so a
+    fast plan runs fast in every segment and its cross-segment checkpoint
+    restore succeeds under the same profile."""
+    seen: list[tuple[str, str]] = []
+
+    def record_profile(dw) -> None:
+        seen.append(
+            (dw.config().physics_profile, dw.resolved_model()["physics"]["profile"])
+        )
+
+    plan = SimulationPlan(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        time_res_s=60,
+        physics_profile="fast",
+    )
+    plan.add_segment(
+        start=datetime(2024, 1, 1, 0, 0),
+        end=datetime(2024, 1, 1, 0, 5),
+        post_build=record_profile,
+    )
+    plan.add_segment(
+        start=datetime(2024, 1, 1, 0, 5),
+        end=datetime(2024, 1, 1, 0, 10),
+        post_build=record_profile,
+    )
+
+    results = plan.run()
+
+    assert len(results) > 0
+    assert seen == [("fast", "fast"), ("fast", "fast")]
+
+
+def test_simulation_plan_rejects_invalid_physics_profile():
+    with pytest.raises(ValueError) as exc:
+        SimulationPlan(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            time_res_s=60,
+            physics_profile=cast("Any", "provisional"),
+        )
+    message = str(exc.value)
+    assert "accurate" in message and "fast" in message
 
 
 def test_simulation_plan_empty_segments_raises():

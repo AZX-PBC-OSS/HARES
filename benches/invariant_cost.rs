@@ -43,13 +43,14 @@ use hares_core::Dwelling;
 /// the arm's march.
 fn bench_arm<F: Fn() -> Dwelling>(
     group: &mut BenchmarkGroup<'_, WallTime>,
+    profile_arm: common::ProfileArm,
     size: &str,
     arm_steps: u64,
     build: F,
 ) {
     let state: common::BenchState<(Dwelling, Vec<_>)> = common::BenchState::new();
-    for (arm, enabled) in [("on", true), ("off", false)] {
-        group.bench_function(BenchmarkId::new(arm, size), |b| {
+    for (validation_arm, enabled) in [("on", true), ("off", false)] {
+        group.bench_function(BenchmarkId::new(validation_arm, profile_arm.id(size)), |b| {
             state.with(
                 || {
                     let dwelling = build();
@@ -71,7 +72,10 @@ fn bench_arm<F: Fn() -> Dwelling>(
                             |dwelling| {
                                 for _ in 0..arm_steps {
                                     dwelling.step().unwrap_or_else(|err| {
-                                        panic!("invariant_cost {arm}/{size}: the step runs: {err}")
+                                        panic!(
+                                            "invariant_cost {validation_arm}/{size} ({}): the step runs: {err}",
+                                            profile_arm.profile
+                                        )
                                     });
                                 }
                             },
@@ -93,35 +97,40 @@ fn bench_invariant_cost(c: &mut Criterion) {
     // violation flavors. A bench whose comparison arm silently skipped
     // the block would measure nothing; the same assertions run in the
     // bench_construction suite at suite cost.
-    common::assert_validation_witness(dir);
-
     let mut group = c.benchmark_group("invariant_cost");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
 
-    // The fixtures are written once here, outside every timed and setup
-    // region; each roster's dwelling and its step-0 checkpoint are built
-    // once, on the roster's first sample, so an iteration pays only the
-    // checkpoint restore (outside the timer) and the arm's march from the
-    // run's first step.
-    let small_path = common::invariant_cost_small_fixture(dir);
-    bench_arm(
-        &mut group,
-        "small",
-        common::INVARIANT_COST_SMALL_ARM_STEPS,
-        || common::invariant_cost_small_dwelling_at(&small_path),
-    );
-    let large_config = common::invariant_cost_large_config(dir, 1);
-    bench_arm(
-        &mut group,
-        "large",
-        common::INVARIANT_COST_LARGE_ARM_STEPS,
-        || {
-            Dwelling::from_config(large_config.clone())
-                .expect("the invariant-cost bench's large dwelling builds")
-        },
-    );
+    for profile_arm in common::PROFILE_ARMS {
+        // The witness is run per profile arm, outside the timed regions.
+        common::assert_validation_witness(dir, profile_arm.profile);
+
+        // The fixtures are written once here, outside every timed and setup
+        // region; each roster's dwelling and its step-0 checkpoint are built
+        // once, on the roster's first sample, so an iteration pays only the
+        // checkpoint restore (outside the timer) and the arm's march from the
+        // run's first step.
+        let small_path = common::invariant_cost_small_fixture(dir, profile_arm.profile);
+        bench_arm(
+            &mut group,
+            profile_arm,
+            "small",
+            common::INVARIANT_COST_SMALL_ARM_STEPS,
+            || common::invariant_cost_small_dwelling_at(&small_path),
+        );
+        let large_config = common::invariant_cost_large_config(dir, 1, profile_arm.profile);
+        bench_arm(
+            &mut group,
+            profile_arm,
+            "large",
+            common::INVARIANT_COST_LARGE_ARM_STEPS,
+            || {
+                Dwelling::from_config(large_config.clone())
+                    .expect("the invariant-cost bench's large dwelling builds")
+            },
+        );
+    }
 
     group.finish();
 }

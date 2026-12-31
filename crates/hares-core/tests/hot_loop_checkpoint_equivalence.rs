@@ -377,7 +377,7 @@ fn two_baseboard_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 fn baseboard_checkpoint_resume_is_bit_identical_and_pins_its_version() {
     const CHECKPOINT_STEP: usize = 2;
     const TAIL_STEPS: usize = 4;
-    const CHECKPOINT_VERSION_PIN: u32 = 44;
+    const CHECKPOINT_VERSION_PIN: u32 = 45;
     const BASEBOARD_CHECKPOINT_VERSION_PIN: u32 = 4;
 
     let (_continuous_dir, mut continuous) = two_baseboard_checkpoint_dwelling();
@@ -443,10 +443,11 @@ fn baseboard_checkpoint_resume_is_bit_identical_and_pins_its_version() {
 }
 
 /// A two-stage HPXML heat pump dwelling whose cooling load crosses the ideal
-/// bracket at the 900 s step.
+/// bracket at the 900 s step. The 5000 Btu/h unit keeps a daytime step inside
+/// the low-to-high bracket under the exact interior-exchange physics.
 fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
     hvac_assembled::build_at(
-        &hvac_assembled::two_stage_air_source_heat_pump(6000.0),
+        &hvac_assembled::two_stage_air_source_heat_pump(5000.0),
         40.0,
         chrono::Duration::seconds(900),
     )
@@ -458,7 +459,7 @@ fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 /// bits, with the checkpoint format and both equipment state versions pinned.
 #[test]
 fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
-    const CHECKPOINT_VERSION_PIN: u32 = 44;
+    const CHECKPOINT_VERSION_PIN: u32 = 45;
     const AC_CHECKPOINT_VERSION_PIN: u32 = 10;
     const HEATER_CHECKPOINT_VERSION_PIN: u32 = 11;
     const TAIL_STEPS: usize = 4;
@@ -672,7 +673,7 @@ fn sixty_second_checkpoint_round_trip_preserves_legacy_snapshot_and_bits() {
     let _ = record(&mut continuous, CHECKPOINT_STEP);
     let _ = record(&mut interrupted, CHECKPOINT_STEP);
     let checkpoint = interrupted.save_checkpoint().expect("the checkpoint saves");
-    assert_eq!(checkpoint.format_version, 44);
+    assert_eq!(checkpoint.format_version, 45);
     assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
     assert_eq!(
         checkpoint.thermal.schema_version,

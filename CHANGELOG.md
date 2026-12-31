@@ -22,9 +22,87 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `WarmupZoneResiduals` result class, and the `WarmupCheck` enum; the warning
   and residual reprs name the same diagnostics. The worst-temperature summary
   is retained, converged JSON records keep their previous shape, and the
-  checkpoint schema advances to version 44. Warm-up daily HVAC peaks now count
+  checkpoint schema advances from 43 to 44 (an intermediate unreleased schema;
+  the physics-profile change below then advances it to 45, the final release
+  `CHECKPOINT_VERSION`). Warm-up daily HVAC peaks now count
   total sensible delivery (convective plus long-wave radiant), with no numeric
   change for the current equipment catalogue.
+- Added: explicit physics fidelity profiles through
+  `SimulationConfig.physics_profile` (top-level `physics_profile` in a
+  `SimulationConfig` TOML document, or `[simulation].physics_profile` inside a
+  dwelling/manifest `[simulation]` table; Rust `hares_input::PhysicsProfile`,
+  Python `SimulationConfig(..., physics_profile="accurate")` with getter/setter,
+  `__repr__`, and `ValueError` naming both accepted labels). The accepted
+  values are `"accurate"` (the default) and `"fast"`; an absent
+  `SimulationConfig` key resolves to `"accurate"`, unknown tokens are rejected,
+  and the value always serializes explicitly. It travels through provenance, replay exports,
+  checkpoints, fleet snapshots, and golden manifests/headers; no HPXML
+  element, override key, environment variable, CLI flag, feature flag, or
+  global selector changes it. `DescribeFields`/input-schema metadata document
+  the field without an input schema version change.
+- Added: effective physics read-back on `ResolvedModel.physics` and the
+  Python `Dwelling.resolved_model()["physics"]` /
+  `DwellingBlueprint.validate()["physics"]` dict (`ResolvedPhysicsDict`) with
+  the built solver's effective `profile`, `interior_longwave`,
+  `interior_convection`, and `window_interior_convection` tokens, plus
+  zero-eligible fallbacks and readback-only experimental ScriptF labels. There
+  is no duplicate top-level `physics_profile` field or key.
+- Added: `Fleet::from_resstock(..., physics_profile: Option<PhysicsProfile>)`
+  and Python `Fleet.from_resstock(..., physics_profile="accurate")`, threaded
+  through `resstock_sim_config` to every built home. Fleet construction
+  enforces one profile per aggregating fleet: `Fleet::from_buildings`,
+  `SteppableFleet` constructors, Python wrappers, and multi-dwelling
+  gym/vector runtimes reject mixed profiles with typed
+  `FleetError::HeterogeneousPhysicsProfiles` / Python `ValueError` naming both
+  homes and both profiles before partial preparation errors are returned.
+  `VecDwellingGymEnv` is explicitly exempt because its environments are
+  independent instances;
+  separate fleets may use different profiles; `SimulationPlan` keeps one
+  profile across segments.
+- Changed (migration): a simulation configuration or replay export that omits
+  `physics_profile` now resolves to the default `accurate` profile, which
+  runs the exact interior-exchange physics (unified two-sided TARP convection,
+  exact-minus-linear T^4 StarMesh longwave, dynamic ISO 15099 window
+  convection). Users needing the legacy simplified interior wiring must opt in
+  explicitly with `physics_profile = "fast"`. In this release `fast` is a
+  provisional, unadvertised opt-in with no measured validation-envelope,
+  BESTEST/A3/EnergyPlus-parity, or performance claim; no committed Fast golden
+  manifests exist yet.
+- Changed (migration): there is no pre-exact bitwise compatibility promise.
+  `fast` omits the retired slab floor-buoyancy projection and does not promise
+  bitwise identity with pre-profile builds on slab homes or any eligible exact
+  interior-exchange case; consumers needing old-engine bits must pin an old
+  engine build. Old replay exports without `physics_profile` default to
+  `accurate` and are not guaranteed exact under a newer engine.
+- Changed (breaking): `CHECKPOINT_VERSION` advances from `44` to `45`.
+  `DwellingCheckpoint` gains a required top-level `physics_profile` with no
+  serde default; checkpoints written at version 44 or earlier are rejected
+  with a version-mismatch error, and there is no checkpoint-level legacy
+  compatibility claim across profile layouts. A same-profile full checkpoint
+  restore continues bitwise and re-saves the same checkpoint bytes; a
+  cross-profile restore fails before thermal validation or mutation, with
+  `HaresSimulationError` for
+  a dwelling (including pickle rebuild) and `ValueError` for a
+  `SteppableFleet` snapshot restore. Experimental ScriptF refuses checkpoint
+  save/load/prepare/restore with `InvalidState`. Raw `ThermalSnapshot` schema
+  11 `migrate_legacy_window_inputs` remains asymmetric (a Fast raw snapshot
+  restored into Accurate is zero-filled and accepted as legacy; an Accurate
+  raw snapshot into Fast fails on input length) and is not a bidirectional raw
+  cross-profile rejection. `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`11`),
+  `HARESFS\0 ENVELOPE_VERSION` (`4`), and `RUNTIME_STATE_VERSION` (`2`) are
+  unchanged.
+- Changed: `frame_golden` now requires an explicit, validated
+  `physics_profile` on `GoldenDoc` and every manifest (no serde default; no
+  golden format version field). Dwelling/fleet manifests require
+  `[simulation].physics_profile` and reject a top-level key; `resstock_fleet`
+  requires the top-level key and rejects `[simulation]`. A header/manifest
+  mismatch fails with typed `FrameGoldenError::PhysicsProfileMismatch` naming
+  the golden path, header profile, and manifest profile before any run,
+  digest, or frame write in Compare, Delta, `compare_all_one`, and materialize;
+  the ResStock adapter passes the manifest profile to `Fleet::from_resstock`.
+  All twelve committed manifests now declare explicit `"accurate"` profiles,
+  and their golden documents were re-captured cleanly with matching headers;
+  payload digests are unchanged.
 
 - Added: multi-head mini-split support with one shared variable-speed outdoor
   condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML
@@ -141,8 +219,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `WeatherTick`, `WeatherBatch`, `AnnualClimateSummary`, and
   `ExternalWeatherConfig` classes, `ParsedWeather.from_external`, and
   `ParsedWeather.is_external`. `DwellingCheckpoint` adds
-  `last_external_weather` under `CHECKPOINT_VERSION` 43 (re-pinned schema;
-  v42 and older checkpoints are rejected) so tick-driven restores rebuild `latest_env`
+  `last_external_weather` under `CHECKPOINT_VERSION` 44 (re-pinned schema;
+  version 43 and older checkpoints are rejected; the physics-profile change
+  above advances the final release schema to 45) so tick-driven restores
+  rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
   is 4. Any one-shot weather tick, including a file-backed override,
@@ -168,6 +248,84 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   preflight rejection without latching `terminal_error`, no added steady-state
   allocations over the existing step paths, and a fail-closed refused
   external-weather `Fleet::simulate`.
+- Fixed: the StarMesh exact-T^4 interior longwave enclosure excludes
+  conditioned same-zone internal-mass surfaces to match the radiation star,
+  while internal mass keeps its TARP convection projection. Synthetic
+  EPW-backed site fields report weather-file provenance, generated clear-sky
+  weather and metadata follow the declared site override (an override without
+  `utc_offset_h` resolves the offset from coordinates via timezone lookup and
+  evaluates clear-sky solar at the resolved local standard time, with Denver
+  only as the fallback site), non-finite ground temperature overrides fail
+  closed for both weather suppliers, and an inter-zone exterior solar
+  absorptance override fails closed under StarMesh.
+
+- Changed: window heat-gain diagnostics now include the dynamic ISO 15099
+  interior convection and exact-T^4 interior longwave corrections at the
+  committed glass and zone temperatures, and massless Kiva ground drivers
+  include the corrected window-glass source in their implicit interface solve.
+  Eleven affected golden manifests re-captured cleanly with `git_dirty=false`;
+  `resstock_2025_fleet` is unchanged, and both `compare-all` lanes pass.
+
+- Fixed: a failed atomic thermal resolve restores the pre-prepare site
+  pressure and solved window-zone humidity as well as the checkpointed thermal
+  state, and zero-emissivity interior radiation enclosures validate and disable
+  radiative exchange instead of being rejected.
+
+- Fixed: negative window-zone humidity is rejected at solver construction and
+  solver environment entry points, and inter-zone exterior overrides no longer
+  change convective roughness or local wind on the adjacent-zone face.
+
+- Changed: the thermal envelope now closes its exterior and interior surface
+  balances with the corrected exterior longwave balance, exact-T^4 StarMesh
+  interior longwave radiation, unified two-sided TARP interior convection on
+  every conditioned RC surface, and dynamic ISO 15099 interior window
+  convection at the unified 0.84 emissivity. The live window skin solve keeps
+  its exact output with the cheaper shared safeguarded-Newton kernel, and the
+  lightweight BESTEST timber floors carry the standard 650 kg/m3 and
+  1200 J/(kg K) properties. All twelve golden manifests re-captured cleanly
+  with `git_dirty=false` and compare bitwise identical in the default and
+  `-F dst` lanes; the numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
+- Changed: the ten active BESTEST fixtures now declare the ASHRAE 140
+  Section 7 conformance contract: a raised `Outdoor` floor with zero underside
+  solar and wind, `0/0` underfloor insulation, `Rough` exterior textures, the
+  Table A1-1 site metadata, and a non-leap 2023 typical year of 8760 hourly
+  steps. Re-measured on that contract, Case 195, 600, 650, 900, 920, and 950
+  annual loads, the Case 600FF and 900FF temperatures, and all 15 evaluated
+  Annex A3 rows are inside their unchanged bands; Case 600 and Case 900 heating
+  and the Case 900FF minimum moved inside their Annex B8 bands, while Case 640
+  heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
+  (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
+  fixture U-factor or SHGC, timestep, or schema version changed
+  (`CHECKPOINT_VERSION` 44 at that measurement; later advanced to the final
+  release schema 45 by the physics-profile change above,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11, `ENVELOPE_VERSION` 4).
+
+- Added: the opt-in additive combination for unbalanced scheduled ventilation.
+  A synthetic `[ventilation]` table accepts `combination = "quadrature"` (the
+  default, unchanged OCHRE Pythagorean combination) or `combination =
+  "additive"`, exposed as `ScheduledVentilationCombination` and forwarded to
+  `MechanicalVentilationParams::scheduled_combination`; the additive form sums
+  the fan flow with infiltration and natural ventilation as ASHRAE 140 Section
+  7.2.2.1.5 specifies, leaves the component conductances unscaled, and leaves
+  balanced ERV/HRV recovery untouched. Cases 650 and 950 declare it.
+
+- Added: optional exterior-face overrides on a `hares_input::Boundary` through
+  `BoundaryExteriorOverride` (separate solar absorptance and emittance,
+  convective roughness, and local wind factor), with fail-closed validation
+  and the synthetic boundary keys `exterior_solar_absorptance`,
+  `exterior_emittance`, `exterior_roughness`, and `exterior_wind_factor`.
+  Absent fields keep the boundary's shared optics and the material and terrain
+  defaults. The raised-floor BESTEST boundaries declare the override.
+
+- Added: `ThermalSolver::restore_state_with_environment` stages a checkpoint's
+  site pressure and solved zone humidity before restoring thermal state, so an
+  immediate post-restore ideal-capacity solve stays bitwise identical; plain
+  `restore_state` keeps the construction-time dynamic-window environment.
+  Legacy snapshot payloads saved before the dedicated window-glass input
+  columns migrate on restore by zero-filling the new slots and shifting later
+  coupling indices, with fail-closed validation unchanged.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default
@@ -298,7 +456,13 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   mode, and cooling counts `ideal_capacity_unsolved_steps` instead of failing
   silently. An arrived zero or wrong-sign request is an authoritative off
   step, and heating engages from the thermostat deadband when an arrived
-  request needs it. The boiler circulation pump scales with the step's duty
+  request needs it. The one exception is a heating-forcing `ModeOverride`
+  (`Heating`/`On` for simple heating; `HeatingHP`/`HeatingER`/`HeatingHPAndER`
+  for heat pumps): a zero or wrong-sign request there means no solved request
+  arrived, so the forced full-duty fallback runs and the delivery predicate
+  and preview report it. Non-heating overrides do not create that exception:
+  an arrived zero or wrong-sign request still holds the unit off. The boiler
+  circulation pump scales with the step's duty
   cycle at every resolution instead of the former contactor-style full draw
   while firing below 300 s, and the solver feedback actor stops emitting dead
   `NonHvacZoneInput` signals to every cycling unit on every step (the 900 s
@@ -307,7 +471,7 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `ControlSignal`, capability bits and validation, the checkpoint version
   (`40`), the thermal snapshot schema (`9`), the per-equipment checkpoint
   versions, and the fleet envelope version (`3`) are unchanged. Measured on
-  this branch, default path: the 60 s delivered energy sits within 1 percent
+  the default path: the 60 s delivered energy sits within 1 percent
   of the 900 s energy on the six-hour heating and cooling resolution sweeps
   with no 240-to-300 s cliff (0.075 and 0.038 percent), the 60 s OCHRE parity
   conditioned-zone mean absolute error measures between 0.065 and 0.081 C on

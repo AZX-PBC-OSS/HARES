@@ -5,7 +5,10 @@
 //! `SimulationConfig` table verbatim, an optional `[tariff]` table
 //! (dwelling manifests only), and the homes; a fleet manifest also states
 //! each home's weight and its `[fleet]` table (the fleet report's request:
-//! the selection, the frequency and the health policy).
+//! the selection, the frequency and the health policy). Dwelling and fleet
+//! manifests declare `physics_profile` inside `[simulation]`; a
+//! `resstock_fleet` manifest declares it top-level and carries no
+//! `[simulation]` table.
 //! Unknown keys are rejected at every level the tool owns, so a typo
 //! cannot silently change what a golden pins.
 
@@ -250,6 +253,13 @@ pub struct GoldenManifest {
     /// start, the step and the output settings.
     #[serde(default)]
     pub duration: Option<u64>,
+    /// Kind "resstock_fleet" only: the physics profile passed to the
+    /// ResStock constructor. Kind "dwelling" and "fleet" carry their
+    /// profile in `[simulation]` and reject this top-level key; the
+    /// optional field exists so the manifest validator can state that
+    /// rule instead of a generic serde unknown-field error.
+    #[serde(default)]
+    pub physics_profile: Option<hares_input::PhysicsProfile>,
     /// The required `[fleet]` table for the fleet kinds (`fleet` and
     /// `resstock_fleet`): the fleet report's request. Kind "dwelling"
     /// rejects the table.
@@ -274,6 +284,24 @@ where
         None => Ok(None),
         Some(text) => text.parse().map(Some).map_err(serde::de::Error::custom),
     }
+}
+
+/// Reads `[simulation].physics_profile` from the raw table, rejecting both
+/// an absent key and an invalid token. A serde default on
+/// `SimulationConfig` would otherwise mask an omitted key as `accurate`.
+fn simulation_physics_profile(
+    simulation: &toml::Table,
+) -> Result<hares_input::PhysicsProfile, String> {
+    let value = simulation.get("physics_profile").ok_or_else(|| {
+        "[simulation] requires physics_profile: dwelling and fleet manifests must state \"accurate\" or \"fast\" explicitly"
+            .to_string()
+    })?;
+    let token = value.as_str().ok_or_else(|| {
+        "[simulation].physics_profile must be a string token: \"accurate\" or \"fast\"".to_string()
+    })?;
+    token
+        .parse::<hares_input::PhysicsProfile>()
+        .map_err(|err| format!("[simulation].physics_profile: {err}"))
 }
 
 /// Every field of `hares_input::SimulationConfig`. A manifest key outside this
@@ -303,6 +331,7 @@ const SIMULATION_KEYS: &[&str] = &[
     "warmup",
     "grid",
     "strict_envelope_lut",
+    "physics_profile",
 ];
 
 /// The feature set the running binary was built with. The tool's features
@@ -345,6 +374,23 @@ impl GoldenManifest {
             path: path.to_path_buf(),
             detail,
         };
+        match self.kind {
+            ManifestKind::ResstockFleet => {
+                if self.physics_profile.is_none() {
+                    return Err(fail(
+                        "kind \"resstock_fleet\" requires the key \"physics_profile\"".to_string(),
+                    ));
+                }
+            }
+            ManifestKind::Dwelling | ManifestKind::Fleet => {
+                if self.physics_profile.is_some() {
+                    return Err(fail(format!(
+                        "top-level physics_profile is accepted for kind \"resstock_fleet\" only, found kind {:?}: state physics_profile in [simulation]",
+                        self.kind
+                    )));
+                }
+            }
+        }
         let resstock_only_keys: [(&str, bool); 5] = [
             ("metadata", self.metadata.is_some()),
             ("buildings_dir", self.buildings_dir.is_some()),
@@ -422,6 +468,9 @@ impl GoldenManifest {
                         )));
                     }
                 }
+                if let Err(detail) = simulation_physics_profile(simulation) {
+                    return Err(fail(detail));
+                }
             }
             None if self.kind != ManifestKind::ResstockFleet => {
                 return Err(fail(format!(
@@ -486,6 +535,32 @@ impl GoldenManifest {
     /// True when the manifest's feature set equals the running binary's.
     pub fn matches_running_features(&self) -> bool {
         self.feature_names() == running_features()
+    }
+
+    /// The manifest's validated `PhysicsProfile`, with no default: a
+    /// dwelling or fleet manifest reads its explicit raw
+    /// `[simulation].physics_profile` key, and a resstock fleet its
+    /// required top-level field. A manifest that bypassed validation and
+    /// omitted the key still fails here rather than silently defaulting.
+    pub fn physics_profile(&self) -> FrameGoldenResult<hares_input::PhysicsProfile> {
+        let fail = |detail: String| FrameGoldenError::Manifest {
+            path: self.source.clone(),
+            detail,
+        };
+        match self.kind {
+            ManifestKind::ResstockFleet => self.physics_profile.ok_or_else(|| {
+                fail("kind \"resstock_fleet\" requires the key \"physics_profile\"".to_string())
+            }),
+            ManifestKind::Dwelling | ManifestKind::Fleet => {
+                let simulation = self.simulation.as_ref().ok_or_else(|| {
+                    fail(format!(
+                        "kind {:?} requires a [simulation] table",
+                        self.kind
+                    ))
+                })?;
+                simulation_physics_profile(simulation).map_err(fail)
+            }
+        }
     }
 
     /// Parses the `[simulation]` table through `SimulationConfig::from_toml`
@@ -672,6 +747,7 @@ mod tests {
             warmup: hares_input::Warmup::default(),
             grid: Default::default(),
             strict_envelope_lut: false,
+            physics_profile: hares_input::PhysicsProfile::Accurate,
         };
         let text = cfg.to_toml().expect("serialise the config");
         let table: toml::Table = toml::from_str(&text).expect("parse the TOML back");
@@ -706,6 +782,7 @@ time_res = 3600
 max_memory_rows = 100000
 metrics_min_hvac_runtime_fraction = 0.25
 metrics_min_hvac_delivered_j = 7200000.0
+physics_profile = "accurate"
 
 [[home]]
 bldg_id = 1

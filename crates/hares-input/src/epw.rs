@@ -602,6 +602,7 @@ fn parse_location_header(line: &str) -> Result<WeatherMeta, WeatherError> {
         station_wmo,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: PressureSource::Explicit,
+        timezone_source: crate::WeatherTimezoneSource::Explicit,
     })
 }
 

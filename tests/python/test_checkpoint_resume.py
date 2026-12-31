@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from hares import SimulationConfig
+from hares._hares_types import PhysicsProfileName
 
 HARES_ROOT = Path(__file__).resolve().parent.parent.parent
 EXAMPLES = HARES_ROOT / "data" / "examples"
@@ -764,8 +765,8 @@ class TestLiveRosterCheckpointRoundTrip:
         continuous = _live_spec_checkpoint_dwelling()
         checkpoint = bytes(continuous.save_checkpoint())
         snapshot = bytes(continuous.snapshot_state())
-        assert json.loads(checkpoint)["format_version"] == 44
-        assert json.loads(snapshot)["format_version"] == 44
+        assert json.loads(checkpoint)["format_version"] == 45
+        assert json.loads(snapshot)["format_version"] == 45
         forward = [_bitwise_step(continuous.step()) for _ in range(2)]
 
         restored_cp = _live_spec_checkpoint_dwelling()
@@ -900,3 +901,120 @@ class TestDuctSealingCheckpointResume:
         )
         for _ in range(3):
             assert restored.step() == source.step()
+
+
+class TestPhysicsProfileCheckpointContract:
+    """The checkpoint and pickle carry the configured physics profile; a
+    foreign-profile restore fails before mutation while matching-profile
+    continuation stays bitwise."""
+
+    def _dwelling(self, physics_profile: PhysicsProfileName):
+        from conftest import make_dwelling
+
+        return make_dwelling(
+            sim_config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=60,
+                warmup=None,
+                physics_profile=physics_profile,
+            )
+        )
+
+    @pytest.mark.parametrize(
+        ("source_profile", "target_profile"),
+        [("fast", "accurate"), ("accurate", "fast")],
+        ids=["fast-to-accurate", "accurate-to-fast"],
+    )
+    def test_cross_profile_checkpoint_restore_is_rejected_before_mutation(
+        self, source_profile: PhysicsProfileName, target_profile: PhysicsProfileName
+    ) -> None:
+        import json
+
+        from hares._hares import HaresSimulationError
+
+        source = self._dwelling(source_profile)
+        source.step()
+        checkpoint = bytes(source.save_checkpoint())
+        assert json.loads(checkpoint)["physics_profile"] == source_profile
+
+        target = self._dwelling(target_profile)
+        target.step()
+        before = bytes(target.save_checkpoint())
+        for restore in (
+            target.load_state,
+            target.restore_state,
+            target.restore_building_state,
+        ):
+            with pytest.raises(HaresSimulationError) as exc:
+                restore(checkpoint)
+            message = str(exc.value)
+            assert "physics profile mismatch" in message
+            assert f"'{source_profile}'" in message
+            assert f"'{target_profile}'" in message
+            assert "bldg_id 42" in message
+            assert bytes(target.save_checkpoint()) == before, (
+                f"a refused cross-profile restore through {restore.__name__} must leave "
+                "the target unmodified"
+            )
+        assert target.resolved_model()["physics"]["profile"] == target_profile
+
+    @pytest.mark.parametrize("physics_profile", ["accurate", "fast"])
+    def test_same_profile_checkpoint_restore_resumes_bitwise(
+        self, physics_profile: PhysicsProfileName
+    ) -> None:
+        import json
+
+        source = self._dwelling(physics_profile)
+        assert source.resolved_model()["physics"]["profile"] == physics_profile
+        for _ in range(2):
+            source.step()
+        checkpoint = bytes(source.save_checkpoint())
+        assert json.loads(checkpoint)["physics_profile"] == physics_profile
+        forward = [_bitwise_step(source.step()) for _ in range(3)]
+
+        restored = self._dwelling(physics_profile)
+        restored.load_state(checkpoint)
+        assert restored.resolved_model()["physics"]["profile"] == physics_profile
+        assert [_bitwise_step(restored.step()) for _ in range(3)] == forward
+
+    def _pickle_reduce(self, dwelling):
+        reduction = dwelling.__reduce__()
+        assert isinstance(reduction, tuple)
+        rebuild, args = reduction
+        assert callable(rebuild)
+        assert isinstance(args, tuple)
+        return rebuild, args
+
+    @pytest.mark.parametrize("physics_profile", ["accurate", "fast"])
+    def test_pickle_round_trip_preserves_the_physics_profile(
+        self, physics_profile: PhysicsProfileName
+    ) -> None:
+        import pickle
+
+        source = self._dwelling(physics_profile)
+        source.step()
+        resumed = pickle.loads(pickle.dumps(source))
+        assert resumed.config().physics_profile == physics_profile
+        assert resumed.resolved_model()["physics"] == source.resolved_model()["physics"]
+        assert _bitwise_step(resumed.step()) == _bitwise_step(source.step())
+
+    def test_cross_profile_pickle_rebuild_is_rejected(self) -> None:
+        """The real pickle rebuild callable refuses a checkpoint saved
+        under another profile with the same typed simulation error."""
+        from hares._hares import HaresSimulationError
+
+        accurate = self._dwelling("accurate")
+        accurate.step()
+        accurate_rebuild, (accurate_config, actor_count, _) = self._pickle_reduce(
+            accurate
+        )
+        fast = self._dwelling("fast")
+        fast.step()
+        _, (_, _, fast_checkpoint) = self._pickle_reduce(fast)
+
+        with pytest.raises(HaresSimulationError) as exc:
+            accurate_rebuild(accurate_config, actor_count, fast_checkpoint)
+        message = str(exc.value)
+        assert "physics profile mismatch" in message
+        assert "'fast'" in message and "'accurate'" in message

@@ -1131,6 +1131,222 @@ fn rejected_checkpoint_leaves_the_dwelling_unchanged() {
     assert_frames_bitwise_equal(&recorded_frame(&untouched), &recorded_frame(&offered));
 }
 
+/// Both Accurate and Fast checkpoints restore into a dwelling of the same
+/// profile and continue the uninterrupted run bitwise, including a bitwise
+/// checkpoint re-save.
+#[test]
+fn same_profile_checkpoint_restore_is_bitwise_for_both_profiles() {
+    use hares_input::PhysicsProfile;
+
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 4,
+    };
+    for profile in [PhysicsProfile::Accurate, PhysicsProfile::Fast] {
+        let config = || {
+            let mut config = resumable_dwelling_config(&case);
+            config.settings.sim_config.physics_profile = profile;
+            config
+        };
+        let mut continuous = Dwelling::from_config(config())
+            .unwrap_or_else(|err| panic!("{profile}: continuous builds: {err}"));
+        for _ in 0..case.checkpoint_step {
+            continuous.step().expect("continuous pre-checkpoint step");
+        }
+        let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+        assert_eq!(
+            checkpoint.physics_profile, profile,
+            "the checkpoint records the configured profile"
+        );
+
+        let mut resumed = Dwelling::from_config(config())
+            .unwrap_or_else(|err| panic!("{profile}: resumed builds: {err}"));
+        resumed
+            .load_checkpoint(checkpoint.clone())
+            .unwrap_or_else(|err| panic!("{profile}: same-profile restore failed: {err}"));
+        assert_eq!(
+            resumed
+                .save_checkpoint()
+                .expect("restored checkpoint saves"),
+            checkpoint,
+            "{profile}: same-profile restore re-saves the checkpoint bitwise"
+        );
+        for step in 0..3 {
+            let expected = continuous.step().expect("continuous post-restore step");
+            let actual = resumed.step().expect("resumed post-restore step");
+            common::assert_step_bitwise(
+                &actual,
+                &expected,
+                &format!("{profile} post-resume step {step}"),
+            );
+        }
+    }
+}
+
+/// A checkpoint from one physics profile is refused by a dwelling configured
+/// with the other profile before any thermal validation or state mutation,
+/// across full load, prepare, and prior-segment continuation.
+#[test]
+fn cross_profile_checkpoint_restore_is_rejected_before_mutation() {
+    use hares_input::PhysicsProfile;
+
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 4,
+    };
+    let config_for = |profile: PhysicsProfile| {
+        let mut config = resumable_dwelling_config(&case);
+        config.settings.sim_config.physics_profile = profile;
+        config
+    };
+    let assert_profile_refusal = |err: hares_types::HaresError,
+                                  bldg_id: i64,
+                                  checkpoint_profile: PhysicsProfile,
+                                  dwelling_profile: PhysicsProfile,
+                                  path: &str| {
+        let hares_types::HaresError::InvalidState(message) = err else {
+            panic!("{path}: expected HaresError::InvalidState, got: {err:?}");
+        };
+        assert!(
+            message.contains(&format!("bldg_id {bldg_id}"))
+                && message.contains(&format!("'{}'", checkpoint_profile))
+                && message.contains(&format!("'{}'", dwelling_profile))
+                && message.contains("save a new checkpoint"),
+            "{path}: profile refusal must name bldg_id, both profiles, and remediation; got: \
+             {message}"
+        );
+    };
+
+    for (donor_profile, target_profile) in [
+        (PhysicsProfile::Accurate, PhysicsProfile::Fast),
+        (PhysicsProfile::Fast, PhysicsProfile::Accurate),
+    ] {
+        let label = format!("{donor_profile}->{target_profile}");
+        let mut donor = Dwelling::from_config(config_for(donor_profile))
+            .unwrap_or_else(|err| panic!("{label}: donor builds: {err}"));
+        for _ in 0..case.checkpoint_step {
+            donor.step().expect("donor step");
+        }
+        let checkpoint = donor.save_checkpoint().expect("donor checkpoint saves");
+        assert_eq!(checkpoint.physics_profile, donor_profile);
+        let donor_runtime = donor.save_runtime_state();
+
+        let mut target = Dwelling::from_config(config_for(target_profile))
+            .unwrap_or_else(|err| panic!("{label}: target builds: {err}"));
+        target.step().expect("target step");
+        let (_, donor_inputs, _) = donor.thermal_solver().model_dims();
+        let (_, target_inputs, _) = target.thermal_solver().model_dims();
+        assert_ne!(
+            donor_inputs, target_inputs,
+            "{label}: fixture precondition: the profiles must differ in thermal input layout \
+             so the profile gate, not a length or legacy-migration check, is what refuses"
+        );
+        let before = target.save_checkpoint().expect("target checkpoints before");
+        let before_runtime = target.save_runtime_state();
+
+        let err = target
+            .load_checkpoint(checkpoint.clone())
+            .expect_err("cross-profile load must fail");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "load_checkpoint",
+        );
+
+        let err = target
+            .prepare_checkpoint_restore(&checkpoint, &donor_runtime, None)
+            .map(|_| ())
+            .expect_err("cross-profile prepare must fail");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "prepare_checkpoint_restore",
+        );
+
+        let err = target
+            .restore_building_state(&checkpoint)
+            .expect_err("cross-profile segment continuation must fail");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "restore_building_state",
+        );
+
+        // A profile mismatch is the first compatibility failure even when
+        // the payload also carries invalid thermal state. In particular,
+        // JSON/fleet payload validation must not mask the actionable profile
+        // refusal with a nested ground-temperature error.
+        let mut invalid_thermal = checkpoint.clone();
+        invalid_thermal
+            .thermal
+            .ground_domains
+            .push(hares_envelope::GroundDomainSnapshot {
+                domain_index: 0,
+                faces: Vec::new(),
+                state: hares_physics::kiva_2d::GroundDomainState {
+                    cell_temperatures_c: vec![f64::NAN],
+                    pending_interface_temperatures_c: Vec::new(),
+                },
+            });
+        let err = target
+            .load_checkpoint(invalid_thermal.clone())
+            .expect_err("profile refusal precedes thermal validation on load");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "load_checkpoint with invalid thermal state",
+        );
+        let err = target
+            .prepare_checkpoint_restore(&invalid_thermal, &donor_runtime, None)
+            .map(|_| ())
+            .expect_err("profile refusal precedes thermal validation on prepare");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "prepare_checkpoint_restore with invalid thermal state",
+        );
+        let err = target
+            .restore_building_state(&invalid_thermal)
+            .expect_err("profile refusal precedes thermal validation on segment restore");
+        assert_profile_refusal(
+            err,
+            checkpoint.bldg_id,
+            donor_profile,
+            target_profile,
+            "restore_building_state with invalid thermal state",
+        );
+
+        assert_eq!(
+            target.save_checkpoint().expect("target checkpoints after"),
+            before,
+            "{label}: refused cross-profile restores leave the target unmodified"
+        );
+        assert_eq!(
+            target.save_runtime_state(),
+            before_runtime,
+            "{label}: refused cross-profile restores leave the target runtime sidecar unmodified"
+        );
+    }
+}
+
 /// Malformed report rows are rejected by the run-surface validation, before
 /// any equipment or building state changes. The over-full tail deliberately
 /// preserves the batch count, so only the tail-shape check can reject it.
@@ -1335,6 +1551,7 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             2,

@@ -381,6 +381,7 @@ fn run_resstock_fleet(req: RunRequest) -> FrameGoldenResult<RunProducts> {
         )));
     }
 
+    let physics_profile = manifest.physics_profile()?;
     let construct_start = Instant::now();
     let fleet = Fleet::from_resstock(
         &repo_path(
@@ -406,6 +407,9 @@ fn run_resstock_fleet(req: RunRequest) -> FrameGoldenResult<RunProducts> {
         // The documented default master seed: the captures this tool
         // compares were taken with it.
         None,
+        // The manifest's explicit profile, passed through to every home's
+        // ResStock SimulationConfig.
+        Some(physics_profile),
     )
     .map_err(|err| FrameGoldenError::Engine(err.to_string()))?;
     let report = *fleet

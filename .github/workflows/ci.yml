@@ -605,7 +605,9 @@ jobs:
     # with no `if:` condition of their own, so neither can skip and leave the
     # dependency unmet.
     needs: [static-checks, format]
-    timeout-minutes: 75
+    # The paired interleaved base/head benchmark rounds include the /accurate
+    # profile arms, so the screen round runs well past the 75-minute cutoff.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:

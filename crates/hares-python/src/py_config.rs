@@ -22,6 +22,14 @@ use crate::utils::python_to_json_value;
 
 pub(crate) const MAX_CHRONO_SECONDS: i64 = i64::MAX / 1_000;
 
+/// Parse a physics-profile token through the shared `PhysicsProfile`
+/// parser; its error names every accepted label.
+pub(crate) fn physics_profile_from_str(token: &str) -> PyResult<hares_input::PhysicsProfile> {
+    token
+        .parse::<hares_input::PhysicsProfile>()
+        .map_err(PyValueError::new_err)
+}
+
 /// Whole seconds from a Python `int` or `datetime.timedelta`: the two
 /// duration forms the TOML scalar and the plan's segment arithmetic carry.
 /// A non-whole-second `timedelta` is a `ValueError`; anything else is a
@@ -613,7 +621,9 @@ pub(crate) fn apply_natural_ventilation_override(
 
 /// The one simulation config: a newtype over [`SimulationConfig`], so the
 /// TOML path, the synthetic TOML path and this constructor build the same
-/// typed config with the same defaults.
+/// typed config with the same defaults. `physics_profile` defaults to the
+/// exact `accurate` profile; `fast` is an explicit provisional opt-in with
+/// no measured parity claim.
 #[pyclass(name = "SimulationConfig", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PySimulationConfig(pub SimulationConfig);
@@ -767,6 +777,7 @@ impl PySimulationConfig {
         weather_year = "typical",
         grid = None,
         strict_envelope_lut = false,
+        physics_profile = hares_input::PhysicsProfile::DEFAULT_LABEL,
         **unexpected
     ))]
     // PyO3 #[new] with kwargs maps 1:1 to Python kwargs; builder adds no value here.
@@ -796,6 +807,7 @@ impl PySimulationConfig {
         weather_year: &str,
         grid: Option<PyGridServiceConfig>,
         strict_envelope_lut: bool,
+        physics_profile: &str,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         if let Some(unexpected) = unexpected {
@@ -858,6 +870,8 @@ impl PySimulationConfig {
             }
         };
 
+        let physics_profile = physics_profile_from_str(physics_profile)?;
+
         let inner = SimulationConfig {
             metrics_min_hvac_runtime_fraction,
             metrics_min_hvac_delivered_j,
@@ -897,6 +911,7 @@ impl PySimulationConfig {
             weather_year,
             grid: grid.map(|g| g.0).unwrap_or_default(),
             strict_envelope_lut,
+            physics_profile,
         };
         inner
             .validate()
@@ -1233,6 +1248,20 @@ impl PySimulationConfig {
         self.assign(|cfg| cfg.strict_envelope_lut = value)
     }
 
+    /// The physics fidelity profile: `accurate` (the default exact interior
+    /// exchange) or the explicitly provisional `fast` opt-in (no measured
+    /// parity claim).
+    #[getter]
+    pub fn physics_profile(&self) -> String {
+        self.0.physics_profile.as_str().to_string()
+    }
+
+    #[setter]
+    pub fn set_physics_profile(&mut self, value: &str) -> PyResult<()> {
+        let profile = physics_profile_from_str(value)?;
+        self.assign(|cfg| cfg.physics_profile = profile)
+    }
+
     #[getter]
     pub fn max_consecutive_step_failures(&self) -> u32 {
         self.0.max_consecutive_step_failures
@@ -1257,7 +1286,8 @@ impl PySimulationConfig {
     pub fn __repr__(&self) -> String {
         format!(
             "SimulationConfig(start_time='{}', duration={}, time_res={}, reports={}, \
-             master_seed={}, daylight_saving='{}', strict_envelope_lut={})",
+             master_seed={}, daylight_saving='{}', strict_envelope_lut={}, \
+             physics_profile='{}')",
             self.0.start_time.to_rfc3339(),
             self.0.duration.num_seconds(),
             self.0.time_res.num_seconds(),
@@ -1265,6 +1295,7 @@ impl PySimulationConfig {
             self.0.master_seed,
             self.daylight_saving(),
             self.0.strict_envelope_lut,
+            self.0.physics_profile.as_str(),
         )
     }
 }
@@ -1615,6 +1646,7 @@ mod tests {
             "typical",
             None,
             false,
+            hares_input::PhysicsProfile::DEFAULT_LABEL,
             None,
         )?;
         Ok(cfg.0)
@@ -1688,6 +1720,7 @@ mod tests {
                     "typical",
                     None,
                     false,
+                    hares_input::PhysicsProfile::DEFAULT_LABEL,
                     Some(&dict),
                 )
                 .expect_err("a removed keyword is an error");
@@ -1728,6 +1761,7 @@ mod tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 Some(&dict),
             )
             .expect_err("an unknown keyword is an error");
@@ -1770,6 +1804,7 @@ mod tests {
                 "typical",
                 None,
                 false,
+                hares_input::PhysicsProfile::DEFAULT_LABEL,
                 Some(&dict),
             )
             .expect_err("duration_s is a removed keyword");

@@ -120,6 +120,7 @@ fn build(home: &Home) -> Dwelling {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             3,
@@ -241,9 +242,8 @@ fn a_dual_mode_unit_displaces_only_the_named_axis_for_a_year() {
         .expect("register the DR actor");
 
     let (mut heating_steps, mut cooling_steps) = (0_u32, 0_u32);
-    // The run's simulated step count: 2024's leap Feb 29 is not
-    // simulated over this typical file, so the engine's own step count
-    // (8736) is the year the loop walks, not the calendar's 8760.
+    // The run's simulated step count: the fixture's non-leap 2023 typical
+    // year is 8760 hourly steps.
     let total_steps = dwelling.clock.total_steps() as usize;
     dwelling.step().expect("first step");
     for step in 1..total_steps {

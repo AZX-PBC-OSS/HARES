@@ -23,6 +23,7 @@ fn resstock_fleet_manifest(duration_s: u64) -> String {
 kind = "resstock_fleet"
 features = [{features}]
 defaults = "python/hares/defaults"
+physics_profile = "accurate"
 metadata = "tests/fixtures/resstock/2025.1/metadata_fleet3.parquet"
 buildings_dir = "tests/fixtures/resstock/2025.1"
 weather_dir = "tests/fixtures/resstock/2025.1/weather"
@@ -104,6 +105,7 @@ fn resstock_fleet_manifest_parses_with_its_keys() {
 #[test]
 fn resstock_fleet_manifest_requires_every_key() {
     for key in [
+        "physics_profile",
         "metadata",
         "buildings_dir",
         "weather_dir",
@@ -301,6 +303,42 @@ fn resstock_fleet_run_reports_the_construction() {
             "a warning is not a failure: the fixture homes run"
         );
     }
+}
+
+/// The manifest's top-level `physics_profile` reaches the fleet's homes:
+/// a fast-profile ResStock run produces different frame digests than an
+/// accurate-profile run of the same fixture.
+#[test]
+fn resstock_fleet_manifest_profile_reaches_the_homes() {
+    let accurate_dir = tempfile::tempdir().unwrap();
+    let accurate_path = write_manifest(&accurate_dir, &resstock_fleet_manifest(3600));
+    let accurate = run_products(&accurate_path);
+
+    let fast_dir = tempfile::tempdir().unwrap();
+    let fast_text = resstock_fleet_manifest(3600).replace(
+        "physics_profile = \"accurate\"",
+        "physics_profile = \"fast\"",
+    );
+    let fast_path = write_manifest(&fast_dir, &fast_text);
+    let fast = run_products(&fast_path);
+
+    let digests = |products: &frame_golden::RunProducts| {
+        products
+            .frames
+            .iter()
+            .map(|(name, frame)| {
+                (
+                    name.clone(),
+                    frame_golden::digest::digest_frame(&frame.batches).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    assert_ne!(
+        digests(&accurate),
+        digests(&fast),
+        "the fast manifest profile must reach Fleet::from_resstock and change the run"
+    );
 }
 
 /// The capture round trip: two captures write identical bytes, a fresh run

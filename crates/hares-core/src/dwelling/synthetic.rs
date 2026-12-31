@@ -4,18 +4,27 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use hares_envelope::ScheduledVentilationCombination;
 use hares_input::{
     Building, ColumnAggregation, PressureSource, ScheduleColumn, ScheduleTimeSeries,
-    ScheduleTimestampOrigin, SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
+    ScheduleTimestampOrigin, SimulationConfig, SiteLocation, SiteLocationOverride, WeatherDstDates,
+    WeatherMeta, WeatherTimeSeries, WeatherTimezoneSource,
 };
 use hares_physics::check_specific_heat_plausible;
-use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
+use hares_physics::film_coefficients::SurfaceRoughness;
+use hares_physics::solar::{SolarSiteGeometry, solar_position_precomputed};
 use hares_types::HaresError;
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::Result;
 use super::conversions::duration_to_u32_secs;
+
+/// Legacy Denver fallback for generated synthetic weather when no
+/// `[simulation.site_location]` coordinate is declared.
+const SYNTHETIC_SITE_LATITUDE_DEG: f64 = 39.76;
+const SYNTHETIC_SITE_LONGITUDE_DEG: f64 = -104.86;
+const SYNTHETIC_SITE_ELEVATION_M: f64 = 1609.0;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -271,10 +280,11 @@ pub(crate) struct SyntheticWeatherConfig {
     pub(crate) epw_path: Option<String>,
     /// Constant deep-ground temperature override [°C].
     ///
-    /// When `Some(t)`, overrides the temporal-mean ground temperature
-    /// approximation. When `None` (default), ground temperature is the
-    /// temporal mean of the dry-bulb series — which, for a constant synthetic
-    /// profile, equals `outdoor_temp_c`.
+    /// When `Some(t)`, overrides the generated weather's temporal-mean ground
+    /// temperature (which otherwise is the mean of the dry-bulb series; for a
+    /// constant synthetic profile, `outdoor_temp_c`) and replaces every
+    /// EPW-derived ground temperature row with the constant `t`. Non-finite
+    /// values are rejected on both paths.
     ///
     /// This approximates an undisturbed deep-ground temperature with zero
     /// seasonal amplitude per the Kusuda-Achenbach (1965) model:
@@ -412,6 +422,25 @@ pub(crate) struct SyntheticBoundaryConfig {
     /// material with a warning.
     #[serde(default)]
     pub(crate) outside_material: Option<String>,
+    /// Exterior-face solar absorptance [-], separate from the boundary's
+    /// shared (interior) `solar_absorptance`. None keeps the shared value.
+    #[serde(default)]
+    pub(crate) exterior_solar_absorptance: Option<f64>,
+    /// Exterior-face longwave emittance [-], separate from the boundary's
+    /// shared (interior) `emittance`. None keeps the shared value.
+    #[serde(default)]
+    pub(crate) exterior_emittance: Option<f64>,
+    /// `Outdoor` exterior-face convective roughness class (`VeryRough`,
+    /// `Rough`, `MediumRough`, `MediumSmooth`, `Smooth`, `VerySmooth`),
+    /// overriding the outside material mapping. None keeps the material-derived
+    /// class.
+    #[serde(default)]
+    pub(crate) exterior_roughness: Option<String>,
+    /// Local wind-factor override for the `Outdoor` exterior face [-]. Zero
+    /// models a wind-sheltered face such as a raised-floor underside. None
+    /// keeps the terrain- and height-corrected factor.
+    #[serde(default)]
+    pub(crate) exterior_wind_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -515,6 +544,12 @@ pub(crate) struct SyntheticVentilationConfig {
     /// solver's configuration reads the column's value every step; the
     /// equipment-spec constants are the default when the table is absent.
     pub(crate) flow_schedule_m3_s: Vec<f64>,
+    /// How the fan's flow combines with infiltration and natural ventilation:
+    /// `quadrature` (the default when omitted) keeps OCHRE's Pythagorean
+    /// combination; `additive` adds the fan to the infiltration and natural
+    /// ventilation flow (ASHRAE 140 Section 7.2.2.1.5).
+    #[serde(default)]
+    pub(crate) combination: Option<ScheduledVentilationCombination>,
 }
 
 /// The synthetic `[natural_ventilation]` table: the operable-window control
@@ -612,6 +647,21 @@ fn parse_boundary_type(s: &str) -> hares_input::hpxml::BoundaryType {
         "RimJoist" => BoundaryType::RimJoist,
         "Slab" => BoundaryType::Slab,
         other => BoundaryType::Other(other.to_string()),
+    }
+}
+
+fn parse_surface_roughness(raw: &str, boundary_id: &str) -> Result<SurfaceRoughness> {
+    match raw {
+        "VeryRough" => Ok(SurfaceRoughness::VeryRough),
+        "Rough" => Ok(SurfaceRoughness::Rough),
+        "MediumRough" => Ok(SurfaceRoughness::MediumRough),
+        "MediumSmooth" => Ok(SurfaceRoughness::MediumSmooth),
+        "Smooth" => Ok(SurfaceRoughness::Smooth),
+        "VerySmooth" => Ok(SurfaceRoughness::VerySmooth),
+        other => Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': exterior_roughness '{other}' is not one of \
+             VeryRough, Rough, MediumRough, MediumSmooth, Smooth, VerySmooth"
+        ))),
     }
 }
 
@@ -814,6 +864,11 @@ pub(crate) fn build_synthetic_building(
             rates
         })
         .unwrap_or_default();
+    let ventilation_flow_schedule_combination = config
+        .ventilation
+        .as_ref()
+        .and_then(|vent| vent.combination)
+        .unwrap_or_default();
 
     // Window validation: u_factor > 0.0, 0.0 <= SHGC <= 1.0
     if let Some(windows) = &config.windows {
@@ -917,6 +972,31 @@ pub(crate) fn build_synthetic_building(
                         "specific_heat_j_kg_k is zero for layer with positive thickness — zero thermal capacitance"
                     );
                 }
+            }
+            for (field, value) in [
+                ("exterior_solar_absorptance", bc.exterior_solar_absorptance),
+                ("exterior_emittance", bc.exterior_emittance),
+            ] {
+                if let Some(value) = value
+                    && !(value.is_finite() && (0.0..=1.0).contains(&value))
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{}': {field} must be in [0, 1], got {value}",
+                        bc.id
+                    )));
+                }
+            }
+            if let Some(value) = bc.exterior_wind_factor
+                && !(value.is_finite() && value >= 0.0)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "boundary '{}': exterior_wind_factor must be finite and non-negative, \
+                     got {value}",
+                    bc.id
+                )));
+            }
+            if let Some(raw) = &bc.exterior_roughness {
+                parse_surface_roughness(raw, &bc.id)?;
             }
         }
     }
@@ -1425,7 +1505,7 @@ pub(crate) fn build_synthetic_building(
     let mut boundaries: Vec<Boundary> = if let Some(boundary_configs) = &config.boundaries {
         boundary_configs
             .iter()
-            .map(|bc| {
+            .map(|bc| -> Result<Boundary> {
                 let layers: Vec<MaterialLayer> = bc
                     .material_layers
                     .iter()
@@ -1449,7 +1529,26 @@ pub(crate) fn build_synthetic_building(
                     }
                 });
 
-                Boundary {
+                let exterior_override = if bc.exterior_solar_absorptance.is_none()
+                    && bc.exterior_emittance.is_none()
+                    && bc.exterior_roughness.is_none()
+                    && bc.exterior_wind_factor.is_none()
+                {
+                    None
+                } else {
+                    Some(hares_input::hpxml::BoundaryExteriorOverride {
+                        solar_absorptance: bc.exterior_solar_absorptance,
+                        emittance: bc.exterior_emittance,
+                        roughness: match &bc.exterior_roughness {
+                            Some(raw) => Some(parse_surface_roughness(raw, &bc.id)?),
+                            None => None,
+                        },
+                        wind_factor: bc.exterior_wind_factor,
+                    })
+                };
+
+                Ok(Boundary {
+                    exterior_override,
                     id: bc.id.clone(),
                     boundary_type: parse_boundary_type(&bc.boundary_type),
                     area_m2: bc.area_m2,
@@ -1477,9 +1576,9 @@ pub(crate) fn build_synthetic_building(
                     slab_spec: None,
                     foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
-                }
+                })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?
     } else {
         // Auto-generate a closed six-face thermal envelope from geometry
         // when no [[boundaries]] are specified.  Each face uses the
@@ -1530,6 +1629,7 @@ pub(crate) fn build_synthetic_building(
         };
 
         let make_wall = |id: &str, azimuth: f64| Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: wall_area_m2,
@@ -1561,6 +1661,7 @@ pub(crate) fn build_synthetic_building(
 
         let make_horizontal =
             |id: &str, btype: BoundaryType, ext_zone: hares_types::ZoneRef, tilt: f64| Boundary {
+                exterior_override: None,
                 id: id.to_string(),
                 boundary_type: btype,
                 area_m2: config.geometry.floor_area_m2,
@@ -1664,6 +1765,7 @@ pub(crate) fn build_synthetic_building(
     // solar gains into the thermal solver.
     for win in &windows {
         boundaries.push(Boundary {
+            exterior_override: None,
             id: win.id.clone(),
             boundary_type: BoundaryType::Window,
             area_m2: win.area_m2,
@@ -1906,14 +2008,25 @@ pub(crate) fn build_synthetic_building(
         .map(|b| b.id.clone())
         .collect();
 
+    let site_location = &config.simulation.site_location;
+    // Generated weather keeps the legacy Denver defaults; an EPW-backed
+    // fixture leaves undeclared site fields unset so the resolver reports
+    // the weather file's own header as their source.
+    let keep_legacy_site = config.weather.epw_path.is_none();
     let mut building = Building {
         site: Site {
-            elevation_m: Some(1609.0),
+            elevation_m: site_location
+                .elevation_m
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_ELEVATION_M)),
             site_type: config.site_type,
             shielding_of_home: None,
-            latitude_deg: Some(39.76),
-            longitude_deg: Some(-104.86),
-            utc_offset_h: None,
+            latitude_deg: site_location
+                .latitude_deg
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_LATITUDE_DEG)),
+            longitude_deg: site_location
+                .longitude_deg
+                .or(keep_legacy_site.then_some(SYNTHETIC_SITE_LONGITUDE_DEG)),
+            utc_offset_h: site_location.utc_offset_h,
             dst_observed: None,
             dst_window: None,
         },
@@ -1970,6 +2083,9 @@ pub(crate) fn build_synthetic_building(
         // solver's discretized flow variants are built from exactly this set,
         // so a per-step schedule read always names a variant.
         ventilation_flow_schedule_values,
+        // The fan flow's combination mode: Quadrature unless the fixture's
+        // `[ventilation]` table declares `combination = "additive"`.
+        ventilation_flow_schedule_combination,
         infiltration_height_m: None,
         floors_above_grade: 1.0,
         has_flue_or_chimney: None,
@@ -2064,90 +2180,156 @@ pub(crate) fn build_synthetic_building(
     Ok(building)
 }
 
-/// Spencer (1971) solar altitude for hourly synthetic weather.
+/// Resolve the generated weather's site location and timezone provenance: the
+/// declared `[simulation.site_location]` fields over the legacy Denver
+/// fallback, resolved through the same site-location resolver the dwelling
+/// uses.
 ///
-/// Computes solar altitude [degrees] from latitude, longitude, and the
-/// hour-of-year index (0..8759). Uses the same Spencer Fourier-series
-/// declination/EOT model as `hares_physics::solar::solar_position`, but
-/// operates on hour index directly so no DateTime construction is needed.
+/// The blueprint later resolves the same site at assembly; both calls feed the
+/// shared resolver the override over the same fallback, and the synthetic site
+/// test pins their agreement.
+fn resolve_generated_site_location(
+    site_location: &SiteLocationOverride,
+) -> (SiteLocation, WeatherTimezoneSource) {
+    // Fold the override over the fallback before resolution so only one
+    // coordinate source is present and no spurious disagreement is recorded.
+    let merged = SiteLocationOverride {
+        latitude_deg: Some(
+            site_location
+                .latitude_deg
+                .unwrap_or(SYNTHETIC_SITE_LATITUDE_DEG),
+        ),
+        longitude_deg: Some(
+            site_location
+                .longitude_deg
+                .unwrap_or(SYNTHETIC_SITE_LONGITUDE_DEG),
+        ),
+        elevation_m: Some(
+            site_location
+                .elevation_m
+                .unwrap_or(SYNTHETIC_SITE_ELEVATION_M),
+        ),
+        utc_offset_h: site_location.utc_offset_h,
+    };
+    let site = hares_input::hpxml::Site {
+        elevation_m: None,
+        site_type: None,
+        shielding_of_home: None,
+        latitude_deg: None,
+        longitude_deg: None,
+        utc_offset_h: None,
+        dst_observed: None,
+        dst_window: None,
+    };
+    let weather = WeatherMeta {
+        location: "Synthetic".to_string(),
+        latitude: 0.0,
+        longitude: 0.0,
+        timezone_offset_h: 0.0,
+        elevation_m: 0.0,
+        wf_allows_leap_years: true,
+        source_step_secs: 3600,
+        record_label: hares_input::RecordLabel::IntervalEnd,
+        stamp_convention: hares_input::StampConvention::Standard,
+        data_period: hares_input::DataPeriod::complete_year(),
+        has_embedded_location: false,
+        station_wmo: None,
+        dst_dates: WeatherDstDates::Absent,
+        pressure_source: PressureSource::Explicit,
+        timezone_source: WeatherTimezoneSource::CoordinateDerived,
+    };
+    let resolved = hares_input::resolve_site_location(&site, &weather, &merged);
+    // The merged override is the only declared source, so any other resolved
+    // offset came from the coordinate lookup or longitude fallback.
+    let timezone_source = if resolved.utc_offset_source == hares_input::FieldSource::CallerOverride
+    {
+        WeatherTimezoneSource::Explicit
+    } else {
+        WeatherTimezoneSource::CoordinateDerived
+    };
+    (resolved, timezone_source)
+}
+
+/// Local standard-time timestamp for generated-weather hour index `hour`
+/// on the non-leap reference year the generator's day-of-year indexing uses.
+fn synthetic_hour_datetime(
+    utc_offset: chrono::FixedOffset,
+    hour: u32,
+) -> chrono::DateTime<chrono::FixedOffset> {
+    use chrono::{NaiveDate, TimeZone};
+    let day_of_year = hour / 24 + 1;
+    let date = NaiveDate::from_yo_opt(2023, day_of_year)
+        .expect("generated-weather hour index maps to a day of the reference year");
+    let naive = date
+        .and_hms_opt(hour % 24, 0, 0)
+        .expect("hour-of-day is in 0..24");
+    utc_offset
+        .from_local_datetime(&naive)
+        .single()
+        .expect("a fixed UTC offset maps one local instant")
+}
+
+/// Spencer (1971) solar altitude for one generated-weather hour, evaluated at
+/// the row's local standard wall time through the shared solar model.
+fn solar_altitude_precomputed(
+    geometry: &SolarSiteGeometry,
+    utc_offset: chrono::FixedOffset,
+    hour: u32,
+) -> f64 {
+    let day_of_year = hour / 24 + 1;
+    let local_datetime = synthetic_hour_datetime(utc_offset, hour);
+    solar_position_precomputed(geometry, local_datetime, day_of_year).altitude_deg
+}
+
+/// Spencer (1971) solar altitude [degrees] for one generated-weather hour at
+/// the given coordinates and standard-time UTC offset.
 ///
-/// # References
-/// - Spencer, J.W. (1971), Search 2(5):172.
-/// - ASHRAE HoF 2021 Ch.14 Eq.6: sin(α) = sin(φ)·sin(δ) + cos(φ)·cos(δ)·cos(ω).
-fn solar_altitude_spencer(latitude_deg: f64, longitude_deg: f64, hour: u32) -> f64 {
-    use std::f64::consts::PI;
-
-    const MINUTES_PER_HOUR_F64: f64 = 60.0;
-    const MINUTES_PER_DAY_F64: f64 = 1440.0;
-    const SOLAR_NOON_MINUTES_F64: f64 = 720.0;
-    const EOT_SCALE: f64 = 229.18;
-    const DEGREES_HALF_CIRCLE: f64 = 180.0;
-    const DEGREES_FULL_CIRCLE: f64 = 360.0;
-    const MINUTES_PER_DEGREE_LONGITUDE: f64 = 4.0;
-    const DEGREES_PER_MINUTE_SOLAR: f64 = 0.25;
-    const DAYS_PER_YEAR: f64 = 365.0;
-
-    // Spencer (1971) EOT constants from hares_physics::solar.
-    // Corrected from misprint noted in pvlib-python (0.000075 → 0.0000075).
-
-    let day = f64::from(hour / 24) + 1.0;
-    let minutes_utc = f64::from(hour % 24) * MINUTES_PER_HOUR_F64;
-
-    let gamma = 2.0 * PI / DAYS_PER_YEAR
-        * (day - 1.0 + (minutes_utc - SOLAR_NOON_MINUTES_F64) / MINUTES_PER_DAY_F64);
-
-    // Spencer (1971) Fourier series for declination.
-    let decl_rad = 0.006_918 - 0.399_912 * libm::cos(gamma) + 0.070_257 * libm::sin(gamma)
-        - 0.006_758 * libm::cos(2.0 * gamma)
-        + 0.000_907 * libm::sin(2.0 * gamma)
-        - 0.002_697 * libm::cos(3.0 * gamma)
-        + 0.001_48 * libm::sin(3.0 * gamma);
-
-    // Spencer (1971) equation of time [minutes].
-    let eq_time_min = EOT_SCALE
-        * (EOT_C0
-            + EOT_C1 * libm::cos(gamma)
-            + EOT_C2 * libm::sin(gamma)
-            + EOT_C3 * libm::cos(2.0 * gamma)
-            + EOT_C4 * libm::sin(2.0 * gamma));
-
-    let true_solar_time_min =
-        minutes_utc + eq_time_min + MINUTES_PER_DEGREE_LONGITUDE * longitude_deg;
-    let mut hour_angle_deg = true_solar_time_min * DEGREES_PER_MINUTE_SOLAR - DEGREES_HALF_CIRCLE;
-    if hour_angle_deg < -DEGREES_HALF_CIRCLE {
-        hour_angle_deg += DEGREES_FULL_CIRCLE;
-    } else if hour_angle_deg > DEGREES_HALF_CIRCLE {
-        hour_angle_deg -= DEGREES_FULL_CIRCLE;
-    }
-
-    let lat_rad = latitude_deg.to_radians();
-    let hour_angle_rad = hour_angle_deg.to_radians();
-
-    let cos_zenith = (libm::sin(lat_rad) * libm::sin(decl_rad)
-        + libm::cos(lat_rad) * libm::cos(decl_rad) * libm::cos(hour_angle_rad))
-    .clamp(-1.0, 1.0);
-    let zenith_rad = libm::acos(cos_zenith);
-    90.0 - zenith_rad.to_degrees()
+/// # Errors
+///
+/// [`HaresError::Dwelling`] when `utc_offset_h` is outside the valid range.
+#[cfg(test)]
+fn solar_altitude_spencer(
+    latitude_deg: f64,
+    longitude_deg: f64,
+    utc_offset_h: f64,
+    hour: u32,
+) -> Result<f64> {
+    let utc_offset = super::blueprint::checked_offset(utc_offset_h)?;
+    let geometry = SolarSiteGeometry::new(latitude_deg, longitude_deg);
+    Ok(solar_altitude_precomputed(&geometry, utc_offset, hour))
 }
 
 pub(crate) fn build_synthetic_weather(
     config: &SyntheticTomlConfig,
     toml_path: &Path,
 ) -> super::Result<WeatherTimeSeries> {
+    if let Some(ground_temp_c) = config.weather.ground_temp_c
+        && !ground_temp_c.is_finite()
+    {
+        return Err(HaresError::Dwelling(format!(
+            "weather.ground_temp_c must be finite, got {ground_temp_c}"
+        )));
+    }
     if let Some(epw_rel) = &config.weather.epw_path {
         let base_dir = toml_path.parent().unwrap_or(Path::new("."));
         let epw_path = base_dir.join(epw_rel);
-        return hares_input::parse_epw(&epw_path)
-            .map_err(|err| hares_types::HaresError::Io(format!("EPW load failed: {err}")));
+        let mut weather = hares_input::parse_epw(&epw_path)
+            .map_err(|err| hares_types::HaresError::Io(format!("EPW load failed: {err}")))?;
+        if let Some(ground_temp_c) = config.weather.ground_temp_c {
+            weather.ground_temp_c = vec![ground_temp_c; weather.ground_temp_c.len()];
+        }
+        return Ok(weather);
     }
 
     let n = 8760usize;
+    let site_location = &config.simulation.site_location;
+    let (resolved_site, timezone_source) = resolve_generated_site_location(site_location);
     let meta = WeatherMeta {
         location: "Synthetic".to_string(),
-        latitude: 39.76,
-        longitude: -104.86,
-        timezone_offset_h: 0.0,
-        elevation_m: 0.0,
+        latitude: resolved_site.latitude_deg,
+        longitude: resolved_site.longitude_deg,
+        timezone_offset_h: resolved_site.utc_offset_h,
+        elevation_m: resolved_site.elevation_m,
         wf_allows_leap_years: true,
         source_step_secs: 3600,
         record_label: hares_input::RecordLabel::IntervalEnd,
@@ -2157,7 +2339,10 @@ pub(crate) fn build_synthetic_weather(
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: PressureSource::Explicit,
+        timezone_source,
     };
+    let solar_utc_offset = super::blueprint::checked_offset(meta.timezone_offset_h)?;
+    let solar_geometry = SolarSiteGeometry::new(meta.latitude, meta.longitude);
 
     let outdoor_temp_c = config.weather.outdoor_temp_c;
     let dew_point_c = config.weather.dew_point_c;
@@ -2212,8 +2397,6 @@ pub(crate) fn build_synthetic_weather(
     // Cite: Spencer, J.W. (1971), Search 2(5):172.
     // Cite: ASHRAE HoF 2013 Ch.33 Table 9.8.
     let (ghi_w_m2, dni_w_m2, dhi_w_m2) = if config.weather.clear_sky_solar {
-        let latitude_deg = meta.latitude;
-        let longitude_deg = meta.longitude;
         let beam_tau = config.weather.beam_optical_depth.unwrap_or(0.556); // ASHRAE HoF 2013 Ch.33 Table 9.8
         let diffuse_tau = config.weather.diffuse_optical_depth.unwrap_or(2.0); // ASHRAE HoF 2013 Ch.33 Table 9.8
 
@@ -2223,7 +2406,8 @@ pub(crate) fn build_synthetic_weather(
 
         for hour in 0..n {
             let day_of_year = (hour / 24) as u32 + 1;
-            let altitude_deg = solar_altitude_spencer(latitude_deg, longitude_deg, hour as u32);
+            let altitude_deg =
+                solar_altitude_precomputed(&solar_geometry, solar_utc_offset, hour as u32);
             let (dni_val, dhi_val, ghi_val) = hares_physics::solar::clear_sky_irradiance_params(
                 day_of_year,
                 altitude_deg,
@@ -2250,7 +2434,7 @@ pub(crate) fn build_synthetic_weather(
         for hour in 0..n {
             if ghi_w_m2[hour] > 0.0 {
                 let altitude_deg =
-                    solar_altitude_spencer(meta.latitude, meta.longitude, hour as u32);
+                    solar_altitude_precomputed(&solar_geometry, solar_utc_offset, hour as u32);
                 let zenith_deg = 90.0 - altitude_deg;
                 let ghi_check =
                     dni_w_m2[hour] * libm::cos(zenith_deg.to_radians()) + dhi_w_m2[hour];
@@ -2842,8 +3026,8 @@ equipment_name = "None"
         let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
         // July 21 is day_of_year 202 (31+28+31+30+31+30+21).
         // Hours (202-1)*24 = 4824 through 4824+23 represent July 21.
-        // Denver at -104.86° longitude: solar noon UTC ≈ hour 19 of each day,
-        // so peak DNI should be around hour 4824 + 19 = 4843.
+        // Denver at -104.86° longitude in standard time (UTC-7): solar noon is
+        // near 12:00 local wall clock, i.e. hour 4824 + 12.
         let july_21_start = (202 - 1) * 24;
         let mut peak_ghi = 0.0_f64;
         let mut peak_hour = 0;
@@ -2858,10 +3042,11 @@ equipment_name = "None"
             peak_ghi > 500.0,
             "peak GHI {peak_ghi} at hour_of_day {hour_of_day} (Denver lat 39.76° N on Jul 21) should exceed 500 W/m²"
         );
-        // Solar noon UTC at Denver longitude (-104.86°) should be near hour 19
+        // Solar noon at Denver longitude (-104.86°) in standard time should be
+        // near local hour 12.
         assert!(
-            (17..=21).contains(&hour_of_day),
-            "peak hour_of_day {hour_of_day} should be near 19 UTC for Denver longitude"
+            (11..=13).contains(&hour_of_day),
+            "peak hour_of_day {hour_of_day} should be near 12 local standard time for Denver"
         );
     }
 
@@ -2896,7 +3081,13 @@ equipment_name = "None"
         // and day 364 (all within the 8760-hour series).
         for hour in [12, 24 + 12, 179 * 24 + 12, 363 * 24 + 12] {
             let day_of_year = (hour / 24) as u32 + 1;
-            let altitude_deg = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let altitude_deg = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             let (dni_expected, dhi_expected, ghi_expected) =
                 hares_physics::solar::clear_sky_irradiance(day_of_year, altitude_deg);
             let ghi_actual = weather.ghi_w_m2[hour];
@@ -2945,7 +3136,13 @@ equipment_name = "None"
         let longitude = weather.meta.longitude;
 
         for hour in 0..8760 {
-            let altitude_deg = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let altitude_deg = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             if altitude_deg <= 0.0 {
                 assert!(
                     weather.ghi_w_m2[hour] < 0.01,
@@ -2996,7 +3193,13 @@ equipment_name = "None"
         let mut max_alt = -1.0_f64;
         let mut max_alt_hour = 0;
         for hour in 0..24 {
-            let alt = solar_altitude_spencer(latitude, longitude, hour as u32);
+            let alt = solar_altitude_spencer(
+                latitude,
+                longitude,
+                weather.meta.timezone_offset_h,
+                hour as u32,
+            )
+            .expect("site offset is valid");
             if alt > max_alt {
                 max_alt = alt;
                 max_alt_hour = hour;
@@ -3079,10 +3282,10 @@ clear_sky_solar = false
         let dir = tempfile::tempdir().expect("temp dir");
         let toml_path = dir.path().join("solar.toml");
         // Minimum BESTEST-600-like config with no EPW path (synthetic weather),
-        // start time at solar noon UTC (~19:00) for Denver longitude (-104.86°).
+        // start time at solar noon local standard time in Denver (UTC-7).
         let content = r#"building_id = 600
 [simulation]
-start_time = "2024-07-21T19:00:00Z"
+start_time = "2024-07-21T12:00:00-07:00"
 time_res = 3600
 duration = 3600
 output_chunk_size = 1000
@@ -3119,7 +3322,7 @@ occupants_present = false"#;
         let dni = env.weather.dni_w_m2;
         let dhi = env.weather.dhi_w_m2;
 
-        // At Denver lat 39.76° N on July 21, 19:00 UTC ≈ solar noon → GHI >> 0.
+        // At Denver lat 39.76° N on July 21, 12:00 local standard time ≈ solar noon → GHI >> 0.
         assert!(
             ghi > 500.0,
             "GHI {ghi:.1} W/m² at Denver solar noon on Jul 21 should exceed 500 W/m²"
@@ -3711,6 +3914,73 @@ flow_schedule_m3_s = {schedule}
         }
     }
 
+    /// The synthetic `[ventilation] combination` field selects how the fan
+    /// flow combines with infiltration: omitted and `quadrature` resolve to
+    /// the default Pythagorean combination, `additive` reaches the building,
+    /// and an unknown combination string fails at parse time.
+    #[test]
+    fn synthetic_ventilation_combination_defaults_to_quadrature_and_parses_modes() {
+        let toml_for = |combination: Option<&str>| {
+            let combination_line = combination
+                .map(|value| format!("combination = \"{value}\"\n"))
+                .unwrap_or_default();
+            let schedule = format!(
+                "[{}]",
+                std::iter::repeat_n("0.4731", 24)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            format!(
+                r#"
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 60
+duration = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "None"
+
+[ventilation]
+flow_schedule_m3_s = {schedule}
+{combination_line}"#
+            )
+        };
+
+        for (declared, expected) in [
+            (None, ScheduledVentilationCombination::Quadrature),
+            (
+                Some("quadrature"),
+                ScheduledVentilationCombination::Quadrature,
+            ),
+            (Some("additive"), ScheduledVentilationCombination::Additive),
+        ] {
+            let config: SyntheticTomlConfig =
+                toml::from_str(&toml_for(declared)).expect("the ventilation table parses");
+            let building = build_synthetic_building(&config, None, None, None, None)
+                .expect("the building builds");
+            assert_eq!(
+                building.ventilation_flow_schedule_combination, expected,
+                "declared {declared:?} must reach the building as {expected:?}"
+            );
+        }
+
+        let err = toml::from_str::<SyntheticTomlConfig>(&toml_for(Some("mixed")))
+            .expect_err("an invalid combination string is a parse error");
+        let message = err.to_string();
+        assert!(
+            message.contains("mixed") && message.contains("unknown variant"),
+            "the parse error must name the invalid combination, got: {message}"
+        );
+    }
+
     #[test]
     fn synthetic_schedule_marks_code_built_rows_as_synthetic_annual() {
         let result = build_synthetic_schedule(&diurnal_config()).expect("the schedule builds");
@@ -4158,6 +4428,47 @@ ground_temp_c = 8.0
                 "step {i}: ground_temp_c ({gt}) should be 8.0"
             );
         }
+    }
+
+    /// `weather.ground_temp_c` with an EPW weather path takes effect: the
+    /// parsed EPW ground series is replaced by the declared constant rather
+    /// than silently ignored.
+    #[test]
+    fn synthetic_ground_temp_override_applies_with_epw_path() {
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        let toml = format!(
+            r#"
+building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[weather]
+epw_path = "{}"
+ground_temp_c = 8.0
+"#,
+            epw.display()
+        );
+        let config: SyntheticTomlConfig = toml::from_str(&toml).expect("parse");
+        assert_eq!(config.weather.ground_temp_c, Some(8.0));
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert!(!weather.ground_temp_c.is_empty());
+        assert!(
+            weather
+                .ground_temp_c
+                .iter()
+                .all(|&temperature| temperature == 8.0),
+            "every EPW record must carry the declared ground temperature override"
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -6220,6 +6531,74 @@ specific_heat_j_kg_k = 900.0
         );
     }
 
+    /// A negative exterior wind factor is rejected at the synthetic input
+    /// boundary with the owning boundary and field named.
+    #[test]
+    fn negative_exterior_wind_factor_returned_as_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = std::fs::read_to_string(root.join("tests/fixtures/bestest/600.toml"))
+            .expect("Case 600 fixture reads");
+        let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+        config.boundaries.as_mut().expect("boundaries")[0].exterior_wind_factor = Some(-0.1);
+
+        let err = build_synthetic_building(&config, None, None, None, None)
+            .expect_err("negative exterior wind factor must be rejected")
+            .to_string();
+        assert!(err.contains("south-wall"), "names the boundary: {err}");
+        assert!(
+            err.contains("exterior_wind_factor"),
+            "names the invalid field: {err}"
+        );
+    }
+
+    /// Out-of-range or non-finite exterior optics and unrecognized exterior
+    /// roughness tokens are rejected at the synthetic input boundary with the
+    /// owning boundary and field named.
+    #[test]
+    fn invalid_exterior_optics_and_roughness_returned_as_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = std::fs::read_to_string(root.join("tests/fixtures/bestest/600.toml"))
+            .expect("Case 600 fixture reads");
+        for (field, value) in [
+            ("exterior_solar_absorptance", -0.1),
+            ("exterior_solar_absorptance", 1.1),
+            ("exterior_solar_absorptance", f64::NAN),
+            ("exterior_solar_absorptance", f64::INFINITY),
+            ("exterior_emittance", -0.1),
+            ("exterior_emittance", 1.1),
+            ("exterior_emittance", f64::NAN),
+            ("exterior_emittance", f64::INFINITY),
+        ] {
+            let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+            let boundary = &mut config.boundaries.as_mut().expect("boundaries")[0];
+            match field {
+                "exterior_solar_absorptance" => boundary.exterior_solar_absorptance = Some(value),
+                "exterior_emittance" => boundary.exterior_emittance = Some(value),
+                _ => unreachable!("field table is exhaustive"),
+            }
+            let err = build_synthetic_building(&config, None, None, None, None)
+                .expect_err("invalid exterior optics must be rejected")
+                .to_string();
+            assert!(err.contains("south-wall"), "names the boundary: {err}");
+            assert!(
+                err.contains(field),
+                "names the invalid field {field}: {err}"
+            );
+        }
+
+        let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+        config.boundaries.as_mut().expect("boundaries")[0].exterior_roughness =
+            Some("Glossy".to_string());
+        let err = build_synthetic_building(&config, None, None, None, None)
+            .expect_err("unknown exterior roughness token must be rejected")
+            .to_string();
+        assert!(err.contains("south-wall"), "names the boundary: {err}");
+        assert!(
+            err.contains("Glossy"),
+            "names the invalid roughness token: {err}"
+        );
+    }
+
     /// Negative U-factor is rejected.
     #[test]
     fn negative_u_factor_returned_as_error() {
@@ -6778,7 +7157,6 @@ equipment_name = "None"
             "the parse error must name the rejected site type: {err}"
         );
     }
-
     #[test]
     fn synthetic_single_zone_building_stays_single_zone_with_legacy_key() {
         let toml = r#"
@@ -6813,5 +7191,253 @@ equipment_name = "None"
         assert!(building.boundaries.iter().all(|boundary| {
             boundary.interior == hares_types::ZoneRef::modelled("conditioned")
         }));
+    }
+
+    /// `weather.ground_temp_c` rejects non-finite values identically on both
+    /// the EPW and generated-weather paths, before either branch consumes it.
+    #[test]
+    fn synthetic_ground_temp_override_rejects_non_finite_values_for_both_suppliers() {
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        for bad in ["nan", "inf"] {
+            for (label, weather_table) in [
+                (
+                    "generated",
+                    format!("[weather]\nbuilding_placeholder = 0\nground_temp_c = {bad}\n"),
+                ),
+                (
+                    "epw",
+                    format!(
+                        "[weather]\nepw_path = \"{}\"\nground_temp_c = {bad}\n",
+                        epw.display()
+                    ),
+                ),
+            ] {
+                let weather_table = weather_table.replace("building_placeholder = 0\n", "");
+                let toml = format!(
+                    r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+{weather_table}"#
+                );
+                let config: SyntheticTomlConfig =
+                    toml::from_str(&toml).unwrap_or_else(|err| panic!("{label} {bad}: {err}"));
+                let err = match build_synthetic_weather(&config, Path::new(".")) {
+                    Ok(_) => panic!("{label} {bad}: non-finite ground_temp_c must be rejected"),
+                    Err(err) => err,
+                };
+                assert!(
+                    err.to_string()
+                        .contains("weather.ground_temp_c must be finite"),
+                    "{label} {bad}: the error must name the finite boundary, got: {err}"
+                );
+            }
+        }
+    }
+
+    /// An EPW-backed synthetic fixture leaves undeclared site fields unset so
+    /// the resolver reports the weather header as the per-field source rather
+    /// than mislabelling its fallback values as HPXML declarations.
+    #[test]
+    fn synthetic_epw_site_provenance_reports_the_weather_file() {
+        use crate::dwelling::Dwelling;
+        use hares_input::FieldSource;
+        use std::fs;
+
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        let dir = tempfile::tempdir().expect("temp dir");
+        let toml_path = dir.path().join("epw-site.toml");
+        let toml = format!(
+            r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+[weather]
+epw_path = "{}"
+"#,
+            epw.display()
+        );
+        fs::write(&toml_path, toml).expect("write temp TOML");
+
+        let dwelling = Dwelling::from_toml_config(&toml_path).expect("the EPW fixture builds");
+        let site = dwelling.resolved_model().site;
+        assert_eq!(site.latitude_deg, 39.83);
+        assert_eq!(site.longitude_deg, -104.65);
+        assert_eq!(site.elevation_m, 1650.0);
+        assert_eq!(site.utc_offset_h, -7.0);
+        assert_eq!(site.latitude_source, FieldSource::WeatherFile);
+        assert_eq!(site.longitude_source, FieldSource::WeatherFile);
+        assert_eq!(site.elevation_source, FieldSource::WeatherFile);
+        assert_eq!(site.utc_offset_source, FieldSource::WeatherFile);
+    }
+
+    /// Generated clear-sky weather and its metadata follow a declared
+    /// non-Denver site override, with the legacy Denver constants only as the
+    /// fallback, and produce no spurious disagreement diagnostics.
+    #[test]
+    fn synthetic_generated_weather_uses_the_declared_site_override() {
+        use hares_input::{FieldSource, SiteDiagnostic, resolve_site_location_with_diagnostics};
+        use std::fs;
+
+        let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-06:00"
+time_res = 3600
+duration = 3600
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+utc_offset_h = -6.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert_eq!(weather.meta.latitude, 33.52);
+        assert_eq!(weather.meta.longitude, -86.81);
+        assert_eq!(weather.meta.elevation_m, 180.0);
+        assert_eq!(weather.meta.timezone_offset_h, -6.0);
+        assert_eq!(
+            weather.meta.timezone_source,
+            WeatherTimezoneSource::Explicit
+        );
+
+        // July 21 solar noon at longitude -86.81 in standard time (UTC-6)
+        // is near local hour 12.
+        let july_21_start = (202 - 1) * 24;
+        let mut peak_ghi = 0.0_f64;
+        let mut peak_hour = 0;
+        for hour in july_21_start..july_21_start + 24 {
+            if weather.ghi_w_m2[hour] > peak_ghi {
+                peak_ghi = weather.ghi_w_m2[hour];
+                peak_hour = hour;
+            }
+        }
+        let hour_of_day = peak_hour % 24;
+        assert!(peak_ghi > 500.0, "peak GHI {peak_ghi} W/m^2 too low");
+        assert!(
+            (11..=13).contains(&hour_of_day),
+            "peak hour_of_day {hour_of_day} should be near 12 local standard time for longitude -86.81"
+        );
+        let altitude = solar_altitude_spencer(
+            weather.meta.latitude,
+            weather.meta.longitude,
+            weather.meta.timezone_offset_h,
+            peak_hour as u32,
+        )
+        .expect("site offset is valid");
+        let (_, _, expected_ghi) =
+            hares_physics::solar::clear_sky_irradiance((peak_hour / 24) as u32 + 1, altitude);
+        assert!(
+            (peak_ghi - expected_ghi).abs() < 1e-9,
+            "clear-sky GHI must use the declared site coordinates"
+        );
+
+        let building = build_synthetic_building(&config, None, None, None, None).expect("building");
+        let (resolved, diagnostics) = resolve_site_location_with_diagnostics(
+            &building.site,
+            &weather.meta,
+            &config.simulation.site_location,
+        );
+        assert_eq!(resolved.latitude_deg, 33.52);
+        assert_eq!(resolved.longitude_deg, -86.81);
+        assert_eq!(resolved.elevation_m, 180.0);
+        assert_eq!(resolved.utc_offset_h, -6.0);
+        assert_eq!(resolved.latitude_source, FieldSource::CallerOverride);
+        assert!(
+            !diagnostics
+                .iter()
+                .any(|event| matches!(event, SiteDiagnostic::Disagreement { .. })),
+            "declared generated-weather site must not disagree with itself: {diagnostics:?}"
+        );
+
+        // The runtime assembly resolves the same declared site.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("non-denver.toml");
+        fs::write(&path, toml).expect("write temp TOML");
+        let dwelling = crate::dwelling::Dwelling::from_toml_config(&path)
+            .expect("the non-Denver generated fixture builds");
+        let site = dwelling.resolved_model().site;
+        assert_eq!(site.latitude_deg, 33.52);
+        assert_eq!(site.longitude_deg, -86.81);
+        assert_eq!(site.elevation_m, 180.0);
+        assert_eq!(site.latitude_source, FieldSource::CallerOverride);
+    }
+
+    /// A partial generated-weather site override without `utc_offset_h`
+    /// resolves the offset by coordinate timezone lookup and labels the
+    /// synthetic metadata's offset coordinate-derived, not explicit.
+    #[test]
+    fn synthetic_generated_weather_partial_override_marks_offset_coordinate_derived() {
+        let toml = r#"building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-06:00"
+time_res = 3600
+duration = 3600
+[simulation.site_location]
+latitude_deg = 33.52
+longitude_deg = -86.81
+elevation_m = 180.0
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[infiltration]
+ach = 0.5
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert_eq!(weather.meta.latitude, 33.52);
+        assert_eq!(weather.meta.longitude, -86.81);
+        assert_eq!(weather.meta.elevation_m, 180.0);
+        assert_eq!(weather.meta.timezone_offset_h, -6.0);
+        assert_eq!(
+            weather.meta.timezone_source,
+            WeatherTimezoneSource::CoordinateDerived
+        );
     }
 }

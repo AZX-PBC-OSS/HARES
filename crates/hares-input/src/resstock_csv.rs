@@ -537,6 +537,7 @@ pub fn parse_resstock_csv_str(
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: PressureSource::ElevationDerived,
+        timezone_source: crate::WeatherTimezoneSource::Explicit,
     };
 
     Ok(WeatherTimeSeries {

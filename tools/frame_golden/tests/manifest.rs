@@ -39,6 +39,7 @@ fn manifest_text(kind: &str, features: &str, homes: usize) -> String {
     text.push_str(&format!("features = {features}\n"));
     text.push_str("defaults = \"defaults\"\n");
     text.push_str("\n[simulation]\n");
+    text.push_str("physics_profile = \"accurate\"\n");
     text.push_str("start_time = \"2023-01-01T00:00:00-07:00\"\n");
     text.push_str("duration = 86400\n");
     text.push_str("time_res = 3600\n");
@@ -125,6 +126,197 @@ fn manifest_dwelling_kind_requires_exactly_one_home() {
         );
     let manifest = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &fleet_two).unwrap();
     assert_eq!(manifest.home.len(), 2);
+}
+
+/// The `[simulation]` table's `physics_profile` is required for dwelling
+/// and fleet manifests (raw-key presence, no serde default masking), accepts
+/// both tokens, rejects top-level `physics_profile`, and rejects unknown
+/// tokens naming both valid values.
+#[test]
+fn manifest_dwelling_and_fleet_require_simulation_physics_profile() {
+    for (kind, base) in [
+        ("dwelling", manifest_text("dwelling", "[]", 1)),
+        ("fleet", fleet_manifest_text()),
+    ] {
+        for (token, expected) in [
+            ("accurate", hares_input::PhysicsProfile::Accurate),
+            ("fast", hares_input::PhysicsProfile::Fast),
+        ] {
+            let text = base.replace(
+                "physics_profile = \"accurate\"",
+                &format!("physics_profile = \"{token}\""),
+            );
+            let manifest = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &text)
+                .unwrap_or_else(|error| panic!("{kind} with {token} must parse: {error}"));
+            assert_eq!(manifest.physics_profile().unwrap(), expected);
+            assert_eq!(
+                manifest.simulation_config().unwrap().physics_profile,
+                expected
+            );
+        }
+
+        let missing = base.replace("physics_profile = \"accurate\"\n", "");
+        let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &missing)
+            .expect_err("a manifest without [simulation].physics_profile must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("physics_profile"),
+            "{kind}: the error names the missing key: {message}"
+        );
+
+        // The accessor has no default either: deserialising around the
+        // validator still fails rather than silently yielding Accurate.
+        let unvalidated: GoldenManifest =
+            toml::from_str(&missing).expect("the raw manifest deserialises");
+        let error = unvalidated
+            .physics_profile()
+            .expect_err("the no-default accessor rejects an absent profile");
+        assert!(
+            error.to_string().contains("physics_profile"),
+            "{kind}: the accessor error names the key: {error}"
+        );
+
+        let top_level = base.replace(
+            "defaults = \"defaults\"",
+            "defaults = \"defaults\"\nphysics_profile = \"accurate\"",
+        );
+        let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &top_level)
+            .expect_err("a top-level physics_profile must be rejected for dwelling and fleet");
+        let message = error.to_string();
+        assert!(
+            message.contains("physics_profile") && message.contains("[simulation]"),
+            "{kind}: the error names the key and its section: {message}"
+        );
+
+        let top_level_only = top_level.replace(
+            "[simulation]\nphysics_profile = \"accurate\"\n",
+            "[simulation]\n",
+        );
+        let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &top_level_only)
+            .expect_err("a top-level profile cannot satisfy the [simulation] requirement");
+        assert!(
+            error.to_string().contains("[simulation]"),
+            "{kind}: the error names the required section: {error}"
+        );
+
+        let unknown = base.replace(
+            "physics_profile = \"accurate\"",
+            "physics_profile = \"turbo\"",
+        );
+        let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &unknown)
+            .expect_err("an unknown physics profile token must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("accurate") && message.contains("fast"),
+            "{kind}: the error names both valid tokens: {message}"
+        );
+
+        let non_string = base.replace("physics_profile = \"accurate\"", "physics_profile = 1");
+        let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &non_string)
+            .expect_err("a non-string physics profile must be rejected");
+        let message = error.to_string();
+        assert!(
+            message.contains("string token")
+                && message.contains("accurate")
+                && message.contains("fast"),
+            "{kind}: the error states the expected type and valid tokens: {message}"
+        );
+    }
+}
+
+fn fleet_manifest_text() -> String {
+    manifest_text("fleet", "[]", 2)
+        .replace("overrides = {}", "weight = 1.0\noverrides = {}")
+        .replace(
+            "defaults = \"defaults\"",
+            "defaults = \"defaults\"\n\n[fleet]\nfrequency = \"hourly\"\nselection = \"verbosity-2\"\n",
+        )
+}
+
+fn resstock_manifest_text() -> String {
+    r#"
+kind = "resstock_fleet"
+features = []
+defaults = "defaults"
+physics_profile = "accurate"
+metadata = "metadata.parquet"
+buildings_dir = "buildings"
+weather_dir = "weather"
+version = "2025.1"
+duration = 3600
+
+[fleet]
+frequency = "hourly"
+selection = "verbosity-2"
+"#
+    .to_string()
+}
+
+/// A `resstock_fleet` manifest requires its top-level `physics_profile`,
+/// accepts both tokens, rejects an unknown token, and rejects a
+/// `[simulation]` table (its sim config belongs to the ResStock
+/// constructor).
+#[test]
+fn resstock_fleet_manifest_physics_profile_rules() {
+    for (token, expected) in [
+        ("accurate", hares_input::PhysicsProfile::Accurate),
+        ("fast", hares_input::PhysicsProfile::Fast),
+    ] {
+        let text = resstock_manifest_text().replace(
+            "physics_profile = \"accurate\"",
+            &format!("physics_profile = \"{token}\""),
+        );
+        let manifest = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &text)
+            .unwrap_or_else(|error| panic!("resstock_fleet with {token} must parse: {error}"));
+        assert_eq!(manifest.physics_profile().unwrap(), expected);
+    }
+
+    let missing = resstock_manifest_text().replace("physics_profile = \"accurate\"\n", "");
+    let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &missing)
+        .expect_err("a resstock_fleet manifest without top-level physics_profile must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("physics_profile"),
+        "the error names the missing key: {message}"
+    );
+    let unvalidated: GoldenManifest =
+        toml::from_str(&missing).expect("the raw manifest deserialises");
+    assert!(
+        unvalidated.physics_profile().is_err(),
+        "the no-default accessor rejects an absent top-level profile"
+    );
+
+    let with_simulation = format!(
+        "{}\n[simulation]\nphysics_profile = \"accurate\"\n",
+        resstock_manifest_text()
+    );
+    let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &with_simulation)
+        .expect_err("a resstock_fleet manifest with [simulation] must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("[simulation]"),
+        "the error names the rejected table: {message}"
+    );
+
+    let simulation_only = format!("{missing}\n[simulation]\nphysics_profile = \"accurate\"\n");
+    let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &simulation_only)
+        .expect_err("a [simulation] profile cannot satisfy the top-level requirement");
+    assert!(
+        error.to_string().contains("physics_profile"),
+        "the error names the required top-level key: {error}"
+    );
+
+    let unknown = resstock_manifest_text().replace(
+        "physics_profile = \"accurate\"",
+        "physics_profile = \"turbo\"",
+    );
+    let error = GoldenManifest::parse(std::path::Path::new("fixture.toml"), &unknown)
+        .expect_err("an unknown top-level physics profile token must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("accurate") && message.contains("fast"),
+        "the error names both valid tokens: {message}"
+    );
 }
 
 #[test]

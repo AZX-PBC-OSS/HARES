@@ -20,9 +20,8 @@
 //! 3. the network solve's receipt: the port-only input vector's
 //!    capacitance-weighted account through the same operator the balance
 //!    block applies to the full input vector (the discrete `B_d` when the
-//!    step is uncoupled, the full-column Woodbury response when column
-//!    couplings are active, or the legacy diagonal response under
-//!    PerStepTarp), `ThermalSolver::port_receipt_w`.
+//!    step is uncoupled or the full-column Woodbury response when column
+//!    couplings are active), `ThermalSolver::port_receipt_w`.
 //!
 //! The meters-minus-receipt gap is exact, explained, and bounded. The
 //! explanation is the receipt's own account: a port joule's response is

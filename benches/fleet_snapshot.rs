@@ -19,8 +19,10 @@
 //! representation (`json`, `postcard`, `postcard-report`, `handle`); left
 //! unset, the mode spawns one fresh process per representation so a single
 //! command prints the whole comparison. The timed regions keep the captures'
-//! large drops outside the measurement (`iter_with_large_drop`, the checkpoint
-//! bench's convention), and the fixture's round-trip witness
+//! large drops outside the measurement (`iter_batched` with
+//! `BatchSize::PerIteration`, so each captured output drops after the stopwatch
+//! without retaining batched outputs inside the timed region), and the
+//! fixture's round-trip witness
 //! (`common::assert_fleet_snapshot_round_trip`) runs once before anything is
 //! timed so the bench cannot time a path that no longer round-trips.
 //!
@@ -53,16 +55,21 @@ fn bench_size(
     dir: &Path,
     homes: usize,
     memory_report: bool,
+    profile_arm: common::ProfileArm,
 ) {
-    let label = if memory_report {
-        "memory report"
-    } else {
-        "no report"
-    };
-    let mut fleet = common::snapshot_fleet(dir, homes, memory_report);
-    common::step_fleet(&mut fleet, SNAPSHOT_STEPS, label);
-    let mut dwellings = common::snapshot_dwellings(dir, homes, memory_report);
-    common::step_dwellings(&mut dwellings, SNAPSHOT_STEPS, label);
+    let label = format!(
+        "{} {}",
+        profile_arm.profile,
+        if memory_report {
+            "memory report"
+        } else {
+            "no report"
+        }
+    );
+    let mut fleet = common::snapshot_fleet(dir, homes, memory_report, profile_arm.profile);
+    common::step_fleet(&mut fleet, SNAPSHOT_STEPS, &label);
+    let mut dwellings = common::snapshot_dwellings(dir, homes, memory_report, profile_arm.profile);
+    common::step_dwellings(&mut dwellings, SNAPSHOT_STEPS, &label);
 
     let json = json_snapshot(&dwellings);
     let json_bytes: u64 = json.iter().map(|bytes| bytes.len() as u64).sum();
@@ -72,53 +79,83 @@ fn bench_size(
     let frame_bytes = frame.len() as u64;
 
     group.throughput(Throughput::Bytes(json_bytes));
-    group.bench_function(BenchmarkId::new("json_snapshot", homes), |b| {
-        b.iter_with_large_drop(|| json_snapshot(&dwellings));
-    });
+    group.bench_function(
+        BenchmarkId::new("json_snapshot", profile_arm.id(homes)),
+        |b| {
+            b.iter_batched(
+                || (),
+                |_| json_snapshot(&dwellings),
+                BatchSize::PerIteration,
+            );
+        },
+    );
 
     group.throughput(Throughput::Bytes(json_bytes));
-    group.bench_function(BenchmarkId::new("json_restore", homes), |b| {
-        b.iter(|| json_restore(&mut dwellings, &json));
-    });
+    group.bench_function(
+        BenchmarkId::new("json_restore", profile_arm.id(homes)),
+        |b| {
+            b.iter(|| json_restore(&mut dwellings, &json));
+        },
+    );
 
     group.throughput(Throughput::Bytes(frame_bytes));
-    group.bench_function(BenchmarkId::new("postcard_snapshot", homes), |b| {
-        b.iter_with_large_drop(|| {
-            fleet
-                .snapshot_state(None)
-                .expect("the snapshot bench's frame captures")
-        });
-    });
+    group.bench_function(
+        BenchmarkId::new("postcard_snapshot", profile_arm.id(homes)),
+        |b| {
+            b.iter_batched(
+                || (),
+                |_| {
+                    fleet
+                        .snapshot_state(None)
+                        .expect("the snapshot bench's frame captures")
+                },
+                BatchSize::PerIteration,
+            );
+        },
+    );
 
     group.throughput(Throughput::Bytes(frame_bytes));
-    group.bench_function(BenchmarkId::new("postcard_restore", homes), |b| {
-        b.iter(|| {
-            fleet
-                .restore_state(&frame, None)
-                .expect("the snapshot bench's frame restores")
-        });
-    });
+    group.bench_function(
+        BenchmarkId::new("postcard_restore", profile_arm.id(homes)),
+        |b| {
+            b.iter(|| {
+                fleet
+                    .restore_state(&frame, None)
+                    .expect("the snapshot bench's frame restores")
+            });
+        },
+    );
 
     group.throughput(Throughput::Elements(1));
-    group.bench_function(BenchmarkId::new("handle_snapshot", homes), |b| {
-        b.iter_with_large_drop(|| fleet.snapshot(None).expect("the snapshot bench captures"));
-    });
+    group.bench_function(
+        BenchmarkId::new("handle_snapshot", profile_arm.id(homes)),
+        |b| {
+            b.iter_batched(
+                || (),
+                |_| fleet.snapshot(None).expect("the snapshot bench captures"),
+                BatchSize::PerIteration,
+            );
+        },
+    );
 
     // The typed handle is consumed by the restore, so the setup decodes the
     // captured frame into a fresh handle each iteration (untimed) and the
     // timed region is the in-memory restore alone.
     group.throughput(Throughput::Elements(1));
-    group.bench_function(BenchmarkId::new("handle_restore", homes), |b| {
-        b.iter_batched(
-            || FleetSnapshot::from_bytes(&frame).expect("the snapshot bench's frame decodes"),
-            |snapshot| {
-                fleet
-                    .restore(snapshot, None)
-                    .expect("the snapshot bench's handle restores")
-            },
-            BatchSize::LargeInput,
-        );
-    });
+    group.bench_function(
+        BenchmarkId::new("handle_restore", profile_arm.id(homes)),
+        |b| {
+            b.iter_batched(
+                || FleetSnapshot::from_bytes(&frame).expect("the snapshot bench's frame decodes"),
+                |snapshot| {
+                    fleet
+                        .restore(snapshot, None)
+                        .expect("the snapshot bench's handle restores")
+                },
+                BatchSize::LargeInput,
+            );
+        },
+    );
 }
 
 /// The snapshot representations the one-shot mode measures, one fresh
@@ -209,9 +246,11 @@ fn run_every_representation_once(homes: usize) {
 fn run_representation_once(repr: Representation, homes: usize) {
     let temp = tempfile::tempdir().expect("benchmark directory");
     let dir = temp.path();
+    // The one-shot diagnostic measures the unsuffixed Fast arm.
+    let profile = common::FAST_ARM.profile;
     let encoded = match repr {
         Representation::Json => {
-            let mut dwellings = common::snapshot_dwellings(dir, homes, false);
+            let mut dwellings = common::snapshot_dwellings(dir, homes, false, profile);
             common::step_dwellings(&mut dwellings, SNAPSHOT_STEPS, "one-shot json dwellings");
             let json = json_snapshot(&dwellings);
             json_restore(&mut dwellings, &json);
@@ -219,7 +258,7 @@ fn run_representation_once(repr: Representation, homes: usize) {
         }
         Representation::Postcard | Representation::PostcardReport => {
             let mut fleet =
-                common::snapshot_fleet(dir, homes, repr == Representation::PostcardReport);
+                common::snapshot_fleet(dir, homes, repr == Representation::PostcardReport, profile);
             common::step_fleet(&mut fleet, SNAPSHOT_STEPS, "one-shot fleet");
             let frame = fleet
                 .snapshot_state(None)
@@ -230,7 +269,7 @@ fn run_representation_once(repr: Representation, homes: usize) {
             Some(frame.len())
         }
         Representation::Handle => {
-            let mut fleet = common::snapshot_fleet(dir, homes, false);
+            let mut fleet = common::snapshot_fleet(dir, homes, false, profile);
             common::step_fleet(&mut fleet, SNAPSHOT_STEPS, "one-shot fleet");
             let snapshot = fleet.snapshot(None).expect("the one-shot fleet snapshots");
             fleet
@@ -264,14 +303,18 @@ fn bench_fleet_snapshot(c: &mut Criterion) {
     }
     let temp = tempfile::tempdir().expect("benchmark directory");
     let dir = temp.path();
-    common::assert_fleet_snapshot_round_trip(dir);
+    for arm in common::PROFILE_ARMS {
+        common::assert_fleet_snapshot_round_trip(dir, arm.profile);
+    }
 
     let mut group = c.benchmark_group("fleet_snapshot");
     group.sample_size(10);
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
     for homes in [10usize, 100, 500] {
-        bench_size(&mut group, dir, homes, false);
+        for arm in common::PROFILE_ARMS {
+            bench_size(&mut group, dir, homes, false, arm);
+        }
     }
     group.finish();
 
@@ -279,7 +322,9 @@ fn bench_fleet_snapshot(c: &mut Criterion) {
     report_group.sample_size(10);
     report_group.warm_up_time(Duration::from_secs(1));
     report_group.measurement_time(Duration::from_secs(2));
-    bench_size(&mut report_group, dir, 100, true);
+    for arm in common::PROFILE_ARMS {
+        bench_size(&mut report_group, dir, 100, true, arm);
+    }
     report_group.finish();
 }
 

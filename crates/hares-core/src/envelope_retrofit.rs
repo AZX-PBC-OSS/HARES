@@ -1229,6 +1229,8 @@ mod tests {
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             soil_volumetric_heat_capacity_j_m3_k: None,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
                 attrs: Default::default(),
@@ -1275,6 +1277,7 @@ mod tests {
             lut_boundary_name: None,
             partition_finish: None,
             conductive_door_link: None,
+            exterior_override: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,

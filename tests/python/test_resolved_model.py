@@ -14,10 +14,12 @@ import pytest
 from conftest import (
     HARES_DEFAULTS,
     HPXML,
+    MULTI_HEAD_HPXML,
     ROOT,
     SCHEDULE,
     WEATHER,
     make_dwelling,
+    multi_head_manifest,
     multizone_hpxml,
     multizone_manifest,
 )
@@ -25,12 +27,14 @@ from conftest import (
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
 from hares._hares_types import (
+    PhysicsProfileName,
     ResolvedDer1547Dict,
     ResolvedElectricalServiceDict,
     ResolvedEquipmentDict,
     ResolvedHvacControllerDict,
     ResolvedOverhangDict,
     ResolvedParameterDict,
+    ResolvedPhysicsDict,
     ResolvedZoneDict,
     TelemetryZoneDict,
     VoltVarCurveDict,
@@ -197,6 +201,105 @@ def test_resolved_model_is_a_dict_of_si_floats_and_strings():
     site = model["site"]
     for key in ("latitude_deg", "longitude_deg", "elevation_m", "utc_offset_h"):
         assert isinstance(site[key], float)
+
+
+def test_resolved_model_reports_the_built_physics_for_both_profiles():
+    """The nested ``physics`` read-back names the effective profile and
+    interior-exchange models the built solver runs, for both the exact
+    default and the explicit fast profile, with no duplicate top-level
+    ``physics_profile`` key."""
+    expected_keys = set(get_type_hints(ResolvedPhysicsDict))
+    expected: dict[PhysicsProfileName, dict[str, str]] = {
+        "accurate": {
+            "profile": "accurate",
+            "interior_longwave": "star_mesh_exact_t4",
+            "interior_convection": "tarp_per_step",
+            "window_interior_convection": "iso_15099",
+        },
+        "fast": {
+            "profile": "fast",
+            "interior_longwave": "star_mesh_linearized_293k",
+            "interior_convection": "ashrae_simple_frozen",
+            "window_interior_convection": "static_u_factor_film",
+        },
+    }
+    for profile, physics in expected.items():
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                physics_profile=profile,
+            ),
+            defaults=str(HARES_DEFAULTS),
+        )
+        model = dwelling.resolved_model()
+        assert "physics_profile" not in model, (
+            "the profile is read only through the nested physics dict"
+        )
+        assert set(model["physics"]) == expected_keys
+        assert model["physics"] == physics
+
+
+def test_resolved_model_zero_eligible_window_category_reports_static_film():
+    """A dwelling with no exterior windows has no eligible dynamic-window
+    category, so both profiles truthfully report the effective static
+    U-factor film."""
+    for profile in ("accurate", "fast"):
+        dwelling = Dwelling.from_hpxml(
+            str(MULTI_HEAD_HPXML),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            zone_manifest=multi_head_manifest(),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=300,
+                time_res=60,
+                physics_profile=profile,
+            ),
+        )
+        physics = dwelling.resolved_model()["physics"]
+        assert physics["profile"] == profile
+        assert physics["window_interior_convection"] == "static_u_factor_film"
+        assert physics["interior_convection"] == (
+            "tarp_per_step" if profile == "accurate" else "ashrae_simple_frozen"
+        )
+        assert physics["interior_longwave"] == (
+            "star_mesh_exact_t4" if profile == "accurate" else "star_mesh_linearized_293k"
+        )
+
+
+def test_resolved_model_weather_file_site_provenance(tmp_path: Path) -> None:
+    """Undeclared HPXML site coordinates report the weather header source."""
+    hpxml = tmp_path / "weather-site.xml"
+    original = Path(HPXML).read_text()
+    stripped = original.replace("      <Latitude>40.01</Latitude>\n", "").replace(
+        "      <Longitude>-105.27</Longitude>\n", ""
+    )
+    assert stripped != original
+    hpxml.write_text(stripped)
+    dwelling = Dwelling.from_hpxml(
+        str(hpxml),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2023-01-01T00:00:00", duration=300, time_res=60
+        ),
+        defaults=str(HARES_DEFAULTS),
+    )
+    site = dwelling.resolved_model()["site"]
+    assert site["latitude_deg"] == pytest.approx(39.83)
+    assert site["longitude_deg"] == pytest.approx(-104.65)
+    assert site["elevation_m"] == pytest.approx(1650.0)
+    assert site["utc_offset_h"] == pytest.approx(-7.0)
+    assert site["latitude_deg_source"] == "weather file"
+    assert site["longitude_deg_source"] == "weather file"
+    assert site["elevation_m_source"] == "weather file"
+    assert site["utc_offset_h_source"] == "weather file"
 
 
 def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():

@@ -61,9 +61,9 @@ Woodbury operator rather than through the `u` vector; each record carries its
 bypasses `u`: its step-start frozen sensible conductance is solved through the
 `E x E` doorway operator composed with the active fixed coupling operator and
 injects equal-and-opposite heat into the two zones' sensible columns
-(`doorway.rs`, `interzone_mixing.rs`). Nonempty experimental per-step TARP
-records in `diag_coupling_buf` select the combined legacy diagonal operator
-for all state-dependent couplings (infiltration, mechanical and natural
-ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
-convection. See `stepping.rs::build_coupling` and
+(`doorway.rs`, `interzone_mixing.rs`). The unified two-sided interior TARP
+convection projection is not a Woodbury coupling: it transfers equal-and-opposite
+watts between the existing surface and zone input columns, so it adds no coupling
+columns and no diagonal operator. See `stepping.rs::build_coupling`,
+`interior_convection.rs`, and
 `state_space.rs::finish_column_coupled_step_into`.

@@ -542,6 +542,7 @@ impl ExternalWeatherConfig {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::ElevationDerived,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         }
     }
 

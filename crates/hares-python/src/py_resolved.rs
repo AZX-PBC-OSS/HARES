@@ -210,6 +210,25 @@ fn resolved_der_1547_to_py<'py>(
     Ok(block)
 }
 
+/// The effective physics read-back as the nested `"physics"` dict both
+/// `Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry: the
+/// built solver's effective profile and interior-exchange models, one string
+/// token each.
+fn resolved_physics_to_py<'py>(
+    py: Python<'py>,
+    physics: &hares_core::resolved::ResolvedPhysics,
+) -> PyResult<Bound<'py, PyDict>> {
+    let block = PyDict::new(py);
+    block.set_item("profile", physics.profile.as_str())?;
+    block.set_item("interior_longwave", physics.interior_longwave.as_str())?;
+    block.set_item("interior_convection", physics.interior_convection.as_str())?;
+    block.set_item(
+        "window_interior_convection",
+        physics.window_interior_convection.as_str(),
+    )?;
+    Ok(block)
+}
+
 /// The resolved-model read-back as the dict both `Dwelling.resolved_model()`
 /// and `DwellingBlueprint.validate()` return: the site with its per-field
 /// sources, the clock, every zone's canonical identity and classification,
@@ -220,7 +239,8 @@ fn resolved_der_1547_to_py<'py>(
 /// open fraction, the resolved natural-ventilation openings, each
 /// equipment's typed parameters, active setpoint labels and live metadata
 /// (`inverter_capacity_va`, `der_1547` and `hvac_controller`), the active
-/// setpoint sources, and the assembly's construction-time warnings.
+/// setpoint sources, the built solver's effective `physics` identity and
+/// models, and the assembly's construction-time warnings.
 pub(crate) fn resolved_model_to_py(
     py: Python<'_>,
     model: &hares_core::ResolvedModel,
@@ -269,6 +289,7 @@ pub(crate) fn resolved_model_to_py(
     dict.set_item("clock", clock)?;
 
     dict.set_item("zones", resolved_zones_to_py(py, &model.zones)?)?;
+    dict.set_item("physics", resolved_physics_to_py(py, &model.physics)?)?;
     dict.set_item(
         "electrical_service",
         crate::utils::resolved_electrical_service_to_py(py, &model.electrical_service)?,

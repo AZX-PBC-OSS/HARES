@@ -1116,6 +1116,7 @@ impl PortSlots {
     /// declarations as `source`, no heap allocation occurs — only
     /// element-wise copies whose cost is proportional to the number of
     /// declared accumulators.
+    #[inline]
     pub fn copy_into(&mut self, source: &Self) {
         self.thermal.clone_from(&source.thermal);
         self.electrical = source.electrical;

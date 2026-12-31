@@ -1,10 +1,10 @@
 //! The committed golden document: `<name>.golden.json`.
 //!
 //! Holds the per-product frame digests, the run metrics in full (f64 bit
-//! patterns plus decimal), the health record, and the provenance (defaults
-//! digest, feature set, git head, dirty flag). Serialization goes through
-//! `serde_json::Value`, whose objects are `BTreeMap`s, so every JSON key is
-//! sorted and one capture's bytes are stable.
+//! patterns plus decimal), the health record, and the provenance (physics
+//! profile, defaults digest, feature set, git head, dirty flag). Fields
+//! serialise in declaration order and nested maps are `BTreeMap`s, so every
+//! JSON key order is deterministic and one capture's bytes are stable.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -44,6 +44,10 @@ pub type MetricsRow = BTreeMap<String, MetricValue>;
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoldenDoc {
     pub kind: String,
+    /// The physics fidelity profile the captured run executed. Required:
+    /// a golden without an explicit profile is rejected instead of
+    /// defaulting, so a header and manifest mismatch is always detectable.
+    pub physics_profile: hares_input::PhysicsProfile,
     pub features: Vec<String>,
     pub defaults_dir: String,
     pub defaults_digest: String,
@@ -348,7 +352,7 @@ pub fn git_info(root: &Path) -> (String, Option<bool>) {
 }
 
 impl GoldenDoc {
-    /// Serializes the document: JSON, sorted keys, pretty, trailing newline.
+    /// Serializes the document as pretty JSON with stable field order and a trailing newline.
     pub fn to_bytes(&self) -> FrameGoldenResult<Vec<u8>> {
         let mut bytes = serde_json::to_vec_pretty(self)?;
         bytes.push(b'\n');

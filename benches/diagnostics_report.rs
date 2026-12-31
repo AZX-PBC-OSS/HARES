@@ -35,24 +35,32 @@ fn bench_diagnostics_report(c: &mut Criterion) {
     group.measurement_time(Duration::from_secs(6));
 
     for (label, diagnostics) in [("without", false), ("with", true)] {
-        let output = temp.path().join(format!("bench-{label}.csv"));
-        // The input parse runs once per arm, outside the timed region:
-        // the iteration pays only the assembly (untimed setup) and the
-        // run (timed).
-        let blueprint = DwellingBlueprint::from_config(common::cz4a_config(diagnostics, &output))
+        for arm in common::PROFILE_ARMS {
+            let output = temp
+                .path()
+                .join(format!("bench-{label}-{}.csv", arm.profile));
+            // The input parse runs once per arm, outside the timed region:
+            // the iteration pays only the assembly (untimed setup) and the
+            // run (timed).
+            let blueprint = DwellingBlueprint::from_config(common::cz4a_config(
+                diagnostics,
+                &output,
+                arm.profile,
+            ))
             .expect("diagnostics benchmark blueprint");
-        let sim_config = blueprint.settings().sim_config.clone();
-        group.bench_function(format!("simulate/{label}"), |b| {
-            b.iter_batched_ref(
-                || blueprint.build().expect("diagnostics benchmark dwelling"),
-                |dwelling| {
-                    engine
-                        .run_dwelling(dwelling, &sim_config)
-                        .expect("diagnostics benchmark run")
-                },
-                BatchSize::PerIteration,
-            );
-        });
+            let sim_config = blueprint.settings().sim_config.clone();
+            group.bench_function(arm.id(format!("simulate/{label}")), |b| {
+                b.iter_batched_ref(
+                    || blueprint.build().expect("diagnostics benchmark dwelling"),
+                    |dwelling| {
+                        engine
+                            .run_dwelling(dwelling, &sim_config)
+                            .expect("diagnostics benchmark run")
+                    },
+                    BatchSize::PerIteration,
+                );
+            });
+        }
     }
 
     group.finish();

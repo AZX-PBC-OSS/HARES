@@ -150,6 +150,7 @@ fn parse_header_meta(names_line: &str, values_line: &str) -> Result<WeatherMeta,
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: PressureSource::Explicit,
+        timezone_source: crate::WeatherTimezoneSource::Explicit,
     })
 }
 

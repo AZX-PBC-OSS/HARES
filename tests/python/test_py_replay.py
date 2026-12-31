@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from hares._hares_types import PhysicsProfileName
+
 if TYPE_CHECKING:
     from hares import (
         Der1547Overrides,
@@ -33,7 +35,7 @@ SCHEDULE = str(FIXTURE / "schedule.csv")
 WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
 
-def replay_config() -> Any:
+def replay_config(physics_profile: PhysicsProfileName = "accurate") -> Any:
     from hares import Destination, ReportSpec, Selection, SimulationConfig
 
     return SimulationConfig(
@@ -43,6 +45,7 @@ def replay_config() -> Any:
         output_chunk_size=40,
         metrics=True,
         reports=[ReportSpec("frame", Selection.verbosity(2), Destination.memory())],
+        physics_profile=physics_profile,
     )
 
 
@@ -122,7 +125,12 @@ def test_replay_comparisons_preserve_float_bit_patterns() -> None:
         assert_metrics_bitwise_equal(original, replayed)
 
 
-def build_replayable(tmp_path: Path, defaults: Any = None, natural_ventilation: Any = None) -> Any:
+def build_replayable(
+    tmp_path: Path,
+    defaults: Any = None,
+    natural_ventilation: Any = None,
+    physics_profile: PhysicsProfileName = "accurate",
+) -> Any:
     """The cz4a inputs copied into the temporary directory, the dwelling
     built from the copies: the originals can be deleted before replay.
     `defaults` overrides the defaults source; `None` reads the packaged
@@ -138,7 +146,7 @@ def build_replayable(tmp_path: Path, defaults: Any = None, natural_ventilation: 
         str(tmp_path / "weather.epw"),
         defaults=defaults if defaults is not None else str(HARES_DEFAULTS),
         bldg_id=1,
-        config=replay_config(),
+        config=replay_config(physics_profile),
         natural_ventilation=natural_ventilation,
     )
     dwelling.initialize()
@@ -170,6 +178,58 @@ def test_replay_round_trip_in_python(tmp_path: Path) -> None:
     assert (
         replayed.provenance.bldg_id == original.provenance.bldg_id
     ), "the replay runs for the exported building id"
+    assert original.provenance.config.physics_profile == "accurate"
+    assert replayed.provenance.config.physics_profile == "accurate"
+
+
+def test_replay_round_trips_the_physics_profile(tmp_path: Path) -> None:
+    """The configured profile travels only through SimulationConfig in
+    provenance and the exported replay TOML, and the fast replay reproduces
+    the original run bitwise under its own profile."""
+    import hares
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original_dwelling = build_replayable(inputs, physics_profile="fast")
+    assert original_dwelling.resolved_model()["physics"]["profile"] == "fast"
+    original = original_dwelling.simulate()
+    assert original.provenance.config.physics_profile == "fast"
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+    replay_toml = (export / "replay.toml").read_text()
+    assert 'physics_profile = "fast"' in replay_toml
+    shutil.rmtree(inputs)
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert replayed.provenance.config.physics_profile == "fast"
+    assert_frames_bitwise_equal(original.reports[0].table(), replayed.reports[0].table())
+    assert_metrics_bitwise_equal(original.metrics, replayed.metrics)
+
+
+def test_replay_export_without_physics_profile_defaults_to_accurate(tmp_path: Path) -> None:
+    """An older export whose replay TOML predates the profile key replays
+    under the accurate default."""
+    import hares
+
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    original = build_replayable(inputs).simulate()
+
+    export = tmp_path / "export"
+    original.export_replay(str(export))
+    replay_path = export / "replay.toml"
+    kept = [
+        line
+        for line in replay_path.read_text().splitlines()
+        if not line.strip().startswith("physics_profile")
+    ]
+    replay_path.write_text("\n".join(kept) + "\n")
+    shutil.rmtree(inputs)
+
+    replayed = hares.replay(str(export), defaults=str(HARES_DEFAULTS))
+    assert replayed.provenance.config.physics_profile == "accurate"
+    assert_frames_bitwise_equal(original.reports[0].table(), replayed.reports[0].table())
 
 
 def test_replay_round_trips_the_natural_ventilation_override(tmp_path: Path) -> None:

@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use super::batch::{
     build_dwelling_isolated, build_from_inputs, build_isolated, build_prepared_dwelling_isolated,
 };
-use super::{DwellingBuildError, FleetError, Result, SimError};
+use super::{DwellingBuildError, FleetError, Result, SimError, check_physics_profile_homogeneity};
 
 /// The source of [`SteppableFleet`]'s process-unique identity: every
 /// construction takes the next value, so a plan compiled over one fleet is
@@ -111,7 +111,8 @@ impl SteppableFleet {
     /// match the serial build either way.
     ///
     /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
-    /// returns `Err`.
+    /// returns `Err`. Mixed physics profiles are rejected with
+    /// [`FleetError::HeterogeneousPhysicsProfiles`] before any home builds.
     pub fn from_configs(
         configs: Vec<DwellingConfig>,
         n_threads: usize,
@@ -119,6 +120,13 @@ impl SteppableFleet {
         if configs.is_empty() {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
+        check_physics_profile_homogeneity(configs.iter().enumerate().map(|(index, config)| {
+            (
+                index,
+                config.settings.bldg_id,
+                config.settings.sim_config.physics_profile,
+            )
+        }))?;
 
         let step_pool = build_step_pool(n_threads)?;
 
@@ -127,9 +135,9 @@ impl SteppableFleet {
         let shared_parses = hares_input::ParsedInputsCache::new();
 
         Self::assemble_fleet(step_pool, |pool| {
-            build_homes(&configs, pool, |config| {
+            Ok(map_homes(&configs, pool, |config| {
                 build_dwelling_isolated(config, &shared_parses)
-            })
+            }))
         })
     }
 
@@ -145,7 +153,8 @@ impl SteppableFleet {
     /// and timing filter.
     ///
     /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
-    /// returns `Err`.
+    /// returns `Err`. Mixed physics profiles are rejected with
+    /// [`FleetError::HeterogeneousPhysicsProfiles`] before any home builds.
     pub fn from_parsed_inputs(
         homes: Vec<PreparedDwelling>,
         n_threads: usize,
@@ -153,10 +162,17 @@ impl SteppableFleet {
         if homes.is_empty() {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
+        check_physics_profile_homogeneity(homes.iter().enumerate().map(|(index, home)| {
+            (
+                index,
+                home.settings.bldg_id,
+                home.settings.sim_config.physics_profile,
+            )
+        }))?;
 
         let step_pool = build_step_pool(n_threads)?;
         Self::assemble_fleet(step_pool, |pool| {
-            build_homes(&homes, pool, build_prepared_dwelling_isolated)
+            Ok(map_homes(&homes, pool, build_prepared_dwelling_isolated))
         })
     }
 
@@ -164,6 +180,12 @@ impl SteppableFleet {
     /// each entry in `items` on the step pool (when multi-home and
     /// multi-worker), isolating preparation errors, blueprint errors, and
     /// panics per home in deterministic `0..N` input order.
+    ///
+    /// Preparation of every entry runs first, then the successfully prepared
+    /// homes' physics profiles are scanned for homogeneity, then those homes
+    /// build. A mixed-profile fleet therefore fails deterministically with
+    /// [`FleetError::HeterogeneousPhysicsProfiles`] naming the first differing
+    /// prepared pair, ahead of any partial preparation or build failure.
     ///
     /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
     /// returns `Err`.
@@ -183,11 +205,29 @@ impl SteppableFleet {
 
         let step_pool = build_step_pool(n_threads)?;
         Self::assemble_fleet(step_pool, |pool| {
-            build_homes(items, pool, |item| {
-                build_isolated(bldg_id_of(item), || {
-                    prepare(item).and_then(|home| build_from_inputs(&home))
-                })
-            })
+            let prepared: Vec<(
+                i64,
+                std::result::Result<PreparedDwelling, DwellingBuildError>,
+            )> = map_homes(items, pool, |item| {
+                let bldg_id = bldg_id_of(item);
+                (bldg_id, build_isolated(bldg_id, || prepare(item)))
+            });
+            check_physics_profile_homogeneity(prepared.iter().enumerate().filter_map(
+                |(index, (bldg_id, result))| {
+                    result
+                        .as_ref()
+                        .ok()
+                        .map(|home| (index, *bldg_id, home.settings.sim_config.physics_profile))
+                },
+            ))?;
+            Ok(map_homes(
+                &prepared,
+                pool,
+                |(bldg_id, result)| match result {
+                    Ok(home) => build_isolated(*bldg_id, || build_from_inputs(home)),
+                    Err(err) => Err(err.clone()),
+                },
+            ))
         })
     }
 
@@ -196,7 +236,7 @@ impl SteppableFleet {
     /// timing filter that drops homes off the first home's grid.
     fn assemble_fleet(
         step_pool: Option<rayon::ThreadPool>,
-        build: impl FnOnce(Option<&rayon::ThreadPool>) -> Vec<BuildOutcome>,
+        build: impl FnOnce(Option<&rayon::ThreadPool>) -> Result<Vec<BuildOutcome>>,
     ) -> Result<(Self, Vec<DwellingBuildError>)> {
         let _guard = PanicHookGuard::new();
         #[cfg(debug_assertions)]
@@ -208,7 +248,7 @@ impl SteppableFleet {
             );
         }
 
-        let built = build(step_pool.as_ref());
+        let built = build(step_pool.as_ref())?;
         let mut dwellings = Vec::with_capacity(built.len());
         let mut build_errors = Vec::new();
 
@@ -932,18 +972,15 @@ fn build_step_pool(n_threads: usize) -> Result<Option<rayon::ThreadPool>> {
         .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))
 }
 
-/// The construction's per-home builds in input order: on the step pool when
-/// the batch is multi-home and the pool carries more than one worker,
-/// serially otherwise. `par_iter`'s indexed collect preserves input order,
-/// so the partition rebuilds the fleet in exactly the serial loop's order.
-fn build_homes<T, F>(
-    homes: &[T],
-    step_pool: Option<&rayon::ThreadPool>,
-    build: F,
-) -> Vec<BuildOutcome>
+/// Per-home work in input order: on the step pool when the batch is
+/// multi-home and the pool carries more than one worker, serially otherwise.
+/// `par_iter`'s indexed collect preserves input order, so the result matches
+/// the serial loop's order whatever the thread count.
+fn map_homes<T, U, F>(homes: &[T], step_pool: Option<&rayon::ThreadPool>, build: F) -> Vec<U>
 where
     T: Sync,
-    F: Fn(&T) -> BuildOutcome + Send + Sync,
+    U: Send,
+    F: Fn(&T) -> U + Send + Sync,
 {
     match step_pool {
         Some(pool) if homes.len() > 1 && pool.current_num_threads() > 1 => {

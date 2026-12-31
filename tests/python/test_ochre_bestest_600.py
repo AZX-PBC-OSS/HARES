@@ -3,10 +3,12 @@
 Runs the completed OCHRE BESTEST runner and verifies that:
   1. The script produces a time-series CSV with the expected columns.
   2. Zone temperature stays within the thermostat setpoints (20-27 C).
-  3. Annual heating and cooling loads are computed and comparable to
-     ASHRAE 140-2023 Annex B8 Tables B8-1 and B8-2 reference bands. Both
-     loads sit inside their bands with the corrected timber floor; see
-     docs/ochre-bestest-600-comparison-diagnosis.md.
+  3. Annual heating and cooling loads match their recorded reference values
+     and the documented band comparison status: on the conformant input
+     identity OCHRE's reference heating load is above the ASHRAE 140-2023
+     Annex B8 Case 600 band ceiling while its reference cooling load is
+     inside the band. OCHRE is a reference comparator, not an acceptance
+     oracle for the bands; see docs/ochre-bestest-600-comparison-diagnosis.md.
 
 Requires the OCHRE dependency group::
 
@@ -28,12 +30,15 @@ SCRIPTS_DIR = ROOT / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-# The runner's measured annual heating load, recorded by
-# docs/ochre-bestest-600-comparison-diagnosis.md: 102.0 kWh below the
-# ASHRAE 140-2023 Annex B8 Case 600 band ceiling 4504 kWh after the
-# corrected timber floor. The record check below keeps the measurement
-# from drifting silently.
-BESTEST_600_MEASURED_HEATING_KWH = 4402.009434401147
+# The runner's measured annual heating and cooling loads on the conformant
+# 600.toml input identity (mass_multiplier = 1.0, raised floor, underfloor
+# 0/0 insulation, non-leap 2023 year). OCHRE's reference heating load is
+# above the ASHRAE 140-2023 Annex B8 Case 600 band ceiling [3993, 4504] kWh
+# by 36.27 kWh, while its reference cooling load is inside [5432, 6162] kWh.
+# The record checks keep both reference measurements from drifting silently;
+# they are OCHRE comparison records, not HARES conformance evidence.
+BESTEST_600_MEASURED_HEATING_KWH = 4540.268903721844
+BESTEST_600_MEASURED_COOLING_KWH = 5614.803577254101
 
 
 @pytest.fixture(scope="module")
@@ -55,8 +60,6 @@ def test_ochre_bestest_600_produces_valid_results(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
     """Run the OCHRE BESTEST 600 runner and validate output."""
-    from ochre_bestest_600 import ASHRAE_140_BANDS
-
     metrics, output_dir = bestest_600_run
 
     # 1. CSV file was produced
@@ -77,30 +80,10 @@ def test_ochre_bestest_600_produces_valid_results(
     assert mn >= 19.9, f"Zone temp dropped below heating setpoint: {mn}"
     assert peak <= 27.1, f"Zone temp exceeded cooling setpoint: {peak}"
 
-    # 4. Annual heating load sits inside the band; the dedicated band test
-    # below pins the measured load and asserts the standard's band.
+    # 4. The dedicated reference-outcome test below pins the measured loads
+    # and asserts their documented band comparison status.
 
-    # 5. Annual cooling load should be within a tight range of the band.
-    # Measured actual is 5476.0 kWh, 100.8% of the 5432 kWh band minimum
-    # (inside the band). The +-15% allowance stays from the comparison's
-    # original contract: it admits OCHRE's weather-alignment and film
-    # semantics without licensing any band change. A ±15% band is tight
-    # enough to catch a meaningful regression (e.g. broken solar gains,
-    # wrong RC network) while allowing headroom for weather-year
-    # variation.
-    c_min, c_max = ASHRAE_140_BANDS["annual_cooling_load_kwh"]
-    cooling_ratio = cooling / c_min
-    assert 0.85 <= cooling_ratio <= 1.15, (
-        f"Annual cooling load {cooling:.0f} kWh is {cooling_ratio:.1%} of "
-        f"ASHRAE 140 band minimum {c_min} kWh -- expected 85-115% for "
-        f"OCHRE's convection-only film model"
-    )
-    assert c_min <= cooling <= c_max, (
-        f"Annual cooling load {cooling:.0f} kWh outside ASHRAE 140 "
-        f"band [{c_min}, {c_max}] kWh"
-    )
-
-    # 6. The time-series CSV carries the expected columns and complete year.
+    # 5. The time-series CSV carries the expected columns and complete year.
     import pandas as pd
 
     df = pd.read_csv(csv_path, index_col="Time", parse_dates=True)
@@ -120,36 +103,55 @@ def test_ochre_bestest_600_produces_valid_results(
 
 @pytest.mark.slow
 @pytest.mark.ochre
-def test_ochre_bestest_600_heating_load_sits_inside_the_band(
+def test_ochre_bestest_600_reference_loads_match_recorded_outcome(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
-    """The runner's annual heating load sits inside the Annex B8 band.
+    """The runner matches its recorded reference loads and band comparison.
 
-    The corrected timber floor closes the runner's heating excess. The
-    measured load is recorded first so drift beyond the record margin fails
-    loudly, then the standard's band is asserted directly.
+    OCHRE is a reference comparator, not an acceptance oracle: its known
+    simplifications (internal gains at 0% radiant, one-hour weather
+    alignment, convection-only films, solar transposition, fixed 24 h
+    warmup) leave the conformant reference heating load above the Annex B8
+    ceiling while cooling stays inside its band. Both measurements are held
+    to their records and that documented comparison outcome is asserted
+    directly, without claiming HARES conformance depends on OCHRE.
     """
     from ochre_bestest_600 import ASHRAE_140_BANDS
 
     metrics, _ = bestest_600_run
     heating = metrics["annual_heating_load_kwh"]
-    h_min, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
+    cooling = metrics["annual_cooling_load_kwh"]
     check_record(
         "OCHRE BESTEST 600 annual heating load (kWh)",
         heating,
         BESTEST_600_MEASURED_HEATING_KWH,
     )
-    assert h_min <= heating <= h_max, (
-        f"Annual heating load {heating:.0f} kWh outside ASHRAE 140 "
-        f"band [{h_min}, {h_max}] kWh"
+    check_record(
+        "OCHRE BESTEST 600 annual cooling load (kWh)",
+        cooling,
+        BESTEST_600_MEASURED_COOLING_KWH,
     )
+
+    _, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
+    c_min, c_max = ASHRAE_140_BANDS["annual_cooling_load_kwh"]
+    assert heating > h_max, (
+        f"OCHRE reference heating {heating:.2f} kWh is expected above the "
+        f"ASHRAE 140 band ceiling {h_max} kWh; its known model simplifications "
+        "move the load and HARES conformance does not depend on OCHRE"
+    )
+    assert c_min <= cooling <= c_max, (
+        f"OCHRE reference cooling {cooling:.2f} kWh is expected inside "
+        f"ASHRAE 140 band [{c_min}, {c_max}] kWh"
+    )
+    assert not metrics["heating_in_band"]
+    assert metrics["cooling_in_band"]
 
 
 # ---------------------------------------------------------------------------
-# Preflight witnesses: the comparison's declared input mismatches, pinned so
-# the runner and any factor study over it cannot silently change calendar,
-# duration, weather identity, or gains representation. These are contracts
-# of the current construction; the measured attribution lives in
+# Preflight witnesses: the comparison's declared inputs, pinned so the runner
+# and any factor study over it cannot silently change calendar, duration,
+# weather identity, raised-floor optics, or gains representation. These are
+# contracts of the current construction; the measured attribution lives in
 # docs/ochre-bestest-600-comparison-diagnosis.md.
 # ---------------------------------------------------------------------------
 
@@ -204,18 +206,35 @@ def test_input_identity_against_the_fixture_toml() -> None:
     assert fixture["infiltration"]["ach"] == script.INFILTRATION_ACH
     assert fixture["simulation"]["time_res"] == script.TIMESTEP_S
     assert fixture["simulation"]["duration"] == 8760 * script.TIMESTEP_S
+    assert fixture["simulation"]["start_time"].startswith(f"{script.SIM_YEAR}-01-01")
     # The script's volume is the case geometry's product 8 x 6 x 2.7; the
     # fixture rounds the same quantity to 129.6.
     assert script.ZONE_VOLUME_M3 == pytest.approx(
         fixture["geometry"]["zone_volume_m3"], rel=1e-9
     )
+    assert fixture["geometry"]["mass_multiplier"] == script.THERMAL_MASS_MULTIPLIER
 
-    # Surface optics: one absorptance and emittance pair for the solar
-    # -exposed boundaries (the ground-facing floor carries none).
+    # Surface optics: the stored absorptance and emittance pair is the
+    # interior face optics (the raised floor keeps interior absorptance 0.6
+    # and the case emittance); the raised floor carries a separate exterior
+    # face with zero underside solar absorptance and the same emittance.
     for boundary in fixture["boundaries"]:
-        if "solar_absorptance" in boundary:
-            assert boundary["solar_absorptance"] == script.SOLAR_ABSORPTANCE
-            assert boundary["emittance"] == script.EMITTANCE
+        assert "solar_absorptance" in boundary, (
+            f"boundary {boundary['id']} omits solar_absorptance; every"
+            " BESTEST boundary declares the standard's optics pair"
+        )
+        assert boundary["solar_absorptance"] == script.SOLAR_ABSORPTANCE
+        assert boundary["emittance"] == script.EMITTANCE
+    floor = next(b for b in fixture["boundaries"] if b["id"] == "floor")
+    assert floor["exterior_zone"] == "Outdoor"
+    assert floor["exterior_solar_absorptance"] == 0.0
+    assert floor["exterior_emittance"] == script.EMITTANCE
+    ochre_floor = script._build_boundaries()["Floor"]
+    assert ochre_floor["Exterior Zone"] == "Outdoor"
+    assert ochre_floor["Exterior Solar Absorptivity (-)"] == 0.0
+    assert ochre_floor["Interior Solar Absorptivity (-)"] == script.SOLAR_ABSORPTANCE
+    assert ochre_floor["Exterior Emissivity (-)"] == script.EMITTANCE
+    assert ochre_floor["Interior Emissivity (-)"] == script.EMITTANCE
 
     # Boundary areas and orientations: four walls, the roof, the floor. The
     # fixture declares each wall's gross area; the attached south windows
@@ -290,6 +309,33 @@ def test_input_identity_against_the_fixture_toml() -> None:
 
 
 @pytest.mark.ochre
+def test_envelope_zone_uses_fixture_thermal_mass_multiplier(tmp_path: Path) -> None:
+    """The assembled zone capacitance carries 600.toml mass_multiplier."""
+    from ochre.Models.Envelope import cp_air, rho_air
+
+    script = _load_script()
+    fixture = _load_fixture()
+    schedule, loc_for_envelope, sim_start, duration, time_res = (
+        script._build_schedule_for_year()
+    )
+    envelope = script._build_envelope(
+        schedule, loc_for_envelope, sim_start, duration, time_res, tmp_path
+    )
+
+    expected = (
+        script.ZONE_VOLUME_M3
+        * rho_air
+        * cp_air
+        * fixture["geometry"]["mass_multiplier"]
+    )
+    assert envelope.indoor_zone.capacitance == pytest.approx(expected, rel=1e-12), (
+        "the assembled zone does not use the fixture's mass_multiplier "
+        "(OCHRE's Envelope defaults Thermal Mass Multiplier to 7 when the "
+        "key is omitted)"
+    )
+
+
+@pytest.mark.ochre
 def test_weather_file_is_byte_identical_to_the_fixture_weather() -> None:
     """The script's EPW and the fixture's epw_path are the same file."""
     import hashlib
@@ -312,7 +358,7 @@ def test_weather_file_is_byte_identical_to_the_fixture_weather() -> None:
 
 @pytest.mark.ochre
 def test_ochre_annual_weather_index_cannot_represent_a_leap_year() -> None:
-    """OCHRE raises on a leap start, so no arm can run the fixture's 2024."""
+    """OCHRE raises on a leap start; the conformant fixture now starts in 2023."""
     import datetime as dt
 
     from ochre.utils.schedule import import_weather
@@ -354,6 +400,40 @@ def test_schedule_alignment_is_ochre_one_hour_lag() -> None:
 
 
 @pytest.mark.ochre
+def test_raised_floor_zero_wind_film_reaches_the_envelope(tmp_path: Path) -> None:
+    """The assembled floor uses OCHRE's zero-wind natural-convection film."""
+    script = _load_script()
+    schedule, loc_for_envelope, sim_start, duration, time_res = (
+        script._build_schedule_for_year()
+    )
+    envelope = script._build_envelope(
+        schedule, loc_for_envelope, sim_start, duration, time_res, tmp_path
+    )
+
+    floor = next(boundary for boundary in envelope.boundaries if boundary.name == "Floor")
+    expected = script.env_utils.calculate_film_resistances(
+        "Floor",
+        {
+            "Exterior Zone Label": "EXT",
+            "Interior Zone Label": "LIV",
+            **script._build_boundaries()["Floor"],
+        },
+        {**loc_for_envelope, "Average Wind Speed (m/s)": 0.0},
+    )["Exterior Film Resistance (m^2-K/W)"]
+    wind_driven = script.env_utils.calculate_film_resistances(
+        "Floor",
+        {
+            "Exterior Zone Label": "EXT",
+            "Interior Zone Label": "LIV",
+            **script._build_boundaries()["Floor"],
+        },
+        loc_for_envelope,
+    )["Exterior Film Resistance (m^2-K/W)"]
+    assert wind_driven != expected
+    assert floor.ext_surface.res_film == pytest.approx(expected, rel=1e-12)
+
+
+@pytest.mark.ochre
 def test_internal_gains_enter_at_the_air_node_with_no_radiant_surface_term(
     tmp_path: Path,
 ) -> None:
@@ -391,10 +471,13 @@ def test_comparison_limitations_declare_the_mismatches() -> None:
     assert set(COMPARISON_LIMITATIONS) == {
         "internal_gains_radiant_fraction",
         "weather_alignment",
-        "calendar_year_label",
         "warmup_treatment",
-        "ground_series",
+        "raised_floor_representation",
         "verdict",
     }
     assert "0% radiant" in COMPARISON_LIMITATIONS["internal_gains_radiant_fraction"]
-    assert "not an acceptance oracle" in COMPARISON_LIMITATIONS["verdict"]
+    verdict = COMPARISON_LIMITATIONS["verdict"]
+    assert "not an acceptance oracle" in verdict
+    assert "mass_multiplier = 1.0" in verdict
+    assert "4540.27" in verdict and "above [3993, 4504]" in verdict
+    assert "5614.80" in verdict and "inside [5432, 6162]" in verdict

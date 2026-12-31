@@ -93,6 +93,7 @@ fn empty_weather_meta() -> WeatherMeta {
         station_wmo: None,
         dst_dates: WeatherDstDates::Absent,
         pressure_source: hares_input::PressureSource::Explicit,
+        timezone_source: hares_input::WeatherTimezoneSource::Explicit,
     }
 }
 

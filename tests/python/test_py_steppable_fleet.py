@@ -34,7 +34,7 @@ from hares import (
     SteppableFleet,
 )
 from hares._hares import HaresSimulationError
-from hares._hares_types import FleetStepEntry
+from hares._hares_types import FleetStepEntry, PhysicsProfileName
 
 # A probability-driven event load, injected into the base home's appliance
 # section so a restored dwelling's reseeded stream reaches observable
@@ -78,14 +78,40 @@ def _build_missing_config(bldg_id: int = 2) -> DwellingConfig:
     return _home_config(str(EXAMPLES / "missing_building.xml"), bldg_id)
 
 
-def _home_config(hpxml: str | ParsedHpxml, bldg_id: int) -> DwellingConfig:
+def _home_config(
+    hpxml: str | ParsedHpxml,
+    bldg_id: int,
+    physics_profile: PhysicsProfileName = "accurate",
+) -> DwellingConfig:
     return DwellingConfig(
         hpxml=hpxml,
         schedule=str(BEOPT_SCHEDULE),
         weather=str(DENVER_EPW),
-        config=SimulationConfig(start_time="2019-01-01T00:00:00", duration=3600, time_res=60),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=3600,
+            time_res=60,
+            physics_profile=physics_profile,
+        ),
         bldg_id=bldg_id,
     )
+
+
+@pytest.mark.parametrize("n_threads", [0, 2], ids=["serial", "parallel"])
+def test_from_configs_rejects_mixed_physics_profiles(n_threads: int) -> None:
+    """One steppable fleet aggregates one profile: the first differing pair
+    is reported deterministically with both homes and both profiles."""
+    configs = [
+        _home_config(str(BEOPT_HPXML), bldg_id=1),
+        _home_config(str(BEOPT_HPXML), bldg_id=2, physics_profile="fast"),
+    ]
+
+    with pytest.raises(ValueError) as exc:
+        SteppableFleet.from_configs(configs, n_threads=n_threads)
+    message = str(exc.value)
+    assert "different physics profiles" in message
+    assert "index 0 (bldg_id 1, physics profile 'accurate')" in message
+    assert "index 1 (bldg_id 2, physics profile 'fast')" in message
 
 
 def test_steppable_fleet_exposes_build_errors() -> None:
@@ -465,6 +491,68 @@ def test_indexed_mutations_reject_invalid_indices_with_index_error(index: int) -
         fleet.apply_control(index, "Gas Furnace", ControlSignal.thermal_setpoint(heat_c=21.0))
 
 
+@pytest.mark.parametrize("physics_profile", ["accurate", "fast"])
+def test_same_profile_snapshot_restore_matches_the_continuous_trajectory(
+    physics_profile: PhysicsProfileName,
+) -> None:
+    def build() -> SteppableFleet:
+        return SteppableFleet.from_configs(
+            [_home_config(str(BEOPT_HPXML), bldg_id=1, physics_profile=physics_profile)],
+            n_threads=0,
+        )
+
+    source = build()
+    for _ in range(2):
+        source.step()
+    state = source.snapshot_state()
+    forward = [step_keys(source) for _ in range(2)]
+
+    restored = build()
+    restored.restore_state(state)
+    assert restored.current_step() == 2
+    assert [step_keys(restored) for _ in range(2)] == forward
+
+
+@pytest.mark.parametrize(
+    ("source_profile", "target_profile"),
+    [("fast", "accurate"), ("accurate", "fast")],
+    ids=["fast-to-accurate", "accurate-to-fast"],
+)
+def test_cross_profile_snapshot_restore_is_rejected_before_mutation(
+    source_profile: PhysicsProfileName, target_profile: PhysicsProfileName
+) -> None:
+    """A fleet snapshot from another profile is the caller's input error
+    and leaves the target fleet's trajectory unmodified."""
+    source = SteppableFleet.from_configs(
+        [_home_config(str(BEOPT_HPXML), bldg_id=1, physics_profile=source_profile)],
+        n_threads=0,
+    )
+    target = SteppableFleet.from_configs(
+        [_home_config(str(BEOPT_HPXML), bldg_id=1, physics_profile=target_profile)],
+        n_threads=0,
+    )
+    reference = SteppableFleet.from_configs(
+        [_home_config(str(BEOPT_HPXML), bldg_id=1, physics_profile=target_profile)],
+        n_threads=0,
+    )
+    source.step()
+    target.step()
+    reference.step()
+    state = source.snapshot_state()
+
+    with pytest.raises(ValueError) as exc:
+        target.restore_state(state)
+    message = str(exc.value)
+    assert "physics profile mismatch" in message
+    assert f"'{source_profile}'" in message
+    assert f"'{target_profile}'" in message
+    assert "bldg_id 1" in message
+    assert target.current_step() == reference.current_step()
+    assert [step_keys(target) for _ in range(2)] == [
+        step_keys(reference) for _ in range(2)
+    ]
+
+
 def test_snapshot_restore_exception_mapping() -> None:
     fleet = SteppableFleet.from_configs(
         [_build_valid_config(1), _build_valid_config(2)], n_threads=0
@@ -822,7 +910,7 @@ def test_snapshot_frame_versions_and_bitwise_round_trip() -> None:
     state = fleet.snapshot_state()
     assert state[:8] == b"HARESFS\0"
     assert struct.unpack_from("<H", state, 8)[0] == 4
-    assert struct.unpack_from("<I", state, 12)[0] == 44
+    assert struct.unpack_from("<I", state, 12)[0] == 45
     forward = [step_keys(fleet) for _ in range(2)]
     fleet.restore_state(state)
     assert fleet.current_step() == 1

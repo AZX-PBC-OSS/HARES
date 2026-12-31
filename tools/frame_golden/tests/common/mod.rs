@@ -113,6 +113,7 @@ features = [{features}]
 defaults = "defaults"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600
@@ -147,6 +148,7 @@ pub fn golden_doc(products: BTreeMap<String, frame_golden::FrameDigests>) -> Gol
     );
     GoldenDoc {
         kind: "dwelling".to_string(),
+        physics_profile: hares_input::PhysicsProfile::Accurate,
         features: Vec::new(),
         defaults_dir: "defaults".to_string(),
         defaults_digest: "0".repeat(64),

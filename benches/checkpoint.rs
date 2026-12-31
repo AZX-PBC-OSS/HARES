@@ -55,111 +55,154 @@ fn bench_checkpoint(c: &mut Criterion) {
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(2));
 
-    // The setup assertions, once per roster size, outside the timed
-    // regions: the bench fails loudly rather than timing a path that no
-    // longer round-trips.
-    common::assert_checkpoint_round_trip(
-        dir,
-        || common::checkpoint_small_dwelling(dir),
-        common::CHECKPOINT_SMALL_PREFIX_STEPS,
-        common::CHECKPOINT_SMALL_CONTINUATION_STEPS,
-        "the checkpoint bench's small roster",
-    );
     let schedule_path = common::numbered_path(dir, "hares-bench-checkpoint-schedule", "csv");
     let weather_path = common::numbered_path(dir, "hares-bench-checkpoint-weather", "epw");
     common::write_schedule_csv(&schedule_path);
     common::write_weather_epw(&weather_path);
-    common::assert_checkpoint_round_trip(
-        dir,
-        || common::checkpoint_large_dwelling(dir, 1, &schedule_path, &weather_path),
-        common::CHECKPOINT_LARGE_PREFIX_STEPS,
-        common::CHECKPOINT_LARGE_CONTINUATION_STEPS,
-        "the checkpoint bench's large roster",
-    );
 
-    // save: the prefix-stepped dwelling snapshots and the checkpoint file
-    // writes, per iteration, to one path the atomic rename replaces.
-    {
-        let mut dwelling = common::checkpoint_small_dwelling(dir);
-        common::step_n(
-            &mut dwelling,
+    // The setup assertions, once per roster size and profile, outside the
+    // timed regions: the bench fails loudly rather than timing a path that no
+    // longer round-trips.
+    for arm in common::PROFILE_ARMS {
+        common::assert_checkpoint_round_trip(
+            dir,
+            || common::checkpoint_small_dwelling(dir, arm.profile),
             common::CHECKPOINT_SMALL_PREFIX_STEPS,
-            "save/small: the prefix",
+            common::CHECKPOINT_SMALL_CONTINUATION_STEPS,
+            &format!("the checkpoint bench's {} small roster", arm.profile),
         );
-        let path = common::numbered_path(dir, "hares-bench-checkpoint-save-small", "json");
-        group.bench_function(BenchmarkId::new("save", "small"), |b| {
-            b.iter_with_large_drop(|| {
-                let checkpoint = dwelling
-                    .save_checkpoint()
-                    .expect("save/small: the state saves");
-                checkpoint.save(&path).expect("save/small: the file writes");
-                checkpoint
-            })
-        });
-    }
-    {
-        let mut dwelling = common::checkpoint_large_dwelling(dir, 1, &schedule_path, &weather_path);
-        common::step_n(
-            &mut dwelling,
+        common::assert_checkpoint_round_trip(
+            dir,
+            || {
+                common::checkpoint_large_dwelling(
+                    dir,
+                    1,
+                    &schedule_path,
+                    &weather_path,
+                    arm.profile,
+                )
+            },
             common::CHECKPOINT_LARGE_PREFIX_STEPS,
-            "save/large: the prefix",
+            common::CHECKPOINT_LARGE_CONTINUATION_STEPS,
+            &format!("the checkpoint bench's {} large roster", arm.profile),
         );
-        let path = common::numbered_path(dir, "hares-bench-checkpoint-save-large", "json");
-        group.bench_function(BenchmarkId::new("save", "large"), |b| {
-            b.iter_with_large_drop(|| {
-                let checkpoint = dwelling
-                    .save_checkpoint()
-                    .expect("save/large: the state saves");
-                checkpoint.save(&path).expect("save/large: the file writes");
-                checkpoint
-            })
-        });
     }
 
-    // restore: the checkpoint file reads back (checksum verify, gated
-    // parse) and restores into a fresh dwelling, repeatedly, the target
-    // left in the checkpoint's own state each time.
-    for (size, prefix_steps) in [
-        ("small", common::CHECKPOINT_SMALL_PREFIX_STEPS),
-        ("large", common::CHECKPOINT_LARGE_PREFIX_STEPS),
-    ] {
-        let source = match size {
-            "small" => {
-                let mut dwelling = common::checkpoint_small_dwelling(dir);
-                common::step_n(&mut dwelling, prefix_steps, "restore/small: the prefix");
-                dwelling
-            }
-            _ => {
-                let mut dwelling =
-                    common::checkpoint_large_dwelling(dir, 1, &schedule_path, &weather_path);
-                common::step_n(&mut dwelling, prefix_steps, "restore/large: the prefix");
-                dwelling
-            }
-        };
-        let path = common::numbered_path(dir, "hares-bench-checkpoint-restore", "json");
-        source
-            .save_checkpoint()
-            .expect("restore: the prefix state saves")
-            .save(&path)
-            .expect("restore: the file writes");
-        // The page cache is warm and the file is valid before the timed
-        // region: the first timed read measures the restore's own work.
-        let first = DwellingCheckpoint::load(&path).expect("restore: the file loads");
-        let mut target = match size {
-            "small" => common::checkpoint_small_dwelling(dir),
-            _ => common::checkpoint_large_dwelling(dir, 1, &schedule_path, &weather_path),
-        };
-        target
-            .load_checkpoint(first)
-            .expect("restore: the checkpoint restores");
-        group.bench_function(BenchmarkId::new("restore", size), |b| {
-            b.iter(|| {
-                let checkpoint = DwellingCheckpoint::load(&path).expect("restore: the file loads");
-                target
-                    .load_checkpoint(checkpoint)
-                    .expect("restore: the checkpoint restores");
-            })
-        });
+    for arm in common::PROFILE_ARMS {
+        // save: the prefix-stepped dwelling snapshots and the checkpoint file
+        // writes, per iteration, to one path the atomic rename replaces.
+        {
+            let mut dwelling = common::checkpoint_small_dwelling(dir, arm.profile);
+            common::step_n(
+                &mut dwelling,
+                common::CHECKPOINT_SMALL_PREFIX_STEPS,
+                "save/small: the prefix",
+            );
+            let path = common::numbered_path(
+                dir,
+                &format!("hares-bench-checkpoint-save-small-{}", arm.profile),
+                "json",
+            );
+            group.bench_function(BenchmarkId::new("save", arm.id("small")), |b| {
+                b.iter_with_large_drop(|| {
+                    let checkpoint = dwelling
+                        .save_checkpoint()
+                        .expect("save/small: the state saves");
+                    checkpoint.save(&path).expect("save/small: the file writes");
+                    checkpoint
+                })
+            });
+        }
+        {
+            let mut dwelling = common::checkpoint_large_dwelling(
+                dir,
+                1,
+                &schedule_path,
+                &weather_path,
+                arm.profile,
+            );
+            common::step_n(
+                &mut dwelling,
+                common::CHECKPOINT_LARGE_PREFIX_STEPS,
+                "save/large: the prefix",
+            );
+            let path = common::numbered_path(
+                dir,
+                &format!("hares-bench-checkpoint-save-large-{}", arm.profile),
+                "json",
+            );
+            group.bench_function(BenchmarkId::new("save", arm.id("large")), |b| {
+                b.iter_with_large_drop(|| {
+                    let checkpoint = dwelling
+                        .save_checkpoint()
+                        .expect("save/large: the state saves");
+                    checkpoint.save(&path).expect("save/large: the file writes");
+                    checkpoint
+                })
+            });
+        }
+
+        // restore: the checkpoint file reads back (checksum verify, gated
+        // parse) and restores into a fresh dwelling, repeatedly, the target
+        // left in the checkpoint's own state each time.
+        for (size, prefix_steps) in [
+            ("small", common::CHECKPOINT_SMALL_PREFIX_STEPS),
+            ("large", common::CHECKPOINT_LARGE_PREFIX_STEPS),
+        ] {
+            let source = match size {
+                "small" => {
+                    let mut dwelling = common::checkpoint_small_dwelling(dir, arm.profile);
+                    common::step_n(&mut dwelling, prefix_steps, "restore/small: the prefix");
+                    dwelling
+                }
+                _ => {
+                    let mut dwelling = common::checkpoint_large_dwelling(
+                        dir,
+                        1,
+                        &schedule_path,
+                        &weather_path,
+                        arm.profile,
+                    );
+                    common::step_n(&mut dwelling, prefix_steps, "restore/large: the prefix");
+                    dwelling
+                }
+            };
+            let path = common::numbered_path(
+                dir,
+                &format!("hares-bench-checkpoint-restore-{}-{}", size, arm.profile),
+                "json",
+            );
+            source
+                .save_checkpoint()
+                .expect("restore: the prefix state saves")
+                .save(&path)
+                .expect("restore: the file writes");
+            // The page cache is warm and the file is valid before the timed
+            // region: the first timed read measures the restore's own work.
+            let first = DwellingCheckpoint::load(&path).expect("restore: the file loads");
+            let mut target = match size {
+                "small" => common::checkpoint_small_dwelling(dir, arm.profile),
+                _ => common::checkpoint_large_dwelling(
+                    dir,
+                    1,
+                    &schedule_path,
+                    &weather_path,
+                    arm.profile,
+                ),
+            };
+            target
+                .load_checkpoint(first)
+                .expect("restore: the checkpoint restores");
+            group.bench_function(BenchmarkId::new("restore", arm.id(size)), |b| {
+                b.iter(|| {
+                    let checkpoint =
+                        DwellingCheckpoint::load(&path).expect("restore: the file loads");
+                    target
+                        .load_checkpoint(checkpoint)
+                        .expect("restore: the checkpoint restores");
+                })
+            });
+        }
     }
 
     group.finish();

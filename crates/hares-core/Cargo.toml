@@ -29,6 +29,12 @@ dst = []
 # solver-builder's StarMesh constant in every configuration, and the
 # feature only admits the study's experiment-only construction.
 experimental-scriptf = []
+# The residual-attribution study's heavy annual arm pairs: the study's
+# ignored `bestest_strict_b8` test module is compiled only when this
+# feature and `experimental-scriptf` are both explicit, so the standing
+# `make test-scriptf` lane sees only executable feature-added tests.
+# Never enabled by another feature and never enabled by default.
+residual-study = []
 
 [dependencies]
 hares-types = { workspace = true }

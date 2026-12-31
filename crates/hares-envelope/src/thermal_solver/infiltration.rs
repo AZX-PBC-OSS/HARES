@@ -10,7 +10,7 @@ use hares_types::{
 };
 
 use super::H_FG_J_PER_KG;
-use super::config::{InfiltrationMethod, ThermalSolverConfig};
+use super::config::{InfiltrationMethod, ScheduledVentilationCombination, ThermalSolverConfig};
 use super::natural_ventilation_control;
 
 /// Per-zone infiltration/ventilation coupling for per-step treatment.
@@ -60,7 +60,8 @@ pub(crate) struct InfiltrationCoupling {
     pub q_forced_vent_w: f64,
     /// Natural ventilation sensible gain [W] -- operable window stack/wind flow.
     pub q_natural_vent_w: f64,
-    /// Combined sensible flow [m³/s] -- infiltration + ventilation after quadrature.
+    /// Combined sensible flow [m3/s] -- infiltration + ventilation after the
+    /// configured [`ScheduledVentilationCombination`].
     pub combined_flow_m3_s: f64,
     /// Latent mass flow rate [kg/s] = rho * latent_flow_m3_s.
     /// Stored directly (not re-derived from volume flow × density) to avoid
@@ -116,6 +117,7 @@ pub(crate) fn recompute_sensible_airflow_conductances(
     rho: f64,
     balanced: bool,
     sensible_recovery_efficiency: f64,
+    scheduled_combination: ScheduledVentilationCombination,
 ) {
     let total_nat_flow = inf.raw_inf_m3_s + inf.nat_flow_m3_s;
     let forced_flow_m3_s = inf.forced_flow_m3_s;
@@ -127,19 +129,29 @@ pub(crate) fn recompute_sensible_airflow_conductances(
             forced_flow_m3_s,
         )
     } else {
-        let combined =
-            (total_nat_flow * total_nat_flow + forced_flow_m3_s * forced_flow_m3_s).sqrt();
-        let nat_flow_ratio = if total_nat_flow > 0.0 {
-            (combined - forced_flow_m3_s) / total_nat_flow
-        } else {
-            1.0
-        };
-        (
-            combined,
-            inf.raw_inf_m3_s * nat_flow_ratio,
-            inf.nat_flow_m3_s * nat_flow_ratio,
-            forced_flow_m3_s,
-        )
+        match scheduled_combination {
+            ScheduledVentilationCombination::Quadrature => {
+                let combined =
+                    (total_nat_flow * total_nat_flow + forced_flow_m3_s * forced_flow_m3_s).sqrt();
+                let nat_flow_ratio = if total_nat_flow > 0.0 {
+                    (combined - forced_flow_m3_s) / total_nat_flow
+                } else {
+                    1.0
+                };
+                (
+                    combined,
+                    inf.raw_inf_m3_s * nat_flow_ratio,
+                    inf.nat_flow_m3_s * nat_flow_ratio,
+                    forced_flow_m3_s,
+                )
+            }
+            ScheduledVentilationCombination::Additive => (
+                total_nat_flow + forced_flow_m3_s,
+                inf.raw_inf_m3_s,
+                inf.nat_flow_m3_s,
+                forced_flow_m3_s,
+            ),
+        }
     };
     let forced_sens_eff = super::config::MechanicalVentilationParams::forced_sensible_factor_for(
         balanced,
@@ -512,10 +524,10 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
         );
 
         // Combine infiltration + natural ventilation + forced ventilation.
-        // OCHRE Envelope.py:59-87: the sensible combination (balanced or
-        // quadrature) is owned by `recompute_sensible_airflow_conductances`;
-        // the latent flow uses the same shape with the latent recovery
-        // effectiveness.
+        // OCHRE Envelope.py:59-87: the sensible combination (balanced or the
+        // configured scheduled combination) is owned by
+        // `recompute_sensible_airflow_conductances`; the latent flow uses the
+        // same shape with the latent recovery effectiveness.
         let total_nat_flow = q_inf_m3_s + q_nat_m3_s;
         let mut coupling = InfiltrationCoupling {
             zone: zone.id,
@@ -559,6 +571,7 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
             rho,
             config.ventilation.balanced,
             config.ventilation.sensible_recovery_efficiency,
+            config.ventilation.scheduled_combination,
         );
         let latent_flow_m3_s = if config.ventilation.balanced {
             total_nat_flow
@@ -595,7 +608,8 @@ mod tests {
         InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
     };
     use crate::thermal_solver::config::{
-        InfiltrationMethod, NaturalVentilationPolicy, ThermalSolverConfig,
+        InfiltrationMethod, NaturalVentilationPolicy, ScheduledVentilationCombination,
+        ThermalSolverConfig,
     };
 
     /// Build the AFN model the solver would build for `config`, mirroring the
@@ -1170,6 +1184,182 @@ mod tests {
             "the indoor zone's forced flow must be the global constant, got {}",
             couplings[0].forced_flow_m3_s
         );
+    }
+
+    /// One indoor zone at the BESTEST volume and infiltration rate, with the
+    /// scheduled fan at 0.4731 m3/s and the requested combination. `None`
+    /// leaves the combination field at its default.
+    fn scheduled_combination_coupling(
+        combination: Option<ScheduledVentilationCombination>,
+        balanced: bool,
+    ) -> InfiltrationCoupling {
+        let mut ventilation = crate::thermal_solver::config::MechanicalVentilationParams {
+            flow_schedule_col: Some(0),
+            balanced,
+            ..Default::default()
+        };
+        if let Some(combination) = combination {
+            ventilation.scheduled_combination = combination;
+        }
+        if balanced {
+            ventilation.sensible_recovery_efficiency = 0.7;
+            ventilation.latent_recovery_efficiency = 0.3;
+        }
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ventilation,
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = make_env(5.0, 3.0, 21.0, 129.6);
+        env.domains.schedule.payload_mut().push(0.4731);
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
+        let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
+        apply_infiltration_and_ventilation(
+            &config,
+            &env,
+            None,
+            false,
+            false,
+            None,
+            &mut latent,
+            &mut couplings,
+        )
+        .unwrap();
+        couplings.remove(0)
+    }
+
+    /// ASHRAE 140 Section 7.2.2.1.5: the bestest night-purge fan (0.4731 m3/s)
+    /// runs in addition to the 0.5 ACH infiltration (0.0180 m3/s): the
+    /// combined flow is 0.4911 m3/s, not the quadrature 0.47344 m3/s. The
+    /// component flows stay unscaled so their conductances partition the
+    /// combined conductance.
+    #[test]
+    fn additive_scheduled_ventilation_combines_with_infiltration_without_scaling_components() {
+        let c =
+            scheduled_combination_coupling(Some(ScheduledVentilationCombination::Additive), false);
+        let infiltration_m3_s = 0.5 * 129.6 / 3600.0;
+        let forced_m3_s = 0.4731;
+        assert!((c.raw_inf_m3_s - infiltration_m3_s).abs() < 1e-12);
+        assert!((c.forced_flow_m3_s - forced_m3_s).abs() < 1e-12);
+        let additive = infiltration_m3_s + forced_m3_s;
+        assert!((additive - 0.4911).abs() < 1e-12);
+        assert!(
+            (c.combined_flow_m3_s - additive).abs() < 1e-12,
+            "additive combination must be {additive} m3/s, got {}",
+            c.combined_flow_m3_s
+        );
+        let quadrature = (infiltration_m3_s * infiltration_m3_s + forced_m3_s * forced_m3_s).sqrt();
+        assert!(
+            (c.combined_flow_m3_s - quadrature).abs() > 0.01,
+            "additive combination must differ from quadrature {quadrature} m3/s"
+        );
+
+        let rho = moist_air_density_kg_m3(101_325.0, 5.0, 0.005);
+        let cp = hares_physics::constants::CP_DRY_AIR_J_KG_K;
+        assert!((c.h_infiltration_w_k - rho * infiltration_m3_s * cp).abs() < 1e-12);
+        assert!((c.h_forced_sensible_w_k - rho * forced_m3_s * cp).abs() < 1e-9);
+        assert!(c.h_natural_w_k.abs() < 1e-15);
+        let partition = c.h_infiltration_w_k + c.h_forced_sensible_w_k + c.h_natural_w_k;
+        assert!(
+            (partition - c.h_inf_w_k).abs() < 1e-9,
+            "component conductances {partition} W/K must sum to h_inf_w_k {} W/K",
+            c.h_inf_w_k
+        );
+    }
+
+    /// An omitted combination stays the default quadrature path bitwise: the
+    /// default field and an explicit `Quadrature` produce the same coupling.
+    #[test]
+    fn omitted_scheduled_combination_keeps_quadrature_behaviour() {
+        assert_eq!(
+            ScheduledVentilationCombination::default(),
+            ScheduledVentilationCombination::Quadrature
+        );
+        let omitted = scheduled_combination_coupling(None, false);
+        let explicit = scheduled_combination_coupling(
+            Some(ScheduledVentilationCombination::Quadrature),
+            false,
+        );
+        assert_eq!(
+            omitted.combined_flow_m3_s.to_bits(),
+            explicit.combined_flow_m3_s.to_bits()
+        );
+        assert_eq!(omitted.h_inf_w_k.to_bits(), explicit.h_inf_w_k.to_bits());
+        assert_eq!(
+            omitted.h_infiltration_w_k.to_bits(),
+            explicit.h_infiltration_w_k.to_bits()
+        );
+        let infiltration_m3_s: f64 = 0.5 * 129.6 / 3600.0;
+        let quadrature = (infiltration_m3_s * infiltration_m3_s + 0.4731 * 0.4731).sqrt();
+        assert!((omitted.combined_flow_m3_s - quadrature).abs() < 1e-12);
+        let additive =
+            scheduled_combination_coupling(Some(ScheduledVentilationCombination::Additive), false);
+        assert!(additive.combined_flow_m3_s > omitted.combined_flow_m3_s);
+    }
+
+    /// Balanced ERV/HRV recovery owns its own airflow form: the combination
+    /// mode leaves the sensible and latent recovery flows bitwise unchanged.
+    #[test]
+    fn balanced_recovery_ignores_scheduled_ventilation_combination() {
+        let quadrature =
+            scheduled_combination_coupling(Some(ScheduledVentilationCombination::Quadrature), true);
+        let additive =
+            scheduled_combination_coupling(Some(ScheduledVentilationCombination::Additive), true);
+        assert_eq!(
+            quadrature.combined_flow_m3_s.to_bits(),
+            additive.combined_flow_m3_s.to_bits(),
+            "balanced sensible flow must ignore the combination mode"
+        );
+        assert_eq!(
+            quadrature.m_dot_lat_kg_s.to_bits(),
+            additive.m_dot_lat_kg_s.to_bits(),
+            "balanced latent flow must ignore the combination mode"
+        );
+        assert_eq!(quadrature.h_inf_w_k.to_bits(), additive.h_inf_w_k.to_bits());
+        assert_eq!(
+            quadrature.h_forced_sensible_w_k.to_bits(),
+            additive.h_forced_sensible_w_k.to_bits()
+        );
+
+        let infiltration_m3_s = 0.5 * 129.6 / 3600.0;
+        let expected_sensible = infiltration_m3_s + 0.4731 * (1.0 - 0.7);
+        let expected_latent = infiltration_m3_s + 0.4731 * (1.0 - 0.3);
+        let rho = moist_air_density_kg_m3(101_325.0, 5.0, 0.005);
+        assert!((quadrature.combined_flow_m3_s - expected_sensible).abs() < 1e-12);
+        assert!((quadrature.m_dot_lat_kg_s - rho * expected_latent).abs() < 1e-12);
+    }
+
+    /// Additive combination includes natural ventilation as an unscaled
+    /// component alongside infiltration and the scheduled fan.
+    #[test]
+    fn additive_scheduled_ventilation_preserves_natural_flow_and_conductance() {
+        use crate::thermal_solver::config::NaturalVentilationConfig;
+
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ventilation: crate::thermal_solver::config::MechanicalVentilationParams {
+                flow_schedule_col: Some(0),
+                scheduled_combination: ScheduledVentilationCombination::Additive,
+                ..Default::default()
+            },
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(0.5))],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = make_env(15.0, 2.0, 26.0, 129.6);
+        env.domains.schedule.payload_mut().push(0.4731);
+
+        let c = natural_vent_coupling(&config, &env, false);
+        assert!(c.nat_flow_m3_s > 0.0);
+        let expected = (c.raw_inf_m3_s + c.nat_flow_m3_s) + c.forced_flow_m3_s;
+        assert!((c.combined_flow_m3_s - expected).abs() < 1e-12);
+
+        let rho = moist_air_density_kg_m3(101_325.0, 15.0, 0.005);
+        let cp = hares_physics::constants::CP_DRY_AIR_J_KG_K;
+        assert!((c.h_natural_w_k - rho * c.nat_flow_m3_s * cp).abs() < 1e-12);
+        let partition = c.h_infiltration_w_k + c.h_natural_w_k + c.h_forced_sensible_w_k;
+        assert!((partition - c.h_inf_w_k).abs() < 1e-9);
     }
 
     /// Natural ventilation open: the passed AFN model's comfort-gated flow

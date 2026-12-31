@@ -22,6 +22,7 @@ use hares_core::{
     CHECKPOINT_VERSION, Dwelling, DwellingCheckpoint, FleetDwellingRuntimeState,
     PreparedDwellingRestore,
 };
+use hares_input::PhysicsProfile;
 use hares_types::HaresError;
 use hares_types::panic_hook::{self, PanicHookGuard};
 use rayon::prelude::*;
@@ -218,16 +219,20 @@ impl FleetSnapshot {
     /// magic, CRC, header or directory is invalid, a payload fails to decode
     /// or validate, or the directory and payload metadata disagree.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
-        Self::decode_frame(FrameRef::parse(bytes)?, None)
+        Self::decode_frame(FrameRef::parse(bytes)?, None, None)
     }
 
-    fn decode_frame(frame: FrameRef<'_>, pool: Option<&rayon::ThreadPool>) -> Result<Self> {
+    fn decode_frame(
+        frame: FrameRef<'_>,
+        pool: Option<&rayon::ThreadPool>,
+        target_profiles: Option<&[PhysicsProfile]>,
+    ) -> Result<Self> {
         let expected_step = frame.current_step;
         let entries: Vec<FrameEntry<'_>> = frame.entries().collect();
         let decode = || {
             entries
                 .into_par_iter()
-                .map(|entry| decode_entry(entry, expected_step))
+                .map(|entry| decode_entry(entry, expected_step, target_profiles))
                 .collect::<Vec<_>>()
         };
         let decoded = match pool {
@@ -691,8 +696,13 @@ fn capture_entry(
     })
 }
 
-/// Decodes and validates one entry's payload.
-fn decode_entry(entry: FrameEntry<'_>, expected_step: u64) -> Result<SnapshotEntry> {
+/// Decodes one entry's payload. Context-free and matching-profile payloads
+/// validate here; a foreign profile reaches dwelling prepare for its typed refusal.
+fn decode_entry(
+    entry: FrameEntry<'_>,
+    expected_step: u64,
+    target_profiles: Option<&[PhysicsProfile]>,
+) -> Result<SnapshotEntry> {
     let (payload, remaining) = postcard::take_from_bytes::<FleetDwellingPayload>(entry.payload)
         .map_err(|err| FleetError::MalformedSnapshot {
             message: format!(
@@ -734,24 +744,29 @@ fn decode_entry(entry: FrameEntry<'_>, expected_step: u64) -> Result<SnapshotEnt
             ),
         });
     }
-    payload
-        .checkpoint
-        .validate_for_json()
-        .map_err(|err| FleetError::MalformedSnapshot {
-            message: format!(
-                "snapshot dwelling {} checkpoint validation failed: {err}",
-                entry.dwelling_index
-            ),
-        })?;
-    payload
-        .runtime
-        .validate()
-        .map_err(|err| FleetError::MalformedSnapshot {
-            message: format!(
-                "snapshot dwelling {} runtime state validation failed: {err}",
-                entry.dwelling_index
-            ),
-        })?;
+    let matches_target_profile = target_profiles.is_none_or(|profiles| {
+        profiles.get(entry.dwelling_index) == Some(&payload.checkpoint.physics_profile)
+    });
+    if matches_target_profile {
+        payload
+            .checkpoint
+            .validate_for_json()
+            .map_err(|err| FleetError::MalformedSnapshot {
+                message: format!(
+                    "snapshot dwelling {} checkpoint validation failed: {err}",
+                    entry.dwelling_index
+                ),
+            })?;
+        payload
+            .runtime
+            .validate()
+            .map_err(|err| FleetError::MalformedSnapshot {
+                message: format!(
+                    "snapshot dwelling {} runtime state validation failed: {err}",
+                    entry.dwelling_index
+                ),
+            })?;
+    }
     Ok(SnapshotEntry {
         dwelling_index: entry.dwelling_index,
         bldg_id: entry.bldg_id,
@@ -893,7 +908,16 @@ impl SteppableFleet {
         self.check_not_poisoned()?;
         let frame = FrameRef::parse(bytes)?;
         frame.check_fleet_compat(self)?;
-        let snapshot = FleetSnapshot::decode_frame(frame, self.step_pool.as_ref())?;
+        // A foreign profile is refused by dwelling prepare before nested
+        // checkpoint or runtime validation. Matching payloads still fail here
+        // as malformed frames; standalone decoding above validates every payload.
+        let target_profiles: Vec<PhysicsProfile> = self
+            .dwellings
+            .iter()
+            .map(|dwelling| dwelling.sim_config().physics_profile)
+            .collect();
+        let snapshot =
+            FleetSnapshot::decode_frame(frame, self.step_pool.as_ref(), Some(&target_profiles))?;
         let current_step = snapshot.current_step;
         self.apply_restore(snapshot.entries, current_step, seed)
     }

@@ -1035,7 +1035,7 @@ delivery, while the physical exchange remains in the duct-zone energy balance.
 infiltration component. A restored duct snapshot must declare the same live
 `sealing_supported` capability the unit derives; a mismatch fails closed
 before mutation. Duct state travels inside the versioned per-equipment blobs;
-the coupled Kiva soil state separately uses global checkpoint version 44 and
+the coupled Kiva soil state separately uses global checkpoint version 45 and
 thermal snapshot version 11. Furnace, air-conditioner, and heat-pump-heater
 checkpoints persist the live duct snapshot at per-equipment versions 6, 10,
 and 11 respectively, with the air-conditioner version forwarded by heat-pump

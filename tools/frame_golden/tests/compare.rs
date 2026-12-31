@@ -419,6 +419,7 @@ defaults = "python/hares/defaults"
 "zip_parameters.toml" = "{}"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600

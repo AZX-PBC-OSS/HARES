@@ -210,6 +210,12 @@ impl PyFleet {
     /// built-in year). Every home starts Jan 1 00:00 local standard time
     /// at its own site's standard offset.
     ///
+    /// ``physics_profile`` names the physics fidelity profile every built
+    /// home runs: ``"accurate"`` (the default exact interior exchange) or
+    /// the explicitly provisional ``"fast"`` opt-in (no measured parity
+    /// claim). Every home in one fleet shares the one profile; another
+    /// value is a ``ValueError`` naming both accepted labels.
+    ///
     /// ``master_seed`` seeds each home's event-load streams (they derive
     /// from the seed and the home's building id); ``None``
     /// keeps the documented default seed of 0. The construction report
@@ -221,7 +227,7 @@ impl PyFleet {
     /// construction, the master seed must thread into their
     /// unspecified-seed derivations the same way.
     #[classmethod]
-    #[pyo3(signature = (metadata_path, buildings_dir, weather_dir, filter=None, resstock_version=None, typical_year=None, duration_s=None, defaults_path=None, *, alignment=None, master_seed=None, **unexpected))]
+    #[pyo3(signature = (metadata_path, buildings_dir, weather_dir, filter=None, resstock_version=None, typical_year=None, duration_s=None, defaults_path=None, *, alignment=None, master_seed=None, physics_profile = hares_input::PhysicsProfile::DEFAULT_LABEL, **unexpected))]
     #[allow(clippy::too_many_arguments)]
     pub fn from_resstock(
         _cls: &Bound<'_, PyType>,
@@ -235,9 +241,11 @@ impl PyFleet {
         defaults_path: Option<String>,
         alignment: Option<PyAlignment>,
         master_seed: Option<u64>,
+        physics_profile: &str,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         check_unexpected_kwargs("from_resstock", unexpected)?;
+        let physics_profile = crate::py_config::physics_profile_from_str(physics_profile)?;
         let parsed_filter = filter
             .map(dict_to_filter)
             .transpose()?
@@ -277,6 +285,7 @@ impl PyFleet {
             duration,
             &defaults,
             master_seed,
+            Some(physics_profile),
         )
         .map_err(to_py_err)?;
         let fleet = match alignment {
@@ -644,6 +653,7 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::DuplicateDestination { .. }
         | FleetError::AlignmentRequired { .. }
         | FleetError::HeterogeneousTimeGrid { .. }
+        | FleetError::HeterogeneousPhysicsProfiles { .. }
         | FleetError::TypicalYearRequired { .. }
         | FleetError::TypicalYearConflict { .. }
         | FleetError::ResStockWeatherUnresolved { .. } => PyValueError::new_err(err.to_string()),
@@ -1942,6 +1952,17 @@ mod tests {
                 (
                     hares_fleet::FleetError::PlanFleetMismatch { plan: 2, fleet: 3 },
                     "PlanFleetMismatch",
+                ),
+                (
+                    hares_fleet::FleetError::HeterogeneousPhysicsProfiles {
+                        first_index: 0,
+                        first_bldg_id: 1,
+                        first_profile: hares_input::PhysicsProfile::Accurate,
+                        second_index: 1,
+                        second_bldg_id: 2,
+                        second_profile: hares_input::PhysicsProfile::Fast,
+                    },
+                    "HeterogeneousPhysicsProfiles",
                 ),
                 (
                     hares_fleet::FleetError::ObservationThermalEpochLength {

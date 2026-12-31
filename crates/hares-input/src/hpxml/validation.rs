@@ -1016,6 +1016,7 @@ mod tests {
             station_wmo: None,
             dst_dates: crate::WeatherDstDates::Absent,
             pressure_source: crate::weather::PressureSource::Explicit,
+            timezone_source: crate::WeatherTimezoneSource::Explicit,
         };
 
         assert!(

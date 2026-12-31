@@ -384,6 +384,61 @@ pub enum DaylightSavingMode {
     Off,
 }
 
+/// The physics fidelity profile a run executes.
+///
+/// `Accurate` is the default: the exact two-sided TARP interior convection,
+/// exact-minus-linear T^4 StarMesh interior longwave and dynamic ISO 15099
+/// window interior convection. `Fast` is an explicit opt-in to the
+/// provisional legacy-simplified wiring inside the same solver (frozen
+/// ASHRAE Simple interior films, 293.15 K linearized StarMesh longwave,
+/// static U-factor window film, slab-only linear injection and no per-step
+/// projection); it is unadvertised and carries no measured parity claim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicsProfile {
+    /// The exact default profile.
+    #[default]
+    Accurate,
+    /// The explicit provisional simplified profile.
+    Fast,
+}
+
+impl PhysicsProfile {
+    /// The label of the default profile.
+    pub const DEFAULT_LABEL: &'static str = Self::Accurate.as_str();
+
+    /// The profile's stable `snake_case` label as TOML and JSON spell it.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Accurate => "accurate",
+            Self::Fast => "fast",
+        }
+    }
+}
+
+impl fmt::Display for PhysicsProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for PhysicsProfile {
+    type Err = String;
+
+    /// Parses the profile labels `Display` writes: the error names every
+    /// accepted token.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "accurate" => Ok(Self::Accurate),
+            "fast" => Ok(Self::Fast),
+            other => Err(format!(
+                "unknown physics profile {other:?}: valid values are \"accurate\" and \"fast\""
+            )),
+        }
+    }
+}
+
 /// Simulation configuration controlling temporal loop, output, and RNG.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -573,6 +628,14 @@ pub struct SimulationConfig {
     /// in both modes.
     #[serde(default)]
     pub strict_envelope_lut: bool,
+    /// The physics fidelity profile the run executes (default: `accurate`).
+    ///
+    /// `accurate` runs the exact interior-exchange physics; `fast` is an
+    /// explicit provisional opt-in with no measured parity claim. The
+    /// value always serialises so a persisted config or manifest names its
+    /// profile explicitly. See `docs/validation.md` for the profile matrix.
+    #[serde(default)]
+    pub physics_profile: PhysicsProfile,
 }
 
 /// Default for [`SimulationConfig::max_consecutive_step_failures`]: one
@@ -622,6 +685,7 @@ impl hares_types::DescribeFields for SimulationConfig {
                 ..GridServiceConfig::default()
             },
             strict_envelope_lut: false,
+            physics_profile: PhysicsProfile::Accurate,
         };
         let mut fields = describe(
             &sample,
@@ -844,6 +908,22 @@ impl hares_types::DescribeFields for SimulationConfig {
                             "whether an envelope construction-table lookup that cannot select \
                              a construction fails the build instead of relaxing to a fallback \
                              with a structured warning",
+                        ),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "physics_profile",
+                    FieldMeta {
+                        description: Some(
+                            "the physics fidelity profile: \"accurate\" (the default) runs \
+                             the exact two-sided TARP interior convection, exact-minus-linear \
+                             T^4 StarMesh interior longwave and dynamic ISO 15099 window \
+                             interior convection; \"fast\" is a provisional, explicitly \
+                             opt-in legacy-simplified profile (frozen ASHRAE Simple interior \
+                             films, 293.15 K linearized StarMesh longwave, static U-factor \
+                             window film, slab-only linear injection and no per-step projection) \
+                             with no measured parity claim. See docs/validation.md",
                         ),
                         ..Default::default()
                     },
@@ -1735,6 +1815,146 @@ max_consecutive_step_failures = 0
     }
 
     #[test]
+    fn physics_profile_labels_round_trip_and_invalid_tokens_name_both_values() {
+        assert_eq!(PhysicsProfile::default(), PhysicsProfile::Accurate);
+        assert_eq!(PhysicsProfile::DEFAULT_LABEL, "accurate");
+        for (profile, label) in [
+            (PhysicsProfile::Accurate, "accurate"),
+            (PhysicsProfile::Fast, "fast"),
+        ] {
+            assert_eq!(profile.as_str(), label);
+            assert_eq!(profile.to_string(), label);
+            assert_eq!(
+                label.parse::<PhysicsProfile>().expect("a label parses"),
+                profile
+            );
+        }
+        for invalid in ["turbo", "Accurate", "FAST", ""] {
+            let err = invalid
+                .parse::<PhysicsProfile>()
+                .expect_err("an unknown label is rejected");
+            assert!(
+                err.contains("\"accurate\"") && err.contains("\"fast\""),
+                "the error names both valid tokens: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn physics_profile_defaults_to_accurate_and_always_serializes_explicitly() {
+        let head = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n";
+        let defaulted = SimulationConfig::from_toml(head).expect("the omitted profile defaults");
+        assert_eq!(defaulted.physics_profile, PhysicsProfile::Accurate);
+
+        let toml = defaulted.to_toml().expect("serialize to TOML");
+        let table: toml::Table = toml.parse().expect("parse the serialized TOML");
+        assert_eq!(
+            table.get("physics_profile").and_then(toml::Value::as_str),
+            Some("accurate"),
+            "TOML serialization always names the profile explicitly"
+        );
+
+        let json = serde_json::json!({
+            "start_time": "2024-01-01T00:00:00Z",
+            "duration": 3600
+        });
+        let from_json: SimulationConfig =
+            serde_json::from_value(json).expect("the omitted profile defaults from JSON");
+        assert_eq!(from_json.physics_profile, PhysicsProfile::Accurate);
+        let serialized_json =
+            serde_json::to_value(&from_json).expect("serialize the config to JSON");
+        assert_eq!(
+            serialized_json["physics_profile"],
+            serde_json::json!("accurate"),
+            "JSON serialization always names the profile explicitly"
+        );
+
+        for (token, expected) in [
+            ("accurate", PhysicsProfile::Accurate),
+            ("fast", PhysicsProfile::Fast),
+        ] {
+            let cfg =
+                SimulationConfig::from_toml(&format!("{head}physics_profile = \"{token}\"\n"))
+                    .expect("an explicit profile parses from TOML");
+            assert_eq!(cfg.physics_profile, expected);
+            let round_tripped =
+                SimulationConfig::from_toml(&cfg.to_toml().expect("serialize to TOML"))
+                    .expect("re-parse the serialized TOML");
+            assert_eq!(round_tripped.physics_profile, expected);
+
+            let from_json: SimulationConfig = serde_json::from_value(serde_json::json!({
+                "start_time": "2024-01-01T00:00:00Z",
+                "duration": 3600,
+                "physics_profile": token
+            }))
+            .expect("an explicit profile parses from JSON");
+            assert_eq!(from_json.physics_profile, expected);
+            let round_tripped: SimulationConfig = serde_json::from_value(
+                serde_json::to_value(&from_json).expect("serialize to JSON"),
+            )
+            .expect("re-parse the serialized JSON");
+            assert_eq!(round_tripped.physics_profile, expected);
+        }
+    }
+
+    #[test]
+    fn physics_profile_rejects_unknown_tokens_in_toml_and_json() {
+        let toml = "start_time = \"2024-01-01T00:00:00Z\"\nduration = 3600\n\
+                    physics_profile = \"turbo\"\n";
+        let err = SimulationConfig::from_toml(toml).expect_err("an unknown profile is rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains("accurate") && message.contains("fast"),
+            "the TOML error names both valid tokens: {message}"
+        );
+
+        let json = serde_json::json!({
+            "start_time": "2024-01-01T00:00:00Z",
+            "duration": 3600,
+            "physics_profile": "turbo"
+        });
+        let err = serde_json::from_value::<SimulationConfig>(json)
+            .expect_err("an unknown profile is rejected from JSON");
+        let message = err.to_string();
+        assert!(
+            message.contains("accurate") && message.contains("fast"),
+            "the JSON error names both valid tokens: {message}"
+        );
+    }
+
+    #[test]
+    fn physics_profile_schema_documents_default_values_and_scope() {
+        let field = <SimulationConfig as hares_types::DescribeFields>::fields()
+            .into_iter()
+            .find(|field| field.name == "physics_profile")
+            .expect("the input schema describes the physics profile");
+        assert_eq!(field.value_type, hares_types::ValueType::String);
+        assert_eq!(field.default, serde_json::json!("accurate"));
+        let description = field
+            .description
+            .as_deref()
+            .expect("the profile field carries a description");
+        let description_lower = description.to_lowercase();
+        for needle in [
+            "accurate",
+            "fast",
+            "tarp",
+            "starmesh",
+            "iso 15099",
+            "provisional",
+            "linear injection",
+            "no per-step projection",
+            "parity",
+            "docs/validation.md",
+        ] {
+            assert!(
+                description_lower.contains(needle),
+                "the physics_profile description names {needle:?}: {description}"
+            );
+        }
+    }
+
+    #[test]
     fn full_config_parses() {
         let toml = r#"
 start_time = "2024-06-15T12:00:00Z"
@@ -2572,6 +2792,7 @@ max_evictions = 0
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
             strict_envelope_lut: false,
+            physics_profile: PhysicsProfile::default(),
         };
         let err = cfg
             .time_res_secs_u32()
@@ -2641,6 +2862,7 @@ destination = { csv = { path = "/tmp/sim_output.csv" } }
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
             strict_envelope_lut: false,
+            physics_profile: PhysicsProfile::default(),
         };
         let built_err = built
             .validate()
@@ -2695,6 +2917,7 @@ latitude_deg = 95.0
             weather_year: WeatherYear::default(),
             warmup: crate::Warmup::default(),
             strict_envelope_lut: false,
+            physics_profile: PhysicsProfile::default(),
         };
         let built_err = built
             .validate()
@@ -3157,6 +3380,7 @@ utc_offset_h = -7.0
                 weather_year: WeatherYear::default(),
                 warmup: Warmup::Converge(warmup),
                 strict_envelope_lut: false,
+                physics_profile: PhysicsProfile::default(),
             }
         }
         fn zero_temperature(config: &mut WarmupConfig) {

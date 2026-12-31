@@ -4064,3 +4064,583 @@ fn heat_pump_preview_tracks_er_lockout_transitions() {
         ports.thermal[0].sensible_gain_w
     );
 }
+
+/// A zero ideal-capacity request under a non-heating mode override (such as
+/// `Standby`) must hold a simple heating unit off rather than preserving a
+/// thermostat heating call.
+#[test]
+fn non_heating_mode_override_with_zero_ideal_request_holds_off() {
+    use hares_equipment::{ElectricBaseboardConfig, hvac::baseboard::ElectricBaseboard};
+
+    let cfg = EquipmentConfig::from_typed(
+        "Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            capacity_w: 3_000.0,
+            eir: 1.0,
+            fraction_load_served: None,
+            setpoint: HvacSetpointConfig::default(),
+        },
+    )
+    .unwrap();
+    let env = env_with_zone_temp(18.0);
+    let mut eq = ElectricBaseboard::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(21.0),
+        cooling_setpoint_c: None,
+        deadband_c: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Standby,
+    })
+    .unwrap();
+    let _ = eq.update_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        ports.thermal[0].sensible_gain_w, 0.0,
+        "a zero ideal request under a non-heating override must hold the unit off"
+    );
+}
+
+/// A forced ER-only heat pump with a zero ideal-capacity request must deliver
+/// its full rated backup capacity rather than sizing backup to a zero residual.
+#[test]
+fn forced_er_only_with_zero_ideal_request_delivers_rated_backup() {
+    let base = ashp_heater_preview_config("ashp_forced_er_zero_request");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(6_000.0);
+    typed.common.backup_eir = Some(1.0);
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let env = env_with_zone_temp(18.0);
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::HeatingER,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingER);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert!(
+        (ports.thermal[0].sensible_gain_w - 6_000.0).abs() < 1e-6,
+        "forced ER-only should deliver rated backup capacity with zero ideal request, got {}",
+        ports.thermal[0].sensible_gain_w
+    );
+}
+
+/// When a heating unit is forced on and receives a zero solved ideal capacity,
+/// `ideal_capacity_has_delivery` must agree with the committing path and report
+/// positive delivery.
+#[test]
+fn forced_heating_zero_ideal_capacity_predicate_matches_delivery() {
+    use hares_equipment::{ElectricBaseboardConfig, hvac::baseboard::ElectricBaseboard};
+
+    let env = env_with_zone_temp(24.0);
+
+    let bb_cfg = EquipmentConfig::from_typed(
+        "Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            capacity_w: 3_000.0,
+            eir: 1.0,
+            fraction_load_served: None,
+            setpoint: HvacSetpointConfig::default(),
+        },
+    )
+    .unwrap();
+    let mut bb = ElectricBaseboard::new(bb_cfg.clone());
+    bb.init(&bb_cfg, &env).unwrap();
+    bb.prepare_control(&env);
+    bb.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Heating,
+    })
+    .unwrap();
+    bb.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    let _ = bb.update_control(&env);
+    assert!(
+        bb.ideal_capacity_has_delivery(&env, 21.0, 0.0),
+        "forced-heating baseboard must report delivery at zero solved capacity"
+    );
+
+    let base = ashp_heater_preview_config("ashp_forced_zero_predicate");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(6_000.0);
+    typed.common.backup_eir = Some(1.0);
+    let hp_cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut hp = EquipmentRegistry::new()
+        .create("ASHP Heater", hp_cfg.clone())
+        .unwrap();
+    hp.init(&hp_cfg, &env).unwrap();
+    hp.prepare_control(&env);
+    hp.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::HeatingER,
+    })
+    .unwrap();
+    hp.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    let _ = hp.update_control(&env);
+    assert!(
+        hp.ideal_capacity_has_delivery(&env, 21.0, 0.0),
+        "forced-heating heat pump must report delivery at zero solved capacity"
+    );
+}
+
+/// A dynamic-duct furnace under a forced heating override with an arrived zero
+/// ideal-capacity request must preview positive delivery to match the
+/// committing path.
+#[test]
+fn dynamic_furnace_forced_heating_zero_ideal_request_previews_delivery() {
+    use hares_equipment::GasFurnaceConfig;
+    use hares_types::ZoneState;
+
+    let ducts = DuctConfig {
+        duct_zone_id: Some(2),
+        duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+        duct_house_volume_m3: Some(500.0),
+        duct_supply_leakage_frac: Some(0.05),
+        duct_return_leakage_frac: Some(0.03),
+        duct_supply_ua_w_k: Some(20.0),
+        duct_return_ua_w_k: Some(10.0),
+        duct_supply_area_m2: Some(20.0),
+        duct_return_area_m2: Some(10.0),
+        duct_supply_r_m2_k_w: Some(1.0),
+        duct_return_r_m2_k_w: Some(1.0),
+        ..DuctConfig::default()
+    };
+    let configs = [
+        (
+            "Gas Furnace",
+            EquipmentConfig::from_typed(
+                "GF dynamic".to_string(),
+                "Gas Furnace".to_string(),
+                GasFurnaceConfig {
+                    design_airflow_m3_s: None,
+                    afue: 0.8,
+                    capacity_w: 10_000.0,
+                    fan_power_w: Some(300.0),
+                    zone_id: Some(1),
+                    ducts: ducts.clone(),
+                    ..GasFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+        ),
+        (
+            "Electric Furnace",
+            EquipmentConfig::from_typed(
+                "EF dynamic".to_string(),
+                "Electric Furnace".to_string(),
+                ElectricFurnaceConfig {
+                    design_airflow_m3_s: None,
+                    eir: 1.0,
+                    capacity_w: 10_000.0,
+                    fan_power_w: Some(300.0),
+                    zone_id: Some(1),
+                    ducts,
+                    ..ElectricFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+        ),
+    ];
+
+    let mut env = env_with_zone_temp(18.0);
+    env.weather.outdoor_temp_c = -5.0;
+    env.zones.push(ZoneState {
+        id: ZoneId(2),
+        temperature_c: 5.0,
+        humidity_ratio: 0.004,
+        volume_m3: 80.0,
+    });
+    let context = hares_physics::duct_model::DuctStepContext {
+        raw_infiltration_m3_s: 0.03,
+        mechanical_supply_m3_s: 0.02,
+        mechanical_exhaust_m3_s: 0.02,
+        mechanical_direction: hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+    };
+
+    for (class, cfg) in configs {
+        let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+        eq.init(&cfg, &env).unwrap();
+        eq.set_duct_step_context(context);
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .unwrap();
+
+        let preview = eq.preview_hvac_call(&env);
+        eq.update_control(&env);
+        let predicts_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 0.0);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        let delivered_w = eq.core_output().flows.thermal_output_w.unwrap_or(0.0);
+        assert!(
+            delivered_w > 0.0,
+            "{class}: forced heating with zero ideal request must commit positive delivery, got {delivered_w} W"
+        );
+        assert!(
+            preview,
+            "{class}: dynamic-duct preview must agree with forced-heating zero-request delivery ({delivered_w} W)"
+        );
+        assert!(
+            predicts_delivery,
+            "{class}: dynamic-duct delivery predicate must agree with forced-heating zero-request delivery ({delivered_w} W)"
+        );
+    }
+}
+fn forced_mode_ducts() -> DuctConfig {
+    DuctConfig {
+        duct_zone_id: Some(2),
+        duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+        duct_house_volume_m3: Some(500.0),
+        duct_supply_leakage_frac: Some(0.05),
+        duct_return_leakage_frac: Some(0.03),
+        duct_supply_ua_w_k: Some(20.0),
+        duct_return_ua_w_k: Some(10.0),
+        duct_supply_area_m2: Some(20.0),
+        duct_return_area_m2: Some(10.0),
+        duct_supply_r_m2_k_w: Some(1.0),
+        duct_return_r_m2_k_w: Some(1.0),
+        ..DuctConfig::default()
+    }
+}
+
+/// Every simple-heating family follows one forced-mode delivery contract across
+/// absent, zero, wrong-sign, and positive ideal requests, and holds off under
+/// non-heating overrides. Dynamic-duct furnaces use the same contract.
+#[test]
+fn forced_mode_delivery_contract_across_simple_heating_families() {
+    use hares_equipment::{
+        ElectricBaseboardConfig, ElectricBoilerConfig, GasBoilerConfig, GasFurnaceConfig,
+    };
+    use hares_types::{FluidType, FuelType};
+
+    let dynamic_ducts = forced_mode_ducts();
+    let baseboard = EquipmentConfig::from_typed(
+        "Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            capacity_w: 3_000.0,
+            eir: 1.0,
+            fraction_load_served: None,
+            setpoint: HvacSetpointConfig::default(),
+        },
+    )
+    .unwrap();
+    let electric_boiler = EquipmentConfig::from_typed(
+        "Electric Boiler".to_string(),
+        "Electric Boiler".to_string(),
+        ElectricBoilerConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            loop_id: Some(1),
+            eir: 1.0,
+            fraction_load_served: None,
+            capacity_w: 10_000.0,
+            flow_rate_kg_s: 0.5,
+            return_temp_c: 40.0,
+            fluid_type: FluidType::Water,
+            fan_power_w: None,
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig::default(),
+            secondary_pf: None,
+        },
+    )
+    .unwrap();
+    let gas_boiler = EquipmentConfig::from_typed(
+        "Gas Boiler".to_string(),
+        "Gas Boiler".to_string(),
+        GasBoilerConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            loop_id: Some(1),
+            capacity_w: 10_000.0,
+            afue: 0.8,
+            flow_rate_kg_s: 0.5,
+            return_temp_c: 70.0,
+            fluid_type: FluidType::Water,
+            fan_power_w: None,
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig::default(),
+            condensing: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let electric_furnace = electric_furnace_config("ef_forced_contract");
+    let gas_furnace = EquipmentConfig::from_typed(
+        "Gas Furnace".to_string(),
+        "Gas Furnace".to_string(),
+        GasFurnaceConfig {
+            capacity_w: 10_000.0,
+            afue: 0.8,
+            fuel_type: FuelType::Gas,
+            zone_id: Some(1),
+            fan_power_w: Some(0.0),
+            ..GasFurnaceConfig::default()
+        },
+    )
+    .unwrap();
+    let gas_furnace_dynamic = EquipmentConfig::from_typed(
+        "Gas Furnace Dynamic".to_string(),
+        "Gas Furnace".to_string(),
+        GasFurnaceConfig {
+            capacity_w: 10_000.0,
+            afue: 0.8,
+            fuel_type: FuelType::Gas,
+            zone_id: Some(1),
+            fan_power_w: Some(300.0),
+            ducts: dynamic_ducts.clone(),
+            ..GasFurnaceConfig::default()
+        },
+    )
+    .unwrap();
+    let electric_furnace_dynamic = EquipmentConfig::from_typed(
+        "Electric Furnace Dynamic".to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            capacity_w: 10_000.0,
+            eir: 1.0,
+            zone_id: Some(1),
+            fan_power_w: Some(300.0),
+            ducts: dynamic_ducts,
+            ..ElectricFurnaceConfig::default()
+        },
+    )
+    .unwrap();
+
+    let cases: [(&str, &str, &EquipmentConfig, bool); 7] = [
+        ("baseboard", "Electric Baseboard", &baseboard, false),
+        (
+            "electric_boiler",
+            "Electric Boiler",
+            &electric_boiler,
+            false,
+        ),
+        ("gas_boiler", "Gas Boiler", &gas_boiler, false),
+        (
+            "electric_furnace",
+            "Electric Furnace",
+            &electric_furnace,
+            false,
+        ),
+        ("gas_furnace", "Gas Furnace", &gas_furnace, false),
+        (
+            "gas_furnace_dynamic",
+            "Gas Furnace",
+            &gas_furnace_dynamic,
+            true,
+        ),
+        (
+            "electric_furnace_dynamic",
+            "Electric Furnace",
+            &electric_furnace_dynamic,
+            true,
+        ),
+    ];
+    let scenarios: [(&str, OperatingMode, Option<f64>, bool); 6] = [
+        ("absent_request", OperatingMode::Heating, None, true),
+        ("zero_request", OperatingMode::Heating, Some(0.0), true),
+        (
+            "wrong_sign_request",
+            OperatingMode::Heating,
+            Some(-3_000.0),
+            true,
+        ),
+        (
+            "positive_request",
+            OperatingMode::Heating,
+            Some(4_000.0),
+            true,
+        ),
+        (
+            "standby_zero_request",
+            OperatingMode::Standby,
+            Some(0.0),
+            false,
+        ),
+        (
+            "cooling_zero_request",
+            OperatingMode::Cooling,
+            Some(0.0),
+            false,
+        ),
+    ];
+
+    for (label, class, cfg, dynamic) in cases {
+        for (scenario, mode, request, expect_delivery) in scenarios {
+            let mut env = env_with_zone_temp(18.0);
+            if dynamic {
+                env.zones.push(hares_types::ZoneState {
+                    id: ZoneId(2),
+                    temperature_c: 5.0,
+                    humidity_ratio: 0.004,
+                    volume_m3: 80.0,
+                });
+            }
+            let mut eq = EquipmentRegistry::new()
+                .create(class, cfg.clone())
+                .expect("equipment created");
+            eq.init(cfg, &env).expect("equipment initializes");
+            if dynamic {
+                eq.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+                    raw_infiltration_m3_s: 0.03,
+                    mechanical_supply_m3_s: 0.02,
+                    mechanical_exhaust_m3_s: 0.02,
+                    mechanical_direction:
+                        hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+                });
+            }
+            eq.prepare_control(&env);
+            eq.apply_control(&ControlSignal::ModeOverride { mode })
+                .expect("mode override accepted");
+            if let Some(capacity_w) = request {
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w,
+                    degraded: false,
+                })
+                .expect("ideal request accepted");
+            }
+            let _ = eq.update_control(&env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(60), &mut ports)
+                .expect("step succeeds");
+            let delivered_w = eq.core_output().flows.thermal_output_w.unwrap_or(0.0);
+            if expect_delivery {
+                assert!(
+                    delivered_w > 0.0,
+                    "{label}/{scenario}: expected positive delivery, got {delivered_w} W"
+                );
+            } else {
+                assert_eq!(
+                    delivered_w, 0.0,
+                    "{label}/{scenario}: non-heating override must hold off, got {delivered_w} W"
+                );
+            }
+        }
+    }
+}
+
+/// The heat-pump heater applies the same forced-mode contract to HP, ER, and
+/// combined forced heating modes across request shapes, and holds off under
+/// non-heating overrides.
+#[test]
+fn forced_mode_delivery_contract_across_heat_pump_modes() {
+    let base = ashp_heater_preview_config("ashp_forced_contract");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.backup_capacity_w = Some(6_000.0);
+    typed.common.backup_eir = Some(1.0);
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+
+    let scenarios: [(&str, OperatingMode, Option<f64>, bool); 16] = [
+        ("hp_absent", OperatingMode::HeatingHP, None, true),
+        ("hp_zero", OperatingMode::HeatingHP, Some(0.0), true),
+        (
+            "hp_wrong_sign",
+            OperatingMode::HeatingHP,
+            Some(-3_000.0),
+            true,
+        ),
+        ("hp_positive", OperatingMode::HeatingHP, Some(4_000.0), true),
+        ("er_absent", OperatingMode::HeatingER, None, true),
+        ("er_zero", OperatingMode::HeatingER, Some(0.0), true),
+        (
+            "er_wrong_sign",
+            OperatingMode::HeatingER,
+            Some(-3_000.0),
+            true,
+        ),
+        ("er_positive", OperatingMode::HeatingER, Some(4_000.0), true),
+        ("hp_er_absent", OperatingMode::HeatingHPAndER, None, true),
+        ("hp_er_zero", OperatingMode::HeatingHPAndER, Some(0.0), true),
+        (
+            "hp_er_wrong_sign",
+            OperatingMode::HeatingHPAndER,
+            Some(-3_000.0),
+            true,
+        ),
+        (
+            "hp_er_positive",
+            OperatingMode::HeatingHPAndER,
+            Some(4_000.0),
+            true,
+        ),
+        ("standby_absent", OperatingMode::Standby, None, false),
+        ("standby_zero", OperatingMode::Standby, Some(0.0), false),
+        ("cooling_zero", OperatingMode::Cooling, Some(0.0), false),
+        ("off_zero", OperatingMode::Off, Some(0.0), false),
+    ];
+
+    for (scenario, mode, request, expect_delivery) in scenarios {
+        let env = env_with_zone_temp(18.0);
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .expect("heat pump created");
+        eq.init(&cfg, &env).expect("heat pump initializes");
+        eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::ModeOverride { mode })
+            .expect("mode override accepted");
+        if let Some(capacity_w) = request {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded: false,
+            })
+            .expect("ideal request accepted");
+        }
+        let _ = eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(60), &mut ports)
+            .expect("step succeeds");
+        let delivered_w = eq.core_output().flows.thermal_output_w.unwrap_or(0.0);
+        if expect_delivery {
+            assert!(
+                delivered_w > 0.0,
+                "{scenario}: expected positive delivery, got {delivered_w} W"
+            );
+        } else {
+            assert_eq!(
+                delivered_w, 0.0,
+                "{scenario}: non-heating override must hold off, got {delivered_w} W"
+            );
+        }
+    }
+}

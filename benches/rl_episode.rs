@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use hares_core::Dwelling;
+use hares_input::PhysicsProfile;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use rayon::prelude::*;
 
@@ -79,9 +80,23 @@ const EPISODE_8760: usize = 8760;
 // Each fixture is written once, outside every timed and setup region, so no
 // iteration pays a disk write; `dwelling_at` constructs from the written
 // file, the work the bench measures.
-fn write_episode_fixture(dir: &Path, tag: &str, duration_s: i64, time_res_s: i64) -> PathBuf {
-    let path = common::numbered_path(dir, &format!("hares-bench-rl-episode-{tag}"), "toml");
-    std::fs::write(&path, common::synthetic_toml(duration_s, time_res_s)).expect("write TOML");
+fn write_episode_fixture(
+    dir: &Path,
+    tag: &str,
+    duration_s: i64,
+    time_res_s: i64,
+    profile: PhysicsProfile,
+) -> PathBuf {
+    let path = common::numbered_path(
+        dir,
+        &format!("hares-bench-rl-episode-{tag}-{}", profile),
+        "toml",
+    );
+    std::fs::write(
+        &path,
+        common::synthetic_toml(duration_s, time_res_s, profile),
+    )
+    .expect("write TOML");
     path
 }
 
@@ -111,15 +126,17 @@ fn bench_reset(c: &mut Criterion, dir: &Path) {
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(3));
 
-    let reset_fixture = write_episode_fixture(dir, "reset", 86_400, 60);
-    group.bench_function("from_toml_config", |b| {
-        b.iter(|| {
-            black_box(
-                Dwelling::from_toml_config_with_reports(&reset_fixture, Some(Vec::new()))
-                    .expect("create dwelling"),
-            );
+    for arm in common::PROFILE_ARMS {
+        let reset_fixture = write_episode_fixture(dir, "reset", 86_400, 60, arm.profile);
+        group.bench_function(arm.id("from_toml_config"), |b| {
+            b.iter(|| {
+                black_box(
+                    Dwelling::from_toml_config_with_reports(&reset_fixture, Some(Vec::new()))
+                        .expect("create dwelling"),
+                );
+            });
         });
-    });
+    }
 
     group.finish();
 }
@@ -132,7 +149,10 @@ fn bench_observation_vec(c: &mut Criterion, dir: &Path) {
     group.measurement_time(Duration::from_secs(2));
     group.throughput(Throughput::Elements(1));
 
-    let observation_fixture = write_episode_fixture(dir, "observation", 86_400, 60);
+    // Profile-neutral observation microbench: the existing IDs stay the
+    // single-run Fast arm.
+    let observation_fixture =
+        write_episode_fixture(dir, "observation", 86_400, 60, common::FAST_ARM.profile);
     let mut dwelling = dwelling_at(&observation_fixture);
     dwelling.step().expect("step");
     let telemetry = dwelling.telemetry().unwrap();
@@ -207,41 +227,44 @@ fn bench_episode_single(c: &mut Criterion, dir: &Path) {
         group.warm_up_time(warm_up);
         group.measurement_time(measure);
 
-        let fixture = write_episode_fixture(dir, label, duration_s, time_res_s);
-        group.bench_function(label, |b| {
-            b.iter_custom(|iters| {
-                let before_alloc = alloc_snapshot();
-                let start = std::time::Instant::now();
-                for _ in 0..iters {
-                    let mut dwelling = dwelling_at(&fixture);
-                    for _ in 0..num_steps {
-                        dwelling.step().expect("step");
-                        let t = dwelling.telemetry().unwrap();
-                        black_box(
-                            t.observation_vec(
-                                NARROW_FIELDS,
-                                &mut hares_core::ObservationWarnOnce::default(),
-                            )
-                            .expect("obs"),
+        for arm in common::PROFILE_ARMS {
+            let fixture = write_episode_fixture(dir, label, duration_s, time_res_s, arm.profile);
+            let bench_id = arm.id(label);
+            group.bench_function(bench_id.clone(), |b| {
+                b.iter_custom(|iters| {
+                    let before_alloc = alloc_snapshot();
+                    let start = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let mut dwelling = dwelling_at(&fixture);
+                        for _ in 0..num_steps {
+                            dwelling.step().expect("step");
+                            let t = dwelling.telemetry().unwrap();
+                            black_box(
+                                t.observation_vec(
+                                    NARROW_FIELDS,
+                                    &mut hares_core::ObservationWarnOnce::default(),
+                                )
+                                .expect("obs"),
+                            );
+                        }
+                    }
+                    let elapsed = start.elapsed();
+                    // The allocations-per-episode figure is a diagnostic, not a
+                    // gate: the real allocation regressions are gated by the
+                    // dedicated allocation tests, so it is off unless
+                    // HARES_BENCH_PRINT_ALLOCS=1 asks for it and the timed
+                    // closure carries no stderr write by default.
+                    if print_allocs_requested() {
+                        let allocs_per_episode =
+                            (alloc_snapshot().saturating_sub(before_alloc)) / iters;
+                        eprintln!(
+                            "rl_episode/episode_single/{bench_id}: ~{allocs_per_episode} allocs/episode"
                         );
                     }
-                }
-                let elapsed = start.elapsed();
-                // The allocations-per-episode figure is a diagnostic, not a
-                // gate: the real allocation regressions are gated by the
-                // dedicated allocation tests, so it is off unless
-                // HARES_BENCH_PRINT_ALLOCS=1 asks for it and the timed
-                // closure carries no stderr write by default.
-                if print_allocs_requested() {
-                    let allocs_per_episode =
-                        (alloc_snapshot().saturating_sub(before_alloc)) / iters;
-                    eprintln!(
-                        "rl_episode/episode_single/{label}: ~{allocs_per_episode} allocs/episode"
-                    );
-                }
-                elapsed
+                    elapsed
+                });
             });
-        });
+        }
     }
 
     group.finish();
@@ -310,70 +333,73 @@ fn bench_episode_vec(c: &mut Criterion, dir: &Path) {
         } else {
             EPISODE_8760
         };
-        let fixture = write_episode_fixture(dir, label, duration_s, time_res_s);
+        for arm in common::PROFILE_ARMS {
+            let fixture = write_episode_fixture(dir, label, duration_s, time_res_s, arm.profile);
+            let bench_id = arm.id(label);
 
-        // Per-thread counting cannot see allocations on rayon worker
-        // threads, so the allocations-per-episode figure comes from a
-        // separate counting pass that steps the same dwellings sequentially
-        // with `iter_mut()` on the bench thread, outside the timed loop.
-        // The 2.24M-step 256-dwelling year pass is minutes long, so it is
-        // off unless HARES_BENCH_PRINT_ALLOCS=1 asks for it; the real
-        // allocation regressions are gated by the dedicated allocation
-        // tests, and the timed loop below stays parallel and uncounted.
-        if print_allocs_requested() {
-            let before_alloc = alloc_snapshot();
-            let mut dwellings: Vec<Dwelling> =
-                (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
-            for _ in 0..num_steps {
-                dwellings.iter_mut().for_each(|dwelling| {
-                    dwelling.step().expect("step");
-                });
-            }
-            for dwelling in &dwellings {
-                let t = dwelling.telemetry().unwrap();
-                black_box(
-                    t.observation_vec(
-                        NARROW_FIELDS,
-                        &mut hares_core::ObservationWarnOnce::default(),
-                    )
-                    .expect("obs"),
+            // Per-thread counting cannot see allocations on rayon worker
+            // threads, so the allocations-per-episode figure comes from a
+            // separate counting pass that steps the same dwellings sequentially
+            // with `iter_mut()` on the bench thread, outside the timed loop.
+            // The 2.24M-step 256-dwelling year pass is minutes long, so it is
+            // off unless HARES_BENCH_PRINT_ALLOCS=1 asks for it; the real
+            // allocation regressions are gated by the dedicated allocation
+            // tests, and the timed loop below stays parallel and uncounted.
+            if print_allocs_requested() {
+                let before_alloc = alloc_snapshot();
+                let mut dwellings: Vec<Dwelling> =
+                    (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
+                for _ in 0..num_steps {
+                    dwellings.iter_mut().for_each(|dwelling| {
+                        dwelling.step().expect("step");
+                    });
+                }
+                for dwelling in &dwellings {
+                    let t = dwelling.telemetry().unwrap();
+                    black_box(
+                        t.observation_vec(
+                            NARROW_FIELDS,
+                            &mut hares_core::ObservationWarnOnce::default(),
+                        )
+                        .expect("obs"),
+                    );
+                }
+                let allocs_per_episode = alloc_snapshot().saturating_sub(before_alloc);
+                eprintln!(
+                    "rl_episode/episode_vec/{bench_id}: ~{allocs_per_episode} allocs/episode (counted on the sequential pass outside the timed loop)"
                 );
             }
-            let allocs_per_episode = alloc_snapshot().saturating_sub(before_alloc);
-            eprintln!(
-                "rl_episode/episode_vec/{label}: ~{allocs_per_episode} allocs/episode (counted on the sequential pass outside the timed loop)"
+
+            group.bench_with_input(
+                BenchmarkId::new("full_episode", bench_id),
+                &label,
+                |b, _label| {
+                    b.iter_custom(|iters| {
+                        let start = std::time::Instant::now();
+                        for _ in 0..iters {
+                            let mut dwellings: Vec<Dwelling> =
+                                (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
+                            for _ in 0..num_steps {
+                                dwellings.par_iter_mut().for_each(|dwelling| {
+                                    dwelling.step().expect("step");
+                                });
+                            }
+                            for dwelling in &dwellings {
+                                let t = dwelling.telemetry().unwrap();
+                                black_box(
+                                    t.observation_vec(
+                                        NARROW_FIELDS,
+                                        &mut hares_core::ObservationWarnOnce::default(),
+                                    )
+                                    .expect("obs"),
+                                );
+                            }
+                        }
+                        start.elapsed()
+                    });
+                },
             );
         }
-
-        group.bench_with_input(
-            BenchmarkId::new("full_episode", label),
-            &label,
-            |b, _label| {
-                b.iter_custom(|iters| {
-                    let start = std::time::Instant::now();
-                    for _ in 0..iters {
-                        let mut dwellings: Vec<Dwelling> =
-                            (0..num_dwellings).map(|_| dwelling_at(&fixture)).collect();
-                        for _ in 0..num_steps {
-                            dwellings.par_iter_mut().for_each(|dwelling| {
-                                dwelling.step().expect("step");
-                            });
-                        }
-                        for dwelling in &dwellings {
-                            let t = dwelling.telemetry().unwrap();
-                            black_box(
-                                t.observation_vec(
-                                    NARROW_FIELDS,
-                                    &mut hares_core::ObservationWarnOnce::default(),
-                                )
-                                .expect("obs"),
-                            );
-                        }
-                    }
-                    start.elapsed()
-                });
-            },
-        );
     }
 
     group.finish();
@@ -389,7 +415,15 @@ fn bench_batch_step(c: &mut Criterion, dir: &Path) {
 
     let time_res_s = 900;
     let duration_s = 86_400;
-    let batch_fixture = write_episode_fixture(dir, "batch", duration_s, time_res_s);
+    // Profile-neutral batch-step microbench: the existing IDs remain the
+    // single-run Fast arm.
+    let batch_fixture = write_episode_fixture(
+        dir,
+        "batch",
+        duration_s,
+        time_res_s,
+        common::FAST_ARM.profile,
+    );
 
     for &num_dwellings in &[16usize, 64, 256] {
         group.throughput(Throughput::Elements(num_dwellings as u64));
@@ -473,76 +507,84 @@ fn bench_rl_boundary(c: &mut Criterion, dir: &Path) {
             (60i64, "res60s", 2u64, 6u64),
         ] {
             let n_steps = (86_400i64 / time_res_s) as usize;
-            let boundary_fixture = write_episode_fixture(dir, label, 86_400, time_res_s);
             group.throughput(Throughput::Elements((n_envs * n_steps) as u64));
             group.sample_size(10);
             group.warm_up_time(Duration::from_secs(warm_up_s));
             group.measurement_time(Duration::from_secs(measure_s));
 
-            // The envs, their frozen observation plans and their step-0
-            // checkpoints are built once per benchmark, on its first sample;
-            // each iteration restores the checkpoints before the timer
-            // starts, so the timed routine is the full day's fixed-policy
-            // loop from step 0, never a construction or a drop.
-            let state: common::BenchState<(Vec<Dwelling>, Vec<_>, Vec<_>)> =
-                common::BenchState::new();
-            group.bench_function(
-                BenchmarkId::new("fixed_policy_day", format!("{n_envs}envs_{label}")),
-                |b| {
-                    state.with(
-                        || {
-                            let dwellings: Vec<Dwelling> = (0..n_envs)
-                                .map(|_| dwelling_at(&boundary_fixture))
-                                .collect();
-                            let plans: Vec<_> = dwellings
-                                .iter()
-                                .map(|dwelling| {
-                                    dwelling
-                                        .observation_plan(&fields)
-                                        .expect("the narrow fields resolve")
+            for arm in common::PROFILE_ARMS {
+                let boundary_fixture =
+                    write_episode_fixture(dir, label, 86_400, time_res_s, arm.profile);
+
+                // The envs, their frozen observation plans and their step-0
+                // checkpoints are built once per benchmark, on its first
+                // sample; each iteration restores the checkpoints before the
+                // timer starts, so the timed routine is the full day's
+                // fixed-policy loop from step 0, never a construction or a
+                // drop.
+                let state: common::BenchState<(Vec<Dwelling>, Vec<_>, Vec<_>)> =
+                    common::BenchState::new();
+                group.bench_function(
+                    BenchmarkId::new("fixed_policy_day", arm.id(format!("{n_envs}envs_{label}"))),
+                    |b| {
+                        state.with(
+                            || {
+                                let dwellings: Vec<Dwelling> = (0..n_envs)
+                                    .map(|_| dwelling_at(&boundary_fixture))
+                                    .collect();
+                                let plans: Vec<_> = dwellings
+                                    .iter()
+                                    .map(|dwelling| {
+                                        dwelling
+                                            .observation_plan(&fields)
+                                            .expect("the narrow fields resolve")
+                                    })
+                                    .collect();
+                                let checkpoints = common::save_checkpoints(&dwellings);
+                                (dwellings, plans, checkpoints)
+                            },
+                            |state| {
+                                b.iter_custom(|iters| {
+                                    common::measure_with_reset(
+                                        iters,
+                                        state,
+                                        |(dwellings, _plans, checkpoints)| {
+                                            common::restore_checkpoints(dwellings, checkpoints)
+                                        },
+                                        |(dwellings, plans, _checkpoints)| {
+                                            dwellings
+                                                .par_iter_mut()
+                                                .zip(plans.par_iter())
+                                                .for_each(|(dwelling, plan)| {
+                                                    let mut out =
+                                                        vec![0.0_f64; NARROW_FIELDS.len()];
+                                                    for _ in 0..n_steps {
+                                                        dwelling.apply_control(
+                                                            "Electric Furnace",
+                                                            signal.clone(),
+                                                        );
+                                                        let step_result =
+                                                            dwelling.step().expect("step");
+                                                        dwelling
+                                                            .observe_into(plan, &mut out)
+                                                            .expect("observe");
+                                                        // The default reward: minus the step's
+                                                        // net electric power in kW, the same
+                                                        // conversion the gym's applies.
+                                                        black_box(
+                                                            -step_result.net_electric_power_w
+                                                                / 1000.0,
+                                                        );
+                                                    }
+                                                });
+                                        },
+                                    )
                                 })
-                                .collect();
-                            let checkpoints = common::save_checkpoints(&dwellings);
-                            (dwellings, plans, checkpoints)
-                        },
-                        |state| {
-                            b.iter_custom(|iters| {
-                                common::measure_with_reset(
-                                    iters,
-                                    state,
-                                    |(dwellings, _plans, checkpoints)| {
-                                        common::restore_checkpoints(dwellings, checkpoints)
-                                    },
-                                    |(dwellings, plans, _checkpoints)| {
-                                        dwellings.par_iter_mut().zip(plans.par_iter()).for_each(
-                                            |(dwelling, plan)| {
-                                                let mut out = vec![0.0_f64; NARROW_FIELDS.len()];
-                                                for _ in 0..n_steps {
-                                                    dwelling.apply_control(
-                                                        "Electric Furnace",
-                                                        signal.clone(),
-                                                    );
-                                                    let step_result =
-                                                        dwelling.step().expect("step");
-                                                    dwelling
-                                                        .observe_into(plan, &mut out)
-                                                        .expect("observe");
-                                                    // The default reward: minus the step's
-                                                    // net electric power in kW, the same
-                                                    // conversion the gym's applies.
-                                                    black_box(
-                                                        -step_result.net_electric_power_w / 1000.0,
-                                                    );
-                                                }
-                                            },
-                                        );
-                                    },
-                                )
-                            })
-                        },
-                    );
-                },
-            );
+                            },
+                        );
+                    },
+                );
+            }
         }
     }
     group.finish();

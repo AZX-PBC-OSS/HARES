@@ -1762,6 +1762,7 @@ mod tests {
             "typical",
             None,
             false,
+            hares_input::PhysicsProfile::DEFAULT_LABEL,
             None,
         )
         .expect("the sim config builds");

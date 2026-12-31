@@ -10,7 +10,7 @@
 //! must both recover as finite positive resistances.
 
 use hares_core::DwellingSettings;
-use hares_input::{DefaultsSource, InputSource, WeatherInput};
+use hares_input::{DefaultsSource, InputSource, PhysicsProfile, WeatherInput};
 use std::fs;
 use std::path::PathBuf;
 
@@ -43,6 +43,20 @@ fn wiring_dwelling_config(
     hpxml: PathBuf,
     schedule_path: PathBuf,
     weather_path: PathBuf,
+) -> DwellingConfig {
+    wiring_dwelling_config_with_profile(
+        hpxml,
+        schedule_path,
+        weather_path,
+        PhysicsProfile::default(),
+    )
+}
+
+fn wiring_dwelling_config_with_profile(
+    hpxml: PathBuf,
+    schedule_path: PathBuf,
+    weather_path: PathBuf,
+    physics_profile: PhysicsProfile,
 ) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Path(hpxml),
@@ -79,6 +93,7 @@ fn wiring_dwelling_config(
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile,
             },
             None,
             1,
@@ -487,6 +502,21 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
     let star_cfg = star_mesh.thermal_solver().config().clone();
     assert_eq!(script_cfg.interior_lwr_method, InteriorLwrMethod::ScriptF);
     assert_eq!(star_cfg.interior_lwr_method, InteriorLwrMethod::StarMesh);
+    assert_eq!(
+        scriptf.resolved_model().physics,
+        hares_core::ResolvedPhysics {
+            profile: hares_core::ResolvedPhysicsProfile::ExperimentalScriptF,
+            interior_longwave: hares_core::InteriorLongwaveModel::ScriptFExperimental,
+            interior_convection: hares_core::InteriorConvectionModel::AshraeSimpleFrozen,
+            window_interior_convection:
+                hares_core::WindowInteriorConvectionModel::StaticUFactorFilm,
+        },
+        "experimental ScriptF reports its own identity with truthful effective fields"
+    );
+    assert_eq!(
+        star_mesh.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::Accurate
+    );
 
     // ScriptF builds a radiosity for the unconditioned enclosed zones
     // (attic and garage) beside the conditioned zone; StarMesh bakes its
@@ -592,24 +622,21 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
     );
 
     // The conditioned-only guards hold: the unconditioned boundaries stay
-    // out of the conditioned diagnostics, the per-step TARP injections and
-    // the buoyancy projection.
+    // out of the conditioned diagnostics and the two-sided StarMesh interior
+    // convection projection, while ScriptF carries no floating-surface Schur
+    // maps and therefore wires no interior convection surfaces at all.
     assert_eq!(
         script_cfg.boundary_diagnostics.len(),
         star_cfg.boundary_diagnostics.len(),
         "unconditioned boundaries must not enter the conditioned diagnostics"
     );
-    assert_eq!(
-        script_cfg.interior_convection_injections.len(),
-        star_cfg.interior_convection_injections.len(),
-        "unconditioned boundaries must not enter the conditioned convection injections"
-    );
-    // ScriptF carries no floating-surface Schur maps, so it wires no exact
-    // Schur buoyancy surface at all; the conditioned-only guard on the Schur
-    // slab filter keeps an unconditioned slab out of it if one ever did.
     assert!(
-        script_cfg.floor_buoyancy_surfaces.len() <= star_cfg.floor_buoyancy_surfaces.len(),
-        "ScriptF must not add an unconditioned floor-buoyancy surface"
+        !star_cfg.interior_convection_surfaces.is_empty(),
+        "the StarMesh control wires its conditioned interior RC surfaces"
+    );
+    assert!(
+        script_cfg.interior_convection_surfaces.is_empty(),
+        "ScriptF carries no Schur-wired interior convection surfaces"
     );
 
     // Step both dwellings: the ScriptF run injects nonzero interior LWR with
@@ -689,71 +716,504 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
     );
 }
 
-/// A persisted ScriptF dwelling restores the enlarged input vector and every
-/// enclosed zone's radiation warm start, so its continuation is bitwise the
-/// uninterrupted run's rather than merely accepted by the version gate.
+/// An experimental ScriptF dwelling refuses checkpoint save, load, prepare,
+/// and building-state restore with a typed `InvalidState` naming ScriptF,
+/// before any serialization or state mutation. The refusal precedes the
+/// persisted-profile mismatch check, so even a valid Accurate checkpoint is
+/// refused for the ScriptF target's own identity.
 #[cfg(feature = "experimental-scriptf")]
 #[test]
-fn scriptf_checkpoint_restores_enclosed_zone_radiation_state() {
+fn scriptf_checkpoint_entry_points_refuse_for_scriptf_dwellings_without_mutation() {
     use hares_envelope::InteriorLwrMethod;
 
     let (_inputs, schedule_path, weather_path) = write_inputs();
-    let build = || {
+    let garage_config = || garage_dwelling_config(schedule_path.clone(), weather_path.clone());
+    let build_scriptf = || {
         hares_core::Dwelling::from_config_with_interior_lwr_method(
-            garage_dwelling_config(schedule_path.clone(), weather_path.clone()),
+            garage_config(),
             InteriorLwrMethod::ScriptF,
         )
         .expect("the multi-zone ScriptF dwelling builds")
     };
-    let mut continuous = build();
-    for _ in 0..5 {
-        continuous.step().expect("the continuous dwelling steps");
+
+    let mut donor = hares_core::Dwelling::from_config(garage_config())
+        .expect("the matching StarMesh donor builds");
+    for _ in 0..2 {
+        donor.step().expect("the donor steps");
+    }
+    let checkpoint = donor.save_checkpoint().expect("the donor checkpoint saves");
+    let runtime = donor.save_runtime_state();
+
+    let mut target = build_scriptf();
+    for _ in 0..2 {
+        target.step().expect("the ScriptF target steps");
+    }
+    assert_eq!(
+        target.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::ExperimentalScriptF,
+        "precondition: the target is an actual experimental ScriptF dwelling"
+    );
+    let before_snapshot = target.thermal_solver().snapshot_state();
+    let before_runtime = target.save_runtime_state();
+    let before_env = target.latest_env().clone();
+    let before_step = target.clock.current_step();
+
+    let assert_scriptf_refusal = |err: hares_types::HaresError, entry: &str| {
+        let hares_types::HaresError::InvalidState(message) = err else {
+            panic!("{entry}: expected HaresError::InvalidState, got: {err:?}");
+        };
+        assert!(
+            message.contains("ScriptF")
+                && message.contains("not checkpointable")
+                && !message.contains("physics profile mismatch"),
+            "{entry}: ScriptF refusal must name ScriptF and precede profile mismatch; got: \
+             {message}"
+        );
+    };
+    let assert_unchanged = |target: &hares_core::Dwelling, entry: &str| {
+        assert_eq!(
+            target.thermal_solver().snapshot_state(),
+            before_snapshot,
+            "{entry}: refused ScriptF checkpoint entry must not mutate thermal state"
+        );
+        assert_eq!(
+            target.save_runtime_state(),
+            before_runtime,
+            "{entry}: refused ScriptF checkpoint entry must not mutate runtime state"
+        );
+        assert_eq!(
+            target.latest_env(),
+            &before_env,
+            "{entry}: refused ScriptF checkpoint entry must not mutate the environment"
+        );
+        assert_eq!(
+            target.clock.current_step(),
+            before_step,
+            "{entry}: refused ScriptF checkpoint entry must not move the clock"
+        );
+    };
+
+    let err = target
+        .save_checkpoint()
+        .expect_err("ScriptF must refuse checkpoint save");
+    assert_scriptf_refusal(err, "save_checkpoint");
+    assert_unchanged(&target, "save_checkpoint");
+
+    let err = target
+        .load_checkpoint(checkpoint.clone())
+        .expect_err("ScriptF must refuse checkpoint load");
+    assert_scriptf_refusal(err, "load_checkpoint");
+    assert_unchanged(&target, "load_checkpoint");
+
+    let err = target
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .map(|_| ())
+        .expect_err("ScriptF must refuse checkpoint prepare");
+    assert_scriptf_refusal(err, "prepare_checkpoint_restore");
+    assert_unchanged(&target, "prepare_checkpoint_restore");
+
+    let err = target
+        .restore_building_state(&checkpoint)
+        .expect_err("ScriptF must refuse building-state restore");
+    assert_scriptf_refusal(err, "restore_building_state");
+    assert_unchanged(&target, "restore_building_state");
+}
+
+/// A minimal synthetic dwelling TOML at 60 s steps for one hour with the
+/// given boundary declarations, no internal gains, and no HVAC.
+fn synthetic_toml(physics_profile: &str, boundaries: &str) -> String {
+    format!(
+        r#"building_id = 1
+[simulation]
+start_time = "2024-01-15T00:00:00Z"
+time_res = 60
+duration = 3600
+warmup = "disabled"
+physics_profile = "{physics_profile}"
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[weather]
+outdoor_temp_c = 0.0
+dew_point_c = -5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+[infiltration]
+ach = 0.5
+{boundaries}
+[schedule]
+occupancy = 0.0
+occupants_present = false
+"#
+    )
+}
+
+/// A wall + floor pair whose material layers give two RC interior faces (an
+/// eligible longwave enclosure and convection surfaces) with no windows.
+fn synthetic_rc_toml(physics_profile: &str) -> String {
+    synthetic_toml(
+        physics_profile,
+        r#"[[boundaries]]
+id = "south-wall"
+boundary_type = "Wall"
+area_m2 = 48.0
+azimuth_deg = 180.0
+tilt_deg = 90.0
+[[boundaries.material_layers]]
+thickness_m = 0.1
+conductivity_w_m_k = 0.5
+density_kg_m3 = 1000.0
+specific_heat_j_kg_k = 1000.0
+[[boundaries]]
+id = "floor"
+boundary_type = "Floor"
+area_m2 = 48.0
+tilt_deg = 180.0
+[[boundaries.material_layers]]
+thickness_m = 0.1
+conductivity_w_m_k = 0.5
+density_kg_m3 = 1000.0
+specific_heat_j_kg_k = 1000.0
+"#,
+    )
+}
+
+/// A wall + floor pair of massless fallback-R boundaries: no interior RC
+/// surface, no exterior window, and no multi-face enclosure, so every
+/// interior-exchange category is zero-eligible.
+fn zero_eligible_synthetic_toml(physics_profile: &str) -> String {
+    synthetic_toml(
+        physics_profile,
+        r#"[[boundaries]]
+id = "south-wall"
+boundary_type = "Wall"
+area_m2 = 48.0
+azimuth_deg = 180.0
+tilt_deg = 90.0
+r_value_m2_k_w = 2.0
+[[boundaries]]
+id = "floor"
+boundary_type = "Floor"
+area_m2 = 48.0
+tilt_deg = 180.0
+r_value_m2_k_w = 2.0
+"#,
+    )
+}
+
+fn write_toml(directory: &std::path::Path, name: &str, contents: String) -> PathBuf {
+    let path = directory.join(name);
+    fs::write(&path, contents).expect("write synthetic TOML");
+    path
+}
+
+/// Accurate and Fast resolve distinct effective read-backs on a dwelling
+/// whose envelope is eligible for every exact interior-exchange category;
+/// Fast omits window glass-node columns while keeping the same thermal state
+/// dimension and slab-only Schur divider.
+#[test]
+fn accurate_and_fast_resolved_physics_match_built_wiring() {
+    let (_inputs, schedule_path, weather_path) = write_inputs();
+    let hpxml = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/ochre_samples/base.xml");
+    let accurate = hares_core::Dwelling::from_config(wiring_dwelling_config_with_profile(
+        hpxml.clone(),
+        schedule_path.clone(),
+        weather_path.clone(),
+        hares_input::PhysicsProfile::Accurate,
+    ))
+    .expect("the Accurate base dwelling builds");
+    let fast = hares_core::Dwelling::from_config(wiring_dwelling_config_with_profile(
+        hpxml,
+        schedule_path,
+        weather_path,
+        hares_input::PhysicsProfile::Fast,
+    ))
+    .expect("the Fast base dwelling builds");
+
+    let accurate_cfg = accurate.thermal_solver().config();
+    assert!(
+        !accurate_cfg.interior_convection_surfaces.is_empty(),
+        "the Accurate fixture must wire exact interior convection"
+    );
+    assert!(
+        accurate_cfg.interior_exchange.is_active(),
+        "the Accurate fixture must wire exact longwave/window exchange"
+    );
+    assert_eq!(
+        accurate.resolved_model().physics,
+        hares_core::ResolvedPhysics {
+            profile: hares_core::ResolvedPhysicsProfile::Accurate,
+            interior_longwave: hares_core::InteriorLongwaveModel::StarMeshExactT4,
+            interior_convection: hares_core::InteriorConvectionModel::TarpPerStep,
+            window_interior_convection: hares_core::WindowInteriorConvectionModel::Iso15099,
+        }
+    );
+
+    let fast_cfg = fast.thermal_solver().config();
+    assert!(
+        fast_cfg.interior_convection_surfaces.is_empty(),
+        "Fast carries no exact interior convection metadata"
+    );
+    assert!(fast_cfg.interior_exchange.radiation_surfaces.is_empty());
+    assert!(fast_cfg.interior_exchange.radiation_enclosures.is_empty());
+    assert!(fast_cfg.interior_exchange.window_surfaces.is_empty());
+    assert!(fast_cfg.interior_lwr_zones.is_empty());
+    assert_eq!(
+        fast.resolved_model().physics,
+        hares_core::ResolvedPhysics {
+            profile: hares_core::ResolvedPhysicsProfile::Fast,
+            interior_longwave: hares_core::InteriorLongwaveModel::StarMeshLinearized293K,
+            interior_convection: hares_core::InteriorConvectionModel::AshraeSimpleFrozen,
+            window_interior_convection:
+                hares_core::WindowInteriorConvectionModel::StaticUFactorFilm,
+        }
+    );
+
+    let (accurate_states, accurate_inputs, _) = accurate.thermal_solver().model_dims();
+    let (fast_states, fast_inputs, _) = fast.thermal_solver().model_dims();
+    assert_eq!(
+        fast_states, accurate_states,
+        "the profile changes metadata and input wiring, not the thermal state dimension"
+    );
+    let window_columns = accurate_cfg.interior_exchange.window_surfaces.len();
+    assert!(
+        window_columns > 0,
+        "the fixture has conditioned exterior windows"
+    );
+    assert_eq!(
+        accurate_inputs,
+        fast_inputs + window_columns,
+        "Fast omits exactly the dedicated window glass-node input columns"
+    );
+
+    let fast_surfaces: Vec<_> = fast_cfg
+        .interior_solar_zones
+        .iter()
+        .flat_map(|zone| &zone.surfaces)
+        .collect();
+    assert!(
+        fast_surfaces
+            .iter()
+            .any(|surface| surface.radiation_frac == 1.0),
+        "Fast keeps the slab-linear Schur surface at the whole-gain divider"
+    );
+    assert!(
+        fast_surfaces
+            .iter()
+            .any(|surface| surface.radiation_frac < 1.0),
+        "Fast keeps the base-style two-path divider for non-slab surfaces"
+    );
+}
+
+/// On an eligible dwelling, Accurate and Fast produce measurably distinct
+/// thermal trajectories while both stay finite, satisfy the energy-closure
+/// bound, and reproduce bitwise across concurrent runs.
+#[test]
+fn accurate_and_fast_trajectories_differ_are_bounded_and_thread_deterministic() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let accurate_path = write_toml(
+        directory.path(),
+        "accurate.toml",
+        synthetic_rc_toml("accurate"),
+    );
+    let fast_path = write_toml(directory.path(), "fast.toml", synthetic_rc_toml("fast"));
+    let mut accurate = hares_core::Dwelling::from_toml_config(&accurate_path)
+        .expect("the Accurate synthetic dwelling builds");
+    let mut fast = hares_core::Dwelling::from_toml_config(&fast_path)
+        .expect("the Fast synthetic dwelling builds");
+    assert_eq!(
+        accurate.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::Accurate
+    );
+    assert_eq!(
+        fast.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::Fast
+    );
+    assert_eq!(
+        accurate.resolved_model().physics.interior_convection,
+        hares_core::InteriorConvectionModel::TarpPerStep
+    );
+    assert_eq!(
+        fast.resolved_model().physics.interior_convection,
+        hares_core::InteriorConvectionModel::AshraeSimpleFrozen
+    );
+
+    let mut max_temperature_difference = 0.0_f64;
+    for step in 0..60 {
+        let accurate_step = accurate
+            .step()
+            .unwrap_or_else(|err| panic!("Accurate step {step} failed: {err}"));
+        let fast_step = fast
+            .step()
+            .unwrap_or_else(|err| panic!("Fast step {step} failed: {err}"));
+        assert_eq!(
+            accurate_step.zone_temperatures_c.len(),
+            fast_step.zone_temperatures_c.len()
+        );
+        for ((accurate_zone, accurate_temp), (fast_zone, fast_temp)) in accurate_step
+            .zone_temperatures_c
+            .iter()
+            .zip(&fast_step.zone_temperatures_c)
+        {
+            assert_eq!(accurate_zone, fast_zone);
+            assert!(
+                accurate_temp.is_finite() && (-100.0..=100.0).contains(accurate_temp),
+                "Accurate step {step} zone {accurate_zone:?} temperature {accurate_temp} out of bounds"
+            );
+            assert!(
+                fast_temp.is_finite() && (-100.0..=100.0).contains(fast_temp),
+                "Fast step {step} zone {fast_zone:?} temperature {fast_temp} out of bounds"
+            );
+            max_temperature_difference =
+                max_temperature_difference.max((accurate_temp - fast_temp).abs());
+        }
+        for (label, dwelling) in [("Accurate", &accurate), ("Fast", &fast)] {
+            let residual = dwelling
+                .thermal_solver()
+                .component_gains()
+                .zone_air_balance_residual_w;
+            assert!(
+                residual.is_finite() && residual.abs() < 1e-6,
+                "{label} step {step}: zone-air balance residual {residual} exceeds closure bound"
+            );
+        }
+    }
+    assert!(
+        max_temperature_difference > 1e-6,
+        "an eligible dwelling's Accurate and Fast trajectories must differ measurably, \
+         got max difference {max_temperature_difference} K"
+    );
+
+    for (label, path) in [("accurate", accurate_path), ("fast", fast_path)] {
+        let handles: Vec<_> = (0..2)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut dwelling = hares_core::Dwelling::from_toml_config(&path)
+                        .unwrap_or_else(|err| panic!("{label} thread build failed: {err}"));
+                    for _ in 0..60 {
+                        dwelling
+                            .step()
+                            .unwrap_or_else(|err| panic!("{label} thread step failed: {err}"));
+                    }
+                    dwelling.thermal_solver().snapshot_state().x
+                })
+            })
+            .collect();
+        let mut results = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread runs to completion"));
+        let first = results.next().expect("first thread result");
+        let second = results.next().expect("second thread result");
+        assert_eq!(first.len(), second.len());
+        for (index, (left, right)) in first.iter().zip(&second).enumerate() {
+            assert_eq!(
+                left.to_bits(),
+                right.to_bits(),
+                "{label}: concurrent run state row {index} diverged"
+            );
+        }
+    }
+}
+
+/// A dwelling with no eligible interior-exchange category produces identical
+/// observable simulation outputs under Accurate and Fast, differing only in
+/// the requested profile metadata.
+#[test]
+fn zero_eligible_interior_exchange_dwelling_matches_between_profiles() {
+    let directory = tempfile::tempdir().expect("temp dir");
+    let accurate_path = write_toml(
+        directory.path(),
+        "accurate.toml",
+        zero_eligible_synthetic_toml("accurate"),
+    );
+    let fast_path = write_toml(
+        directory.path(),
+        "fast.toml",
+        zero_eligible_synthetic_toml("fast"),
+    );
+    let mut accurate = hares_core::Dwelling::from_toml_config(&accurate_path)
+        .expect("the Accurate zero-eligible dwelling builds");
+    let mut fast = hares_core::Dwelling::from_toml_config(&fast_path)
+        .expect("the Fast zero-eligible dwelling builds");
+
+    for (label, dwelling) in [("Accurate", &accurate), ("Fast", &fast)] {
+        let cfg = dwelling.thermal_solver().config();
+        assert!(
+            cfg.interior_convection_surfaces.is_empty(),
+            "{label}: zero-eligible convection category"
+        );
+        assert!(
+            !cfg.interior_exchange.is_active(),
+            "{label}: zero-eligible longwave/window categories"
+        );
+    }
+    let accurate_physics = accurate.resolved_model().physics;
+    let fast_physics = fast.resolved_model().physics;
+    assert_eq!(
+        accurate_physics.profile,
+        hares_core::ResolvedPhysicsProfile::Accurate
+    );
+    assert_eq!(
+        fast_physics.profile,
+        hares_core::ResolvedPhysicsProfile::Fast
+    );
+    for (label, physics) in [("Accurate", accurate_physics), ("Fast", fast_physics)] {
+        assert_eq!(
+            physics.interior_longwave,
+            hares_core::InteriorLongwaveModel::StarMeshLinearized293K,
+            "{label}: zero-eligible longwave reports linearized"
+        );
+        assert_eq!(
+            physics.interior_convection,
+            hares_core::InteriorConvectionModel::AshraeSimpleFrozen,
+            "{label}: zero-eligible convection reports frozen simple films"
+        );
+        assert_eq!(
+            physics.window_interior_convection,
+            hares_core::WindowInteriorConvectionModel::StaticUFactorFilm,
+            "{label}: zero-eligible window convection reports static film"
+        );
     }
 
-    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
-    assert!(
-        checkpoint.thermal.interior_surface_temps.len() >= 3,
-        "the checkpoint must carry the conditioned, attic, and garage warm starts"
-    );
-    let json = checkpoint.to_json_bytes().expect("checkpoint serializes");
-    let persisted = hares_core::DwellingCheckpoint::deserialize_gated(&json)
-        .expect("the persisted checkpoint passes its gates");
-    let mut restored = build();
-    restored
-        .load_checkpoint(persisted)
-        .expect("the ScriptF checkpoint restores");
-
-    for _ in 0..5 {
-        let expected = continuous.step().expect("the continuous dwelling steps");
-        let actual = restored.step().expect("the restored dwelling steps");
+    for step in 0..60 {
+        let accurate_step = accurate
+            .step()
+            .unwrap_or_else(|err| panic!("Accurate step {step} failed: {err}"));
+        let fast_step = fast
+            .step()
+            .unwrap_or_else(|err| panic!("Fast step {step} failed: {err}"));
         assert_eq!(
-            actual.zone_temperatures_c.len(),
-            expected.zone_temperatures_c.len(),
-            "the restored run keeps every thermal zone"
+            accurate_step.zone_temperatures_c.len(),
+            fast_step.zone_temperatures_c.len()
         );
-        for (zone_id, expected_temp) in expected.zone_temperatures_c {
-            let actual_temp = actual
-                .zone_temperatures_c
-                .iter()
-                .find(|(id, _)| *id == zone_id)
-                .map(|(_, temp)| *temp)
-                .expect("the restored run keeps the continuous run's zone id");
+        for ((accurate_zone, accurate_temp), (fast_zone, fast_temp)) in accurate_step
+            .zone_temperatures_c
+            .iter()
+            .zip(&fast_step.zone_temperatures_c)
+        {
+            assert_eq!(accurate_zone, fast_zone);
             assert_eq!(
-                actual_temp.to_bits(),
-                expected_temp.to_bits(),
-                "zone {zone_id:?} diverged after the ScriptF checkpoint restore"
+                accurate_temp.to_bits(),
+                fast_temp.to_bits(),
+                "step {step} zone {accurate_zone:?}: zero-eligible Accurate and Fast must match"
             );
         }
-
-        let expected_u = continuous.thermal_solver().last_u_debug();
-        let actual_u = restored.thermal_solver().last_u_debug();
-        assert_eq!(actual_u.len(), expected_u.len());
-        for (idx, (&actual, &expected)) in actual_u.iter().zip(expected_u).enumerate() {
-            assert_eq!(
-                actual.to_bits(),
-                expected.to_bits(),
-                "thermal input {idx} diverged after the ScriptF checkpoint restore"
-            );
-        }
+    }
+    let accurate_x = accurate.thermal_solver().snapshot_state().x;
+    let fast_x = fast.thermal_solver().snapshot_state().x;
+    assert_eq!(accurate_x.len(), fast_x.len());
+    for (row, (left, right)) in accurate_x.iter().zip(&fast_x).enumerate() {
+        assert_eq!(
+            left.to_bits(),
+            right.to_bits(),
+            "state row {row}: zero-eligible Accurate and Fast must match"
+        );
     }
 }

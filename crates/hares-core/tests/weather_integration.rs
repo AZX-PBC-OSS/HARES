@@ -123,6 +123,7 @@ fn synthetic_weather() -> WeatherTimeSeries {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: hares_input::PressureSource::Explicit,
+            timezone_source: hares_input::WeatherTimezoneSource::Explicit,
         },
         design_conditions: None,
         stamps: Vec::new(),
@@ -210,6 +211,7 @@ fn minimal_building() -> hares_input::Building {
         }],
         boundaries: vec![
             Boundary {
+                exterior_override: None,
                 id: "south-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -239,6 +241,7 @@ fn minimal_building() -> hares_input::Building {
                 subsurface_area_m2: 0.0,
             },
             Boundary {
+                exterior_override: None,
                 id: "north-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -314,6 +317,8 @@ fn minimal_building() -> hares_input::Building {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     }
 }
 
@@ -631,6 +636,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: hares_input::PressureSource::Explicit,
+            timezone_source: hares_input::WeatherTimezoneSource::Explicit,
         },
         design_conditions: None,
         stamps: Vec::new(),
@@ -721,6 +727,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -795,6 +802,8 @@ fn leap_year_dec31_reads_correct_weather_row() {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     };
 
@@ -961,6 +970,7 @@ fn wall_missing_azimuth_constructs_with_warning() {
         // azimuth_deg is None — exterior wall with unknown orientation.
         // Valid HPXML: wall azimuth is optional.
         boundaries: vec![Boundary {
+            exterior_override: None,
             id: "wall-no-azimuth".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -1035,6 +1045,8 @@ fn wall_missing_azimuth_constructs_with_warning() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);
@@ -1103,6 +1115,7 @@ fn roof_missing_azimuth_constructs_successfully() {
         }],
         // Roof with no azimuth: valid HPXML for hip/flat roofs.
         boundaries: vec![Boundary {
+            exterior_override: None,
             id: "hip-roof-no-azimuth".to_string(),
             boundary_type: BoundaryType::Roof,
             area_m2: 80.0,
@@ -1177,6 +1190,8 @@ fn roof_missing_azimuth_constructs_successfully() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);
@@ -1241,6 +1256,7 @@ fn window_missing_azimuth_returns_error() {
             cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
+            exterior_override: None,
             id: "window-no-azimuth".to_string(),
             boundary_type: BoundaryType::Window,
             area_m2: 4.0,
@@ -1315,6 +1331,8 @@ fn window_missing_azimuth_returns_error() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);
@@ -1485,6 +1503,7 @@ fn simulation_config(
         weather_year: hares_input::WeatherYear::Typical,
         warmup,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 

@@ -401,14 +401,17 @@ fn kind_missed_variable_speed_mini_split_keeps_four_stage_cooling_and_heating_la
 
 /// A two-stage HPXML heat pump across 60 s, 900 s and 3600 s steps: the ideal
 /// path (900 s and 3600 s) brackets the heating load between Stage 0 and the
-/// top stage with unity PLR, PLF and RTF and no emergency-resistance backup,
-/// while the 60 s fine-cycling path keeps its thermostat staging and reaches
-/// the high stage.
+/// top stage with unity PLR, PLF and RTF and no emergency-resistance backup
+/// on mid-bracket steps, while the 60 s fine-cycling path keeps its
+/// thermostat staging and reaches the high stage. The 3000 Btu/h nameplate
+/// keeps the heating load above the top-stage capacity after the exact-T^4 interior longwave and dynamic
+/// ISO 15099 window interior convection lowered it, so the above-top call,
+/// mid-bracket solve, and 60 s low-stage cycles all remain reachable.
 #[test]
 fn two_stage_heat_pump_heating_stages_without_premature_backup_across_resolutions() {
     for time_res in [60_i64, 900, 3600] {
         let (_dir, mut dwelling) = build_with_overrides_at(
-            &two_stage_air_source_heat_pump(4000.0),
+            &two_stage_air_source_heat_pump(3000.0),
             5.0,
             serde_json::json!({"ASHP Heater": {"er_lockout_temp_c": 100.0}}),
             chrono::Duration::seconds(time_res),
@@ -466,12 +469,10 @@ fn two_stage_heat_pump_heating_stages_without_premature_backup_across_resolution
             high_stage_steps > 0,
             "time_res={time_res}: the heating run must reach the top stage"
         );
-        if time_res >= 300 {
-            assert!(
-                backup_steps > 0,
-                "time_res={time_res}: the above-top load must prove backup is eligible"
-            );
-        }
+        assert!(
+            backup_steps > 0,
+            "time_res={time_res}: the above-top load must prove backup is eligible"
+        );
         if time_res < 300 {
             assert!(
                 low_stage_cycling_steps > 0,

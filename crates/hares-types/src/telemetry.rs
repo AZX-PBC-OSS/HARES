@@ -505,7 +505,7 @@ impl Telemetry {
     /// the write a bounds-checked store with no key hashing; on a cache miss,
     /// a stale generation, or a non-finite value the write routes through
     /// the keyed path and the cache is refreshed.
-    #[inline]
+    #[inline(always)]
     pub fn set_cached(&mut self, cache: &mut TelemetrySlotCache, key: &str, value: f64) {
         if cache.schema_id != self.schema.id {
             cache.schema_id = self.schema.id;
@@ -538,20 +538,18 @@ impl Telemetry {
     /// keyed `set` does. Unlike [`Self::set_cached`], an absent key is never
     /// registered: a producer that owns a fixed channel set and must not grow
     /// the schema uses this instead.
-    #[inline]
+    #[inline(always)]
     pub fn set_existing_cached(&mut self, cache: &mut TelemetrySlotCache, key: &str, value: f64) {
         if cache.schema_id != self.schema.id {
             cache.schema_id = self.schema.id;
             cache.slot = self.schema.slot(key);
         }
-        if let Some(index) = cache.slot {
-            let slot = TelemetrySlot {
-                schema_id: cache.schema_id,
-                index,
-            };
-            if self.set_slot(slot, value) {
-                return;
-            }
+        if let Some(index) = cache.slot
+            && index < self.values.len()
+            && value.is_finite()
+        {
+            self.values[index] = value;
+            return;
         }
         // A cached miss, a stale slot, or a non-finite value: the keyed path
         // latches and logs exactly as `set` always did, and never registers.
@@ -565,7 +563,7 @@ impl Telemetry {
     /// non-finite, so the caller can format the real key and route through
     /// [`Self::set_cached`] or [`Self::set`]. This is the steady-state
     /// finite-hit path that skips key formatting and hashing entirely.
-    #[inline]
+    #[inline(always)]
     #[must_use]
     pub fn try_set_cached(&mut self, cache: &TelemetrySlotCache, value: f64) -> bool {
         if cache.schema_id != self.schema.id || !value.is_finite() {
@@ -794,6 +792,7 @@ impl Clone for Telemetry {
     /// in both cases, which allocates nothing when both sides agree (the
     /// steady state): a latched source always yields a latched copy, and a
     /// clean source clears a latched destination's latches.
+    #[inline]
     fn clone_from(&mut self, source: &Self) {
         if Arc::ptr_eq(&self.schema, &source.schema) {
             self.values.copy_from_slice(&source.values);

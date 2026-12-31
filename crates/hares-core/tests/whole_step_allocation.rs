@@ -53,7 +53,7 @@
 //!   equipment's SHR write runs in the window's steady state (twenty
 //!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, a 66-step warm-in then the asserted window) pins
+//!   water heater, a 68-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner fires
 //!   every window step, zero each) and the minisplit's first cooling
 //!   step's SHR registration, schema adoption and capacity-cache fill
@@ -131,6 +131,26 @@ fn window_config(
     reports: Vec<ReportSpec>,
     output_chunk_size: Option<usize>,
 ) -> DwellingConfig {
+    window_config_with_profile(
+        fixture,
+        start_time,
+        overrides,
+        steps,
+        reports,
+        output_chunk_size,
+        hares_input::PhysicsProfile::default(),
+    )
+}
+
+fn window_config_with_profile(
+    fixture: &str,
+    start_time: Option<&str>,
+    overrides: Option<serde_json::Value>,
+    steps: usize,
+    reports: Vec<ReportSpec>,
+    output_chunk_size: Option<usize>,
+    physics_profile: hares_input::PhysicsProfile,
+) -> DwellingConfig {
     let mut root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     root.push("../../tests/fixtures/parity");
     root.push(fixture);
@@ -162,6 +182,7 @@ fn window_config(
     sim_config.time_res = chrono::Duration::seconds(900);
     sim_config.duration = chrono::Duration::seconds(900 * steps as i64);
     sim_config.reports = reports;
+    sim_config.physics_profile = physics_profile;
     if let Some(chunk_size) = output_chunk_size {
         sim_config.output_chunk_size = chunk_size;
     }
@@ -241,7 +262,7 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
 /// fixture (the gas water heater, the draft-inducer fan), seven days
-/// configured (66 warm-in steps, then 96 asserted).
+/// configured (68 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
@@ -404,16 +425,18 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (66 steps, landing
+/// The June gas-water-heater window: after the warm-in (68 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
 /// on that first cooling step. The fixture declares
 /// `<DSTObserved>true</DSTObserved>` and the window runs inside the US
 /// window, so the civil clock shifts the schedule an hour. Overhang shading
 /// lowers the window's solar gain, and the exact-Schur slab distributes its
 /// absorbed solar through the full radiation network, delivering more of it
-/// directly to zone air, so the mild June cooling load first turns on after 66
+/// directly to zone air, so the mild June cooling load first turns on after 68
 /// warm-in steps; the warm-in is re-pinned to that step after the combined
-/// Kiva deep baseline, seasonal lead-in, and live window exterior balance.
+/// Kiva deep baseline, seasonal lead-in, live window exterior balance,
+/// unified two-sided interior TARP projection, and exact-T^4 interior
+/// longwave with dynamic ISO 15099 window convection.
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -436,7 +459,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 66, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 68, "warm-in");
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 1, "first cooling");
@@ -1399,7 +1422,7 @@ fn the_hpxml_dynamic_duct_step_allocates_nothing_in_steady_state() {
             let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, plant);
             let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, outdoor_c);
             let mut step_result = StepResult::default();
-            step_n(&mut dwelling, &mut step_result, 8, "dynamic duct warm-in");
+            step_n(&mut dwelling, &mut step_result, 16, "dynamic duct warm-in");
             let before = thread_allocations().expect("the counting allocator is installed");
             let mut active_steps = 0usize;
             let mut dynamic_steps = 0usize;
@@ -1753,7 +1776,7 @@ fn the_sixty_second_heat_pump_steps_allocate_nothing_in_steady_state() {
         step_n(
             &mut dwelling,
             &mut step_result,
-            128,
+            192,
             &format!("{season} 60 s warm-in"),
         );
         let before = thread_allocations().expect("the counting allocator is installed");
@@ -1821,6 +1844,7 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let mut dwelling = Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),
@@ -2661,6 +2685,7 @@ fn the_external_weather_step_allocates_nothing_in_steady_state() {
         weather_year: hares_input::WeatherYear::Typical,
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     };
     let external = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0));
     let mut dwelling = Dwelling::from_config(DwellingConfig {
@@ -2721,4 +2746,47 @@ fn natural_ventilation_preview_step_allocates_nothing_in_steady_state() {
             after - before,
         );
     }
+}
+
+/// The Fast profile's whole step allocates nothing in steady state either:
+/// after the one-day warm-in, 96 steps between the two counter reads are
+/// zero, proving the profile's construction trimming leaves no hidden
+/// per-step exact scratch or heap traffic.
+#[test]
+fn fast_profile_whole_step_allocates_nothing_in_steady_state() {
+    let config = window_config_with_profile(
+        "cz6b_pv_battery_ev",
+        None,
+        None,
+        192,
+        Vec::new(),
+        None,
+        hares_input::PhysicsProfile::Fast,
+    );
+    let mut dwelling = Dwelling::from_config(config).expect("the Fast dwelling builds");
+    assert_eq!(
+        dwelling.resolved_model().physics.profile,
+        hares_core::ResolvedPhysicsProfile::Fast,
+        "the fixture must run the Fast profile"
+    );
+    assert!(
+        !dwelling
+            .thermal_solver()
+            .config()
+            .has_nonlinear_interior_exchange(),
+        "the Fast fixture must carry no exact interior-exchange metadata"
+    );
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 96, "Fast warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "Fast asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the Fast whole step allocated {} times over the 96 steps after the \
+         warm-in; the profile's steady state must allocate nothing",
+        after - before,
+    );
 }

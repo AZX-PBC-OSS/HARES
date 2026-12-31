@@ -219,6 +219,7 @@ fn build_minimal_dwelling(hpxml_xml: &str) -> Dwelling {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             42,
@@ -615,7 +616,7 @@ fn january_config(hpxml: &Path) -> DwellingConfig {
     // UTC-7, the offset the Denver fixtures' weather is written in.
     let start_time = chrono::FixedOffset::west_opt(7 * 3600)
         .expect("UTC-7 offset")
-        .with_ymd_and_hms(2023, 1, 15, 5, 0, 0)
+        .with_ymd_and_hms(2023, 1, 18, 5, 0, 0)
         .single()
         .expect("valid start time");
     DwellingConfig {
@@ -653,6 +654,7 @@ fn january_config(hpxml: &Path) -> DwellingConfig {
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             1,
@@ -1643,7 +1645,7 @@ fn multi_zone_zero_design_loads_use_positive_capacity_floors() {
         .replacen("heating_setpoint_c = 24.0", "heating_setpoint_c = 10.0", 1)
         .replacen("cooling_setpoint_c = 22.0", "cooling_setpoint_c = 18.0", 1)
         .replacen("cooling_setpoint_c = 27.0", "cooling_setpoint_c = 30.0", 1)
-        .replacen("area_m2 = 10.0", "area_m2 = 20.0", 1)
+        .replacen("area_m2 = 10.0", "area_m2 = 45.0", 1)
         .replacen("r_value_m2_k_w = 0.65", "r_value_m2_k_w = 0.25", 1);
     config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(manifest)));
 

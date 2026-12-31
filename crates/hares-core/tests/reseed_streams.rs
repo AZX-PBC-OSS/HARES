@@ -60,6 +60,7 @@ fn cz5a_config(master_seed: u64, warmup: bool) -> DwellingConfig {
                     hares_input::Warmup::Disabled
                 },
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             None,
             1,

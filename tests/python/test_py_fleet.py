@@ -24,6 +24,7 @@ from hares import (
     SimulationConfig,
 )
 from hares import Fleet as PyFleet
+from hares._hares_types import PhysicsProfileName
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "data" / "examples"
@@ -172,6 +173,34 @@ def test_from_buildings_with_custom_weights(tmp_path: Path) -> None:
     assert len(fleet) == 2
 
 
+def test_from_buildings_rejects_mixed_physics_profiles(tmp_path: Path) -> None:
+    """One fleet aggregates one physics profile: the first differing valid
+    pair is reported deterministically with both homes and both profiles."""
+    hpxml, schedule, weather = _create_minimal_dwelling_config(tmp_path)
+    profiles: tuple[PhysicsProfileName, ...] = ("accurate", "accurate", "fast")
+    configs = [
+        DwellingConfig(
+            hpxml=hpxml,
+            schedule=schedule,
+            weather=weather,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                physics_profile=profile,
+            ),
+            bldg_id=index + 1,
+        )
+        for index, profile in enumerate(profiles)
+    ]
+
+    with pytest.raises(ValueError) as exc:
+        PyFleet.from_buildings(configs)
+    message = str(exc.value)
+    assert "different physics profiles" in message
+    assert "index 0 (bldg_id 1, physics profile 'accurate')" in message
+    assert "index 2 (bldg_id 3, physics profile 'fast')" in message
+
+
 def test_from_buildings_raises_on_weight_length_mismatch(tmp_path: Path) -> None:
     """Verify from_buildings raises if sample_weights length != configs length."""
     hpxml, schedule, weather = _create_minimal_dwelling_config(tmp_path)
@@ -275,6 +304,45 @@ def test_from_resstock_accepts_string(tmp_path: Path) -> None:
     )
 
     assert isinstance(fleet, PyFleet)
+
+
+def test_from_resstock_physics_profile_reaches_built_homes() -> None:
+    """The profile keyword reaches every home Fleet.from_resstock builds:
+    the omitted default matches explicit accurate bitwise and the fast
+    profile produces a distinct run on the same homes."""
+    from hares import FleetReport, Frequency, Selection
+
+    def run(physics_profile: PhysicsProfileName | None):
+        if physics_profile is None:
+            fleet = PyFleet.from_resstock(
+                str(RESSTOCK_FIXTURES / "metadata_fleet3.parquet"),
+                str(RESSTOCK_FIXTURES),
+                str(RESSTOCK_FIXTURE_WEATHER),
+                duration_s=900,
+            )
+        else:
+            fleet = PyFleet.from_resstock(
+                str(RESSTOCK_FIXTURES / "metadata_fleet3.parquet"),
+                str(RESSTOCK_FIXTURES),
+                str(RESSTOCK_FIXTURE_WEATHER),
+                duration_s=900,
+                physics_profile=physics_profile,
+            )
+        result = fleet.simulate(
+            FleetReport(Selection.verbosity(0), Frequency.hourly()), n_threads=1
+        )
+        assert result.n_failed == 0
+        assert result.n_succeeded >= 1
+        return result.aggregate.table()
+
+    frames = {
+        "default": run(None),
+        "accurate": run("accurate"),
+        "fast": run("fast"),
+    }
+
+    assert frames["default"].equals(frames["accurate"])
+    assert not frames["fast"].equals(frames["accurate"])
 
 
 def test_from_resstock_default_version_is_2025_1(tmp_path: Path) -> None:

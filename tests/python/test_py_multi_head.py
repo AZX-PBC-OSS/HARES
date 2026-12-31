@@ -123,11 +123,11 @@ def _rating_outdoor(*, autosize: bool = False) -> MSHPOutdoorUnit:
     return MSHPOutdoorUnit(cooling=expensive, heating=efficient)
 
 
-def _vrf_outdoor() -> MSHPOutdoorUnit:
+def _vrf_outdoor(*, rated_capacity_w: float = 8000.0) -> MSHPOutdoorUnit:
     return MSHPOutdoorUnit(
         cooling={
             "vrf_sys_curve": {
-                "rated_capacity_w": 8000.0,
+                "rated_capacity_w": rated_capacity_w,
                 "rated_eir": 0.3,
                 "cap_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
                 "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
@@ -135,7 +135,7 @@ def _vrf_outdoor() -> MSHPOutdoorUnit:
         },
         heating={
             "vrf_sys_curve": {
-                "rated_capacity_w": 8000.0,
+                "rated_capacity_w": rated_capacity_w,
                 "rated_eir": 0.35,
             }
         },
@@ -766,7 +766,10 @@ class TestMultiHeadStageTable:
 
     @pytest.mark.parametrize(
         ("outdoor", "cooling_top_w", "heating_top_w"),
-        [(_rating_outdoor(), 8000.0, 9600.0), (_vrf_outdoor(), 8000.0, 8000.0)],
+        [
+            (_rating_outdoor(), 8000.0, 9600.0),
+            (_vrf_outdoor(rated_capacity_w=12_000.0), 12_000.0, 12_000.0),
+        ],
         ids=["rating-resolved-stages", "vrf-rated"],
     )
     def test_head_autosize_preserves_explicit_outdoor_capacity(

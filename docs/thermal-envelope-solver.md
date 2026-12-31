@@ -17,6 +17,7 @@ hares-envelope/src/
 │   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
 |   +-- doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
 |   +-- ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
+|   +-- interior_convection.rs Two-sided StarMesh interior TARP projection and precomputed R_port
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
 │   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
@@ -25,7 +26,7 @@ hares-envelope/src/
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
 ├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
-└── longwave_radiation.rs  4-component EnergyPlus exterior LWR, interior linearized LWR
+└── longwave_radiation.rs  4-component exterior LWR, interior linearized matrix plus Accurate exact-T^4 correction/Jacobian row-factor kernels
 
 hares-physics/src/
 ├── infiltration.rs      ASHRAE wind-stack, ELA, ACH
@@ -147,8 +148,7 @@ coupled state indices, `C` their input columns, and `U = B_d[:, C]`, the step
 solves `M_c q = H (T_drive − x_raw[I])` with `M_c = I_m + H B_d[I, C]` and
 forms `x_next = x_raw + U q`, where `x_raw = A_d x + B_d u`. The scratch
 factors `M_c` through closed forms for zero, one, and two couplings and
-deterministic partial-pivoting LU otherwise; the experimental `PerStepTarp`
-diagonal path keeps the legacy identity-coupled solve.
+deterministic partial-pivoting LU otherwise.
 
 ### Zero-Allocation Stepping
 
@@ -160,6 +160,167 @@ buf += B_d·u[k]     // gemv accumulate (B_eff = B_d)
 ```
 
 `ThermalSolver` owns `rhs_buf` and swaps it with `x` after each step.
+
+### Two-Sided StarMesh Interior TARP Convection
+
+Every conditioned interior RC surface in StarMesh mode carries an exact
+Schur-complement (Norton/Thevenin) reduction of its floating interior surface
+node (`BuildingRC::surface_schur_maps`). The reduced weights fill the surface
+input column (`W_I[:, s] / C_i`), the surface's interior radiant fraction is
+one so absorbed solar and radiant gain lands at the surface node once, and
+the solver registers an `InteriorConvectionSurface` with the reconstruction
+weights, area, tilt, static film, and self Thevenin resistance. ScriptF,
+unconditioned-zone, and massless non-ground boundaries keep the two-path
+convection divider.
+
+The projection evaluates the EnergyPlus `CalcASHRAEDetailedIntConvCoeff`
+interior TARP coefficient for both signs of the surface-to-air difference
+(`InteriorConvectionPrepared` holds the enhanced/reduced slopes and clamps
+below at `TARP_LOW_H_CONV_LIMIT_W_M2_K = 0.1`), then applies
+`delta_h = h_live - h_static` as an equal-and-opposite surface-to-zone input
+transfer. The monotone backward-Euler balance
+
+```
+x + r_eff * A * (h_live(x) - h_static) * x = x0
+```
+
+is solved in `solve_interior_tarp_convection` with a safeguarded Newton solve
+on the cube-root coordinate plus an explicit residual check. The Thevenin
+condition `1 - r_eff * A * h_static > 0` guarantees a positive coefficient for
+every positive `h_live`, so both `h_live > h_static` and `h_live < h_static`
+are unconditionally stable at any timestep and the root preserves the sign of
+`x0`.
+
+This projection is the `accurate` profile's interior convection. The
+provisional `fast` profile leaves `interior_convection_surfaces` empty and
+keeps the frozen ASHRAE Simple orientation films as its full interior
+convection model; see "PhysicsPlan and profile wiring" below.
+
+For zero-allocation uncoupled solves, the per-model-variant
+`N_surf x N_surf` port interaction response `R_port` (the reconstructed
+surface-air response of each surface to each unit surface-to-zone transfer)
+and the unit transfer vectors are precomputed at construction for the base
+model and every scheduled-flow variant. When column couplings are active, the
+same matrix is assembled from the active Woodbury transfer responses. A
+deterministic damped Newton solve converges the coupled multi-surface system
+against an explicit flux residual, with the bounded Gauss-Seidel solve
+retained as a fallback. Both paths fail closed with a typed error on invalid
+resistance, Thevenin violation, or non-convergence. The projection adds zero
+Woodbury columns; Cases 195 and 395 remain zero-column-coupling controls.
+
+The pre-projection input vector travels in
+`ThermalSnapshot::floor_buoyancy_pre_u` (field name retained for schema
+compatibility) so checkpoint restore matches the continuous run bitwise. The
+ideal-capacity solve folds the nonlinear transfer into its target zone input
+with a fused block-ordered Newton solve and the nested safeguarded capacity
+root as a fail-closed fallback. The inside-face boundary diagnostic
+reconstructs the same Schur surface and evaluates the same prepared TARP
+coefficient.
+
+### Exact Interior Longwave and Window Convection
+
+`InteriorExchangeConfig` groups each conditioned zone's opaque StarMesh
+surfaces and exterior window glass into radiation enclosures. The solver
+reconstructs their temperatures from the same Schur maps and injects the
+difference between the exact area/emissivity-weighted T^4 radiosity flux and
+the baked 293.15 K linearised flux. Each conditioned outdoor window has a
+dedicated glass-node input column and evaluates ISO 15099 interior natural
+convection at the solved glass and zone-air temperatures, site pressure, and
+solved zone humidity, applying the difference from the static film as an
+equal-and-opposite glass-to-zone transfer. Glazing uses this ISO correlation
+rather than the opaque TARP correlation.
+
+The combined correction uses a bounded fixed-point solve with guarded
+Anderson(1) acceleration. Ideal-capacity results replay only on an exact
+input/operator/environment key match; a miss solves cold. Restore
+resets those runtime caches, failed prepare/integrate rolls back the captured
+window environment, and `restore_state_with_environment` supplies the
+checkpoint pressure and humidity for an immediate post-restore capacity
+solve. All scratch is construction-sized, so the runtime projection remains
+allocation-free. This exact-longwave and dynamic-window path is the
+`accurate` profile's: `fast` leaves `interior_exchange` empty, adds no
+glass-node input columns, keeps the baked 293.15 K linearized StarMesh
+conductances, and applies the static U-factor window interior film.
+
+The explicit `PerStepTarp` diagonal runtime path is retired: there is no
+`FilmCoefficientModel`, no diagonal convection injection, and the production
+runtime has no legacy identity-coupled stepping branch. The low-level public
+API `state_space.rs::solve_for_scalar_input_identity_coupled` remains
+available for direct state-space callers, but the production interior-exchange
+projection does not use it. `ThermalSnapshot::last_diag_coupling`
+remains in the v11 snapshot wire layout as an always-`None` field; a restored snapshot
+supplying `Some(_)` fails closed with a clear validation error.
+
+### PhysicsPlan and profile wiring
+
+A private `PhysicsPlan` in `hares-core` (`dwelling/physics_plan.rs`, beside
+`SolverInputs`/`build_default_solvers`) is the single profile-to-metadata seam.
+It resolves once at assembly from `SimulationConfig.physics_profile` and the
+experimental `InteriorLwrMethod`. The solver hot path stays profile-agnostic:
+it branches only on whether metadata is empty or active
+(`config.has_nonlinear_interior_exchange()`, `config.interior_exchange.is_active()`),
+never on `PhysicsProfile`.
+
+| Wiring choice | `accurate` (default) | `fast` (provisional, unadvertised) |
+|---------------|----------------------|-----------------------|
+| Primary interior Schur targets | Every eligible area-positive indoor (including floating unconditioned indoor), ground, slab, and fenestration surface, plus adjacent indoor partition faces | `Slab` surfaces only (plus massless ground-coupled foundation walls for Kiva reconstruction); `outer_schur_boundary_indices = None` |
+| Window glass-node columns | One dedicated input column and Schur map per eligible conditioned exterior window | Forced empty: no glass-node columns, maps, or exchange metadata |
+| Exact interior metadata | `interior_convection_surfaces` and `interior_exchange` (`radiation_surfaces`, `radiation_enclosures`, `window_surfaces`) populated for eligible surfaces/windows; `interior_lwr_zones` stays empty | All empty/inactive; fails closed if any exact metadata, enclosure, or extra window column appears |
+| Surface injection | Exact Schur/Norton injection with `radiation_frac = 1.0` on every eligible conditioned interior RC surface | Slab-linear Schur/Norton injection with `radiation_frac = 1.0` on slabs only; all other surfaces keep the two-path convection/radiation divider |
+| Per-step projection | Unified two-sided TARP `delta_h` projection, exact-minus-linear T^4 longwave, dynamic ISO 15099 window film, and fused ideal-capacity fold | None; frozen ASHRAE Simple films, baked 293.15 K linearized StarMesh, and static U-factor window film |
+
+Accurate post-build validation fails closed with a typed construction error
+naming the profile and broken wiring if an eligible surface or window is
+missing its metadata, input column, Schur map, or enclosure coverage. Fast
+post-build validation rejects any exact metadata or window glass-node column
+that appears under its plan. Neither profile falls back to the other.
+
+Fast construction trims exact-only work: exact-only `ThermalSolver::new`
+vectors and response bases are zero-length/skipped when
+`!has_nonlinear_interior_exchange()`, `InteriorExchangeState::new` returns
+before allocating row/needed-row tables when inactive, and the dynamic-window
+diagnostic, restore, design-day, and ideal-capacity call sites gate on active
+metadata, so Fast performs no per-step exact work and no steady-state
+allocation beyond the base plumbing. Both profiles remain bitwise
+deterministic, allocation-free in steady state, and covered by the same
+closure and invariant checks.
+
+### Effective physics read-back and raw snapshot policy
+
+After plan validation, `PhysicsPlan::resolved_physics` populates
+`ResolvedModel.physics` from the built solver metadata rather than the
+requested flag alone: `profile` is `accurate`, `fast`, or the readback-only
+`experimental_script_f`; `interior_longwave` is `star_mesh_exact_t4`,
+`star_mesh_linearized_293k`, or `script_f_experimental`;
+`interior_convection` is `tarp_per_step` or `ashrae_simple_frozen`; and
+`window_interior_convection` is `iso_15099` or `static_u_factor_film`. A
+zero-eligible category reports its effective fallback model while retaining
+the requested profile token, so a dwelling with no eligible exterior windows
+reports `static_u_factor_film` under both profiles. The experimental ScriptF
+construction reports `experimental_script_f` / `script_f_experimental` with
+truthful effective convection/window fields; it refuses checkpoint
+save/load/prepare/restore with a typed `InvalidState` before serialization or
+mutation because it has no persisted profile identity.
+
+The raw `ThermalSnapshot` schema-11 migration in
+`thermal_solver/snapshot.rs::migrate_legacy_window_inputs` is deliberately
+narrow and asymmetric. A raw snapshot carries no profile identity, and the
+migration only knows the pre-window-column legacy layout:
+
+- A **Fast** raw snapshot (no window columns) restored directly into an
+  **Accurate** solver is zero-filled at the new window input columns, shifts
+  later zone-coupling indices, and is accepted as legacy.
+- An **Accurate** raw snapshot (with window columns) restored directly into a
+  **Fast** solver does not migrate (`window_count == 0`) and fails validation
+  on the input-vector length.
+
+This is not bidirectional raw cross-profile rejection. Profile compatibility
+belongs to the dwelling-checkpoint boundary, where the required top-level
+`physics_profile` gate rejects a cross-profile checkpoint (including a Fast
+checkpoint into an Accurate dwelling) immediately after the format-version
+check, before thermal validation or mutation, and there is no checkpoint-level
+legacy compatibility claim across profile layouts. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+stays `11`; the dwelling checkpoint version is `45`.
 
 ### Discretization Fallback: Van Loan
 
@@ -244,8 +405,8 @@ default sharp-edged discharge coefficient `0.60`. The sensible conductance
 temperature difference, so equal zone temperatures yield exact zero flow and
 conductance. The frozen conductances and the fixed operator's Green's vectors
 form an `E x E` doorway system (`thermal_solver/doorway.rs`) that composes
-simultaneously with both the full-column Woodbury step and the experimental
-`PerStepTarp` diagonal step. Thermal steps publish typed `InterzoneExchange`
+simultaneously with the full-column Woodbury step. Thermal steps publish typed
+`InterzoneExchange`
 records with committed sensible flows; `HumiditySolver` consumes those shared
 dry-air mass flows in a simultaneous SPD M-matrix moisture solve with
 post-solve saturation clamping. Single-zone runs with no doorway connections
@@ -257,7 +418,10 @@ keep the untouched scalar paths bit-for-bit.
 `stepping.rs`. The resolve is split into two stages: input vector construction
 (`build_input_vector()` in `mod.rs`) and ZOH stepping with full-column
 Woodbury coupling (`resolve_internal()` in `stepping.rs`). All buffers are
-pre-allocated: zero per-step heap allocation.
+pre-allocated: zero per-step heap allocation. The resolve is profile-agnostic:
+profile-specific metadata is populated or empty at construction, so the hot
+path branches only on active metadata (`has_nonlinear_interior_exchange()` /
+`interior_exchange.is_active()`), not on `PhysicsProfile`.
 
 A fixture declaring a scheduled ventilation flow
 (`[ventilation] flow_schedule_m3_s`) additionally gets one discretized model
@@ -450,24 +614,36 @@ warns once at construction. The site-average combined film is the RC baseline;
 the conductance residual `(U_live - U_base) * A` enters the same full-column
 Woodbury coupling on the window's zone column (inert zero-transfer columns are
 validated and omitted from the active system), and the sky correction scales
-by `U_live / h_out_live`.
+by `U_live / h_out_live`. Window heat-gain diagnostics additionally include
+the dynamic ISO 15099 interior convection and exact-T^4 interior longwave
+corrections at the committed glass and zone temperatures.
 The interior longwave split stays on the rated Step-1 `1 / U` decomposition,
 and design-day sizing uses the site-average baseline `u_base` because the
 sizing API carries no design-day wind speed. The Step-1
 `r_glass + Ri + Ro = 1 / U` decomposition still feeds `r_glass`,
 `Ri`, solar parameters, and the inter-zone exterior film.
 
-### Interior Longwave Radiation
+### Interior Longwave Radiation (ScriptF Mode)
 
-For each zone with ≥2 interior surfaces:
+This section describes the explicitly selected ScriptF interior-longwave path
+only. For each zone with at least two interior surfaces:
 
-1. Estimate surface temps: `T_surf_i = rad_frac_i·T_node_i + (1−rad_frac_i)·T_zone`
+1. Estimate surface temps: `T_surf_i = rad_frac_i * T_node_i + (1 - rad_frac_i) * T_zone`
 2. Emissivity-area weighted mean radiant temperature:
-   `T_mrt = Σ(ε_i·A_i·T_i) / Σ(ε_i·A_i)`
-3. Linearized radiative coefficient: `h_r = 4·ε·σ·T_zone³` (linearized at zone
-   air temperature)
-4. Per-surface net flux: `Q_i = h_r·A_i·(T_mrt − T_i)`
+   `T_mrt = sum(eps_i * A_i * T_i) / sum(eps_i * A_i)`
+3. Linearized radiative coefficient: `h_r = 4 * eps * sigma * T_zone^3`
+   (linearized at zone air temperature)
+4. Per-surface net flux: `Q_i = h_r * A_i * (T_mrt - T_i)`
 5. Inject each Q_i to u at the surface's input index
+
+The production StarMesh path does not run this per-step ScriptF injection.
+Accurate StarMesh bakes the linearized conductances into the A-matrix and
+applies the exact-T^4 radiosity correction described in "Exact Interior
+Longwave and Window Convection" above (see also `docs/PHYSICS_DECISIONS.md`
+D-071); Fast leaves the baked linearized conductances as its full interior
+longwave model. The experimental ScriptF construction reports its readback-only
+`experimental_script_f` / `script_f_experimental` identity and refuses
+checkpoint save/load/prepare/restore before serialization or mutation.
 
 ### Equipment Sensible Gains
 
@@ -507,6 +683,11 @@ u vector.
 **Combination with mechanical ventilation**:
 - Balanced (ERV/HRV): `q_sens = (q_inf + q_nat) + q_forced·(1 − SRE)`
 - Unbalanced: `q = √[(q_inf + q_nat)² + q_forced²]`
+- Unbalanced with `scheduled_combination = Additive` (the synthetic
+  `[ventilation] combination = "additive"` option): `q = (q_inf + q_nat) +
+  q_forced`, the ASHRAE 140 Section 7.2.2.1.5 night-ventilation rule. The
+  component flows stay unscaled so their conductances still partition the
+  combined conductance. Balanced ERV/HRV recovery ignores this mode.
 
 **Scheduled mechanical ventilation**: the forced flow is a runtime
 schedule input when the configuration declares
@@ -516,7 +697,11 @@ schedule values) or per-zone entries in `zone_flow_schedule_cols`: a
 scheduled column's value for the step's schedule row IS the zone's forced
 ventilation flow that step, so an hour-declared fan is the hour's value
 held across the hour's steps. The constants (`ventilation_flow_m3_s`,
-`zone_flow_m3_s`) remain the default when no column is declared.
+`zone_flow_m3_s`) remain the default when no column is declared. The
+synthetic table's optional `combination` key (`quadrature` default,
+`additive` opt-in) reaches
+`MechanicalVentilationParams::scheduled_combination`; Cases 650 and 950
+declare `additive`.
 
 **Load calculation** (dry-air basis):
 - Density: `rho = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF
@@ -549,11 +734,7 @@ by the step and the ideal-HVAC solve, uses closed forms for zero, one, and
 two couplings with deterministic partial-pivoting LU otherwise, and fails
 closed on singular or non-finite systems. This closes the discrete zone-air
 balance to machine precision and keeps the first-order-in-`dt` dynamic order
-of the underlying ZOH step. Nonempty experimental `PerStepTarp` diagonal
-records in `diag_coupling_buf` select the combined legacy diagonal operator
-for all state-dependent couplings (infiltration, mechanical and natural
-ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
-convection.
+of the underlying ZOH step.
 
 ### Committed-Temperature Airflow Diagnostics
 
@@ -594,24 +775,19 @@ exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
 residual   = stored_w − exchange_w
 ```
 The Woodbury path absorbs the committed coupling corrections into the
-effective input vector `u_eff`. When doorway mixing is active, both paths
-also include the committed doorway response `G f`. The legacy `PerStepTarp`
-path evaluates its fixed diagonal terms at the pre-doorway base state
-`T_base = T_z^{n+1} - G f`, using `scale*(f - d*(T_z^n + T_base))`, and then
-adds the doorway response separately.
+effective input vector `u_eff`. When doorway mixing is active, the committed
+doorway response `G f` is included with it.
 
 `exchange_w` reads the active model variant's precomputed row
 (`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
 so a scheduled forced-flow step closes against the variant whose
-conductance the step folded into the continuous matrices. Both the Woodbury
-and legacy paths sum every coupling operator entry at the zone node
-(airflow, linearised exterior LWR, per-step TARP convection correction),
-which is exact for every coupling type and carries the multi-node
-`C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
-folded forced conductance nor re-introduces the pre-step-temperature
+conductance the step folded into the continuous matrices. The balance sums
+every coupling operator entry at the zone node (airflow and linearised
+exterior LWR), which is exact for every coupling type and carries the
+multi-node `C_zone*B_eff[zone, input]/dt` factor, so it neither double-counts
+the folded forced conductance nor re-introduces the pre-step-temperature
 error. Coupled and uncoupled zones, free-floating and conditioned alike,
-close to machine precision (`|residual| <= 1e-10 W`) on both the Woodbury and
-the legacy `PerStepTarp` paths.
+close to machine precision (`|residual| <= 1e-10 W`).
 
 ### Airflow Control and Cache
 
@@ -643,15 +819,12 @@ airflow solve rather than creating a negative conductance.
 ### Ideal HVAC Capacity
 
 For zones configured with ideal HVAC, the solver back-calculates the input
-power needed to hold the setpoint after one ZOH step. Three paths based on
-the step's active coupling operator:
+power needed to hold the setpoint after one ZOH step. Two paths based on the
+step's active coupling operator:
 
 - **Full-column Woodbury** (`last_coupling` non-empty): `solve_column_coupled_tail()`
   solves the coupled step with the factored Woodbury response, reusing the
   shared prefix and cached factorization.
-- **Legacy identity-coupled** (`PerStepTarp` diagonal entries present):
-  `solve_identity_coupled_tail()` uses the O(n) closed-form diagonal solve
-  `x[i] = b[i] / (1 + d_i)`.
 - **Uncoupled** (no couplings): `solve_uncoupled_tail()` uses the base ZOH
   `B_d` column directly.
 
@@ -681,9 +854,10 @@ before the next prepare nets the gains already present in that background.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
-background in `last_u`, the step's `last_coupling`, and the cached Woodbury
-factorization; without a prepare phase it falls back to the previous step's
-inputs. Every solve runs on the preallocated `SolveScratch` and
+background (`interior_convection_pre_u` when nonlinear interior exchange is
+configured, `last_u` otherwise), the step's `last_coupling`, and the cached
+Woodbury factorization; without a prepare phase it falls back to the previous
+step's inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
@@ -762,10 +936,11 @@ Accessible via `solver.component_gains()`.
 | File | Purpose |
 |------|---------|
 | `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
-| `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
+| `hares-envelope/src/thermal_solver/config.rs` | `ThermalSolverConfig`, `InteriorExchangeConfig::is_active`, `has_nonlinear_interior_exchange`, `EnvelopeComponentGains`, wiring |
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
 | `hares-envelope/src/thermal_solver/doorway.rs` | Doorway mixing operator, combined balance terms, exchange publication |
 | `hares-envelope/src/thermal_solver/ideal_multi_zone.rs` | Coupled K x K ideal-HVAC back-solve and comfort-band active set |
+| `hares-envelope/src/thermal_solver/interior_convection.rs` | Two-sided StarMesh interior TARP projection, R_port, bounded coupled solve |
 | `hares-envelope/src/interzone_mixing.rs` | Brown-Solvason doorway flow, flat Cholesky/LU solvers, mixing Laplacian |
 | `hares-envelope/src/thermal_solver/ports.rs` | Thermal-port convective, radiant, and shortwave input application |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |
@@ -773,10 +948,16 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
 | `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
+| `hares-envelope/src/thermal_solver/snapshot.rs` | `ThermalSnapshot` schema 11 and `migrate_legacy_window_inputs` |
+| `hares-envelope/src/thermal_solver/interior_exchange/` | Exact-T^4 longwave and dynamic ISO 15099 window projection state/scratch |
+| `hares-envelope/src/flat_lu.rs` | Shared allocation-free pivoted and unpivoted LU kernels for coupling and interior-exchange solves |
+| `hares-core/src/dwelling/physics_plan.rs` | Single profile-to-metadata seam, fail-closed wiring validation, effective physics read-back |
+| `hares-core/src/dwelling/physics_wiring.rs` | Profile-selected Schur/window target resolution and exact interior metadata population |
+| `hares-core/src/resolved.rs` | `ResolvedModel.physics` and the readback model enums |
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |
 | `hares-envelope/src/state_space.rs` | ZOH discretization, full-column Woodbury coupling, matrix_exp, stepping |
-| `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized |
+| `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized matrix plus Accurate exact-T^4 correction/Jacobian row-factor kernels |
 | `hares-physics/src/infiltration.rs` | ASHRAE wind-stack, ELA, ACH, natural vent |
 | `hares-physics/src/kiva_2d.rs` | Compact 2D ground geometry, initialization, and Peaceman-Rachford ADI stepping |
 | `hares-physics/src/solar.rs` | EnergyPlus glazing curves, Perez tilted irradiance |

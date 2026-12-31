@@ -19,6 +19,7 @@ from typing import Any, Literal, NotRequired, Protocol
 import numpy as np
 from typing_extensions import TypedDict
 
+PhysicsProfileName = Literal["accurate", "fast"]
 SpaceKindName = Literal["indoor", "attic", "garage", "foundation"]
 ConditioningName = Literal["conditioned", "unconditioned"]
 ZoneRoleName = Literal[
@@ -393,6 +394,31 @@ class ResolvedNaturalVentilationDict(TypedDict):
     max_ach: float
     schedule_kind: NaturalVentilationScheduleKindName | None
     openings: list[ResolvedOpeningDict]
+
+
+class ResolvedPhysicsDict(TypedDict):
+    """The built solver's effective physics read-back.
+
+    Read from ``Dwelling.resolved_model()["physics"]`` and
+    ``DwellingBlueprint.validate()["physics"]``. ``profile`` is the effective
+    identity: the configured ``"accurate"`` (default) or the explicitly
+    opted-in provisional ``"fast"`` profile (no parity claim), or the
+    readback-only ``"experimental_script_f"`` label for the experimental
+    ScriptF construction, which cannot be persisted. ``interior_longwave``,
+    ``interior_convection`` and ``window_interior_convection`` name the
+    models the built solver actually runs; a zero-eligible category reports
+    its effective fallback model (``"star_mesh_linearized_293k"``,
+    ``"ashrae_simple_frozen"``, ``"static_u_factor_film"``).
+    """
+
+    profile: Literal["accurate", "fast", "experimental_script_f"]
+    interior_longwave: Literal[
+        "star_mesh_exact_t4",
+        "star_mesh_linearized_293k",
+        "script_f_experimental",
+    ]
+    interior_convection: Literal["tarp_per_step", "ashrae_simple_frozen"]
+    window_interior_convection: Literal["iso_15099", "static_u_factor_film"]
 
 
 class ResolvedZoneDict(TypedDict):

@@ -260,6 +260,7 @@ pub fn build_at(hpxml: &str, outdoor_c: f64, time_res: Duration) -> (tempfile::T
         None,
         time_res,
         None,
+        None,
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -280,6 +281,7 @@ pub fn build_with_export_limit(
         None,
         Duration::minutes(15),
         Some(site_export_limit_w),
+        None,
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -312,6 +314,34 @@ pub fn build_with_overrides_at(
         Some(overrides),
         time_res,
         None,
+        None,
+    )
+    .expect("the config builds");
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    (dir, dwelling)
+}
+
+/// [`build_with_overrides`] with an explicit initial setpoint deadband.
+///
+/// The cold-start zone temperature is randomized within half the configured
+/// deadband of the heating setpoint; a wider deadband places the zone far
+/// enough below setpoint that the first ideal step calls full heat-pump
+/// capacity plus the backup element, while the heat pump alone can still
+/// raise the zone during a lockout.
+pub fn build_with_overrides_and_deadband(
+    hpxml: &str,
+    outdoor_c: f64,
+    overrides: serde_json::Value,
+    setpoint_deadband_c: f64,
+) -> (tempfile::TempDir, Dwelling) {
+    let (dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        DefaultsOverrides::new(),
+        Some(overrides),
+        Duration::minutes(15),
+        None,
+        Some(setpoint_deadband_c),
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -327,6 +357,7 @@ pub fn build_error(hpxml: &str, outdoor_c: f64) -> hares_types::HaresError {
         DefaultsOverrides::new(),
         None,
         Duration::minutes(15),
+        None,
         None,
     )
     .expect("the config builds");
@@ -350,6 +381,7 @@ pub fn build_with_defaults(
         None,
         Duration::minutes(15),
         None,
+        None,
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -365,6 +397,7 @@ fn dwelling_config(
     overrides: Option<serde_json::Value>,
     time_res: Duration,
     site_export_limit_w: Option<f64>,
+    setpoint_deadband_c: Option<f64>,
 ) -> Result<(tempfile::TempDir, DwellingConfig), hares_types::HaresError> {
     let dir = tempfile::tempdir().map_err(|err| hares_types::HaresError::Io(err.to_string()))?;
     let hpxml_path = write_file(dir.path(), "home.xml", hpxml);
@@ -399,7 +432,7 @@ fn dwelling_config(
                 diagnostics: false,
                 metrics: false,
                 output_chunk_size: 128,
-                setpoint_deadband_c: None,
+                setpoint_deadband_c,
                 master_seed: 0,
                 civil_timezone: None,
                 site_location: SiteLocationOverride::default(),
@@ -409,6 +442,7 @@ fn dwelling_config(
                 weather_year: hares_input::WeatherYear::default(),
                 warmup: hares_input::Warmup::Disabled,
                 strict_envelope_lut: false,
+                physics_profile: hares_input::PhysicsProfile::default(),
             },
             overrides,
             42,

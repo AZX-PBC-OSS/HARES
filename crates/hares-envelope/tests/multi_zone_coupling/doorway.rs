@@ -272,7 +272,7 @@ fn doorway_mixing_closes_affine_balance_with_woodbury_and_infiltration() {
 }
 
 #[test]
-fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
+fn doorway_mixing_couples_simultaneously_with_full_column_coupling() {
     let temps = [30.0, 20.0];
     let humidity = [0.008, 0.008];
     let dt_s = 300.0;
@@ -308,20 +308,10 @@ fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
     };
     let config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
-        film_coefficient_model: hares_envelope::FilmCoefficientModel::PerStepTarp,
         infiltration: vec![
             (ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 }),
             (ZoneId(2), InfiltrationMethod::Ach { ach: 0.5 }),
         ],
-        interior_convection_injections: vec![hares_envelope::InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: 30.0,
-            tilt_deg: 0.0,
-            static_r_film_int_m2_k_w: 1.5,
-            c_surface_j_k: caps[1],
-            c_zone_j_k: caps[0],
-        }],
         doorways: chain_doorways(2),
         ..ThermalSolverConfig::new(ZoneId(1))
     };
@@ -374,20 +364,12 @@ fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
     let closure = gains.iter().sum::<f64>() - stored - loss;
     assert!(
         closure.abs() < 1e-8,
-        "PerStepTarp+doorway closure {closure} W"
+        "doorway+column-coupling closure {closure} W"
     );
     assert!(
         solver.component_gains().zone_air_balance_residual_w.abs() < 1e-8,
-        "PerStepTarp indoor-zone balance omitted doorway flow: {} W",
+        "indoor-zone balance omitted doorway flow: {} W",
         solver.component_gains().zone_air_balance_residual_w
-    );
-    assert!(
-        solver
-            .snapshot_state()
-            .last_diag_coupling
-            .as_ref()
-            .is_some_and(|diag| !diag.is_empty()),
-        "fixture must activate the PerStepTarp diagonal correction"
     );
 }
 
@@ -886,7 +868,7 @@ fn doorway_schedule_open_fraction_scales_flow_and_rejects_out_of_range() {
 }
 
 #[test]
-fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
+fn simultaneous_ideal_targets_include_multi_zone_interior_convection_projection() {
     let temps = [20.0, 30.0];
     let humidity = [0.008, 0.008];
     let dt_s = 60.0;
@@ -920,19 +902,16 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
             .collect(),
         ..Default::default()
     };
-    let c_up = 9.482 / (7.238 - 1.0);
-    let h_static = 0.948;
     let config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
-        floor_buoyancy_surfaces: vec![hares_envelope::FloorBuoyancySurface {
+        interior_convection_surfaces: vec![hares_envelope::InteriorConvectionSurface {
             surface_input_col: 3,
             zone_state_row: 0,
             zone_input_col: 1,
             diagnostic_index: None,
             area_m2: 20.0,
-            c_up_w_m2_k43: c_up,
-            h_static_w_m2_k: h_static,
-            x_thresh_k: (h_static / c_up).powi(3),
+            tilt_deg: 180.0,
+            h_static_w_m2_k: 0.948,
             r_th_k_w: 0.01,
             temp_from_state: vec![(1, 1.0)],
             temp_from_ext: Vec::new(),
@@ -980,7 +959,7 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
     let zone_shift = (snap.last_u[1] - snap.floor_buoyancy_pre_u[1]).abs();
     assert!(
         zone_shift > 1e-6,
-        "floor-buoyancy projection must be active: {zone_shift} W"
+        "interior-convection projection must be active: {zone_shift} W"
     );
 }
 
@@ -1464,5 +1443,168 @@ fn one_sided_targets_float_without_artificial_cooling_or_heating() {
             caps[0].1, 0.0,
             "{request:?} must clamp the wrong-direction scalar capacity to zero"
         );
+    }
+}
+
+/// Combining an open doorway operator with interior exchange and TARP
+/// convection must preserve column-major TARP response layout so committed
+/// TARP flux closes its backward-Euler balance for both closed and open doors.
+#[test]
+fn tarp_flux_closes_with_open_doorway_and_interior_exchange() {
+    use hares_envelope::{
+        InteriorConvectionSurface, InteriorExchangeConfig, InteriorRadiationEnclosure,
+        InteriorRadiationSurface,
+    };
+    use hares_types::{DomainUpdate, THERMAL};
+
+    let build_solver = |env: &EnvironmentState, dt_s: f64, with_tarp: bool, open_fraction: f64| {
+        let caps = [50_000.0_f64, 40_000.0];
+        let n = 2usize;
+        let mut a_c = DMatrix::zeros(n, n);
+        let mut b_c = DMatrix::zeros(n, 5);
+        for (i, &c) in caps.iter().enumerate() {
+            a_c[(i, i)] = -10.0 / c;
+            b_c[(i, 0)] = 10.0 / c;
+            b_c[(i, i + 1)] = 1.0 / c;
+            b_c[(i, i + 3)] = 0.00005;
+        }
+        let mapping = OutputMapping {
+            output_count: n,
+            node_to_output: (0..n).map(|i| (i, i, 1.0)).collect(),
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: [(ZONE1, 0), (ZONE2, 1)].into_iter().collect(),
+            zone_output_indices: [(ZONE1, 0), (ZONE2, 1)].into_iter().collect(),
+            zone_sensible_input_indices: [(ZONE1, 1), (ZONE2, 2)].into_iter().collect(),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: [(ZONE1, caps[0]), (ZONE2, caps[1])].into_iter().collect(),
+            ..Default::default()
+        };
+        let radiation_surfaces = vec![
+            InteriorRadiationSurface {
+                input_col: 3,
+                area_m2: 10.0,
+                emissivity: 0.9,
+                r_th_k_w: 0.01,
+                temp_from_state: vec![],
+                temp_from_ext: vec![],
+                cross_surface_inputs: vec![],
+            },
+            InteriorRadiationSurface {
+                input_col: 4,
+                area_m2: 10.0,
+                emissivity: 0.9,
+                r_th_k_w: 0.01,
+                temp_from_state: vec![],
+                temp_from_ext: vec![],
+                cross_surface_inputs: vec![],
+            },
+        ];
+        let interior_exchange = InteriorExchangeConfig {
+            radiation_surfaces,
+            radiation_enclosures: vec![InteriorRadiationEnclosure {
+                surface_start: 0,
+                surface_len: 2,
+            }],
+            window_surfaces: vec![],
+        };
+        let convection = if with_tarp {
+            vec![
+                InteriorConvectionSurface {
+                    surface_input_col: 3,
+                    zone_state_row: 0,
+                    zone_input_col: 1,
+                    diagnostic_index: None,
+                    area_m2: 10.0,
+                    tilt_deg: 180.0,
+                    h_static_w_m2_k: 0.948,
+                    r_th_k_w: 0.01,
+                    temp_from_state: vec![],
+                    temp_from_ext: vec![],
+                    cross_surface_inputs: vec![],
+                },
+                InteriorConvectionSurface {
+                    surface_input_col: 4,
+                    zone_state_row: 1,
+                    zone_input_col: 2,
+                    diagnostic_index: None,
+                    area_m2: 10.0,
+                    tilt_deg: 90.0,
+                    h_static_w_m2_k: 0.948,
+                    r_th_k_w: 0.01,
+                    temp_from_state: vec![],
+                    temp_from_ext: vec![],
+                    cross_surface_inputs: vec![],
+                },
+            ]
+        } else {
+            vec![]
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE1,
+            interior_exchange,
+            interior_convection_surfaces: convection,
+            doorways: vec![DoorwayConfig::new(
+                "door",
+                ZONE1,
+                ZONE2,
+                0.9,
+                2.1,
+                DoorwayOpenFraction::Constant(open_fraction),
+            )],
+            ..ThermalSolverConfig::new(ZONE1)
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, dt_s, env, 20.0).unwrap();
+        let mut snap = solver.snapshot_state();
+        for (i, z) in env.zones.iter().enumerate() {
+            snap.x[i] = z.temperature_c;
+        }
+        solver.restore_state(&snap).unwrap();
+        solver
+    };
+
+    let dt_s = 60.0;
+    let mut env = zone_chain_env(2, &[20.0, 30.0], dt_s, &[0.008, 0.008]);
+    env.weather.outdoor_temp_c = 10.0;
+    env.weather.sky_temp_c = 5.0;
+    env.weather.ground_temp_c = 10.0;
+    env.weather.wind_speed_m_s = 0.0;
+
+    for open_fraction in [0.0_f64, 1.0] {
+        let mut with_tarp = build_solver(&env, dt_s, true, open_fraction);
+        let mut without_tarp = build_solver(&env, dt_s, false, open_fraction);
+        let ports = two_zone_ports();
+        with_tarp.prepare_inputs(&ports, &env).unwrap();
+        without_tarp.prepare_inputs(&ports, &env).unwrap();
+        let mut out_with = DomainUpdate::empty(THERMAL);
+        with_tarp.integrate(&ports, &env, &mut out_with).unwrap();
+        let mut out_without = DomainUpdate::empty(THERMAL);
+        without_tarp
+            .integrate(&ports, &env, &mut out_without)
+            .unwrap();
+        let with = with_tarp.snapshot_state();
+        let without = without_tarp.snapshot_state();
+        for (idx, tarp) in with_tarp
+            .config()
+            .interior_convection_surfaces
+            .iter()
+            .enumerate()
+        {
+            let actual_q =
+                without.last_u[tarp.surface_input_col] - with.last_u[tarp.surface_input_col];
+            let surface_temp = tarp.r_th_k_w * with.last_u[tarp.surface_input_col];
+            let delta_t = surface_temp - with.x[tarp.zone_state_row];
+            let prepared =
+                hares_physics::film_coefficients::InteriorConvectionPrepared::new(tarp.tilt_deg);
+            let expected_q =
+                (prepared.h_w_m2_k(delta_t) - tarp.h_static_w_m2_k) * tarp.area_m2 * delta_t;
+            assert!(
+                (actual_q - expected_q).abs() < 1e-8,
+                "open_fraction={open_fraction} surface {idx}: committed TARP flux {actual_q} W \
+                 does not satisfy backward-Euler balance {expected_q} W"
+            );
+        }
     }
 }

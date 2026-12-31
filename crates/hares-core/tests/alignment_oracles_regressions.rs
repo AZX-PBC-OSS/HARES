@@ -413,10 +413,12 @@ fn ochre_ashp_fixture_total_shape_and_timing_aligns() {
         activity_center_index(&actual_heat).expect("actual heating series must not be empty");
     // Regression anchor: the unified 60 s load-to-setpoint control holds the
     // heating setpoint from the cold-start first step, so the heater draws its
-    // power at the start of the hour (activity centre 6) rather than tracking
-    // OCHRE's 60 s deadband bang-bang drift (the reference centre is step
-    // 37.3). The previous non-ideal cycling path measured centre 31.
-    let expected_center: usize = 6;
+    // power earlier than OCHRE's 60 s deadband bang-bang drift (the reference
+    // centre is step 37.3). The interior TARP path measured centre 6, and the
+    // exact-T^4 interior longwave with dynamic ISO 15099 window interior
+    // convection re-measured the activity centre at step 20. The previous
+    // non-ideal cycling path measured centre 31.
+    let expected_center: usize = 20;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "ASHP HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"
@@ -434,9 +436,11 @@ fn ochre_minisplit_fixture_total_shape_and_timing_aligns() {
         .expect("MSHP Heater Electric Power channel must be present");
     let actual_center =
         activity_center_index(&actual_heat).expect("actual heating series must not be empty");
-    // Continuous ideal-mode ER fill removes the late full-rated backup peaks,
-    // moving the heating activity centre to step 8.
-    let expected_center: usize = 8;
+    // Continuous ideal-mode ER fill removes the late full-rated backup peaks;
+    // the interior TARP path measured the activity centre at step 8, and the
+    // exact-T^4 interior longwave with dynamic ISO 15099 window interior
+    // convection re-measured it at step 22.
+    let expected_center: usize = 22;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "minisplit HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"

@@ -7,6 +7,7 @@ frequency = { minutes = 15 }
 selection = "verbosity-2"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2018-01-01T00:00:00-08:00"
 duration = 172800
 time_res = 300

@@ -1050,6 +1050,7 @@ impl Equipment for ElectricBoiler {
             signal,
             self.rated_capacity_w,
             forced_off,
+            self.mode_override,
         );
         Ok(())
     }
@@ -1095,6 +1096,7 @@ impl Equipment for ElectricBoiler {
                 self.use_ideal,
                 self.rated_capacity_w,
                 solved_capacity_w,
+                self.mode_override,
             )
     }
 
@@ -1929,6 +1931,7 @@ impl Equipment for GasBoiler {
             signal,
             self.rated_capacity_w,
             forced_off,
+            self.mode_override,
         );
         Ok(())
     }
@@ -1974,6 +1977,7 @@ impl Equipment for GasBoiler {
                 self.use_ideal,
                 self.rated_capacity_w,
                 solved_capacity_w,
+                self.mode_override,
             )
     }
 

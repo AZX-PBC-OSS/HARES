@@ -1546,4 +1546,57 @@ mod tests {
             "the failure names the scale defect and equipment: {err}"
         );
     }
+
+    #[test]
+    fn forced_heating_with_zero_solved_capacity_reports_delivery() {
+        use hares_equipment::{
+            ElectricBaseboardConfig, EquipmentConfig, EquipmentRegistry, HvacSetpointConfig,
+        };
+        use hares_types::ControlSignal;
+
+        let env = multi_zone_env();
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            ElectricBaseboardConfig {
+                equipment_id: None,
+                zone_id: Some(1),
+                capacity_w: 3_000.0,
+                eir: 1.0,
+                fraction_load_served: None,
+                setpoint: HvacSetpointConfig::default(),
+            },
+        )
+        .expect("typed baseboard config");
+        let mut unit = EquipmentRegistry::new()
+            .create("Electric Baseboard", cfg.clone())
+            .expect("baseboard created");
+        unit.init(&cfg, &env).expect("baseboard initializes");
+        unit.prepare_control(&env);
+        unit.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .expect("mode override accepted");
+        unit.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .expect("ideal request accepted");
+        let _ = unit.update_control(&env);
+
+        let equipment: Vec<Box<dyn Equipment>> = vec![unit];
+        let mut actor = SolverFeedbackActor::new();
+        actor.push_pending(PendingIdealCapacity {
+            equipment_index: 0,
+            zone: None,
+            target_c: 21.0,
+            capacity_w: 0.0,
+            degraded: false,
+        });
+        assert!(
+            actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true]),
+            "forced heating delivers its full-duty fallback at zero solved capacity, so the \
+             delivery interlock and telemetry must agree"
+        );
+    }
 }

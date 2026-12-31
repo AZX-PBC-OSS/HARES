@@ -287,9 +287,13 @@ their staging lockouts). Cooling counts these dispatch-starved steps in
 For non-forced ideal control, an arrived zero or wrong-sign request is an
 authoritative off step; during an active forced heating call only a strictly
 positive request is authoritative, and a zero or wrong-sign request takes the
-forced heat-pump full-duty fallback. Heating engages from inside the thermostat
-deadband when a request arrives, and cooling keeps its latch gate; both are
-intentional.
+forced full-duty fallback (with forced ER backup sized at rated capacity, the
+matching delivery predicate and dynamic-duct preview reporting it). The forced
+heating modes are `Heating`/`On` for simple heating and
+`HeatingHP`/`HeatingER`/`HeatingHPAndER` for heat pumps; a non-heating override
+does not create that exception, so an arrived zero or wrong-sign request still
+holds the unit off. Heating engages from inside the thermostat deadband when a
+request arrives, and cooling keeps its latch gate; both are intentional.
 
 OCHRE's own control law differs by resolution, and an earlier revision of
 this section cited it wrongly: OCHRE defaults `use_ideal_capacity` to true
@@ -3301,10 +3305,25 @@ first models a different case; the second expresses the off-state as a
 temperature the case does not declare and silently changes behaviour
 when a case's zone exceeds it.
 
+The combination mode: ASHRAE 140 Section 7.2.2.1.5 specifies the fan flow
+"in addition to specified infiltration", so the fixture's
+`[ventilation] combination = "additive"` selects
+`ScheduledVentilationCombination::Additive`: the unbalanced airflow term is
+`(q_inf + q_nat) + q_forced` (0.4731 + 0.0180 = 0.4911 m3/s for Cases 650
+and 950, 3.73 percent above the quadrature `sqrt(0.0180^2 + 0.4731^2) =
+0.47344 m3/s`). The field is optional and defaults to
+`ScheduledVentilationCombination::Quadrature`, the OCHRE Pythagorean
+combination every fixture without the key keeps bitwise. The combination is
+separate from `MechanicalVentilationParams::balanced`, which owns ERV/HRV
+recovery balance: a balanced system always uses the recovery form
+`(q_inf + q_nat) + q_forced * (1 - recovery)`, whatever the combination
+field says. Under `Additive` the component flows stay unscaled, so
+`h_infiltration_w_k + h_natural_w_k + h_forced_sensible_w_k` still equals
+`h_inf_w_k`.
+
 Source: ANSI/ASHRAE 140-2017 (as amended) Sections 5.2.2.1.5.1.1,
-5.2.2.1.5.2 and Table 5-160; the engine's ventilation combination is
-unchanged (the OCHRE quadrature for an unbalanced fan,
-`docs/thermal-envelope-solver.md`).
+5.2.2.1.5.2 and Table 5-160, and Section 7.2.2.1.5's additive night
+ventilation combination; `docs/thermal-envelope-solver.md`.
 
 ## The envelope's RC split resolves every layer at three sub-layers per diurnal penetration depth
 
@@ -3670,10 +3689,14 @@ wrong) and keeping the temperature-keyed branch, which flipped a
 garage floor's film with the garage's temperature and put the reduced
 branch on it only in winter.
 
-The alternatives
-rejected: the per-step TARP form (the registered production-disabled
-model, its own bench cost) and OCHRE's clamped-ΔT frozen form (the
-D-031 record).
+Production runs the unified two-sided StarMesh Schur/Norton TARP
+projection described in D-031 and `docs/thermal-envelope-solver.md`: every
+conditioned interior RC surface reconstructs its surface temperature from the
+floating-surface Schur map and applies the EnergyPlus detailed interior TARP
+coefficient for both signs of the surface-air difference. The ASHRAE Simple
+film remains the A-matrix linearization baseline; the retired per-step
+diagnostic form and OCHRE's clamped-delta frozen form remain recorded in
+D-031.
 
 ## The scheduled ventilation flow's conductance joins the discretized RC model
 
@@ -3700,7 +3723,12 @@ the retained airflow density without re-discretizing the variants or
 replacing the live thermal or ground-domain state. The thermal snapshot
 carries the live roster's shared balance and direction as well as its flows
 and recovery efficiencies, so restoring after a live roster change resumes
-the written configuration rather than the rebuilding solver's defaults.
+the written configuration rather than the rebuilding solver's defaults. For
+the thermal state the combination mode (`ScheduledVentilationCombination::Additive`
+or the default quadrature) enters through `h_inf_w_k`: the coupling subtracts
+the variant's baked fan conductance from it, so the additive total is carried
+as the variant plus the residual with no double-counting, and the component
+conductances still partition it.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -4926,7 +4954,7 @@ manifests re-captured (`consumer_shape_900s`, `der_pv_battery_900s`,
 stayed bitwise identical. See `docs/alignment/DIVERGENCES.md` D-048. The
 production Kiva domain's measured impact is recorded below.
 
-## Under-slab insulation sits below the concrete, and the StarMesh slab surface injection and upward floor buoyancy are exact
+## Under-slab insulation sits below the concrete, and the StarMesh surface injection is exact
 
 Two slab-assembly decisions follow from the same single-source-of-truth
 rule.
@@ -4940,47 +4968,93 @@ the concrete mass stays thermally coupled to the room instead of being
 split off from it by insulation above it, matching OpenStudio-HPXML's
 `apply_kiva_foundation_slab` exterior-to-interior stack.
 
-Second, an eligible `BoundaryType::Slab` surface in StarMesh mode receives
-the exact Schur/Norton injection of its floating surface node
+Second, every conditioned interior RC surface in StarMesh mode receives the
+exact Schur/Norton injection of its floating surface node
 (`BuildingRC::surface_schur_maps`): the reduced weights `W_I` and the
 Thevenin terms are computed once at assembly using one `G_FF` LU
 factorization per component and one solve per mapped surface, the
-slab's existing input column is filled with `W_I[:, s] / C_i`, and its
+surface's existing input column is filled with `W_I[:, s] / C_i`, and its
 interior radiant fraction is one so solar and radiant ports deposit once
 into that column. This replaces the two-path convection-only divider,
 which ignored the surface-to-star radiation path (`G_rad`); it adds no
-state, no input column, and no hot-loop allocation. `ScriptF`, every
-non-slab surface, dirt and unconditioned slabs, and the synthetic BESTEST
-`Floor` boundaries keep the established divider.
+state, no input column, and no hot-loop allocation. `ScriptF`,
+unconditioned-zone surfaces, and massless non-ground boundaries keep the
+established divider.
 
 Because the exact injection has a direct zone-air component, the zone-air
 balance accounting (`ZoneExchangeRow::env_col_coeffs`) now includes every input column
 with a nonzero `B_d` row, so the direct Norton surface columns add no
 spurious `zone_air_balance_residual_w`.
 
-A sunlit floor can be warmer than the indoor air while its concrete core
-is still colder, so the A-matrix's frozen winter downward `0.948
-W/(m^2*K)` film understates the interior convection. The solver adds a
-conservative backward-Euler TARP upward projection (`h_up = c_up
-dT^(1/3)`, `c_up = 9.482 / (7.238 - |cos(tilt)|)`) when the reconstructed
-surface temperature (including the `R_th_ss Q_s` solar and radiant lift)
-exceeds the zone air. The projection transfers equal and opposite watts
-between the surface and zone-air input columns, so the First-Law identity
-holds exactly, and it contracts the surface-air difference rather than
-amplifying it. The static film and the ZOH/LU reuse are left in place;
-only the upward excess above the static value is projected. The
-inside-face floor heat-gain diagnostic uses the same corrected Schur
-surface, so its reported convection includes the projected transfer. The
-pre-buoyancy input vector rides the thermal snapshot
-(`floor_buoyancy_pre_u`) so the first post-restore ideal-capacity solve
-matches the continuous run, which bumps `CHECKPOINT_VERSION` to 33 and the
-thermal snapshot schema to 4. Design-day window solar follows the same
-prepared interior distribution as the runtime, and design-day equipment
-autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
-runs the same projection and ideal-capacity fold against a scratch copy of
-the solver, so design-day sizing includes the upward transfer the runtime
-delivers (the `dc_gain_autosize` entry points do not apply the floor-buoyancy
-projection).
+The original floor-only projection addressed a sunlit floor warmer than the
+indoor air while its concrete core was still colder, using a conservative
+backward-Euler TARP upward term above the A-matrix's frozen winter downward
+`0.948 W/(m^2*K)` film. The next section records the generalization of that
+projection to a unified two-sided TARP correction across every conditioned
+interior RC surface. The pre-projection input vector still rides the thermal
+snapshot as `floor_buoyancy_pre_u` (the field name retained for compatibility)
+so the first post-restore ideal-capacity solve matches the continuous run;
+design-day window solar follows the same prepared interior distribution as
+the runtime, and design-day equipment autosizing
+(`autosize_design_day_heating` / `autosize_design_day_cooling`) runs the same
+projection and ideal-capacity fold against a scratch copy of the solver (the
+`dc_gain_autosize` entry points do not apply the projection).
+
+## Unified two-sided StarMesh Schur/Norton interior TARP convection
+
+Every conditioned interior RC surface in StarMesh mode shares one interior
+convection model: `InteriorConvectionSurface` carries the exact Schur/Norton
+surface reconstruction, the surface area, the outward-normal tilt, the static
+ASHRAE Simple film the A-matrix freezes, and the self Thevenin resistance.
+`InteriorConvectionPrepared` (`hares-physics/src/film_coefficients.rs`) holds
+the prepared interior TARP enhanced/reduced slopes matching EnergyPlus
+`CalcASHRAEDetailedIntConvCoeff` and clamps the coefficient from below at
+`TARP_LOW_H_CONV_LIMIT_W_M2_K = 0.1` (`DataHeatBalance.hh` `LowHConvLimit`).
+Vertical surfaces use 1.31; non-vertical surfaces select the enhanced
+`9.482 / (7.238 - |cos(tilt)|)` or reduced `1.810 / (1.382 + |cos(tilt)|)`
+branch from the sign of `(T_air - T_surface) * cos(tilt_outward)` so floors,
+ceilings, walls, and tilted surfaces all follow the same signed-cosine rule.
+
+The projection applies `delta_h = h_live - h_static` as an equal-and-opposite
+transfer between the surface and zone-air input columns, so the First Law
+holds exactly. The backward-Euler balance
+
+```
+x + r_eff * A * (h_live(x) - h_static) * x = x0
+```
+
+is solved by `solve_interior_tarp_convection` in the cube-root coordinate
+with a safeguarded Newton solve and an explicit residual check. The Thevenin
+condition `1 - r_eff * A * h_static > 0` guarantees a positive coefficient for
+every positive `h_live`, making both `h_live > h_static` and
+`h_live < h_static` unconditionally stable at any timestep; the root always
+preserves the sign of the unaugmented difference. There is no activation
+threshold and no withheld negative correction, so walls and ceilings at low
+delta-T and sunlit warm surfaces both correct the frozen film.
+
+For uncoupled solves, the `N_surf x N_surf` port interaction response
+`R_port` and the unit transfer responses are precomputed at construction for
+the base model and each scheduled-flow variant, adding zero Woodbury columns
+(so Cases 195 and 395 remain zero-column-coupling controls). When column
+couplings are active, the same response matrix is assembled from the active
+Woodbury transfer responses. A deterministic damped Newton solve converges
+the coupled multi-surface system against an explicit flux residual, with the
+bounded Gauss-Seidel solve retained as a fallback. Both paths fail closed with a typed error on invalid
+resistance, Thevenin violation, or non-convergence. The ideal-capacity solve
+folds the nonlinear transfer into its target zone input with a fused
+block-ordered Newton solve and the nested safeguarded capacity root as a
+fail-closed fallback; design-day sizing uses the same fold. The inside-face
+boundary diagnostic reconstructs the same Schur surface and evaluates the
+same prepared TARP coefficient.
+
+The dead explicit `PerStepTarp` runtime path is retired: `FilmCoefficientModel`,
+`InteriorConvectionInjection`, diagonal convection coupling entries, and the
+legacy identity-coupled stepping branches are removed.
+`ThermalSnapshot::last_diag_coupling` remains in the v11 snapshot wire
+layout for schema compatibility, is always serialized as `None`, and fails
+closed at restore if a payload supplies `Some(_)`; the schema versions stay
+`CHECKPOINT_VERSION = 45`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 11`, and
+`ENVELOPE_VERSION = 4`.
 
 ## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
 
@@ -5050,8 +5124,8 @@ convection, LWR, and interior solar distribution. The experimental
 `ScriptF` interior-LWR path is completed alongside: unconditioned material
 nodes receive their `inner_wiring` and inter-zone boundaries their
 `outer_wiring` `B_c` columns and `surfaces_by_zone` registration; and
-`BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
-`schur_slabs` guard explicitly on `is_indoor_interior` so the extended
+`BoundaryDiagnosticInfo::RCNode`, `interior_convection_surfaces`, and the
+Schur surface wiring guard explicitly on `is_indoor_interior` so the extended
 wiring never leaks unconditioned enclosed-zone surfaces into indoor
 diagnostics.
 
@@ -6216,14 +6290,15 @@ The zone air balance closes exactly on the coupled paths:
 `zone_air_balance_residual_w` reads the committed step's own discrete
 operator rows with the committed coupling corrections absorbed into the
 effective input vector and stays below `1e-10 W` on free-float and
-conditioned steps, on both the Woodbury and the legacy `PerStepTarp`
-diagonal paths. Airflow diagnostics report the same split they always did
+conditioned steps on both the coupled Woodbury and uncoupled paths. Airflow
+diagnostics report the same split they always did
 (residual plus the variant's baked share summing to the committed total),
 evaluated at the committed post-step temperature.
 
 The persisted state layout is versioned explicitly: `ThermalSnapshot.last_coupling`
 is retyped to the coupling records with an optional `last_diag_coupling` beside
-it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+it retained for wire compatibility (the retired `PerStepTarp` path always
+serializes it as `None`), `THERMAL_SNAPSHOT_SCHEMA_VERSION`
 advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
 `40` (the port-share repair below adds the prepare non-HVAC port input
 vector, the full-column late-arrival delta, the non-port environmental
@@ -6294,8 +6369,8 @@ previous delta to a prepared background and nets the zone column's prepared
 plus late shares. An integrated background already contains that delta, so a
 solve between integrate and the next prepare does not add it again. That
 full-column late estimate lands repeated late radiant and shortwave gains on
-target just as the zone-column terms do. When floor buoyancy surfaces are
-configured, the ideal solve's background and both buoyancy capacity folds
+target just as the zone-column terms do. When interior convection surfaces are
+configured, the ideal solve's background and the convection capacity fold
 read that prepared-plus-late background, so late radiant and shortwave slab
 gains net the same way and a restored snapshot matches the live solve bit for
 bit. The previous integrate's
@@ -6320,7 +6395,7 @@ environmental zone-column injection and the explicit three-phase input
 state).
 
 With the combined live exterior convection, ideal-capacity netting, and
-floor-buoyancy late-gain repairs, the re-measured BESTEST rows in
+interior-convection late-gain repairs, the re-measured BESTEST rows in
 `tests/bestest/mod.rs` are the values above; Cases 195 and 395 remain
 structural zero-column-coupling controls (no active column couplings), and no
 ASHRAE 140 band was widened.
@@ -6353,7 +6428,7 @@ zone below the thermostat cut-out and drop ideal cooling for a full step.
 `ThermalSolver::refresh_prepared_port_inputs` recomputes the current non-HVAC
 port-only vector through the same injection traversal as the prepare build,
 stages the per-column delta into the prepared background (or the
-floor-buoyancy pre-transfer vector, leaving the projected `last_u` to the
+interior-convection pre-transfer vector, leaving the projected `last_u` to the
 upcoming integrate), clears the late-arrival delta, and leaves the shared
 prefix to refill on the next ideal solve while the cached `N·x`, the airflow
 and environment captures, and the Woodbury factorization stay intact. Both
@@ -6382,7 +6457,7 @@ deferred ideal-capacity pass when the scheduled phase left it for later and
 owns the open-window delivery latch that closes the windows and re-solves once
 when ideal delivery is available. Repeated ideal-capacity solves in
 one prepared step reuse the target-independent scalar-tail gain and
-effective-gain and the single-surface floor-buoyancy transfer response and
+effective-gain and the single-surface interior-convection transfer response and
 fold coefficients through a cache invalidated on prepare, integrate, active
 model, or coupling changes; the reused values are bitwise identical to
 recomputation. The heat-pump heater's post-dispatch staging refresh advances
@@ -6731,8 +6806,10 @@ classified non-annual instead of misaligning dates after the gap.
 The dwelling RC stack keeps each slab's real concrete, carpet, and
 whole-slab insulation layers and each below-grade wall's typed materials,
 insulation, and finish. ISO `r_fictitious` and `z_eq` are removed only for
-Kiva-coupled slabs and walls; programmatic `Floor` boundaries and BESTEST
-stay on `GroundDriver::LegacyKusuda`, so BESTEST is bitwise unchanged.
+Kiva-coupled slabs and walls; programmatic `Floor` boundaries stay on
+`GroundDriver::LegacyKusuda` unless their exterior zone is explicitly
+`Outdoor`. The BESTEST raised floor declares `exterior_zone = "Outdoor"`
+and is covered by the Section 7 conformance section below.
 `GroundDomain2D` is a deterministic `GroundDriver::KivaInterface` driver
 preserving the 99-driver bound and reserved-node collision guards. The
 prepared-port refresh helpers `ThermalSolver::refresh_prepared_port_inputs`
@@ -6782,7 +6859,7 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-11 and `CHECKPOINT_VERSION` is 44 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
+11 and `CHECKPOINT_VERSION` is 45 (`HARESFS\0 ENVELOPE_VERSION` is 4); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
@@ -6867,9 +6944,11 @@ Year 2 dehumidifier from 589.686 to 403.030 kWh (-31.65 percent). Indoor
 trace records re-pin under the unchanged 2 percent two-sided margin (48 h
 heating 22.7712 to 24.8884 kWh, worst 6 h 2.2492 to 2.1208 C, 48 h mean
 0.4836 to 0.4492 C, overnight worst 1.1470 to 1.1403 C, overnight mean
-0.4600 to 0.4315 C), and the observe-build conditioned ideal winter oracle's
-500 W ballpark heating bound moves to 600 W for the measured 489 W compact-Kiva
-floor-coupling difference (total heating-mean delta 543 W).
+0.4600 to 0.4315 C). The observe-build conditioned oracle's compact-Kiva
+floor-coupling difference measures 489 W (total heating-mean delta 543 W);
+the current comparison isolates the documented named model differences per
+scenario and season and holds the residual to the 600 W gross-regression
+bound.
 The measured intrinsic Kiva cost is 0.72 microseconds per
 `kiva_2d/adi_step` on the slab geometry, 0.92 microseconds per
 `kiva_2d/adi_step_basement` on the 194-cell basement geometry, and 0.26
@@ -6944,9 +7023,83 @@ moves to 0.1540 kWh below 0.1921, and Case 600 February 1 RMSE moves to
 0.2425 kWh below 0.4194. The remaining out-of-band rows (600 heating, 640
 heating energy, 900 heating, 920 heating, 195 heating, 950 cooling, and
 Case 900 July 14 RMSE) stay on their measured drift baselines or records
-with no band widened. The OCHRE reference runner, synced to the same floor
-row, moves to 4402.01 kWh heating inside [3993, 4504] and 5475.98 kWh
-cooling inside [5432, 6162].
+with no band widened. At that pre-conformance point the OCHRE reference
+runner, synced to the same floor row, measured 4402.01 kWh heating inside
+[3993, 4504] and 5475.98 kWh cooling inside [5432, 6162]. The Section 7
+conformance correction below re-measures both rows.
+
+## The BESTEST Section 7 fixtures declare the conformant raised floor and typical-year inputs
+
+All ten active BESTEST fixtures (`tests/fixtures/bestest/{195,395,600,600ff,640,650,900,900ff,920,950}.toml`)
+now declare the ASHRAE 140-2017 Addendum a Section 5.2.1 and 140-2023
+Section 7.2.1.5 conformance contract, evaluated through the same production
+solver path at the suite's 3600 s step:
+
+- **Raised floor:** `exterior_zone = "Outdoor"` with no Kusuda or Kiva
+  ground coupling, zero underside solar absorptance, the case's exterior
+  emittance, `Rough` exterior texture, and a wind-sheltered underside
+  (`exterior_wind_factor = 0.0`). The floor's stored
+  `solar_absorptance`/`emittance` pair remains the interior-face optics
+  (interior floor absorptance `0.6`, interior emittance `0.1` on Case 195
+  and `0.9` on the others), so the underside no longer reads the interior
+  floor absorptance. The optional per-boundary `BoundaryExteriorOverride`
+  carries these exterior-face fields; its fields default to `None`, so every
+  non-BESTEST boundary keeps its shared optics, material-derived roughness,
+  and terrain/height wind factor unchanged. Dynamic zero-wind natural
+  exterior convection is used (Section 5.2.1.9.3a permitted route), not the
+  Table 5-7 constant alternative. The existing tilt-180 exterior longwave
+  formula exchanges with surrounding ground at the ambient/outdoor air
+  temperature (`sky_view_factor(180) = 0`, `beta(180) = 0`); a behavioural
+  pin in `crates/hares-envelope/src/longwave_radiation.rs` locks it.
+- **Typical-year horizon:** every active fixture starts at
+  `2023-01-01T00:00:00-07:00` with `duration = 31536000`, so the non-leap
+  year runs `clock.total_steps() == 8760` and includes Dec 31. The previous
+  leap-2024 start with the typical-year Feb 29 skip ran only 8736 steps and
+  omitted the EPW's coldest day.
+- **Underfloor insulation minimum mass:** the `1.003 m`/`1.007 m` underfloor
+  insulation layer declares the Table 5-2 footnote b (and high-mass Tables
+  5-28/5-32) minimum density/specific heat `0/0` on all ten fixtures. Its
+  zero-capacitance chain node is conservatively floored at
+  `MIN_CAPACITANCE_J_K = 1,000 J/K` by the assembly, so the lightweight floor
+  carries three RC nodes (the timber's two diurnal sub-layers plus the
+  floored insulation node; the timber layer carries 936,000 J/K at 48 m2)
+  and the heavyweight floor keeps its concrete mass.
+- **Exterior texture:** ASHRAE 140 Table 5-6 declares walls, roof, and raised
+  floor `Rough`. The fixtures carry `exterior_roughness = "Rough"` on the
+  owning boundary override rather than relabelling the HPXML
+  `outside_material` (`wood shingles or shakes` keeps its EnergyPlus
+  material roughness mapping in `film_coefficients.rs`), and all opaque
+  exterior surfaces assemble with DOE-2 roughness factor `1.67`.
+- **Site metadata:** the ten fixtures declare
+  `[simulation.site_location]` latitude `39.833`, longitude `-104.6509`, and
+  elevation `1650.0` from normative Table A1-1 (the Denver EPW header rounds
+  the coordinates to `39.83` and `-104.65`), instead of the stale synthetic
+  `1609 m / 39.76 / -104.86` hardcode. The
+  resolved site carries these values and a standard-time offset `-7.0`; the
+  1650 m pressure is 0.506% below the 1609 m value and moves the
+  fan/infiltration and zone-capacitance rows accordingly.
+- **`ground_temp_c` with `epw_path`:** a declared
+  `[weather] ground_temp_c` now replaces the parsed EPW ground series instead
+  of being silently ignored (`crates/hares-core/src/dwelling/synthetic.rs`).
+
+The current measured rows and named limitations are recorded in the measurement ledger under "The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection" below.
+
+Pinning tests: `tests/bestest/mod.rs` (`zero_ulp_pin`, `drift_baseline`,
+the 8760-step residual loop, and the 900FF extremes), `tests/bestest/conformance.rs`
+(8760 steps, raised-floor boundary at the assembled solver, separate
+interior floor optics, Rough exterior texture, resolved site metadata),
+`tests/bestest/material_check.rs` (0/0 underfloor mass, RC node count, optics),
+`crates/hares-core/src/dwelling/envelope_lut.rs`
+(`raised_floor_exterior_override_zeroes_static_wind_and_sets_roughness`),
+`crates/hares-core/src/dwelling/synthetic.rs`
+(`synthetic_ground_temp_override_applies_with_epw_path`),
+`crates/hares-envelope/src/longwave_radiation.rs`
+(`tilt_180_exterior_longwave_exchanges_with_ground_at_air_temperature`),
+`tests/bestest_strict_b8.rs`, `tests/bestest_strict_b8/residual_arms.rs`,
+`tests/python/test_ochre_bestest_600.py`, and the OCHRE script identity
+checks. `CHECKPOINT_VERSION` (45), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (11),
+and `ENVELOPE_VERSION` (4) are unchanged; production goldens are not
+recaptured here.
 
 ## Doorway buoyancy mixing couples simultaneously through the thermal, humidity, and ideal-HVAC solves
 
@@ -6969,11 +7122,9 @@ singularity; the same dry-air mass flow carries water vapour.
 
 The conductance is frozen once at step start (a single pass, no Picard
 iteration). The thermal step composes the doorway exchange with the live
-full-column Woodbury operator, or with the experimental `PerStepTarp` diagonal
-operator when that path is selected, through the fixed operator's Green's
-response so infiltration-versus-doorway and conduction-versus-doorway splitting
-errors are eliminated and the committed sensible flows are pairwise equal and
-opposite. The humidity solver consumes those shared dry-air mass flows in a
+full-column Woodbury operator through the fixed operator's Green's response so
+infiltration-versus-doorway and conduction-versus-doorway splitting errors are
+eliminated and the committed sensible flows are pairwise equal and opposite. The humidity solver consumes those shared dry-air mass flows in a
 simultaneous symmetric positive-definite M-matrix solve with a preallocated
 flat Cholesky factor, publishes each exchange's moisture mass flow, and clamps
 zone humidity ratios to saturation only after the solve. The joint `K x K`
@@ -7460,3 +7611,485 @@ Pinning tests: `crates/hares-equipment/src/hvac/multi_head/tests.rs`,
 `crates/hares-equipment/src/hvac/multi_head/controls.rs`,
 `crates/hares-equipment/src/hvac/multi_head/checkpoint.rs`, and
 `crates/hares-core/tests/multi_head_runtime.rs`.
+
+## The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection
+
+The StarMesh A-matrix bakes interior radiation conductances linearised at
+293.15 K and the simple-window decomposition bakes one static interior
+film into each glass node. The production solver now reconstructs every
+conditioned interior RC surface and conditioned exterior window glass node
+from its construction-time floating-surface Schur map and injects the
+nonlinear delta per step in two ordered projections:
+
+- **Exact-T^4 interior longwave (L):** for each zone's area-and-emissivity
+  weighted StarMesh radiation enclosure (`InteriorRadiationEnclosure`),
+  the exact T^4 radiosity net flux `q_i = w_i sum_j(ea_j T_j^4) - ea_i
+  T_i^4` is evaluated at the reconstructed surface temperatures and
+  injected as the delta from the baked 293.15 K linearised flux. The
+  enclosure preserves the existing area-weighted topology and the
+  `EMISSIVITY_WINDOW = 0.84` glass edge; no uniform `T_ref` or `h_rad`
+  scaling and no ScriptF outdoor-driving-temperature arm is used. The
+  correction is solved to its fixed point with guarded Anderson(1) vector
+  acceleration and a 1e-9 W residual tolerance; invalid shapes or non-finite
+  temperatures fail closed or reject the construction metadata.
+- **Dynamic ISO 15099 window interior convection (W):** each conditioned
+  exterior window glass node receives one dedicated input column
+  (Norton weights from its floating-surface Schur map), and each step
+  evaluates the ISO 15099 section 8.3.2.2 interior natural-convection
+  coefficient at the reconstructed glass and zone-air temperatures, the
+  site pressure, the solved zone humidity ratio, the existing moist-air
+  density helper, and the dry-air/water-vapour specific-heat mixture. The
+  film uses the general window height (an explicit fixture height when
+  present, otherwise `NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M =
+  1.2192 m`; no BESTEST-only 2.0 m special) and applies the equal-and-
+  opposite delta from the static decomposition film. Window emissivity is
+  the unified 0.84 policy on both the U-factor decomposition and the
+  StarMesh edge.
+- **Combined ideal-capacity fold:** the conditioned-zone ideal capacity is
+  solved against the exact combined L+W and unified two-sided TARP
+  response so a delivered capacity lands the zone on the declared
+  thermostat bound. The opaque TARP reconstruction includes the window
+  glass-node sibling sources, so its backward-Euler flux closes at the
+  fully reconstructed final state on both uncoupled and Woodbury-coupled
+  paths. Design-day sizing uses the same fold against its scratch solver.
+  The pipeline defers the nonlinear projection from the pre-dispatch
+  prepare vector to the post-dispatch integrate phase. The capacity result
+  is cached for exact-key integrate replay; a replay miss invalidates that
+  result and solves cold, so a capacity solve's cache history cannot change
+  the delivered state. The hot path remains allocation-free. Restore
+  invalidates those result and warm caches before adopting the checkpoint's
+  thermal state, and a failed prepare or integrate restores the committed
+  pressure and humidity capture with the other rolled-back inputs. The
+  construction validates the initial window-film environment, and the
+  environment-aware restore seam
+  (`ThermalSolver::restore_state_with_environment`, used
+  by both dwelling checkpoint restore paths) rejects missing zones and
+  invalid (non-finite or non-positive pressure, or non-finite or negative
+  humidity) film inputs before mutation, then captures the staged
+  checkpoint site pressure and solved zone humidity before any
+  post-restore ideal-capacity solve, so dynamic window-film continuation
+  stays bitwise identical; a snapshot-only `restore_state` leaves those
+  environment inputs at construction-time values. Window heat-gain
+  diagnostics include both dynamic interior corrections at the committed
+  glass and zone temperatures, and massless Kiva ground drivers include the
+  corrected window-glass source in their implicit interface solve.
+- **Performance constraints:** all response columns, sensitivities,
+  geometry, enclosure coefficients, and scratch buffers are preallocated
+  at construction; the per-step path performs no heap allocation, no
+  schema or version change (`THERMAL_SNAPSHOT_SCHEMA_VERSION` 11,
+  `CHECKPOINT_VERSION` 45, `ENVELOPE_VERSION` 4), and the checkpoint
+  restore path stays bitwise identical.
+
+Measured on the ten active BESTEST fixtures (8760 hourly steps, exact annual
+values rounded here):
+
+| Case | Annual heating (kWh) | B8 band | Annual cooling (kWh) | B8 band | Peak/min (C) |
+| --- | ---: | --- | ---: | --- | --- |
+| 195 | 4069.212994 | [3951, 4217] in | 600.081365 | [592, 712] in | 20.00 / 20.00 |
+| 395 | 4637.335136 | [4565, 5145] in | 10.729808 | [4, 21] in | 27.00 / 20.00 |
+| 600 | 4434.271977 | [3993, 4504] in | 5940.353075 | [5432, 6162] in | 27.00 / 20.00 |
+| 600FF | 0 | [0, 0] in | 0 | [0, 0] in | 67.02 / -13.09 |
+| 640 | 2747.273725 (energy) | [2403, 2682] +65.27 over | 5702.961416 | no B8 cooling band | 27.00 / 10.00 |
+| 650 | 0 | [0, 0] in | 4858.870398 | [4186, 4945] in | 35.65 / -18.17 |
+| 900 | 1768.077123 | [1379, 1814] in | 2439.531559 | [2267, 2714] in | 27.00 / 20.00 |
+| 900FF | 0 | [0, 0] in | 0 | [0, 0] in | 44.82 / 0.77 |
+| 920 | 3411.801428 | [2956, 3607] in | 2793.316344 | [2549, 3128] in | 27.00 / 20.00 |
+| 950 | 0 | [0, 0] in | 696.616237 | [586, 707] in | 34.35 / -13.59 |
+
+Case 900FF minimum enters [0.6, 2.2] C at 0.773108 C (+0.173108 K margin);
+Case 600 heating and Case 900 heating enter their B8 bands; Case 640
+heating energy is the only remaining B8 residual (2747.274 kWh, +65.274
+over 2682) and keeps the heating disposition open. All 15 evaluated A3 rows are WITHIN, both A3 groups remain REFUSED only for the unchanged
+incomplete fixture set, 900C 2439.532 is inside [2350, 2600], R900 0.0760 <
+0.0967, R600 0.0797 < 0.1921, and every default timestep-sweep metric stays
+within the unchanged 5 percent bound. Case 950 annual cooling 696.616 <= 707
+is an Annex B8 band [586, 707], not an Annex A3 row.
+No BESTEST band, drift tolerance, fixture U/SHGC, schema, or golden file was
+changed.
+
+A named limitation of the current shortwave model is the absent absorbed-zone
+solar split: transmitted solar is distributed across interior surfaces by
+area-weighted absorptance without a separate absorbed-zone partition, and
+`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. The current
+Case 950 annual cooling 696.616 kWh sits inside its Annex B8 band [586, 707]
+(the Annex A3 Case 950 row is the Case 950 - Case 900 cooling difference),
+Case 900 July 14 RMSE 0.0760 kWh is below the 0.0967 limit, and Case 900
+annual cooling 2439.532 kWh is inside the A3 [2350, 2600] range. All five heating rows are recorded: Case 600 4434.272 kWh
+inside [3993, 4504], Case 640 2747.274 kWh energy over 2682, Case 900
+1768.077 kWh inside [1379, 1814], Case 920 3411.801 kWh inside [2956, 3607],
+and Case 195 4069.213 kWh inside [3951, 4217]; Case 640 alone remains outside
+B8, so the heating disposition stays open with no constant tuned.
+
+The exact-T^4 and window physics also moves the non-BESTEST recorded pins,
+each re-measured on this tree and locked without weakening a band:
+`tests/parity/metrics.rs` `cz6b_resistance_res_wh` HVAC actual
+5.296925517 -> 5.289248370 kWh and total site actual 5.617285309 ->
+5.609608161 kWh (reference sides and raw divergences 17.14 % / 16.32 %);
+`cz4a_ashp_hpwh_active` attic MAE 1.749375905 -> 1.750248007 C;
+`cz5a_minisplit_gas_wh` peak HVAC actual 11.733299822 -> 11.731578109 kW
+against unchanged 14.809398647 kW (20.78 % raw); `resstock_bldg0112631_24h`
+HVAC actual 44.226860682 -> 43.435736805 kWh (raw divergence 12.25 %), peak
+0.920562882 -> 0.920609974 kW, water-heating actual unchanged at
+12.484825831 kWh; Python 24 h OCHRE parity HARES heating 22.3728 ->
+22.1711 kWh and total 43.7803 -> 43.5786 kWh; and the 48 h thermal trace
+HARES heating 22.8180 -> 22.4908 kWh, worst-6 h 2.2069 -> 2.2277 C, 48 h
+mean 0.4503 -> 0.4542 C, overnight worst 1.1569 -> 1.1581 C, and overnight
+mean 0.4523 -> 0.4572 C. The two-stage HVAC curve test's cooling stage
+capacities move from [1300, 2100] W to [800, 1400] W and its heating stage
+capacities move from [6000, 10000] W to [5500, 9000] W so the high stage is
+still exercised at 60/900/3600 s under the lower design loads; every
+stage-control assertion is unchanged. The
+`alignment_oracles_regressions` cold-start activity centres move from step
+6 to step 20 (ASHP) and step 8 to step 22 (mini-split) under the same
+physics, and the warm-up non-finite regression now matches the live
+interior-exchange `Envelope` error message. The observe-build conditioned
+oracle records the named model difference between HARES and OCHRE per
+scenario and season (for the ideal winter heating mean, 1807.45 W against
+OCHRE's 2543.78 W, a 736.3 W named difference with a 446.4 W compact-Kiva
+floor heat-gain component) and holds the residual to the unchanged 600 W
+gross-regression bound.
+
+The remaining fixture pins that depended on the old load level are
+recalibrated without weakening an assertion: the cz4a diagnostics snapshot
+re-captures from the live run; the autosizing clamp fixture moves to a
+colder pre-dawn January window (January 18 at 05:00) so the clamped
+nameplate stays above the ASHRAE 152 duct validity floor; the two-stage
+HPXML heating fixture nameplate moves from 4000 to 3000 Btu/h so the
+above-top load still reaches the top stage and backup at every resolution;
+the ER lockout fixtures seed the cold-start zone with a 4 C setpoint
+deadband so the backup element runs before the setpoint raise while the
+heat pump alone still lifts the zone during lockout; the heating
+load-fraction fixtures use the colder pre-dawn or evening hours where
+heating demand is live; the humid-summer mini-split latent share re-pins to
+19-21% at the measured 20.37% (central AC 26.35%); and the natural-vent
+60 s window-closure test skips the full-defrost fan-only step when checking
+dynamic-duct exercise.
+
+## Explicit physics profiles: Accurate is the exact default and Fast is a provisional simplified opt-in
+
+`SimulationConfig.physics_profile` selects the physics fidelity profile:
+`accurate` (the default) or `fast`. The value is a closed two-variant enum
+(`hares_input::PhysicsProfile`) with snake_case serde spelling, a stable
+`as_str`/`Display` label, and a `FromStr` error naming both accepted tokens.
+An absent `SimulationConfig` TOML/JSON key resolves to `accurate`; an unknown
+token is rejected; the value always serializes explicitly and travels through
+config, run provenance, replay exports, dwelling checkpoints, fleet snapshots, and golden
+manifest/header identity. No HPXML element, override key, CLI flag,
+environment variable, Cargo feature, or global selector changes it, and a
+fleet never mixes profiles.
+
+`fast` is a first-class typed opt-in inside the same solver, not a separate
+implementation and not a silent downgrade. In this release it is
+**provisional and unadvertised**: it carries no measured validation envelope,
+no BESTEST/A3/EnergyPlus-parity claim, no performance claim, and no committed
+Fast golden fixtures. Its pre-registered validation plan and ceilings are in
+`docs/validation.md`; public Fast acceptance waits for that validation campaign.
+Accurate remains the correctness default. Both profiles keep the same solver,
+the same shared non-interior-exchange physics (exterior skin/convection and
+longwave, solar, infiltration, multi-zone doorway mixing and partitions,
+ground coupling, ducts, HVAC, equipment, and weather), the same closure and
+invariant checks, the same fail-closed validation style, and zero steady-state
+hot-path allocation.
+
+### Accurate exact interior exchange and its boundaries
+
+Accurate is the default profile. Its interior-exchange model is
+EnergyPlus-aligned, not a claim of complete EnergyPlus parity:
+
+- **Interior convection:** every conditioned interior RC surface (including
+  both faces of an inter-zone partition and floating unconditioned indoor
+  zones) carries the exact Schur/Norton floating-surface reconstruction and
+  evaluates the EnergyPlus detailed TARP coefficient on both sides of the
+  signed surface-air difference. The projection solves
+  `x + r_eff * A * (h_live(x) - h_static) * x = x0` in the cube-root
+  coordinate with a safeguarded Newton solve (enhanced/reduced TARP slopes and
+  the `TARP_LOW_H_CONV_LIMIT_W_M2_K = 0.1` lower clamp), and injects
+  `delta_h = h_live - h_static` as an equal-and-opposite surface-to-zone
+  transfer. The coupled multi-surface solve and the ideal-capacity fold use
+  the same nonlinear response; the pre-projection input vector and the
+  capacity result are cached only for exact-key replay and invalidated on
+  restore or a replay miss. There is no activation threshold and no withheld
+  negative correction.
+- **Interior longwave:** each zone's emitted StarMesh radiation enclosure
+  (`surface_len >= 2`) reconstructs its surface temperatures from the same
+  Schur maps and injects the exact area/emissivity-weighted T^4 radiosity net
+  flux minus the baked 293.15 K linearized flux. An enclosure with fewer than
+  two surfaces is not eligible and reports the effective linearized model
+  (`star_mesh_linearized_293k`). The glass edge keeps the unified 0.84 window
+  emissivity and the opaque interior emissivity stays the resolved boundary
+  value.
+- **Window interior convection:** each conditioned exterior window glass node
+  has one dedicated Norton input column and evaluates the ISO 15099 section
+  8.3.2.2 interior natural-convection coefficient at the solved glass and
+  zone-air temperatures, site pressure, solved zone humidity ratio, moist-air
+  density, and dry-air/water-vapour `cp` mixture, using the general window
+  height default (`1.2192 m`) unless the fixture declares one. It injects the
+  difference from the static U-factor decomposition film as an equal-and-
+  opposite glass-to-zone transfer. A dwelling with no eligible exterior window
+  reports the effective static film (`static_u_factor_film`).
+- **Surface injection and capacity fold:** every eligible conditioned
+  interior RC surface receives the exact Schur/Norton surface injection with
+  `radiation_frac = 1.0` (all absorbed solar and radiant gain deposits at the
+  floating surface node once), and adjacent indoor partition faces carry their
+  own outer Schur maps. The ideal-capacity solve folds the combined nonlinear
+  convection/longwave/window response into its target-zone input with a fused
+  block-ordered Newton solve and a nested safeguarded capacity root as fallback;
+  design-day sizing runs the same fold against a scratch solver. Missing
+  eligible metadata, columns, maps, or enclosure coverage fails closed with a
+  typed error naming the profile and the broken wiring; there is no automatic
+  downgrade to a simpler profile.
+- **Known boundaries:** the exact interior-exchange physics does not model a
+  detailed double-pane cavity or glass-absorbed shortwave warming, and the
+  shortwave model has no absorbed-zone solar split. Those, plus the open
+  BESTEST Case 640 heating-energy residual measured on its unchanged baseline,
+  are named limits of the Accurate interior exchange: the profile is aligned
+  with EnergyPlus's interior-convection/radiation/window formulation, not a
+  complete parity claim for every surface and glazing detail. A zero-eligible
+  category is allowed and truthfully reports its effective linearized, frozen,
+  or static model while the profile token stays `accurate`.
+
+### Fast simplifications
+
+Fast restores the legacy simplified interior-exchange wiring inside the same
+solver. Every simplification below is a deliberate, documented approximation;
+the set is coherent and shared physics is untouched. Fast does no per-step
+exact interior-exchange work and allocates no exact-only scratch.
+
+#### Frozen ASHRAE Simple orientation films
+
+Fast freezes the interior convection coefficient in the A-matrix by
+orientation and never evaluates a per-step TARP correction:
+
+```text
+h_c = 3.076 W/(m^2 K)   vertical (|cos(tilt)| < 0.3827)
+h_c = 4.040 W/(m^2 K)   horizontal (|cos(tilt)| >= 0.9239), warm side below (cos(tilt) > 0)
+h_c = 0.948 W/(m^2 K)   horizontal (|cos(tilt)| >= 0.9239), warm side above (cos(tilt) < 0)
+h_c = 3.870 W/(m^2 K)   tilted (0.3827 <= |cos(tilt)| < 0.9239), warm side below (cos(tilt) > 0)
+h_c = 2.281 W/(m^2 K)   tilted (0.3827 <= |cos(tilt)| < 0.9239), warm side above (cos(tilt) < 0)
+G_conv = h_c * A        static conductance carried in the A-matrix
+R_film = 1 / h_c
+```
+
+The direction rule is the geometric one: `tilt` is the outward-normal tilt,
+so a roof-class surface (outward normal up, interior face toward the warm
+zone) freezes the enhanced value and a floor-class surface the reduced one.
+This is EnergyPlus's ASHRAE "Simple" interior convection table
+(`CalcASHRAESimpleIntConvCoeff`) and matches the frozen-film model OCHRE
+uses. **Rationale:** the frozen film is stable, linear, cheap, and matches
+TARP within about 0.12% on vertical surfaces at the 12.9 K reference
+temperature difference; it is the same baseline the Accurate projection
+linearizes around. **Known limitations and scope:** agreement varies with
+the temperature difference, and the film ignores its live value and direction
+(the branch choice can change the coefficient severalfold; the frozen horizontal
+values alone are 4.040 versus 0.948, and buoyancy on a sunlit floor or cold
+ceiling is not captured), so Fast should not be used where surface-film
+directionality or comfort extremes are the quantity of interest.
+
+#### Baked 293.15 K linearized StarMesh longwave
+
+Both profiles bake the StarMesh inter-surface radiation network at the
+293.15 K reference temperature; Fast keeps that linearized network as its
+entire interior longwave model, with no exact-T^4 delta:
+
+```text
+h_rad(epsilon, T_ref) = 4 * epsilon * sigma * T_ref^3, T_ref = 293.15 K
+G_rad = h_rad(epsilon, 293.15 K) * A
+h_rad(0.90, 293.15 K) ~= 5.143 W/(m^2 K)
+```
+
+Each interior surface and each exterior window glass edge connects to the
+zone star node with `G_rad`, and the star-mesh (Y-Delta) elimination folds
+the exchange into the RC conductance matrix. **Rationale:** the linearized
+conductance is exact at the reference point, preserves energy conservation
+in the network, and replaces a nonlinear per-step radiosity fixed point with
+one precomputed linear operator. **Known limitations and scope:** the true
+coefficient scales with `T^3`, so the linearization error grows as surface
+temperatures move away from 20 C (free-float peaks/troughs, strong solar
+gain, radiant asymmetry, and attic/garage extremes are the most sensitive
+cases). It does not model surface-to-surface T^4 non-linearity or the
+emissivity/radiosity redistribution around an enclosure. The ray-tracing
+topology and window emissivity policy are shared with Accurate; only the
+per-step nonlinear correction is omitted.
+
+#### Static U-factor window interior film and absent glass-node columns
+
+Fast keeps the static interior film from the window's U-factor
+Step-1 decomposition and gives each window no dedicated glass-node input
+column, Schur map, or dynamic exchange metadata:
+
+```text
+R_int(U) = 1 / (0.359073 * ln(U) + 6.949915)        for U < 5.85 W/(m^2 K)
+R_int(U) = 1 / (1.788041 * U - 2.886625)             for U >= 5.85 W/(m^2 K)
+R_ext(U) = 1 / (0.025342 * U + 29.163853)
+R_glass(U) = 1 / U - R_int(U) - R_ext(U)
+h_si = 1 / R_int(U)
+h_conv = max(h_si - h_rad(0.84, 293.15 K), 0.1)
+G_window,conv = A * h_conv
+G_rad(glass) = A * h_rad(0.84, 293.15 K)
+```
+
+**Rationale:** the EnergyPlus Window Calculation Module's Step-1
+decomposition supplies a physically consistent rated interior film and glass
+resistance; keeping it static avoids the dedicated glass-node columns and the
+per-step ISO 15099 evaluation while retaining the window's U-factor
+conduction path and the shared exterior window model. **Known limitations
+and scope:** the film does not respond to zone-air or glass temperature,
+site pressure, zone humidity, or window height; there is no dedicated
+glass-node input column or Schur map, so the dynamic interior-film correction
+is absent and the glass-node heat-gain diagnostics use the static film. The
+window U-factor, SHGC, solar transmittance, overhang, and exterior film physics are
+unchanged from Accurate; only the interior film dynamics and glass-node
+wiring differ.
+
+#### Slab-only Schur/Norton injection and the two-path radiation divider
+
+Fast requests primary interior Schur targets only for `Slab` boundaries
+(plus massless ground-coupled foundation walls needed for Kiva
+reconstruction) and passes no outer adjacent-indoor-face target maps. Only a
+slab with indoor interior wiring receives the exact Schur/Norton floating-
+surface injection with `radiation_frac = 1.0`; every other surface keeps the
+base-style two-path divider:
+
+```text
+q_surface = radiation_frac * q
+q_air     = (1 - radiation_frac) * q
+radiation_frac = R_film / (R_film + R_inner_half)
+```
+
+with the window path using the Step-1 U-factor decomposition divider
+`radiation_frac = R_int / (1/U)` as already described, and the divider
+falling to `1.0` when there is no inner half-layer. **Rationale:** this is
+the legacy coherent slab-linear wiring: the slab's floating surface node is
+still eliminated exactly through its Schur/Norton map, while non-slab
+surfaces use the simpler parallel conductance divider without an outer
+partition-face map. **Known limitations and scope:** non-slab surfaces do not
+get exact surface-temperature reconstruction for solar/radiant injection,
+adjacent indoor partition faces do not get separate outer Schur maps, and the
+window glass-node columns are absent (as above). The thermal state dimension
+is unchanged; only input columns and metadata are trimmed. If exact interior
+metadata or extra window columns appear under Fast, construction fails closed
+naming the profile and wiring rather than running a hybrid state.
+
+#### No per-step interior projection and the retired slab floor-buoyancy projection
+
+Fast applies no nonlinear interior-exchange projection and no floor-buoyancy
+projection:
+
+```text
+Fast: h_live = h_static, delta_h = 0, delta_q_projection = 0, delta_q_floor_buoyancy = 0
+Accurate: delta_h = h_live(x) - h_static, solved through the backward-Euler balance
+          x + r_eff * A * delta_h * x = x0
+```
+
+The earlier slab-only floor-buoyancy projection (a conservative backward-
+Euler upward TARP term `h_up = 9.482 / (7.238 - |cos(tilt)|) * dT^(1/3)`
+above the frozen winter downward film) is retired entirely: Accurate no
+longer runs it because its unified two-sided TARP projection covers every
+conditioned interior surface and both signs of `delta_h`; Fast does not
+restore it. **Rationale:** Fast resolves its interior surface balance through
+the frozen linear A-matrix plus the slab-linear injection, so adding a
+nonlinear per-step projection would reintroduce the exact path's scratch,
+iteration, and coupling work it is meant to omit. **Known limitations and
+scope:** Fast does not correct the frozen film for live surface-air
+temperature difference, sunlit floor buoyancy, or cold-ceiling buoyancy, and
+it does not fold a nonlinear interior exchange response into the ideal-
+capacity solve. Because the retired slab floor-buoyancy projection is absent
+from both profiles, **Fast is not bitwise identical to the pre-profile
+engine**: it differs from the old base wiring on slab homes (where the
+retired floor-buoyancy projection ran) and is not guaranteed bit-identical
+elsewhere, and it makes no pre-exact bitwise compatibility promise. Consumers
+needing old-engine bits must pin an old engine build; no legacy profile or
+slab floor-buoyancy toggle exists.
+
+### Profile identity, read-back, and persistence
+
+The single `PhysicsPlan` in `hares-core` (beside `SolverInputs` and
+`build_default_solvers`) owns every profile-to-wiring decision: Schur target
+selection, outer Schur maps, window glass-node columns, exact metadata
+population, fail-closed post-build validation, and the effective read-back.
+The solver hot path never reads `PhysicsProfile`; it branches only on
+metadata emptiness/active flags (`has_nonlinear_interior_exchange()`,
+`interior_exchange.is_active()`), so there is one solver and no duplicated
+Fast/Accurate implementation. Fast trims exact-only construction: exact
+vectors, response bases, and `InteriorExchangeState` row/needed-row tables
+are zero-length or skipped when no nonlinear interior exchange is active, and
+the dynamic-window diagnostic/restore/design-day call sites are gated the
+same way.
+
+`ResolvedModel.physics` (Rust), `Dwelling.resolved_model()["physics"]`, and
+`DwellingBlueprint.validate()["physics"]` (Python) report the built solver's
+effective identity and models from metadata after plan validation, never from
+the requested flag alone:
+
+```text
+profile: accurate | fast | experimental_script_f
+interior_longwave: star_mesh_exact_t4 | star_mesh_linearized_293k | script_f_experimental
+interior_convection: tarp_per_step | ashrae_simple_frozen
+window_interior_convection: iso_15099 | static_u_factor_film
+```
+
+There is no duplicate top-level `physics_profile` field or key. A zero-
+eligible category reports the effective fallback model while the profile
+token stays as requested. The experimental ScriptF construction keeps its
+readback-only `experimental_script_f` / `script_f_experimental` identity,
+which cannot be persisted: checkpoint save, load, prepare, and building
+restore refuse it with a typed `InvalidState` before serialization or
+mutation.
+
+`DwellingCheckpoint` carries a required top-level `physics_profile` with no
+serde default, and `CHECKPOINT_VERSION` is `45` (`THERMAL_SNAPSHOT_SCHEMA_VERSION`
+stays `11`, `HARESFS\0 ENVELOPE_VERSION` stays `4`, and the runtime sidecar
+stays `2`). Validate checks the format version and then the profile
+immediately, before thermal validation or any mutation, on load, prepare,
+restore, segmented continuation, Python, and fleet snapshot paths; a
+cross-profile checkpoint fails with a typed `InvalidState` naming the
+building, both profiles, and the remediation, while a same-profile full
+checkpoint restore stays bitwise and re-saves the same checkpoint bytes. The raw
+`ThermalSnapshot` schema-11 `migrate_legacy_window_inputs` policy is narrow
+and asymmetric: a raw snapshot carries no profile identity, so a Fast raw
+snapshot restored directly into an Accurate solver is zero-filled at the new
+window columns and accepted as legacy, while an Accurate raw snapshot
+restored into a Fast solver does not migrate (`window_count == 0`) and fails
+the input-length validation. This is not bidirectional raw cross-profile
+rejection; the dwelling checkpoint's top-level profile gate is the
+profile-compatibility boundary, and no checkpoint-level legacy compatibility
+claim is made across profile layouts.
+
+Fleet construction enforces one profile per aggregating fleet with a typed
+`FleetError::HeterogeneousPhysicsProfiles` (Python `ValueError`) naming both
+homes and both profiles, checked deterministically before partial preparation
+errors; it applies to `Fleet::from_buildings`, `SteppableFleet` constructors,
+Python wrappers, and multi-dwelling gym/vector runtimes that aggregate one
+result. `VecDwellingGymEnv` is explicitly exempt because its environments are
+independent instances. `Fleet::from_resstock` accepts an optional profile
+(`None` resolves to the default) and threads it through `resstock_sim_config`
+to every home; separate fleets may use different profiles and a fleet never
+silently filters homes. `SimulationPlan` carries one config (and therefore
+one profile) across all segments.
+
+Golden manifests and headers bind the profile explicitly: `GoldenDoc`
+requires `physics_profile` with no serde default, dwelling and fleet
+manifests require `[simulation].physics_profile` (rejecting a top-level key),
+`resstock_fleet` requires the top-level key (rejecting `[simulation]`), and a
+header/manifest mismatch fails with typed
+`FrameGoldenError::PhysicsProfileMismatch` naming the golden path, header
+profile, and manifest profile before any run, digest, or frame write in
+Compare, Delta, compare_all_one, and materialize. The ResStock adapter passes
+the manifest's profile to `Fleet::from_resstock`. All twelve committed golden
+manifests and headers explicitly declare `accurate`; no golden format version
+field exists, and Fast golden manifests are deferred to the validation
+campaign.
+
+Pinning tests: `crates/hares-input/src/config.rs`,
+`crates/hares-core/src/dwelling/physics_plan.rs`,
+`crates/hares-core/tests/wiring_properties.rs`,
+`crates/hares-core/tests/checkpoint_regressions.rs`,
+`crates/hares-core/tests/whole_step_allocation.rs`,
+`crates/hares-core/tests/physics_profile_e2e.rs`,
+`crates/hares-envelope/src/thermal_solver/snapshot.rs`,
+`crates/hares-envelope/tests/interior_exchange.rs`,
+`crates/hares-fleet/src/fleet/tests/construction.rs`,
+`crates/hares-fleet/src/fleet/tests/snapshot.rs`,
+`crates/hares-fleet/tests/physics_profile_e2e.rs`,
+`tools/frame_golden/tests/{golden,manifest,cli,physics_profile_e2e}.rs`, and
+`tests/python/test_physics_profile_e2e.py`.

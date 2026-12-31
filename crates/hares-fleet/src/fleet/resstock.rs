@@ -5,18 +5,19 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, FixedOffset};
-use hares_input::{ResStockBuilding, ResStockVersion, SimulationConfig};
+use hares_input::{PhysicsProfile, ResStockBuilding, ResStockVersion, SimulationConfig};
 
 /// The ResStock home's sim config: the constructor's one-minute step and
 /// duration, the start and weather-year rule the fleet resolved from
 /// the home's weather file and site (`from_resstock`), never a hardcoded
-/// year or offset, and the fleet's master seed (the caller's, or the
-/// documented default of 0).
+/// year or offset, the fleet's master seed (the caller's, or the
+/// documented default of 0), and the fleet's resolved physics profile.
 pub(super) fn resstock_sim_config(
     duration: chrono::Duration,
     start_time: DateTime<FixedOffset>,
     weather_year: hares_input::WeatherYear,
     master_seed: u64,
+    physics_profile: PhysicsProfile,
 ) -> SimulationConfig {
     SimulationConfig {
         metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
@@ -43,6 +44,7 @@ pub(super) fn resstock_sim_config(
         weather_year,
         warmup: hares_input::Warmup::default(),
         strict_envelope_lut: false,
+        physics_profile,
     }
 }
 

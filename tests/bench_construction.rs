@@ -16,8 +16,36 @@ use hares_core::{
     Dwelling, DwellingBlueprint, ObservationPlan, ObservationWarnOnce, SimulationEngine,
 };
 use hares_fleet::Fleet;
+use hares_input::PhysicsProfile;
 use rayon::prelude::*;
 use tempfile::tempdir;
+
+/// The read-back physics identity a bench fixture built under `arm` must
+/// report: the fixture's profile is explicit, so a fixture that silently
+/// falls back to the library default fails the Fast assertion.
+fn assert_built_profile(dwelling: &Dwelling, arm: bench_common::ProfileArm) {
+    let expected = match arm.profile {
+        PhysicsProfile::Fast => hares_core::ResolvedPhysicsProfile::Fast,
+        PhysicsProfile::Accurate => hares_core::ResolvedPhysicsProfile::Accurate,
+    };
+    assert_eq!(
+        dwelling.resolved_model().physics.profile,
+        expected,
+        "the fixture built under {} must report its explicit profile",
+        arm.profile
+    );
+}
+
+#[test]
+fn bench_profile_arm_ids_preserve_fast_and_suffix_accurate() {
+    let [fast, accurate] = bench_common::PROFILE_ARMS;
+    assert_eq!(fast.profile, PhysicsProfile::Fast);
+    assert_eq!(accurate.profile, PhysicsProfile::Accurate);
+    for base_id in ["30_day", "simulate/without", "10"] {
+        assert_eq!(fast.id(base_id), base_id);
+        assert_eq!(accurate.id(base_id), format!("{base_id}/accurate"));
+    }
+}
 
 /// The rl_step bench's construction path: the shared synthetic TOML
 /// fixture through `Dwelling::from_toml_config_with_reports`, the exact
@@ -25,13 +53,28 @@ use tempfile::tempdir;
 #[test]
 fn bench_rl_step_dwelling_constructs() {
     let dir = tempdir().expect("bench temp dir");
-    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
-    let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
-        .expect("the rl_step bench's dwelling must construct");
-    dwelling
-        .step()
-        .expect("the rl_step bench's dwelling must step");
+    for arm in bench_common::PROFILE_ARMS {
+        let path = bench_common::numbered_path(
+            dir.path(),
+            &format!("hares-bench-rl-single-{}", arm.profile),
+            "toml",
+        );
+        bench_common::synthetic_toml_case(&path, 86_400, arm.profile);
+        let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the rl_step bench's {} dwelling must construct: {e}",
+                    arm.profile
+                )
+            });
+        assert_built_profile(&dwelling, arm);
+        dwelling.step().unwrap_or_else(|e| {
+            panic!(
+                "the rl_step bench's {} dwelling must step: {e}",
+                arm.profile
+            )
+        });
+    }
 }
 
 /// The rl_episode bench's construction path: the same shared fixture at
@@ -41,12 +84,26 @@ fn bench_rl_step_dwelling_constructs() {
 fn bench_rl_episode_dwellings_construct() {
     let dir = tempdir().expect("bench temp dir");
     for time_res_s in [60, 900] {
-        let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-episode", "toml");
-        std::fs::write(&path, bench_common::synthetic_toml(86_400, time_res_s))
+        for arm in bench_common::PROFILE_ARMS {
+            let path = bench_common::numbered_path(
+                dir.path(),
+                &format!("hares-bench-rl-episode-{}", arm.profile),
+                "toml",
+            );
+            std::fs::write(
+                &path,
+                bench_common::synthetic_toml(86_400, time_res_s, arm.profile),
+            )
             .expect("write the rl_episode bench's TOML");
-        Dwelling::from_toml_config_with_reports(&path, Some(Vec::new())).unwrap_or_else(|e| {
-            panic!("the rl_episode bench's dwelling must construct at {time_res_s} s: {e}")
-        });
+            let dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "the rl_episode bench's {} dwelling must construct at {time_res_s} s: {e}",
+                        arm.profile
+                    )
+                });
+            assert_built_profile(&dwelling, arm);
+        }
     }
 }
 
@@ -61,22 +118,37 @@ fn bench_fleet_constructs() {
     let weather_path = bench_common::numbered_path(dir.path(), "hares-bench-weather", "epw");
     bench_common::write_schedule_csv(&schedule_path);
     bench_common::write_weather_epw(&weather_path);
-    let configs = (0..3)
-        .map(|idx| {
-            let mut config = bench_common::build_dwelling_config(
-                dir.path(),
-                idx + 1,
-                schedule_path.clone(),
-                weather_path.clone(),
-                bench_common::repo_defaults_path(),
-                chrono::Duration::hours(24),
-            );
-            config.settings.sim_config.reports.clear();
-            config.settings.sim_config.time_res = chrono::Duration::seconds(900);
-            config
-        })
-        .collect::<Vec<_>>();
-    Fleet::from_buildings(configs).expect("the fleet bench's fleet must construct");
+    for arm in bench_common::PROFILE_ARMS {
+        let configs = (0..3)
+            .map(|idx| {
+                let mut config = bench_common::build_dwelling_config(
+                    dir.path(),
+                    idx + 1,
+                    schedule_path.clone(),
+                    weather_path.clone(),
+                    bench_common::repo_defaults_path(),
+                    chrono::Duration::hours(24),
+                    arm.profile,
+                );
+                config.settings.sim_config.reports.clear();
+                config.settings.sim_config.time_res = chrono::Duration::seconds(900);
+                config
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            configs
+                .iter()
+                .all(|config| config.settings.sim_config.physics_profile == arm.profile),
+            "every fleet fixture config must carry the {} profile explicitly",
+            arm.profile
+        );
+        Fleet::from_buildings(configs).unwrap_or_else(|e| {
+            panic!(
+                "the fleet bench's {} fleet must construct: {e}",
+                arm.profile
+            )
+        });
+    }
 }
 
 /// The single_building bench's construction path: the shared HPXML
@@ -91,20 +163,55 @@ fn bench_single_building_constructs_and_runs() {
     let weather_path = bench_common::numbered_path(dir.path(), "hares-bench-weather", "epw");
     bench_common::write_schedule_csv(&schedule_path);
     bench_common::write_weather_epw(&weather_path);
-    let mut config = bench_common::build_dwelling_config(
-        dir.path(),
-        1,
-        schedule_path,
-        weather_path,
-        bench_common::repo_defaults_path(),
-        chrono::Duration::hours(24),
-    );
-    config.settings.sim_config.time_res = chrono::Duration::seconds(900);
     let engine = SimulationEngine::new();
-    let dir_out = tempdir().expect("bench output temp dir");
-    let _witness = engine
-        .run(relocate_reports(&config, dir_out.path()))
-        .expect("the single_building bench's run must construct and run");
+    for arm in bench_common::PROFILE_ARMS {
+        let mut config = bench_common::build_dwelling_config(
+            dir.path(),
+            1,
+            schedule_path.clone(),
+            weather_path.clone(),
+            bench_common::repo_defaults_path(),
+            chrono::Duration::hours(24),
+            arm.profile,
+        );
+        config.settings.sim_config.time_res = chrono::Duration::seconds(900);
+        let dir_out = tempdir().expect("bench output temp dir");
+        let config = relocate_reports(&config, dir_out.path());
+        let dwelling = Dwelling::from_config(config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "the single_building bench's {} dwelling must construct: {e}",
+                arm.profile
+            )
+        });
+        assert_built_profile(&dwelling, arm);
+        let _witness = engine.run(config).unwrap_or_else(|e| {
+            panic!(
+                "the single_building bench's {} run must construct and run: {e}",
+                arm.profile
+            )
+        });
+    }
+}
+
+/// The dynamic-duct bench's construction path: the synthetic two-zone HPXML
+/// through `dynamic_duct_config` for both profile arms, asserting each
+/// dwelling reports its explicit profile and reaches the live coupled duct
+/// model the benchmark steps.
+#[test]
+fn bench_dynamic_duct_dwellings_construct_for_both_profiles() {
+    let dir = tempdir().expect("bench temp dir");
+    for arm in bench_common::PROFILE_ARMS {
+        let config =
+            bench_common::dynamic_duct_config(dir.path(), chrono::Duration::days(1), arm.profile);
+        let dwelling = Dwelling::from_config(config.clone()).unwrap_or_else(|e| {
+            panic!(
+                "the dynamic_duct bench's {} dwelling must construct: {e}",
+                arm.profile
+            )
+        });
+        assert_built_profile(&dwelling, arm);
+        bench_common::assert_dynamic_ducts_active(&config, 24);
+    }
 }
 
 /// The checkpoint bench's two rosters and its own setup assertions, at
@@ -117,26 +224,42 @@ fn bench_single_building_constructs_and_runs() {
 #[test]
 fn bench_checkpoint_round_trip_assertions_hold_at_both_roster_sizes() {
     let dir = tempdir().expect("bench temp dir");
-    bench_common::assert_checkpoint_round_trip(
-        dir.path(),
-        || bench_common::checkpoint_small_dwelling(dir.path()),
-        bench_common::CHECKPOINT_SMALL_PREFIX_STEPS,
-        bench_common::CHECKPOINT_SMALL_CONTINUATION_STEPS,
-        "the checkpoint bench's small roster",
-    );
     let schedule_path =
         bench_common::numbered_path(dir.path(), "hares-bench-checkpoint-schedule", "csv");
     let weather_path =
         bench_common::numbered_path(dir.path(), "hares-bench-checkpoint-weather", "epw");
     bench_common::write_schedule_csv(&schedule_path);
     bench_common::write_weather_epw(&weather_path);
-    bench_common::assert_checkpoint_round_trip(
-        dir.path(),
-        || bench_common::checkpoint_large_dwelling(dir.path(), 1, &schedule_path, &weather_path),
-        bench_common::CHECKPOINT_LARGE_PREFIX_STEPS,
-        bench_common::CHECKPOINT_LARGE_CONTINUATION_STEPS,
-        "the checkpoint bench's large roster",
-    );
+    for arm in bench_common::PROFILE_ARMS {
+        bench_common::assert_checkpoint_round_trip(
+            dir.path(),
+            || {
+                let dwelling = bench_common::checkpoint_small_dwelling(dir.path(), arm.profile);
+                assert_built_profile(&dwelling, arm);
+                dwelling
+            },
+            bench_common::CHECKPOINT_SMALL_PREFIX_STEPS,
+            bench_common::CHECKPOINT_SMALL_CONTINUATION_STEPS,
+            &format!("the checkpoint bench's {} small roster", arm.profile),
+        );
+        bench_common::assert_checkpoint_round_trip(
+            dir.path(),
+            || {
+                let dwelling = bench_common::checkpoint_large_dwelling(
+                    dir.path(),
+                    1,
+                    &schedule_path,
+                    &weather_path,
+                    arm.profile,
+                );
+                assert_built_profile(&dwelling, arm);
+                dwelling
+            },
+            bench_common::CHECKPOINT_LARGE_PREFIX_STEPS,
+            bench_common::CHECKPOINT_LARGE_CONTINUATION_STEPS,
+            &format!("the checkpoint bench's {} large roster", arm.profile),
+        );
+    }
 }
 
 /// The JSON one-shot has no fleet constructor to reject an empty roster before
@@ -160,7 +283,11 @@ fn bench_fleet_snapshot_one_shot_rejects_zero_homes() {
 #[test]
 fn bench_fleet_snapshot_round_trip_assertions_hold() {
     let dir = tempdir().expect("bench temp dir");
-    bench_common::assert_fleet_snapshot_round_trip(dir.path());
+    for arm in bench_common::PROFILE_ARMS {
+        let dwellings = bench_common::snapshot_dwellings(dir.path(), 1, false, arm.profile);
+        assert_built_profile(&dwellings[0], arm);
+        bench_common::assert_fleet_snapshot_round_trip(dir.path(), arm.profile);
+    }
 }
 
 /// The invariant-cost bench's instrument and both rosters, at suite cost:
@@ -173,18 +300,30 @@ fn bench_fleet_snapshot_round_trip_assertions_hold() {
 #[test]
 fn bench_invariant_cost_witness_and_rosters_hold() {
     let dir = tempdir().expect("bench temp dir");
-    bench_common::assert_validation_witness(dir.path());
-    for (arm, enabled) in [("on", true), ("off", false)] {
-        let mut small = bench_common::invariant_cost_small_dwelling(dir.path());
-        small.set_step_validation_enabled(enabled);
-        small
-            .step()
-            .unwrap_or_else(|err| panic!("the small roster's {arm} step fails: {err}"));
-        let mut large = bench_common::invariant_cost_large_dwelling(dir.path(), 1);
-        large.set_step_validation_enabled(enabled);
-        large
-            .step()
-            .unwrap_or_else(|err| panic!("the large roster's {arm} step fails: {err}"));
+    for profile_arm in bench_common::PROFILE_ARMS {
+        bench_common::assert_validation_witness(dir.path(), profile_arm.profile);
+        for (arm, enabled) in [("on", true), ("off", false)] {
+            let mut small =
+                bench_common::invariant_cost_small_dwelling(dir.path(), profile_arm.profile);
+            assert_built_profile(&small, profile_arm);
+            small.set_step_validation_enabled(enabled);
+            small.step().unwrap_or_else(|err| {
+                panic!(
+                    "the {} small roster's {arm} step fails: {err}",
+                    profile_arm.profile
+                )
+            });
+            let mut large =
+                bench_common::invariant_cost_large_dwelling(dir.path(), 1, profile_arm.profile);
+            assert_built_profile(&large, profile_arm);
+            large.set_step_validation_enabled(enabled);
+            large.step().unwrap_or_else(|err| {
+                panic!(
+                    "the {} large roster's {arm} step fails: {err}",
+                    profile_arm.profile
+                )
+            });
+        }
     }
 }
 
@@ -202,49 +341,79 @@ fn bench_invariant_cost_witness_and_rosters_hold() {
 #[test]
 fn bench_rl_episode_year_episode_steps_to_completion() {
     let dir = tempdir().expect("bench temp dir");
-    // The leap start: with the skip, exactly 8,760 steps, the bench's own
-    // loop length.
-    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-episode-year", "toml");
-    std::fs::write(
-        &path,
-        bench_common::synthetic_toml(
-            bench_common::YEAR_EPISODE_DURATION_S,
-            bench_common::YEAR_EPISODE_TIME_RES_S,
-        ),
-    )
-    .expect("write the year episode's TOML");
-    let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
-        .expect("the year episode's dwelling must construct");
-    for step in 0..bench_common::YEAR_EPISODE_STEPS {
-        dwelling
-            .step()
-            .unwrap_or_else(|err| panic!("the year episode's step {step} fails: {err}"));
-    }
-
-    // The non-leap start: no Feb 29 in the run year, no skip, and the
-    // duration's full 8,784 steps exist to run.
-    let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-episode-year", "toml");
-    std::fs::write(
-        &path,
-        bench_common::synthetic_toml_with_start(
-            bench_common::YEAR_EPISODE_DURATION_S,
-            bench_common::YEAR_EPISODE_TIME_RES_S,
-            "2023-01-01T00:00:00Z",
-        ),
-    )
-    .expect("write the non-leap year episode's TOML");
-    let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
-        .expect("the non-leap year episode's dwelling must construct");
     let non_leap_steps: u64 =
         (bench_common::YEAR_EPISODE_DURATION_S / bench_common::YEAR_EPISODE_TIME_RES_S) as u64;
     assert_eq!(
         non_leap_steps, 8_784,
         "the 366-day duration at 3600 s holds 8,784 steps"
     );
-    for step in 0..non_leap_steps {
-        dwelling
-            .step()
-            .unwrap_or_else(|err| panic!("the non-leap year episode's step {step} fails: {err}"));
+    for arm in bench_common::PROFILE_ARMS {
+        // The leap start: with the skip, exactly 8,760 steps, the bench's own
+        // loop length.
+        let path = bench_common::numbered_path(
+            dir.path(),
+            &format!("hares-bench-rl-episode-year-{}", arm.profile),
+            "toml",
+        );
+        std::fs::write(
+            &path,
+            bench_common::synthetic_toml(
+                bench_common::YEAR_EPISODE_DURATION_S,
+                bench_common::YEAR_EPISODE_TIME_RES_S,
+                arm.profile,
+            ),
+        )
+        .expect("write the year episode's TOML");
+        let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the year episode's {} dwelling must construct: {e}",
+                    arm.profile
+                )
+            });
+        assert_built_profile(&dwelling, arm);
+        for step in 0..bench_common::YEAR_EPISODE_STEPS {
+            dwelling.step().unwrap_or_else(|err| {
+                panic!(
+                    "the {} year episode's step {step} fails: {err}",
+                    arm.profile
+                )
+            });
+        }
+
+        // The non-leap start: no Feb 29 in the run year, no skip, and the
+        // duration's full 8,784 steps exist to run.
+        let path = bench_common::numbered_path(
+            dir.path(),
+            &format!("hares-bench-rl-episode-non-leap-{}", arm.profile),
+            "toml",
+        );
+        std::fs::write(
+            &path,
+            bench_common::synthetic_toml_with_start(
+                bench_common::YEAR_EPISODE_DURATION_S,
+                bench_common::YEAR_EPISODE_TIME_RES_S,
+                "2023-01-01T00:00:00Z",
+                arm.profile,
+            ),
+        )
+        .expect("write the non-leap year episode's TOML");
+        let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the non-leap year episode's {} dwelling must construct: {e}",
+                    arm.profile
+                )
+            });
+        assert_built_profile(&dwelling, arm);
+        for step in 0..non_leap_steps {
+            dwelling.step().unwrap_or_else(|err| {
+                panic!(
+                    "the {} non-leap year episode's step {step} fails: {err}",
+                    arm.profile
+                )
+            });
+        }
     }
 }
 
@@ -260,37 +429,65 @@ fn bench_diagnostics_report_blueprint_constructs_and_runs() {
     let dir = tempdir().expect("bench temp dir");
     let engine = SimulationEngine::new();
     for (label, diagnostics) in [("without", false), ("with", true)] {
-        let output = dir.path().join(format!("bench-diagnostics-{label}.csv"));
-        let blueprint =
-            DwellingBlueprint::from_config(bench_common::cz4a_config(diagnostics, &output))
+        for arm in bench_common::PROFILE_ARMS {
+            let output = dir
+                .path()
+                .join(format!("bench-diagnostics-{label}-{}.csv", arm.profile));
+            let blueprint = DwellingBlueprint::from_config(bench_common::cz4a_config(
+                diagnostics,
+                &output,
+                arm.profile,
+            ))
+            .unwrap_or_else(|e| {
+                panic!(
+                    "the diagnostics bench's {} {label} blueprint must construct: {e}",
+                    arm.profile
+                )
+            });
+            let sim_config = blueprint.settings().sim_config.clone();
+            let mut dwelling = blueprint.build().unwrap_or_else(|e| {
+                panic!(
+                    "the diagnostics bench's {} {label} dwelling must build: {e}",
+                    arm.profile
+                )
+            });
+            assert_built_profile(&dwelling, arm);
+            engine
+                .run_dwelling(&mut dwelling, &sim_config)
                 .unwrap_or_else(|e| {
-                    panic!("the diagnostics bench's {label} blueprint must construct: {e}")
+                    panic!(
+                        "the diagnostics bench's {} {label} run must complete: {e}",
+                        arm.profile
+                    )
                 });
-        let sim_config = blueprint.settings().sim_config.clone();
-        let mut dwelling = blueprint
-            .build()
-            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} dwelling must build: {e}"));
-        engine
-            .run_dwelling(&mut dwelling, &sim_config)
-            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} run must complete: {e}"));
-        let csv = std::fs::read_to_string(&output)
-            .unwrap_or_else(|e| panic!("the diagnostics bench's {label} CSV must exist: {e}"));
-        let mut rows = csv
-            .lines()
-            .filter(|line| !line.starts_with('#') && !line.trim().is_empty());
-        let header = rows
-            .next()
-            .unwrap_or_else(|| panic!("the diagnostics bench's {label} CSV needs a header"));
-        assert_eq!(
-            header.split(',').any(|column| column == "zone1_temp_c"),
-            diagnostics,
-            "the diagnostics bench's {label} arm must wire its diagnostics request"
-        );
-        assert_eq!(
-            rows.count(),
-            1_440,
-            "the diagnostics bench's {label} arm must run the full one-day fixture"
-        );
+            let csv = std::fs::read_to_string(&output).unwrap_or_else(|e| {
+                panic!(
+                    "the diagnostics bench's {} {label} CSV must exist: {e}",
+                    arm.profile
+                )
+            });
+            let mut rows = csv
+                .lines()
+                .filter(|line| !line.starts_with('#') && !line.trim().is_empty());
+            let header = rows.next().unwrap_or_else(|| {
+                panic!(
+                    "the diagnostics bench's {} {label} CSV needs a header",
+                    arm.profile
+                )
+            });
+            assert_eq!(
+                header.split(',').any(|column| column == "zone1_temp_c"),
+                diagnostics,
+                "the diagnostics bench's {} {label} arm must wire its diagnostics request",
+                arm.profile
+            );
+            assert_eq!(
+                rows.count(),
+                1_440,
+                "the diagnostics bench's {} {label} arm must run the full one-day fixture",
+                arm.profile
+            );
+        }
     }
 }
 
@@ -324,13 +521,14 @@ fn step_and_observe(dwelling: &mut Dwelling) -> Vec<f64> {
 fn bench_step_zero_checkpoint_reset_matches_fresh_single() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
+    bench_common::synthetic_toml_case(&path, 86_400, bench_common::FAST_ARM.profile);
     let build = || {
         Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
             .expect("the rl_step bench's dwelling must construct")
     };
 
     let template = build();
+    assert_built_profile(&template, bench_common::FAST_ARM);
     let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
     let mut fresh = build();
     let mut restored = build();
@@ -381,8 +579,11 @@ fn bench_step_zero_checkpoint_reset_matches_fresh_single() {
 fn bench_fixed_policy_reset_matches_fresh_full_day() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-boundary", "toml");
-    std::fs::write(&path, bench_common::synthetic_toml(86_400, 900))
-        .expect("write the RL boundary fixture");
+    std::fs::write(
+        &path,
+        bench_common::synthetic_toml(86_400, 900, bench_common::FAST_ARM.profile),
+    )
+    .expect("write the RL boundary fixture");
     let build = || {
         Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
             .expect("the RL boundary dwelling constructs")
@@ -393,6 +594,7 @@ fn bench_fixed_policy_reset_matches_fresh_full_day() {
         .collect();
 
     let template = build();
+    assert_built_profile(&template, bench_common::FAST_ARM);
     let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&template));
     let mut fresh = build();
     let fresh_plan = fresh
@@ -467,7 +669,7 @@ fn fixed_policy_day_trace(dwelling: &mut Dwelling, plan: &ObservationPlan) -> Ve
 fn bench_step_zero_checkpoint_resets_are_independent() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
+    bench_common::synthetic_toml_case(&path, 86_400, bench_common::FAST_ARM.profile);
     let build = || {
         Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
             .expect("the rl_step bench's dwelling must construct")
@@ -502,7 +704,7 @@ fn bench_step_zero_checkpoint_resets_are_independent() {
 fn bench_step_zero_checkpoint_reset_matches_fresh_vector() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-vec", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
+    bench_common::synthetic_toml_case(&path, 86_400, bench_common::FAST_ARM.profile);
     let build = || {
         Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
             .expect("the rl_step bench's vector dwelling must construct")
@@ -559,17 +761,28 @@ fn step_vector_and_observe(dwellings: &mut [Dwelling]) -> Vec<Vec<f64>> {
 #[test]
 fn bench_step_zero_checkpoint_reset_matches_fresh_full_arm() {
     let dir = tempdir().expect("bench temp dir");
-    let path = bench_common::invariant_cost_small_fixture(dir.path());
-    assert_full_arm_restore_matches_fresh(
-        || bench_common::invariant_cost_small_dwelling_at(&path),
-        bench_common::INVARIANT_COST_SMALL_ARM_STEPS,
-        "the small roster",
-    );
-    assert_full_arm_restore_matches_fresh(
-        || bench_common::invariant_cost_large_dwelling(dir.path(), 1),
-        bench_common::INVARIANT_COST_LARGE_ARM_STEPS,
-        "the large roster",
-    );
+    for arm in bench_common::PROFILE_ARMS {
+        let path = bench_common::invariant_cost_small_fixture(dir.path(), arm.profile);
+        assert_full_arm_restore_matches_fresh(
+            || {
+                let dwelling = bench_common::invariant_cost_small_dwelling_at(&path);
+                assert_built_profile(&dwelling, arm);
+                dwelling
+            },
+            bench_common::INVARIANT_COST_SMALL_ARM_STEPS,
+            &format!("the {} small roster", arm.profile),
+        );
+        assert_full_arm_restore_matches_fresh(
+            || {
+                let dwelling =
+                    bench_common::invariant_cost_large_dwelling(dir.path(), 1, arm.profile);
+                assert_built_profile(&dwelling, arm);
+                dwelling
+            },
+            bench_common::INVARIANT_COST_LARGE_ARM_STEPS,
+            &format!("the {} large roster", arm.profile),
+        );
+    }
 }
 
 /// One roster's full-arm reset witness: save a step-0 checkpoint from a
@@ -688,7 +901,7 @@ fn bench_state_constructs_once_and_reuses_mutated_state() {
 fn bench_restore_checkpoints_rejects_length_mismatch() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
+    bench_common::synthetic_toml_case(&path, 86_400, bench_common::FAST_ARM.profile);
     let dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
         .expect("the rl_step bench's dwelling must construct");
     let checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&dwelling));
@@ -703,7 +916,7 @@ fn bench_restore_checkpoints_rejects_length_mismatch() {
 fn bench_restore_checkpoints_reports_the_failing_roster_slot() {
     let dir = tempdir().expect("bench temp dir");
     let path = bench_common::numbered_path(dir.path(), "hares-bench-rl-single", "toml");
-    bench_common::synthetic_toml_case(&path, 86_400);
+    bench_common::synthetic_toml_case(&path, 86_400, bench_common::FAST_ARM.profile);
     let mut dwelling = Dwelling::from_toml_config_with_reports(&path, Some(Vec::new()))
         .expect("the rl_step bench's dwelling must construct");
     let mut checkpoints = bench_common::save_checkpoints(std::slice::from_ref(&dwelling));

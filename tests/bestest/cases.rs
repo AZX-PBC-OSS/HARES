@@ -29,6 +29,15 @@ impl BestestCase {
     }
 }
 
+/// The ten active BESTEST fixtures: the seven core cases, the extended
+/// high-mass east/west-window case 920, and the two in-depth solid-conduction
+/// cases 195 and 395. Consumed by the `bestest` target's conformance and
+/// material checks; `bestest_strict_b8` includes this module without them.
+#[allow(dead_code)]
+pub const ACTIVE_CASES: [&str; 10] = [
+    "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
+];
+
 pub fn core_cases() -> Vec<BestestCase> {
     vec![
         BestestCase {

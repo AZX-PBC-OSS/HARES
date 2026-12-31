@@ -676,6 +676,7 @@ impl Equipment for ElectricBaseboard {
             signal,
             self.rated_capacity_w,
             forced_off,
+            self.mode_override,
         );
         Ok(())
     }
@@ -721,6 +722,7 @@ impl Equipment for ElectricBaseboard {
                 self.use_ideal,
                 self.rated_capacity_w,
                 solved_capacity_w,
+                self.mode_override,
             )
     }
 

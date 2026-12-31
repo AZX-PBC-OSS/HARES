@@ -219,7 +219,7 @@ enum OutputMode {
 
 /// Discrete-time state-space model (ZOH base step) with per-step coupling corrections.
 ///
-/// The uncoupled step is `x[k+1] = N·x[k] + B_eff·u[k]`. For `from_continuous`:
+/// The uncoupled step is `x[k+1] = N*x[k] + B_eff*u[k]`. For `from_continuous`:
 /// N = A_d = expm(A_c·dt), B_eff = B_d = A_c⁻¹·(A_d − I)·B_c. For
 /// `from_discrete`: N and B_eff are caller-supplied.
 ///
@@ -253,16 +253,16 @@ pub struct StateSpaceModel {
     /// records the event on itself, so the diagnostic reads per model
     /// instead of a process-global counter.
     gershgorin_false_positive: bool,
-    /// Precomputed `N·0`: the zero-operand state product of the immutable
+    /// Precomputed `N*0`: the zero-operand state product of the immutable
     /// `n_mat`. The coupled balance decomposition's affine term and its
     /// state-zero variants reuse it in place of a per-call dense product.
     /// The value is the same `mul_to` the dense path computes from the same
     /// immutable matrix, so reuse is bitwise identical.
     n_zero: DVector<f64>,
-    /// Precomputed `B·0`: the zero-operand input product of the immutable
+    /// Precomputed `B*0`: the zero-operand input product of the immutable
     /// `b_eff`. See `n_zero`.
     b_zero: DVector<f64>,
-    /// Whether adding `b_zero` reproduces the dense `B·0` accumulation.
+    /// Whether adding `b_zero` reproduces the dense `B*0` accumulation.
     /// Non-finite matrices require the original operation order, and an empty
     /// input matrix's dense product scales the destination by one instead.
     b_zero_reusable: bool,
@@ -391,11 +391,11 @@ pub struct SolveScratch {
     /// The tails fail closed on an unprimed scratch instead of solving
     /// against zero-filled buffers.
     prefix_input_dim: Option<usize>,
-    /// Receives `N·x`: the shared per-step prefix.
+    /// Receives `N*x`: the shared per-step prefix.
     n_x: DVector<f64>,
-    /// Receives `B_eff·u`: the shared per-step prefix.
+    /// Receives `B_eff*u`: the shared per-step prefix.
     b_u: DVector<f64>,
-    /// Receives the shared per-step prefix `N·x + B_eff·u`: the fixed-input
+    /// Receives the shared per-step prefix `N*x + B_eff*u`: the fixed-input
     /// RHS before the target-dependent tail. The tails must not write it:
     /// they copy it into `tail_rhs` first, so the prefix survives across the
     /// step's calls.
@@ -534,7 +534,7 @@ impl SolveScratch {
         }
     }
 
-    /// The cached `N·x` shared-prefix half, filled by
+    /// The cached `N*x` shared-prefix half, filled by
     /// [`StateSpaceModel::fill_n_x`] or [`StateSpaceModel::fill_shared_prefix`].
     /// The step and balance paths read it here so one state product serves the
     /// whole step.
@@ -543,7 +543,15 @@ impl SolveScratch {
         &self.n_x
     }
 
-    /// The cached `N·x + B_eff·u` shared prefix, filled by
+    /// The per-state effective gain column produced by the most recent
+    /// identity- or column-coupled tail call.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn d_agg(&self) -> &DVector<f64> {
+        &self.d_agg
+    }
+
+    /// The shared per-step fixed-input prefix `N*x + B_eff*u`, filled by
     /// [`StateSpaceModel::fill_shared_prefix`] or
     /// [`StateSpaceModel::fill_shared_prefix_from_nx`].
     #[must_use]
@@ -563,13 +571,6 @@ impl SolveScratch {
     #[must_use]
     pub(crate) fn gain(&self) -> &DVector<f64> {
         &self.gain
-    }
-
-    /// The per-state aggregated diagonal damping produced by the most recent
-    /// `solve_identity_coupled_tail` call.
-    #[must_use]
-    pub(crate) fn d_agg(&self) -> &DVector<f64> {
-        &self.d_agg
     }
 
     /// The cached effective gain for `key`, when the gain column already in
@@ -922,6 +923,181 @@ impl WoodburyScratch {
         self.coupling_generation
     }
 
+    /// Number of active column couplings in the current factorization.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_count(&self) -> usize {
+        self.m
+    }
+
+    /// Coupling state rows of the current factorization, in coupling order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_state_indices(&self) -> &[usize] {
+        &self.state_indices[..self.m]
+    }
+
+    /// Coupling input columns of the current factorization, in coupling order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_input_cols(&self) -> &[usize] {
+        &self.input_cols[..self.m]
+    }
+
+    /// Solves the coupling response `dq = -M^{-1} H v[I]` for a raw vector's
+    /// values at the active coupling state rows, writing `dq` into `out`.
+    #[inline]
+    pub(crate) fn solve_coupling_response_into(
+        &mut self,
+        raw_at_states: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let m = self.m;
+        if raw_at_states.len() < m || out.len() < m {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "coupling response buffers {} / {} are shorter than {m} couplings",
+                raw_at_states.len(),
+                out.len()
+            )));
+        }
+        for (k, (&value, (slot, &conductance))) in raw_at_states
+            .iter()
+            .zip(self.rhs.iter_mut().zip(self.conductances.iter()))
+            .enumerate()
+            .take(m)
+        {
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: k,
+                    value,
+                });
+            }
+            *slot = -conductance * value;
+        }
+        self.solve_rhs_into_dq()?;
+        out[..m].copy_from_slice(&self.dq[..m]);
+        Ok(())
+    }
+
+    #[inline(always)]
+    pub(crate) fn solve_scalar_coupling_response(&mut self, raw_at_state: f64) -> Result<f64> {
+        if !raw_at_state.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: raw_at_state,
+            });
+        }
+        let rhs = -self.conductances[0] * raw_at_state;
+        if !rhs.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: rhs,
+            });
+        }
+        self.rhs[0] = rhs;
+        let value = rhs / self.lu[0];
+        if !value.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 0,
+                value,
+            });
+        }
+        self.dq[0] = value;
+        Ok(value)
+    }
+
+    #[inline]
+    pub(crate) fn coupling_is_closed_two(&self) -> bool {
+        matches!(self.factorization, CouplingFactorization::ClosedTwo)
+    }
+
+    #[inline(always)]
+    pub(crate) fn solve_closed_two_coupling_response(
+        &mut self,
+        raw0: f64,
+        raw1: f64,
+    ) -> Result<(f64, f64)> {
+        if !raw0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: raw0,
+            });
+        }
+        if !raw1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 1,
+                value: raw1,
+            });
+        }
+        let rhs0 = -self.conductances[0] * raw0;
+        let rhs1 = -self.conductances[1] * raw1;
+        if !rhs0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 0,
+                value: rhs0,
+            });
+        }
+        if !rhs1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "coupling_rhs",
+                index: 1,
+                value: rhs1,
+            });
+        }
+        self.rhs[0] = rhs0;
+        self.rhs[1] = rhs1;
+        let q0 = self.lu[0] * rhs0 + self.lu[1] * rhs1;
+        let q1 = self.lu[2] * rhs0 + self.lu[3] * rhs1;
+        if !q0.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 0,
+                value: q0,
+            });
+        }
+        if !q1.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "dq",
+                index: 1,
+                value: q1,
+            });
+        }
+        self.dq[0] = q0;
+        self.dq[1] = q1;
+        Ok((q0, q1))
+    }
+
+    /// Structural fingerprint of the active coupling operator (indices and
+    /// conductances; driving temperatures do not alter linear responses).
+    /// Returns None until the operator is factorized.
+    #[must_use]
+    pub(crate) fn coupling_operator_signature(&self) -> Option<u64> {
+        if matches!(self.factorization, CouplingFactorization::Unfactored) || self.m == 0 {
+            return None;
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        hash ^= self.m as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for i in 0..self.m {
+            for word in [
+                self.state_indices[i] as u64,
+                self.input_cols[i] as u64,
+                self.conductances[i].to_bits(),
+            ] {
+                hash ^= word;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        Some(hash)
+    }
+
     /// Whether this scratch holds a valid factorization for `couplings`'
     /// operator identity, refreshing its RHS driving temperatures to the
     /// current couplings when it does. The factorized matrix depends only on
@@ -992,6 +1168,7 @@ impl WoodburyScratch {
         solve_factored_into(*factorization, m, lu, pivots, &rhs[..m], &mut q[..m], "q")
     }
 
+    #[inline]
     fn solve_rhs_into_dq(&mut self) -> Result<()> {
         let m = self.m;
         let WoodburyScratch {
@@ -1067,7 +1244,7 @@ pub enum StabilityVerdict {
 impl StateSpaceModel {
     /// Constructs a fully-discrete model from pre-discretized matrices.
     ///
-    /// The step is `x[k+1] = A_d·x + B_d·u`.
+    /// The step is `x[k+1] = A_d*x + B_d*u`.
     pub fn from_discrete(
         a_d: DMatrix<f64>,
         b_d: DMatrix<f64>,
@@ -1162,7 +1339,7 @@ impl StateSpaceModel {
     /// Computes the steady-state solution for constant input u.
     ///
     /// Continuous path: solves `A_c·x = -B_c·u`.
-    /// Discrete path: solves `(I - N)·x = B_eff·u`.
+    /// Discrete path: solves `(I - N)*x = B_eff*u`.
     /// Returns None if the system matrix is singular (e.g., integrating
     /// system) or if the LU solve yields a non-finite entry (a subnormal
     /// pivot can overflow the triangular back-substitution without the
@@ -1232,7 +1409,7 @@ impl StateSpaceModel {
     /// Constructs from continuous A_c, B_c using ZOH (matrix exponential) discretization.
     ///
     /// ZOH is unconditionally stable and matches OCHRE's approach. The step becomes:
-    /// `x[k+1] = A_d·x[k] + B_d·u[k]`. State-dependent conductance coupling enters
+    /// `x[k+1] = A_d*x[k] + B_d*u[k]`. State-dependent conductance coupling enters
     /// through the per-step coupling APIs.
     pub fn from_continuous(
         a_c: &DMatrix<f64>,
@@ -1302,7 +1479,7 @@ impl StateSpaceModel {
         //   1. Fast Gershgorin pass (O(n²)) for the common stable case.
         //   2. Singular A_c exemption: ZOH maps a singular A_c's zero pole
         //      to a discrete eigenvalue at exactly |λ|=1; the explicit step
-        //      x[k+1] = N·x[k] + B_eff·u[k] amplifies each mode by its
+        //      x[k+1] = N*x[k] + B_eff*u[k] amplifies each mode by its
         //      eigenvalue magnitude in N, so a pole at unity is bounded
         //      (non-amplifying), not divergent.
         //   3. Full eigenvalue fallback: Gershgorin is sufficient but not
@@ -1401,8 +1578,8 @@ impl StateSpaceModel {
 
     /// Zero-allocation step: x[k+1] = N·`x[k]` + B_eff·`u[k]`.
     pub fn step_into(&self, x: &DVector<f64>, u: &DVector<f64>, buf: &mut DVector<f64>) {
-        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N·x
-        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N*x
+        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
     }
 
     /// Convenience step that allocates a new vector (use `step_into` for hot paths).
@@ -1554,7 +1731,7 @@ impl StateSpaceModel {
         self.solve_for_scalar_input(x, u, y_target, 0, input_index, scratch)
     }
 
-    /// Builds the coupled RHS into `buf`: `(N - D)·x + B_eff·u + f`.
+    /// Builds the coupled RHS into `buf`: `(N - D)·x + B_eff*u + f`.
     ///
     /// Each coupling entry `(state_idx, d, forcing)` subtracts `d * x[idx]`
     /// from the explicit half and adds `forcing` to the RHS.
@@ -1565,27 +1742,28 @@ impl StateSpaceModel {
         buf: &mut DVector<f64>,
         couplings: &[(usize, f64, f64)],
     ) {
-        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N·x
+        buf.gemv(1.0, &self.n_mat, x, 0.0); // buf = N*x
         for &(idx, d, _) in couplings {
             debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
-            buf[idx] -= d * x[idx]; // subtract D·x from explicit half
+            buf[idx] -= d * x[idx]; // subtract D*x from explicit half
         }
-        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+        buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
         for &(idx, _, forcing) in couplings {
             buf[idx] += forcing; // add forcing
         }
     }
 
     /// Builds the coupled RHS from an already-computed state product `n_x =
-    /// N·x` and, when `u` is `Some`, an input product computed into `buf`.
+    /// N*x` and, when `u` is `Some`, an input product computed into `buf`.
     /// When `u` is `None` the zero-input product comes from the cached-or-
     /// dense mechanism below. When `x` is `None` the coupling subtraction is
     /// `d * 0.0`, reproducing the original zero operand's sign.
     ///
-    /// `buf = n_x - D·x + b_u + f`, bitwise identical to
+    /// `buf = n_x - D*x + b_u + f`, bitwise identical to
     /// `build_coupled_rhs`, including signed zeros and NaN payloads. The
-    /// step and balance paths use it to share one `N·x` across the whole
+    /// step and balance paths use it to share one `N*x` across the whole
     /// coupled step.
+    #[cfg(test)]
     fn build_coupled_rhs_from_products(
         &self,
         x: Option<&DVector<f64>>,
@@ -1604,7 +1782,7 @@ impl StateSpaceModel {
         }
         match u {
             Some(u) => {
-                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff*u
             }
             None => self.add_b_zero_into(buf),
         }
@@ -1627,9 +1805,10 @@ impl StateSpaceModel {
         }
     }
 
-    /// Coupled RHS for a zero state and zero input: `N·0 + B·0 + f` with the
-    /// `-D·0` coupling subtraction. Reuses the construction-time `N·0` and
+    /// Coupled RHS for a zero state and zero input: `N*0 + B*0 + f` with the
+    /// `-D·0` coupling subtraction. Reuses the construction-time `N*0` and
     /// the cached-or-dense zero-input product.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_zero(
         &self,
         buf: &mut DVector<f64>,
@@ -1638,9 +1817,10 @@ impl StateSpaceModel {
         self.build_coupled_rhs_from_products(None, &self.n_zero, None, buf, couplings);
     }
 
-    /// Coupled RHS for a zero state and the given input: `N·0 + B_eff·u + f`
+    /// Coupled RHS for a zero state and the given input: `N*0 + B_eff*u + f`
     /// with the `-D·0` coupling subtraction. Reuses the construction-time
-    /// `N·0` and computes only `B_eff·u`.
+    /// `N*0` and computes only `B_eff*u`.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_u_only(
         &self,
         u: &DVector<f64>,
@@ -1651,9 +1831,10 @@ impl StateSpaceModel {
     }
 
     /// Coupled RHS for the given state and a zero input, reusing an
-    /// already-computed `n_x = N·x`: `n_x - D·x + B·0 + f`. A finite,
+    /// already-computed `n_x = N*x`: `n_x - D*x + B*0 + f`. A finite,
     /// non-empty `B` reuses its precomputed zero product; other matrices use
     /// the original dense operation with a preallocated zero operand.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx_u_zero(
         &self,
         x: &DVector<f64>,
@@ -1665,8 +1846,9 @@ impl StateSpaceModel {
     }
 
     /// Coupled RHS for the given state and input, reusing an already-computed
-    /// `n_x = N·x`: `n_x - D·x + B_eff·u + f`. This is the coupled step's RHS
+    /// `n_x = N*x`: `n_x - D*x + B_eff*u + f`. This is the coupled step's RHS
     /// build; the balance decomposition then reuses the same `n_x`.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx(
         &self,
         x: &DVector<f64>,
@@ -1678,8 +1860,8 @@ impl StateSpaceModel {
         self.build_coupled_rhs_from_products(Some(x), n_x, Some(u), buf, couplings);
     }
 
-    /// Uncoupled step for a zero state and the given input: `N·0 + B_eff·u`.
-    /// Reuses the construction-time `N·0` and computes only `B_eff·u`.
+    /// Uncoupled step for a zero state and the given input: `N*0 + B_eff*u`.
+    /// Reuses the construction-time `N*0` and computes only `B_eff*u`.
     #[inline]
     pub(crate) fn step_u_only_into(&self, u: &DVector<f64>, buf: &mut DVector<f64>) {
         buf.copy_from(&self.n_zero);
@@ -1687,7 +1869,7 @@ impl StateSpaceModel {
     }
 
     /// Uncoupled step for the given state and a zero input, reusing an
-    /// already-computed `n_x = N·x`: `n_x + B·0`. The zero-input product uses
+    /// already-computed `n_x = N*x`: `n_x + B*0`. The zero-input product uses
     /// the same cached-or-dense mechanism as the coupled RHS helpers.
     #[inline]
     pub(crate) fn step_from_nx_u_zero_into(&self, n_x: &DVector<f64>, buf: &mut DVector<f64>) {
@@ -1696,7 +1878,7 @@ impl StateSpaceModel {
     }
 
     /// Uncoupled step for the given state and input, reusing an already
-    /// computed `n_x = N·x`: `n_x + B_eff·u`. This is the uncoupled step's
+    /// computed `n_x = N*x`: `n_x + B_eff*u`. This is the uncoupled step's
     /// state advance; the balance decomposition then reuses the same `n_x`.
     #[inline]
     pub(crate) fn step_from_nx_into(
@@ -1709,12 +1891,149 @@ impl StateSpaceModel {
         buf.gemv(1.0, &self.b_eff, u, 1.0);
     }
 
-    /// Fills `scratch.n_x` with this model's `N·x`. The step reuses the
+    /// Fills `scratch.n_x` with this model's `N*x`. The step reuses the
     /// ideal-capacity solve's fill when the active model and state are
     /// unchanged; otherwise it refills through here.
     pub(crate) fn fill_n_x(&self, x: &DVector<f64>, scratch: &mut SolveScratch) {
         self.n_mat.mul_to(x, &mut scratch.n_x);
         scratch.prefix_input_dim = None;
+    }
+
+    /// Row-projected uncoupled advance from an already-computed `n_x`:
+    /// writes only the requested state rows of `n_x + B_eff u` in `rows`
+    /// order without materializing the full state vector.
+    pub(crate) fn step_rows_from_nx_into(
+        &self,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        rows: &[usize],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let n = self.state_dim();
+        if n_x.len() != n {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "n_x length {} does not match state dimension {n}",
+                n_x.len()
+            )));
+        }
+        if u.len() != self.input_dim() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "input length {} does not match input dimension {}",
+                u.len(),
+                self.input_dim()
+            )));
+        }
+        if out.len() < rows.len() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "row output length {} is smaller than {} rows",
+                out.len(),
+                rows.len()
+            )));
+        }
+        let u_slice = u.as_slice();
+        let n_x_slice = n_x.as_slice();
+        for (slot, &row) in out.iter_mut().zip(rows.iter()) {
+            if row >= n {
+                return Err(StateSpaceError::DimensionMismatch(format!(
+                    "state row {row} is out of range for {n} states"
+                )));
+            }
+            let mut value = n_x_slice[row];
+            for (&b, &u_value) in self.b_eff.row(row).iter().zip(u_slice.iter()) {
+                value += b * u_value;
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: row,
+                    value,
+                });
+            }
+            *slot = value;
+        }
+        Ok(())
+    }
+
+    /// Row-projected coupled advance from an already-computed `n_x` and
+    /// active coupling factorization, writing only the requested state rows
+    /// of `x_raw + U q` in `rows` order.
+    pub(crate) fn step_rows_with_column_coupling_from_nx_into(
+        &self,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        rows: &[usize],
+        out: &mut [f64],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        self.validate_coupling_scratch(scratch)?;
+        let n = self.state_dim();
+        if n_x.len() != n {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "n_x length {} does not match state dimension {n}",
+                n_x.len()
+            )));
+        }
+        if u.len() != self.input_dim() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "input length {} does not match input dimension {}",
+                u.len(),
+                self.input_dim()
+            )));
+        }
+        if out.len() < rows.len() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "row output length {} is smaller than {} rows",
+                out.len(),
+                rows.len()
+            )));
+        }
+        for &row in rows.iter() {
+            if row >= n {
+                return Err(StateSpaceError::DimensionMismatch(format!(
+                    "state row {row} is out of range for {n} states"
+                )));
+            }
+        }
+        let m = scratch.m;
+        let u_slice = u.as_slice();
+        let n_x_slice = n_x.as_slice();
+        let b_slice = self.b_eff.as_slice();
+        for k in 0..m {
+            let state_idx = scratch.state_indices[k];
+            let conductance = scratch.conductances[k];
+            let driving_temp = scratch.driving_temps[k];
+            let mut raw = n_x_slice[state_idx];
+            for (col, &u_value) in u_slice.iter().enumerate() {
+                raw += b_slice[col * n + state_idx] * u_value;
+            }
+            if !raw.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_raw",
+                    index: state_idx,
+                    value: raw,
+                });
+            }
+            scratch.rhs[k] = conductance * (driving_temp - raw);
+        }
+        scratch.solve_rhs_into_q()?;
+        for (slot, &row) in out.iter_mut().zip(rows.iter()) {
+            let mut value = n_x_slice[row];
+            for (col, &u_value) in u_slice.iter().enumerate() {
+                value += b_slice[col * n + row] * u_value;
+            }
+            for k in 0..m {
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + row];
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: row,
+                    value,
+                });
+            }
+            *slot = value;
+        }
+        Ok(())
     }
 
     /// Coupled discrete step with per-step diagonal coupling (closed-form O(n) solve).
@@ -1758,43 +2077,6 @@ impl StateSpaceModel {
         self.apply_identity_coupling_divide(buf, couplings, d_agg);
     }
 
-    /// Same as [`Self::step_with_identity_coupling_into_scratch`] but reuses
-    /// an already-computed `n_x = N·x` instead of recomputing the state
-    /// product. The step and the balance decomposition then share one
-    /// `N·x` per coupled step; `n_x` must be this model's `N·x`.
-    pub(crate) fn step_with_identity_coupling_from_nx_into_scratch(
-        &self,
-        x: &DVector<f64>,
-        n_x: &DVector<f64>,
-        u: &DVector<f64>,
-        buf: &mut DVector<f64>,
-        couplings: &[(usize, f64, f64)],
-        d_agg: &mut [f64],
-    ) {
-        self.build_coupled_rhs_from_nx(x, n_x, u, buf, couplings);
-        self.apply_identity_coupling_divide(buf, couplings, d_agg);
-    }
-
-    /// Applies semi-implicit identity coupling to an already-computed uncoupled
-    /// RHS `rhs = N·x + B_eff·u`, writing `(I + D)⁻¹·(rhs - D·x + f)` into
-    /// `buf` and the aggregated damping diagonal into `d_agg`.
-    pub(crate) fn step_with_identity_coupling_from_rhs_into_scratch(
-        &self,
-        x: &DVector<f64>,
-        rhs: &DVector<f64>,
-        buf: &mut DVector<f64>,
-        couplings: &[(usize, f64, f64)],
-        d_agg: &mut [f64],
-    ) {
-        buf.copy_from(rhs);
-        for &(idx, d, forcing) in couplings {
-            debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
-            buf[idx] -= d * x[idx];
-            buf[idx] += forcing;
-        }
-        self.apply_identity_coupling_divide(buf, couplings, d_agg);
-    }
-
     /// Applies the closed-form `(I + D)` diagonal solve to a coupled RHS in
     /// place, aggregating the damping per state index first.
     ///
@@ -1835,13 +2117,13 @@ impl StateSpaceModel {
     /// Like `solve_for_scalar_input` but with per-step diagonal coupling.
     ///
     /// Applies the same D perturbation and forcing as the coupled step:
-    ///   RHS uses (N - D)·x instead of N·x, plus forcing terms.
+    ///   RHS uses (N - D)·x instead of N*x, plus forcing terms.
     ///   LHS solves (I + D)·x_next = rhs by closed-form diagonal scaling.
     ///
     /// `couplings` entries are `(state_idx, d_diag, forcing)` -- same format as
     /// `step_with_identity_coupling_into`.
     ///
-    /// Zero allocation: every intermediate (`N·x`, `B_eff·u`, the RHS, the
+    /// Zero allocation: every intermediate (`N*x`, `B_eff*u`, the RHS, the
     /// gain column and the aggregated damping) lives in `scratch` (sized to
     /// the state dimension and reused across calls). The computation is the
     /// same operations in the same order as the allocating form
@@ -1983,6 +2265,7 @@ impl StateSpaceModel {
 
     /// Public crate-visible entry for the target-independent identity-coupled
     /// tail, validating the request before checking the same-step cache.
+    #[cfg(test)]
     pub(crate) fn scalar_free_tail_identity_coupled(
         &self,
         x: &DVector<f64>,
@@ -2430,6 +2713,82 @@ impl StateSpaceModel {
         self.finish_column_coupled_step_into(out, scratch)
     }
 
+    /// Row-projected variant of [`Self::column_coupling_responses_flat_into`]:
+    /// validates the input vectors as the full helper does and writes only the
+    /// requested state rows per response, in `rows` order, preserving operation
+    /// and summation order.
+    /// Row-projected coupled response for input vectors already validated at
+    /// construction (model transfer responses).
+    pub(crate) fn column_coupling_responses_rows_prevalidated_into(
+        &self,
+        raws: &[DVector<f64>],
+        rows: &[usize],
+        out: &mut [f64],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        let nrows = self.state_dim();
+        let row_count = rows.len();
+        let b_slice = self.b_eff().as_slice();
+        let m = scratch.m;
+        if m == 0 {
+            for (j, raw) in raws.iter().enumerate() {
+                let raw_slice = raw.as_slice();
+                let dest = &mut out[j * row_count..(j + 1) * row_count];
+                for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                    *slot = raw_slice[row];
+                }
+            }
+            return Ok(());
+        }
+        if m == 1 {
+            let state_idx = scratch.state_indices[0];
+            let conductance = scratch.conductances[0];
+            let input_base = scratch.input_cols[0] * nrows;
+            for (j, raw) in raws.iter().enumerate() {
+                let raw_slice = raw.as_slice();
+                scratch.rhs[0] = -conductance * raw_slice[state_idx];
+                scratch.solve_rhs_into_dq()?;
+                let dq = scratch.dq[0];
+                let dest = &mut out[j * row_count..(j + 1) * row_count];
+                for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                    let value = raw_slice[row] + dq * b_slice[input_base + row];
+                    if !value.is_finite() {
+                        return Err(StateSpaceError::NonFiniteCouplingValue {
+                            stage: "coupled_response",
+                            index: row,
+                            value,
+                        });
+                    }
+                    *slot = value;
+                }
+            }
+            return Ok(());
+        }
+        for (j, raw) in raws.iter().enumerate() {
+            let raw_slice = raw.as_slice();
+            for k in 0..m {
+                scratch.rhs[k] = -scratch.conductances[k] * raw_slice[scratch.state_indices[k]];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dest = &mut out[j * row_count..(j + 1) * row_count];
+            for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                let mut value = raw_slice[row];
+                for k in 0..m {
+                    value += scratch.dq[k] * b_slice[scratch.input_cols[k] * nrows + row];
+                }
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: row,
+                        value,
+                    });
+                }
+                *slot = value;
+            }
+        }
+        Ok(())
+    }
+
     /// Applies the unified coupled linear response
     /// `v_coupled = v + U dq`, `dq = -M^{-1} H v[I]` through the active
     /// factorization in `scratch`, writing the result into `out`.
@@ -2628,6 +2987,85 @@ impl StateSpaceModel {
             return Ok((external_w, internal_w, affine_w));
         }
 
+        let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        if m == 2 {
+            let n = self.state_dim();
+            let b_slice = self.b_eff.as_slice();
+            let col_base0 = scratch.input_cols[0] * n;
+            let col_base1 = scratch.input_cols[1] * n;
+            for k in 0..2 {
+                let conductance = scratch.conductances[k];
+                let driving_temp = scratch.driving_temps[k];
+                scratch.rhs[k] = conductance * (driving_temp - 0.0);
+            }
+            scratch.solve_rhs_into_q()?;
+            let q0 = scratch.q[0];
+            let q1 = scratch.q[1];
+            let mut affine_w = 0.0;
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = 0.0;
+                value += q0 * b_slice[col_base0 + idx];
+                value += q1 * b_slice[col_base1 + idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "x_next",
+                        index: idx,
+                        value,
+                    });
+                }
+                affine_w += c_j_k * value / dt_s;
+            }
+            let mut external_w = 0.0;
+            for k in 0..2 {
+                let state_idx = scratch.state_indices[k];
+                let conductance = scratch.conductances[k];
+                scratch.rhs[k] = -conductance * scratch.committed_b_u[state_idx];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dq0 = scratch.dq[0];
+            let dq1 = scratch.dq[1];
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = scratch.committed_b_u[idx];
+                value += dq0 * b_slice[col_base0 + idx];
+                value += dq1 * b_slice[col_base1 + idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value,
+                    });
+                }
+                external_w += c_j_k * value / dt_s;
+            }
+            for k in 0..2 {
+                let state_idx = scratch.state_indices[k];
+                let conductance = scratch.conductances[k];
+                scratch.rhs[k] = -conductance * n_x[state_idx];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dq0 = scratch.dq[0];
+            let dq1 = scratch.dq[1];
+            let n_x_slice = n_x.as_slice();
+            let x_prev_slice = x_prev.as_slice();
+            let mut internal_w = 0.0;
+            for &(idx, c_j_k) in balance_node_terms {
+                let mut value = n_x_slice[idx];
+                value += dq0 * b_slice[col_base0 + idx];
+                value += dq1 * b_slice[col_base1 + idx];
+                value -= x_prev_slice[idx];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value,
+                    });
+                }
+                internal_w += c_j_k * value / dt_s;
+            }
+            return Ok((external_w, internal_w, affine_w));
+        }
+
         // Affine term h = step(0): q_h = M^-1 H T_drive, then
         // h[i] = sum_k q_h[k] * B_d[i, col_k].
         for k in 0..m {
@@ -2640,7 +3078,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = 0.0;
             for k in 0..m {
-                value += scratch.q[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2664,7 +3102,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = scratch.committed_b_u[idx];
             for k in 0..m {
-                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.dq[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2688,7 +3126,7 @@ impl StateSpaceModel {
         for &(idx, c_j_k) in balance_node_terms {
             let mut value = n_x[idx];
             for k in 0..m {
-                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+                value += scratch.dq[k] * b_slice[scratch.input_cols[k] * n + idx];
             }
             value -= x_prev[idx];
             if !value.is_finite() {
@@ -2865,15 +3303,22 @@ impl StateSpaceModel {
             ensure_vector_finite(&solve.tail_rhs, "x_next_fixed")?;
         }
 
+        let c_slice = self.c.as_slice();
+        let c_rows = self.c.nrows();
+        let d_slice = self.d.as_slice();
+        let d_rows = self.d.nrows();
+        let tail_rhs = solve.tail_rhs.as_slice();
         let mut y_fixed = 0.0;
-        for i in 0..n {
-            y_fixed += self.c[(output_index, i)] * solve.tail_rhs[i];
+        for (i, &tail_value) in tail_rhs[..n].iter().enumerate() {
+            y_fixed += c_slice[output_index + i * c_rows] * tail_value;
         }
+        let u_slice = u.as_slice();
         let mut du = 0.0;
-        for j in 0..self.input_dim() {
-            du += self.d[(output_index, j)] * u[j];
+        let input_dim = self.input_dim();
+        for (j, &u_value) in u_slice[..input_dim].iter().enumerate() {
+            du += d_slice[output_index + j * d_rows] * u_value;
         }
-        y_fixed += du - self.d[(output_index, input_index)] * u_i_original;
+        y_fixed += du - d_slice[input_index * d_rows + output_index] * u_i_original;
 
         let gain_key = TailGainKey {
             output_index,
@@ -2884,14 +3329,18 @@ impl StateSpaceModel {
         let effective_gain = if let Some(cached) = solve.cached_effective_gain(gain_key) {
             cached
         } else {
-            for i in 0..n {
-                solve.gain[i] = self.b_eff[(i, input_index)];
+            {
+                let n = self.state_dim();
+                let b_slice = self.b_eff.as_slice();
+                let column = &b_slice[input_index * n..(input_index + 1) * n];
+                solve.gain.as_mut_slice()[..n].copy_from_slice(column);
             }
             if m > 0 {
                 for k in 0..m {
                     let state_idx = scratch.state_indices[k];
                     let conductance = scratch.conductances[k];
-                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
+                    scratch.rhs[k] =
+                        -conductance * self.b_eff.as_slice()[input_index * n + state_idx];
                 }
                 scratch.solve_rhs_into_dq()?;
                 self.add_coupling_columns_into(
@@ -2901,9 +3350,10 @@ impl StateSpaceModel {
                 );
             }
             ensure_vector_finite(&solve.gain, "gain")?;
-            let mut effective_gain = self.d[(output_index, input_index)];
-            for i in 0..n {
-                effective_gain += self.c[(output_index, i)] * solve.gain[i];
+            let mut effective_gain = d_slice[input_index * d_rows + output_index];
+            let gain_slice = solve.gain.as_slice();
+            for (i, &gain_value) in gain_slice[..n].iter().enumerate() {
+                effective_gain += c_slice[output_index + i * c_rows] * gain_value;
             }
             solve.record_effective_gain(gain_key, effective_gain);
             effective_gain
@@ -3050,10 +3500,14 @@ impl StateSpaceModel {
             out.copy_from(&scratch.x_raw);
             return ensure_vector_finite(out, "x_next");
         }
-        for i in 0..self.state_dim() {
-            let mut value = scratch.x_raw[i];
+        let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        let x_raw = scratch.x_raw.as_slice();
+        let out_slice = out.as_mut_slice();
+        for i in 0..n {
+            let mut value = x_raw[i];
             for k in 0..m {
-                value += scratch.q[k] * self.b_eff[(i, scratch.input_cols[k])];
+                value += scratch.q[k] * b_slice[scratch.input_cols[k] * n + i];
             }
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -3062,7 +3516,7 @@ impl StateSpaceModel {
                     value,
                 });
             }
-            out[i] = value;
+            out_slice[i] = value;
         }
         Ok(())
     }
@@ -3083,9 +3537,20 @@ impl StateSpaceModel {
         out: &mut DVector<f64>,
     ) {
         let n = self.state_dim();
+        let b_slice = self.b_eff.as_slice();
+        let out_slice = out.as_mut_slice();
         for (coefficient, &input_col) in coefficients.iter().zip(input_cols) {
-            for row in 0..n {
-                out[row] += coefficient * self.b_eff[(row, input_col)];
+            let column = &b_slice[input_col * n..(input_col + 1) * n];
+            let mut row = 0usize;
+            while row + 1 < n {
+                let v0 = out_slice[row] + coefficient * column[row];
+                let v1 = out_slice[row + 1] + coefficient * column[row + 1];
+                out_slice[row] = v0;
+                out_slice[row + 1] = v1;
+                row += 2;
+            }
+            if row < n {
+                out_slice[row] += coefficient * column[row];
             }
         }
     }
@@ -3171,7 +3636,7 @@ impl StateSpaceModel {
     }
 
     /// Computes the step-shared prefix of the scalar ideal-input solves:
-    /// `N·x` into `scratch.n_x`, `B_eff·u` into `scratch.b_u`, and their
+    /// `N*x` into `scratch.n_x`, `B_eff*u` into `scratch.b_u`, and their
     /// elementwise sum into `scratch.rhs`.
     ///
     /// The prefix depends only on the step's `x` and `u`, so a caller solving
@@ -3192,8 +3657,8 @@ impl StateSpaceModel {
         self.fill_shared_prefix_from_nx(u, scratch);
     }
 
-    /// Completes the shared prefix (`B_eff·u` and `rhs = n_x + b_u`) when
-    /// `scratch.n_x` already holds this model's `N·x`.
+    /// Completes the shared prefix (`B_eff*u` and `rhs = n_x + b_u`) when
+    /// `scratch.n_x` already holds this model's `N*x`.
     pub(crate) fn fill_shared_prefix_from_nx(&self, u: &DVector<f64>, scratch: &mut SolveScratch) {
         let n = self.state_dim();
         self.b_eff.mul_to(u, &mut scratch.b_u);
@@ -4240,7 +4705,7 @@ mod tests {
     }
 
     /// LU-oracle reference for the coupled scalar solve: builds the coupled RHS
-    /// `(N - D)·x + B_eff·u + f` and resolves both the state and the gain
+    /// `(N - D)·x + B_eff*u + f` and resolves both the state and the gain
     /// column with a freshly factored `(I + D)` instead of the closed-form
     /// diagonal scaling.
     fn reference_coupled_scalar_solve(
@@ -4543,7 +5008,7 @@ mod tests {
     }
 
     /// A well-conditioned discrete model's `steady_state` satisfies the
-    /// equilibrium `(I - N)·x - B_eff·u = 0` to a tight backward error.
+    /// equilibrium `(I - N)*x - B_eff*u = 0` to a tight backward error.
     #[test]
     fn steady_state_discrete_equilibrium_has_tight_backward_error() {
         let a_d = DMatrix::from_row_slice(2, 2, &[0.9, 0.05, 0.0, 0.85]);
@@ -4995,11 +5460,11 @@ mod tests {
     /// The zero-operand step and RHS helpers must be bitwise identical to the
     /// dense `build_coupled_rhs`/`step_into` path they replace, across
     /// negative entries, signed zeros (`+0.0` and `-0.0` operands), and
-    /// non-finite operands. The model's `N·0`/`B·0` are the same `mul_to` the
+    /// non-finite operands. The model's `N*0`/`B*0` are the same `mul_to` the
     /// dense path computes, so reuse cannot shift a bit.
     #[test]
     fn zero_operand_helpers_match_dense_path_bit_for_bit() {
-        // Mixed-sign entries plus an all-negative row, so `N·0` and `B·0`
+        // Mixed-sign entries plus an all-negative row, so `N*0` and `B*0`
         // carry both `+0.0` and `-0.0`.
         let a_d =
             DMatrix::from_row_slice(3, 3, &[0.9, -0.1, 0.0, 0.05, 0.8, -0.2, -0.1, -0.2, -0.3]);
@@ -5078,7 +5543,7 @@ mod tests {
     }
 
     /// An empty input matrix's dense product scales the existing buffer by
-    /// one, preserving a negative zero. Adding the cached empty `B·0` must
+    /// one, preserving a negative zero. Adding the cached empty `B*0` must
     /// not turn that into a positive zero.
     #[test]
     fn empty_input_helpers_preserve_dense_signed_zero() {
@@ -5154,7 +5619,7 @@ mod tests {
         );
     }
 
-    /// A non-finite matrix entry makes the precomputed `N·0`/`B·0`
+    /// A non-finite matrix entry makes the precomputed `N*0`/`B*0`
     /// non-finite. The zero-operand helpers must still match the dense path
     /// bit for bit, using the original dense operation where cached addition
     /// would change NaN payload propagation.
@@ -5697,7 +6162,7 @@ mod tests {
         // Explicit closed-form check on state 0: the aggregated divisor must
         // be (1 + 0.5 + 0.3) = 1.8, NOT the sequential product (1.5 * 1.3) = 1.95.
         // Rebuild the raw RHS (before damping) the same way build_coupled_rhs does:
-        //   rhs = N·x + B_eff·u, then for each coupling subtract d·x[idx] and add f.
+        //   rhs = N*x + B_eff*u, then for each coupling subtract d*x[idx] and add f.
         let raw_rhs = model.n_mat() * &x + model.b_eff() * &u;
         let mut rhs0 = raw_rhs[0];
         for &(idx, d_diag, forcing) in &couplings {

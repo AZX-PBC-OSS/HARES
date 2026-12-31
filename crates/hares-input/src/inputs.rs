@@ -917,6 +917,7 @@ fn weather_meta_from_lines(
             station_wmo: None,
             dst_dates: WeatherDstDates::Absent,
             pressure_source: crate::weather::PressureSource::ElevationDerived,
+            timezone_source: crate::WeatherTimezoneSource::Placeholder,
         }),
         WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
             "external weather has no weather document text".to_string(),
@@ -2160,37 +2161,49 @@ mod tests {
         );
     }
 
-    /// Header-only reads classify pressure exactly as their full parsers do,
-    /// whether the fleet alignment pre-pass reads a path or in-memory content.
+    /// Header-only reads classify pressure and timezone provenance exactly as
+    /// their full parsers do, whether the fleet alignment pre-pass reads a
+    /// path or in-memory content.
     #[test]
-    fn weather_header_reads_preserve_pressure_provenance() {
+    fn weather_header_reads_preserve_source_provenance() {
         let cases = [
             (
                 "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw",
                 WeatherFormat::Epw,
                 crate::PressureSource::Explicit,
+                crate::WeatherTimezoneSource::Explicit,
             ),
             (
                 "data/examples/703165TY.csv",
                 WeatherFormat::Tmy3,
                 crate::PressureSource::Explicit,
+                crate::WeatherTimezoneSource::Explicit,
             ),
             (
                 "tests/fixtures/weather/psm3_15min_2019.csv",
                 WeatherFormat::Psm3,
                 crate::PressureSource::Explicit,
+                crate::WeatherTimezoneSource::Explicit,
             ),
             (
                 "tests/fixtures/resstock/2025.1/weather/G0600770_2018.csv",
                 WeatherFormat::ResStockCsv,
                 crate::PressureSource::ElevationDerived,
+                crate::WeatherTimezoneSource::Placeholder,
             ),
         ];
-        for (relative, format, expected) in cases {
+        for (relative, format, expected_pressure, expected_timezone) in cases {
             let path = repo_root().join(relative);
             let from_path = read_weather_meta_input(&WeatherInput::Path(path.clone()))
                 .unwrap_or_else(|err| panic!("{relative} path header must parse: {err}"));
-            assert_eq!(from_path.pressure_source, expected, "{relative} path");
+            assert_eq!(
+                from_path.pressure_source, expected_pressure,
+                "{relative} path"
+            );
+            assert_eq!(
+                from_path.timezone_source, expected_timezone,
+                "{relative} path"
+            );
 
             let content = std::fs::read_to_string(&path)
                 .unwrap_or_else(|err| panic!("{relative} must be readable: {err}"));
@@ -2199,7 +2212,14 @@ mod tests {
                 format,
             })
             .unwrap_or_else(|err| panic!("{relative} text header must parse: {err}"));
-            assert_eq!(from_text.pressure_source, expected, "{relative} text");
+            assert_eq!(
+                from_text.pressure_source, expected_pressure,
+                "{relative} text"
+            );
+            assert_eq!(
+                from_text.timezone_source, expected_timezone,
+                "{relative} text"
+            );
         }
     }
 

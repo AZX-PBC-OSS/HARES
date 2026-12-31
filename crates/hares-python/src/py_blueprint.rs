@@ -249,9 +249,10 @@ impl PyDwellingBlueprint {
     /// every construction-time check `build` runs, with no warm-up and no
     /// step. The dict is the same read-back `Dwelling.resolved_model()`
     /// returns, including each equipment's live DER metadata
-    /// (`inverter_capacity_va` and `der_1547`). The blueprint is not
-    /// consumed: the builder is cloned, the frozen blueprint the clone
-    /// freezes is validated and dropped.
+    /// (`inverter_capacity_va` and `der_1547`) and the built solver's
+    /// effective ``physics`` profile and interior-exchange models. The
+    /// blueprint is not consumed: the builder is cloned, the frozen blueprint
+    /// the clone freezes is validated and dropped.
     pub fn validate(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let blueprint = self.frozen_for_readback(py, "validate")?;
         let model = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

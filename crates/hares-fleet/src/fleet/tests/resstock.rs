@@ -338,6 +338,7 @@ fn resstock_fleet_reads_the_extracted_layout() {
         None,
         &repo_defaults_path(),
         None,
+        None,
     )
     .expect("fleet construction");
     assert_eq!(fleet.entries.len(), 1);
@@ -382,6 +383,7 @@ fn resstock_fleet_builds_and_runs_a_dwelling_with_resolved_weather() {
         None,
         None,
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect("fleet construction");
@@ -442,6 +444,7 @@ fn resstock_fleet_rejects_the_dataset_zip() {
         None,
         &repo_defaults_path(),
         None,
+        None,
     )
     .expect_err("a zip archive is not the unpacked layout");
     let message = err.to_string();
@@ -492,6 +495,7 @@ fn resstock_actual_year_fleet_runs_the_weather_year() {
         None,
         &repo_defaults_path(),
         None,
+        None,
     )
     .expect("the fleet builds");
     assert_eq!(fleet.entries.len(), 3);
@@ -514,6 +518,46 @@ fn resstock_actual_year_fleet_runs_the_weather_year() {
     }
 }
 
+/// The constructor's physics profile reaches every home's sim config:
+/// `None` resolves to the default Accurate profile, and explicit Accurate
+/// or Fast selections are preserved verbatim on every built home.
+#[test]
+fn resstock_fleet_propagates_the_chosen_physics_profile_to_every_home() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    for (requested, expected) in [
+        (None, PhysicsProfile::Accurate),
+        (Some(PhysicsProfile::Accurate), PhysicsProfile::Accurate),
+        (Some(PhysicsProfile::Fast), PhysicsProfile::Fast),
+    ] {
+        let (metadata, buildings, weather) = fleet3_inputs();
+        let fleet = Fleet::from_resstock(
+            &metadata,
+            &buildings,
+            &weather,
+            Some(ResStockVersion::V2025_1),
+            None,
+            None,
+            None,
+            &repo_defaults_path(),
+            None,
+            requested,
+        )
+        .expect("the fleet builds");
+        let configs = fleet.home_configs();
+        assert_eq!(configs.len(), 3, "every ResStock home is built");
+        for config in configs {
+            assert_eq!(
+                config.settings.sim_config.physics_profile, expected,
+                "requested {requested:?} reaches every home's SimulationConfig"
+            );
+        }
+    }
+}
+
 /// A typical-year (TMY3) release has no built-in year: without the
 /// year argument the construction is an error naming the argument,
 /// raised before any file is read (the metadata path here does not
@@ -533,6 +577,7 @@ fn resstock_typical_year_needs_a_year() {
         None,
         None,
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect_err("a typical-year release without a year is an error");
@@ -577,6 +622,7 @@ fn resstock_typical_year_fleet_wraps_by_day_of_year() {
         None,
         None,
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect("the typical-year fleet builds with its declared year");
@@ -684,6 +730,7 @@ fn unresolved_resstock_weather_is_an_error() {
         None,
         None,
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect_err("unresolved weather is a construction error");

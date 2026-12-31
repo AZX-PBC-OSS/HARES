@@ -9082,6 +9082,8 @@ mod tests {
             building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     }
 
@@ -9818,6 +9820,7 @@ mod tests {
     /// Build a minimal `Boundary` with just the fields relevant to insulation detection.
     fn floor_boundary(r_si: Option<f64>) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: "floor1".into(),
             boundary_type: BoundaryType::Floor,
             area_m2: 50.0,
@@ -9850,6 +9853,7 @@ mod tests {
 
     fn foundation_wall_boundary(insulation_details: Option<&str>) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: "fndwall1".into(),
             boundary_type: BoundaryType::FoundationWall,
             area_m2: 30.0,

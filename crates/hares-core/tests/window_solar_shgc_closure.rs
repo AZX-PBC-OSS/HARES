@@ -57,6 +57,7 @@ fn sim_config(start_time: DateTime<chrono::FixedOffset>) -> SimulationConfig {
         weather_year: hares_input::WeatherYear::default(),
         warmup: hares_input::Warmup::Disabled,
         strict_envelope_lut: false,
+        physics_profile: hares_input::PhysicsProfile::default(),
     }
 }
 

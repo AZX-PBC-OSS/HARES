@@ -28,6 +28,153 @@ conservation laws are enforced at runtime via invariant checks.
 
 ---
 
+## Physics Fidelity Profiles
+
+A run selects one physics fidelity profile through
+`SimulationConfig.physics_profile` (top-level `physics_profile` in a
+`SimulationConfig` TOML document, or `[simulation].physics_profile` inside a
+dwelling/manifest `[simulation]` table; Rust `hares_input::PhysicsProfile`,
+Python `SimulationConfig(..., physics_profile=...)`). The default is `accurate`; an
+absent key resolves to `accurate`, and an unknown token fails closed naming
+both accepted values. No environment variable, CLI flag, feature flag,
+HPXML element, override key, or global selector changes the profile. The
+profile is carried explicitly in config, run provenance, replay exports,
+dwelling checkpoints, fleet snapshots, and golden manifests and headers;
+one fleet aggregates one profile.
+
+`fast` is an explicit typed opt-in that restores the legacy simplified
+interior-exchange wiring inside the same solver. **In this release `fast` is
+provisional and unadvertised: no measured Fast validation envelope is
+published or claimed, and `fast` makes no BESTEST, A3, EnergyPlus-parity, or
+performance claim.** Accurate remains the correctness default; Fast is for
+callers who explicitly accept its documented simplifications and is accepted
+publicly only after the pre-registered validation plan below lands green.
+
+### Profile matrix
+
+| Area | `accurate` (default) | `fast` (provisional, unadvertised) |
+|------|----------------------|-------------------------------------|
+| Interior convection | Unified two-sided TARP per-step projection on every conditioned interior RC surface, with exact Schur/Norton surface reconstruction | Frozen ASHRAE Simple orientation films in the A-matrix; no per-step projection |
+| Interior longwave | Exact-minus-linear T^4 StarMesh radiosity correction over an emitted multi-face enclosure | Baked 293.15 K linearized StarMesh conductances only |
+| Window interior convection | Dynamic ISO 15099 interior natural convection per exterior glass node | Static U-factor decomposition interior film; no dedicated glass-node columns or exchange metadata |
+| Interior-exchange wiring | Exact Schur/Norton injection and metadata on every eligible conditioned surface and adjacent indoor partition face; fails closed on missing wiring | Slab-only primary-interior Schur/Norton injection, no outer adjacent-face maps, two-path convection/radiation divider elsewhere |
+| Floor-buoyancy projection | Retired as a separate mechanism; the unified two-sided TARP projection covers every conditioned interior surface and both signs of `delta_h` | Omitted; neither the retired slab floor-buoyancy projection nor the unified TARP projection runs |
+| Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
+| Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
+| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | No committed Fast golden manifests in this release |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; no measured envelope claims in this release |
+
+`accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
+parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
+and the absorbed-zone shortwave split remain named model limitations, and the
+BESTEST Case 640 heating-energy residual recorded in
+[`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) stays open on its
+unchanged measured baseline.
+
+### Pre-registered Fast-vs-Accurate validation plan
+
+The validation campaign compares both profiles on identical inputs (same
+release binary, inputs, weather, start, duration, resolution, warm-up,
+reports, and seeds) across four corpora:
+
+- **Corpus A:** the ten active BESTEST fixtures with their unchanged B8
+  bands, strict witnesses, A3 Section 7 checks, and ETNA empirical cases,
+  plus the three live timestep convergence suites below.
+- **Corpus B:** the NZERTF measured homes (Year 1 and Year 2), recorded
+  without a silent re-baseline; the open NZERTF gaps keep their own owner.
+- **Corpus C:** the ResStock 2025.1 Tier 1B 42-home corpus, with Tier 2
+  when scheduled, under pinned EnergyPlus/OpenStudio-HPXML versions and
+  published wall/RSS context.
+- **Corpus D:** invariants, profile/scope checks, fail-closed wiring,
+  determinism, zero steady-state allocation, and checkpoint/fleet behaviour.
+
+All Fast-vs-Accurate metrics use the same complete comparison window and
+timestamp-aligned hour bins on both profiles. Partial first/last bins are
+allowed and use their actual simulated duration `w_ih` seconds; short windows
+are never annualized. `A_ich` and `F_ich` are the nonnegative delivered HVAC
+energy in kWh for channel `c` (`heating`, and `cooling` as a magnitude),
+integrated from each profile's step power over exact step duration.
+`Amean_izh` and `Fmean_izh` are duration-weighted hourly mean zone
+temperatures, while free-float peak and minimum use every step sample. `S_i`
+is gross site energy in kWh over the comparison window
+(`gross_consumption_kwh + gas_energy.total_kwh_equivalent`, with absent gas
+zero and PV not subtracted); only synthetic IdealHVAC fixtures with no
+electric or gas meter columns use `S_i = E_heat_delivered +
+E_cool_delivered` at COP = 1, and a present-but-zero meter column is not
+treated as absent. The universal ratio rule is:
+
+```text
+ratio(n, d) = n / d       when d > 0
+ratio(n, d) = 0.0         when n == 0 and d == 0
+ratio(n, d) = +infinity   otherwise (n != 0 and d == 0), which fails
+```
+
+Empty required corpora or sample sets and non-finite inputs fail closed.
+The pre-registered ceilings, fixed before measurement, are:
+
+1. **A/B conditioned hourly load MBE per channel:** with
+   `N_ic = sum_h (F_ich - A_ich)` (all simulated hours, including Fast
+   energy in Accurate-zero hours) and `D_ic = max(sum_h max(A_ich, 0), 0.01
+   * S_i)`, require `|ratio(N_ic, D_ic)| <= 0.10`. Metrics 1 and 4 are N/A
+   only for the zero-HVAC free-float fixtures 600FF and 900FF, where both
+   profiles must report exactly zero heating and cooling energy in every
+   bin; metrics 2 and 3 still apply.
+2. **A/B hourly zone-temperature RMSE per zone:** with `RMSE_iz = sqrt(
+   sum_h w_ih * (Fmean_izh - Amean_izh)^2 / sum_h w_ih )`, require
+   `RMSE_iz <= 0.5 K`.
+3. **A/B free-float peak/min:** per zone over all step samples, require
+   `|max(F_iz) - max(A_iz)| <= 1.5 K` and `|min(F_iz) - min(A_iz)| <= 1.5 K`.
+4. **A/B conditioned per-end-use delivered HVAC energy:** for channel
+   comparison-window energies `E_ic = sum_h A_ich` and `G_ic = sum_h F_ich`,
+   require `ratio(|G_ic - E_ic|, max(E_ic, 0.10 * S_i)) <= 0.10` for every
+   conditioned fixture, home, and channel, and require the median over
+   channels with `E_ic > 0 || G_ic > 0` to be `<= 0.05`. The per-channel
+   gate includes identically-zero inactive channels; the median excludes
+   only channels where both profiles are zero, so an Accurate-zero /
+   Fast-nonzero channel stays in the median.
+5. **Corpus C per-home annual delivered HVAC energy:** with `E_i = sum_c
+   E_ic` and `G_i = sum_c G_ic`, require
+   `ratio(|G_i - E_i|, max(E_i, 0.01 * S_i))` to have corpus median
+   `<= 0.10` and nearest-rank 95th percentile `<= 0.25`.
+6. **Corpus C per-home annual gross site energy:** require
+   `ratio(|S_fast_i - S_i|, S_i)` to have corpus median `<= 0.05`.
+7. **Corpus C pooled indoor-temperature RMSE:** over all 42 homes, zones,
+   and bins, with `w_izh` the duration weight,
+   `RMSE_pool = sqrt( sum_izh w_izh * (Fmean_izh - Amean_izh)^2 / sum_izh
+   w_izh )`, require `RMSE_pool <= 1.0 C`; per-home RMSE and nearest-rank
+   p95 are published diagnostics. Corpus-C hourly load MBE/RMSE and
+   near-zero end-use diagnostics are non-blocking and use the same ratio
+   rule.
+
+Median of an even-sized set is the mean of the two central sorted values;
+nearest-rank p95 selects `sorted[ceil(0.95 * N) - 1]` (zero-based). Corpus C
+contains exactly 42 homes. The declared envelope pins the maximum absolute
+observed error per metric (including `|MBE|`, never a signed maximum),
+with the corpus fingerprint, profile-contract version, build identity, and
+date; a later movement fails tests and requires an explicit decision/docs
+update.
+
+### Live timestep convergence suites
+
+Every applicable Fast failure on these three suites blocks public Fast
+acceptance; Accurate vectors and thresholds do not change.
+
+| Suite | Vector/reference | Fast gate |
+|-------|------------------|-----------|
+| Routine free-float BESTEST fortnights (`600FF`, `900FF`) | `3600 -> 900 -> 300 -> 60 s`, reference `60 s` | Existing 5% `assert_converges` bound on peak/min/mean with finite and non-vacuity checks |
+| Routine conditioned BESTEST fortnights and annual BESTEST provenance | `3600 -> 900 -> 300 s`, reference `300 s` | Existing 5% bound and `min_fine_abs = 1.0 kWh`; annual cases run in the annual validation gate |
+| Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
+
+The profile validation test suite, metric kernel, declared-envelope artifact,
+and dedicated CI job arrive with that validation campaign. This release
+records the pre-registered plan and ceilings only; it makes no measured Fast
+envelope claim. A Fast failure narrows Fast's documented scope or prevents
+public Fast acceptance; measured ceilings are never widened after measurement,
+and the existing Accurate bands, tolerances, golden fixtures, and benchmark
+gate remain unchanged.
+
+---
+
 ## OCHRE Parity Tests
 
 OCHRE ([Blonsky et al. 2021](https://doi.org/10.1016/j.apenergy.2021.116732),
@@ -117,7 +264,10 @@ cases share is the `[ventilation] flow_schedule_m3_s` fixture table, expanded
 to per-step schedule values and read by the thermal solver at every step;
 each distinct non-zero rate also gets a discretized model variant (the
 rate's conductance inside the discretization), the coupling that reduced the
-950's high-mass night purge residual.
+950's high-mass night purge residual. Both fixtures declare
+`combination = "additive"`, so the 0.4731 m3/s fan flow adds to the 0.0180
+m3/s infiltration rate (0.4911 m3/s total) as ASHRAE 140 Section 7.2.2.1.5
+specifies.
 
 ### Reference bands
 
@@ -132,18 +282,20 @@ cooling loads) and Table B8-5 (free-float temperatures). For example:
 The six lightweight fixtures (195, 395, 600, 600ff, 640, and 650) carry the
 25 mm timber floor layer at the ASHRAE 140 Table 5-2 / 7-1 and NREL
 BESTEST-GSR properties of 650 kg/m3 density and 1200 J/(kg K) specific
-heat: 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W
-resistance, and two diurnal RC sub-layers instead of one, while the four
-heavyweight fixtures remain bitwise unchanged. The measured movement is
-Case 600 heating `4809.96` to `4532.73` kWh and cooling `6251.35` to
-`5882.85` kWh, Case 640 heating energy `3035.53` to `2790.49` kWh, Case
-650 cooling `5309.00` to `4732.57` kWh, Case 195 heating `4359.94` to
-`4353.11` kWh and cooling `706.59` to `699.77` kWh, Case 395 heating
-`4935.94` to `4918.63` kWh and cooling `15.76` to `10.44` kWh, and Case
-600FF peak `70.73` to `66.01` C and minimum `-13.63` to `-12.83` C. Cases
-600 and 650 cooling and the Case 600FF peak enter their Annex B8 bands, the
-Case 600FF minimum moves further inside its band, and Case 900FF peak
-`44.73` C and minimum `0.73` C stay inside theirs. No band was widened.
+heat: 19,500 J/(m2 K) areal capacitance and unchanged 0.178571 m2 K/W
+resistance. Their `1.003 m` underfloor insulation layer declares the
+Table 5-2 footnote b minimum `0/0` density and specific heat, so the
+lightweight floor resolves to three RC nodes (the timber's two diurnal
+sub-layers plus the zero-capacitance insulation node floored at
+`MIN_CAPACITANCE_J_K = 1,000 J/K`) and a 936,000 J/K timber full-stack
+capacitance; the heavyweight fixtures keep their concrete floor mass and the
+same `0/0` underfloor layer. All ten active fixtures
+declare the ASHRAE 140 Section 7 conformance contract: a raised floor
+exposed to outdoor air with zero underside solar and wind and `Rough`
+texture, a non-leap 2023 8760-step year, and the Table A1-1 site metadata
+(1650 m, 39.833 N, -104.6509 W). Current measured rows and the remaining
+out-of-band residuals are recorded in `docs/PHYSICS_DECISIONS.md`. No band
+was widened.
 
 These bands represent the range of results from validated simulation
 engines (the report's example-results programs: BSIMAC, CSE, DeST,
@@ -185,7 +337,7 @@ the weather file ASHRAE publishes for the Section 7 tests
 the engine runs.
 
 Reconciliation evidence: the engine's Case 600 cooling result
-(5,882.8 kWh) sits inside the current band (5,432-6,162) while outside
+(5,940.353 kWh) sits inside the current band (5,432-6,162) while outside
 the previously pinned 140-2017 band (6,137-7,964). All nine previously
 pinned bands differed from the current edition's; none is shared.
 
@@ -227,47 +379,102 @@ every range case with its value and verdict. The verdicts are records,
 never tuning targets: an A3 failure is a finding with numbers, and no
 B8 result substitutes for an A3 one or vice versa.
 
-The 2026-12-24 record (the corrected 60/40 gains-split case fixtures and
-the corrected lightweight timber floor; HARES carries annual fixtures for
-600, 640, 650, 900, 920, 950, so each group's submission is incomplete and
-both REFUSE conformance):
+The conformant Section 7 record (non-leap 2023 8760-step year, raised
+floor, `0/0` underfloor insulation, Rough exterior textures, Table A1-1
+site metadata, unified two-sided StarMesh TARP interior convection; HARES
+carries annual fixtures for 600, 640, 650, 900, 920, 950, so each group's
+submission is incomplete and both REFUSE conformance):
 
 | Group | Range cases | Evaluated | Within | Disposition |
 |-------|------------|-----------|--------|-------------|
 | Thermal Fabric Low Mass | 34 (minimum 30) | 8 | 8 | REFUSED (26 without a result) |
-| Thermal Fabric High Mass | 28 (minimum 25) | 7 | 6 | REFUSED (21 without a result) |
+| Thermal Fabric High Mass | 28 (minimum 25) | 7 | 7 | REFUSED (21 without a result) |
 
-Every evaluated range case is WITHIN its range except one:
-
-- **Case 900, July 14 hourly loads: OUTSIDE.** Pearson 0.9776 (above
-  the 0.879 floor) but RMSE 0.1467 kWh against the limit 0.0967 kWh:
-  the shape tracks, the value scaling misses by 1.52x the limit. The
-  finding stands as recorded.
-
-The within-range record, with the B8 example bands beside them:
+Every evaluated range case and every evaluated February 1 and July 14
+time-series comparison is WITHIN its range. The within-range record, with
+the B8 example bands beside them:
 
 | Range case | HARES value | A3 range | B8 example band |
 |------------|-------------|----------|-----------------|
-| Case 600 heating | +4,532.728 kWh | [3,750, 4,980] | [3,993, 4,504] (28.7 over the ceiling, drift-locked) |
-| Case 600 cooling | +5,882.847 kWh | [5,000, 6,830] | [5,432, 6,162] |
-| Case 640 - Case 600 heating | -1,742.234 kWh | [-2,170, -1,220] | - |
-| Case 640 - Case 600 cooling | -255.375 kWh | [-560, 30] | - |
-| Case 650 - Case 600 cooling | -1,150.282 kWh | [-1,540, -950] | - |
-| Case 900 heating | +1,862.976 kWh | [1,040, 2,280] | [1,379, 1,814] (49.0 over the ceiling, drift-locked) |
-| Case 900 cooling | +2,564.344 kWh | [2,350, 2,600] | [2,267, 2,714] |
-| Case 920 - Case 900 heating | +1,746.673 kWh | [1,510, 1,920] | - |
-| Case 920 - Case 900 cooling | +384.962 kWh | [80, 480] | - |
-| Case 950 - Case 900 cooling | -1,742.954 kWh | [-2,000, -1,560] | - |
-| Case 600 February 1 | r 0.9952, RMSE 0.2425 kWh | r > 0.879, RMSE < 0.4194 | - |
-| Case 600 July 14 | r 0.9899, RMSE 0.1540 kWh | r > 0.879, RMSE < 0.1921 | - |
-| Case 640 February 1 | r 0.9915, RMSE 0.2770 kWh | r > 0.879, RMSE < 0.6559 | - |
-| Case 900 February 1 | r 0.9909, RMSE 0.1518 kWh | r > 0.879, RMSE < 0.3716 | - |
-| Case 900 July 14 | r 0.9776, RMSE 0.1467 kWh | r > 0.879, RMSE < 0.0967 | OUTSIDE |
+| Case 600 heating | +4,434.272 kWh | [3,750, 4,980] | [3,993, 4,504] |
+| Case 600 cooling | +5,940.353 kWh | [5,000, 6,830] | [5,432, 6,162] |
+| Case 640 - Case 600 heating | -1,686.998 kWh | [-2,170, -1,220] | - |
+| Case 640 - Case 600 cooling | -237.392 kWh | [-560, 30] | - |
+| Case 650 - Case 600 cooling | -1,081.483 kWh | [-1,540, -950] | - |
+| Case 900 heating | +1,768.077 kWh | [1,040, 2,280] | [1,379, 1,814] |
+| Case 900 cooling | +2,439.532 kWh | [2,350, 2,600] | [2,267, 2,714] |
+| Case 920 - Case 900 heating | +1,643.724 kWh | [1,510, 1,920] | - |
+| Case 920 - Case 900 cooling | +353.785 kWh | [80, 480] | - |
+| Case 950 - Case 900 cooling | -1,742.915 kWh | [-2,000, -1,560] | - |
+| Case 600 February 1 | r 0.9994, RMSE 0.1400 kWh | r > 0.879, RMSE < 0.4194 | - |
+| Case 600 July 14 | r 0.9970, RMSE 0.0797 kWh | r > 0.879, RMSE < 0.1921 | - |
+| Case 640 February 1 | r 0.9951, RMSE 0.2584 kWh | r > 0.879, RMSE < 0.6559 | - |
+| Case 900 February 1 | r 0.9906, RMSE 0.1014 kWh | r > 0.879, RMSE < 0.3716 | - |
+| Case 900 July 14 | r 0.9905, RMSE 0.0760 kWh | r > 0.879, RMSE < 0.0967 | - |
+
+A named limitation of the current shortwave model is the absent absorbed-zone
+solar split: transmitted solar is distributed across interior surfaces by
+area-weighted absorptance without a separate absorbed-zone partition, and
+`crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged. Case 950
+annual cooling is 696.616 kWh, inside its Annex B8 band [586, 707]
+(the Annex A3 Case 950 row is the Case 950 - Case 900 cooling difference); Case
+900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit), with Case 900 cooling
+2,439.532 kWh inside the A3 [2,350, 2,600] range. The five
+heating rows are: Case 600 4,434.272 kWh (inside [3,993, 4,504]), Case 640
+2,747.274 kWh energy (over 2,682 by +65.274), Case 900 1,768.077 kWh (inside
+[1,379, 1,814]), Case 920 3,411.801 kWh (inside [2,956, 3,607]), and Case
+195 4,069.213 kWh (inside [3,951, 4,217]). Case 640 remains outside B8, so
+the heating disposition stays open with these measurements and no constant
+is tuned.
+
+The annual 3,600/900/300 s sweep converges on the tree with the
+exact-T^4 interior longwave and dynamic ISO 15099 window convection
+projection: Case 600 heating 4,434.272 -> 4,432.824 -> 4,440.207 kWh and
+cooling 5,940.353 -> 5,971.162 -> 5,994.438 kWh; Case 900 heating
+1,768.077 -> 1,742.574 -> 1,739.977 kWh and cooling 2,439.532 -> 2,432.252
+-> 2,437.815 kWh; Case 650 cooling 4,858.870 -> 4,839.471 -> 4,850.355
+kWh; Case 950 cooling 696.616 -> 685.830 -> 685.028 kWh; Case 600FF peak
+67.019 -> 66.310 -> 66.192 C; and Case 900FF peak 44.824 -> 44.560 ->
+44.504 C, every refinement within the unchanged 5 percent bound.
+
+**Case 900FF minimum attribution and follow-up:** the conformant Section 7
+corpus moved the free-float minimum from 0.639857 to 0.427186 C through the
+raised-floor boundary, underfloor `0/0` mass, Rough roof, and Table A1-1
+site offsets (the 2023 non-leap 8760-step horizon moves the peak, not the
+minimum). The exact-T^4 interior longwave with dynamic ISO 15099 window
+interior convection projection then raises the minimum by 0.345923 K to
+0.773108 C, inside [0.6, 2.2] C with 0.173108 K margin, and lowers the peak
+to 44.823550 C. EnergyPlus 25.1 on the same conformant case reports a
+minimum of 1.242417 C (1.25 C in the Better Building report) and a peak of
+44.2922 C; the remaining gap is a named limitation of the current glazing
+model (the detailed double-pane cavity and glass-absorbed shortwave warming
+are not modeled), not a conformance-input effect.
 
 The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open
 surface: adding them is the path to a complete submission, and the
 refusal pins stay honest until then.
+
+### Section 7 conformance contract
+
+The ten active fixtures (`tests/bestest/conformance.rs` and
+`tests/bestest/material_check.rs`) pin the Section 7 contract at the
+assembled solver boundary: `clock.total_steps() == 8760` on the non-leap
+2023 typical year; raised-floor `Outdoor` boundary with zero underside solar,
+zero local wind factor in both the live and static exterior films, `Rough`
+exterior texture, and tilt-180 longwave exchange to ground at ambient air
+temperature; separate interior floor absorptance `0.6`; `0/0` underfloor
+insulation; and resolved site metadata `1650 m / 39.833 / -104.6509`. The
+assembled StarMesh solver also pins the exact-T^4 interior longwave
+enclosure and unified 0.84 dynamic ISO 15099 window interior convection
+metadata (general 1.2192 m window height default; solved zone humidity and
+site pressure at evaluation). Case
+195 annual cooling sits inside its Annex B8 band and is a passing strict
+witness; Case 640 heating energy remains outside its unchanged band on its
+measured drift baseline (`docs/PHYSICS_DECISIONS.md`); Case 600 heating,
+Case 900 heating, and Case 900FF minimum have moved inside their bands.
+`ground_temp_c` combined with an EPW path now replaces the EPW ground
+series instead of being ignored.
 
 ### Running BESTEST
 

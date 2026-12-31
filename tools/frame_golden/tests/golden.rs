@@ -34,6 +34,7 @@ features = [{features}]
 defaults = "python/hares/defaults"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600
@@ -119,7 +120,7 @@ fn golden_json_is_byte_stable() {
         first_bytes, second_bytes,
         "two captures of one run must write identical bytes"
     );
-    // Sorted keys, visible provenance: the document parses and pins the
+    // Stable field order, visible provenance: the document parses and pins the
     // feature set and defaults directory it was captured under. The feature
     // set is the running binary's, matching the manifest.
     assert_eq!(
@@ -127,6 +128,109 @@ fn golden_json_is_byte_stable() {
         frame_golden::manifest::running_features()
     );
     assert_eq!(first.doc.defaults_dir, "python/hares/defaults");
+    assert_eq!(
+        first.doc.physics_profile,
+        hares_input::PhysicsProfile::Accurate
+    );
+    let header: serde_json::Value = serde_json::from_slice(&first_bytes).unwrap();
+    assert_eq!(header["physics_profile"], "accurate");
+}
+
+/// A fast-profile manifest carries its profile into the captured header:
+/// the document does not hard-code accurate.
+#[test]
+fn capture_writes_explicit_fast_profile_from_manifest() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir.path().join("one_day_fast.toml");
+    let text = one_day_manifest().replace(
+        "physics_profile = \"accurate\"",
+        "physics_profile = \"fast\"",
+    );
+    std::fs::write(&manifest_path, text).unwrap();
+
+    let captured = capture::capture(&manifest_path, &repo_root(&manifest_path), None).unwrap();
+    assert_eq!(
+        captured.doc.physics_profile,
+        hares_input::PhysicsProfile::Fast
+    );
+    let bytes = std::fs::read(&captured.golden_path).unwrap();
+    let header: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(header["physics_profile"], "fast");
+}
+
+/// The golden header requires an explicit physics_profile: a document
+/// missing the field or carrying an unknown token is rejected, not
+/// defaulted.
+#[test]
+fn golden_doc_requires_explicit_known_physics_profile() {
+    let doc = common::golden_doc(std::collections::BTreeMap::new());
+    let mut value = serde_json::to_value(&doc).unwrap();
+
+    let mut missing = value.clone();
+    missing.as_object_mut().unwrap().remove("physics_profile");
+    let error = frame_golden::GoldenDoc::from_bytes(&serde_json::to_vec(&missing).unwrap())
+        .expect_err("a golden without physics_profile must be rejected");
+    assert!(
+        error.to_string().contains("physics_profile"),
+        "the error names the missing field: {error}"
+    );
+
+    value["physics_profile"] = serde_json::json!("turbo");
+    let error = frame_golden::GoldenDoc::from_bytes(&serde_json::to_vec(&value).unwrap())
+        .expect_err("an unknown physics profile token must be rejected");
+    let message = error.to_string();
+    assert!(
+        message.contains("accurate") && message.contains("fast"),
+        "the error names both valid tokens: {message}"
+    );
+
+    for token in ["accurate", "fast"] {
+        let mut parsed = serde_json::to_value(&doc).unwrap();
+        parsed["physics_profile"] = serde_json::json!(token);
+        frame_golden::GoldenDoc::from_bytes(&serde_json::to_vec(&parsed).unwrap())
+            .unwrap_or_else(|error| panic!("{token} must deserialize: {error}"));
+    }
+}
+
+/// A header/manifest profile mismatch fails materialize before the run and
+/// before any frame output is written, naming the golden path and both
+/// profiles.
+#[test]
+fn materialize_rejects_profile_mismatch_before_run_and_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest_path = dir.path().join("profile_mismatch.toml");
+    let manifest = one_day_manifest().replace(
+        "tests/fixtures/parity/cz4a_ashp_hpwh/building.xml",
+        "tests/fixtures/does-not-exist/building.xml",
+    );
+    std::fs::write(&manifest_path, manifest).unwrap();
+    let golden_path = frame_golden::capture::committed_golden_path(&manifest_path);
+    let mut golden = common::golden_doc(std::collections::BTreeMap::new());
+    golden.physics_profile = hares_input::PhysicsProfile::Fast;
+    std::fs::write(&golden_path, golden.to_bytes().unwrap()).unwrap();
+
+    let frames_dir = dir.path().join("frames");
+    let root = repo_root(&manifest_path);
+    let result = capture::materialize(&manifest_path, &root, &frames_dir);
+    let Err(error) = result else {
+        panic!("a header/manifest profile mismatch must refuse to materialize");
+    };
+    match error {
+        frame_golden::FrameGoldenError::PhysicsProfileMismatch {
+            golden_path: named,
+            header_profile,
+            manifest_profile,
+        } => {
+            assert_eq!(named, golden_path);
+            assert_eq!(header_profile, hares_input::PhysicsProfile::Fast);
+            assert_eq!(manifest_profile, hares_input::PhysicsProfile::Accurate);
+        }
+        other => panic!("expected PhysicsProfileMismatch, got {other:?}"),
+    }
+    assert!(
+        !frames_dir.exists(),
+        "no frame output may be written on a profile mismatch"
+    );
 }
 
 #[test]
@@ -192,6 +296,7 @@ features = [{features}]
 defaults = "python/hares/defaults"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2023-01-01T00:00:00-07:00"
 duration = 86400
 time_res = 3600
@@ -276,6 +381,7 @@ frequency = "hourly"
 selection = "verbosity-2"
 
 [simulation]
+physics_profile = "accurate"
 start_time = "2018-01-01T00:00:00-05:00"
 duration = 86400
 time_res = 3600

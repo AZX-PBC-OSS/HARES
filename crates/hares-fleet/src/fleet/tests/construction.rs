@@ -431,6 +431,7 @@ fn fleet_report_counts_the_resstock_construction() {
         None,
         &repo_defaults_path(),
         None,
+        None,
     )
     .expect("fleet construction");
 
@@ -468,6 +469,7 @@ fn from_buildings_carries_no_construction_report() {
                     .expect("valid start"),
                 hares_input::WeatherYear::Actual,
                 0,
+                hares_input::PhysicsProfile::default(),
             ),
             None,
             1,
@@ -504,6 +506,7 @@ fn from_resstock_default_duration() {
         None,
         None,
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect("fleet construction");
@@ -549,6 +552,7 @@ fn from_resstock_passes_the_defaults_directory_to_each_dwelling() {
         None,
         &defaults,
         None,
+        None,
     )
     .expect("fleet construction");
     assert_eq!(fleet.entries.len(), 1);
@@ -583,6 +587,7 @@ fn from_resstock_with_custom_duration() {
         None,
         Some(Duration::days(365)),
         &repo_defaults_path(),
+        None,
         None,
     )
     .expect("fleet construction");
@@ -635,6 +640,7 @@ fn from_resstock_seed_reaches_the_configs_and_the_report() {
             None,
             &defaults,
             seed,
+            None,
         )
         .expect("fleet construction")
     };
@@ -702,6 +708,7 @@ fn from_resstock_seed_partitions_the_stochastic_draws() {
             None,
             &defaults,
             seed,
+            None,
         )
         .expect("fleet construction")
     };
@@ -1068,5 +1075,374 @@ fn steppable_fleet_from_parsed_inputs_reuses_handles_after_source_removal() {
             expected.net_electric_power_w.to_bits(),
             "a prepared home steps exactly like its config's home"
         );
+    }
+}
+
+/// Sets one config's physics profile.
+fn with_profile(
+    mut config: DwellingConfig,
+    profile: hares_input::PhysicsProfile,
+) -> DwellingConfig {
+    config.settings.sim_config.physics_profile = profile;
+    config
+}
+
+/// Parses every config's inputs once and wraps them as prepared homes.
+fn prepared_homes(configs: &[DwellingConfig]) -> Vec<PreparedDwelling> {
+    let cache = hares_input::ParsedInputsCache::new();
+    configs
+        .iter()
+        .map(|config| PreparedDwelling {
+            inputs: cache
+                .parsed_inputs(
+                    &config.hpxml,
+                    config.schedule.as_ref(),
+                    &config.weather,
+                    &config.defaults,
+                    Some(
+                        config
+                            .settings
+                            .schedule_generation()
+                            .expect("the fixture's timestep is positive"),
+                    ),
+                )
+                .expect("the fixture inputs parse"),
+            settings: config.settings.clone(),
+        })
+        .collect()
+}
+
+/// Asserts the error is `HeterogeneousPhysicsProfiles` matching the expected
+/// pair and that its display names both homes and both profiles.
+fn assert_heterogeneous_physics_profiles(
+    err: FleetError,
+    expected: (
+        usize,
+        i64,
+        hares_input::PhysicsProfile,
+        usize,
+        i64,
+        hares_input::PhysicsProfile,
+    ),
+) {
+    let message = err.to_string();
+    let (first_index, first_bldg_id, first_profile, second_index, second_bldg_id, second_profile) =
+        expected;
+    match err {
+        FleetError::HeterogeneousPhysicsProfiles {
+            first_index: got_first_index,
+            first_bldg_id: got_first_bldg_id,
+            first_profile: got_first_profile,
+            second_index: got_second_index,
+            second_bldg_id: got_second_bldg_id,
+            second_profile: got_second_profile,
+        } => {
+            assert_eq!(got_first_index, first_index, "first conflicting index");
+            assert_eq!(got_first_bldg_id, first_bldg_id, "first conflicting home");
+            assert_eq!(got_first_profile, first_profile, "first profile");
+            assert_eq!(got_second_index, second_index, "second conflicting index");
+            assert_eq!(
+                got_second_bldg_id, second_bldg_id,
+                "second conflicting home"
+            );
+            assert_eq!(got_second_profile, second_profile, "second profile");
+        }
+        other => panic!("expected HeterogeneousPhysicsProfiles, got {other:?}"),
+    }
+    for token in [
+        format!("index {first_index}"),
+        format!("bldg_id {first_bldg_id}"),
+        format!("index {second_index}"),
+        format!("bldg_id {second_bldg_id}"),
+        format!("physics profile '{first_profile}'"),
+        format!("physics profile '{second_profile}'"),
+    ] {
+        assert!(
+            message.contains(&token),
+            "display names {token:?}: {message}"
+        );
+    }
+}
+
+#[test]
+fn fleet_from_buildings_accepts_homogeneous_profiles_and_rejects_mixed() {
+    use hares_input::PhysicsProfile;
+
+    let dir = tempdir().expect("temp dir");
+    let accurate = Fleet::from_buildings(build_valid_configs(dir.path(), 2))
+        .expect("a homogeneous Accurate fleet builds");
+    assert_eq!(accurate.len(), 2);
+    for config in accurate.home_configs() {
+        assert_eq!(
+            config.settings.sim_config.physics_profile,
+            PhysicsProfile::Accurate
+        );
+    }
+
+    let fast_dir = tempdir().expect("temp dir");
+    let fast = Fleet::from_buildings(
+        build_valid_configs(fast_dir.path(), 2)
+            .into_iter()
+            .map(|config| with_profile(config, PhysicsProfile::Fast))
+            .collect(),
+    )
+    .expect("a homogeneous Fast fleet builds");
+    assert_eq!(fast.len(), 2);
+    for config in fast.home_configs() {
+        assert_eq!(
+            config.settings.sim_config.physics_profile,
+            PhysicsProfile::Fast
+        );
+    }
+
+    let mixed_dir = tempdir().expect("temp dir");
+    let mut mixed = build_valid_configs(mixed_dir.path(), 2);
+    mixed[1].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    let err = Fleet::from_buildings(mixed).expect_err("a mixed-profile fleet is rejected");
+    assert_heterogeneous_physics_profiles(
+        err,
+        (0, 1, PhysicsProfile::Accurate, 1, 2, PhysicsProfile::Fast),
+    );
+}
+
+#[test]
+fn steppable_fleet_from_configs_accepts_homogeneous_profiles_and_rejects_mixed() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempdir().expect("temp dir");
+    let (accurate, errors) = SteppableFleet::from_configs(build_valid_configs(dir.path(), 1), 0)
+        .expect("a homogeneous Accurate fleet builds");
+    assert!(errors.is_empty());
+    assert_eq!(
+        accurate.dwellings[0].sim_config().physics_profile,
+        PhysicsProfile::Accurate
+    );
+
+    let fast_dir = tempdir().expect("temp dir");
+    let fast_configs = build_valid_configs(fast_dir.path(), 1)
+        .into_iter()
+        .map(|config| with_profile(config, PhysicsProfile::Fast))
+        .collect();
+    let (fast, errors) =
+        SteppableFleet::from_configs(fast_configs, 0).expect("a homogeneous Fast fleet builds");
+    assert!(errors.is_empty());
+    assert_eq!(
+        fast.dwellings[0].sim_config().physics_profile,
+        PhysicsProfile::Fast
+    );
+
+    let mixed_dir = tempdir().expect("temp dir");
+    let mut mixed = build_valid_configs(mixed_dir.path(), 2);
+    mixed[1].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    for n_threads in [0, 4] {
+        let err = SteppableFleet::from_configs(mixed.clone(), n_threads)
+            .expect_err("a mixed-profile fleet is rejected");
+        assert_heterogeneous_physics_profiles(
+            err,
+            (0, 1, PhysicsProfile::Accurate, 1, 2, PhysicsProfile::Fast),
+        );
+    }
+}
+
+#[test]
+fn steppable_fleet_from_configs_checks_heterogeneity_ahead_of_partial_failures() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempdir().expect("temp dir");
+    let mut valid = build_valid_configs(dir.path(), 2);
+    valid[0].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    let mut missing = build_missing_configs(1);
+    missing[0].settings.bldg_id = 30;
+    missing[0].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    let mut configs = valid;
+    configs.extend(missing);
+
+    for n_threads in [0, 4] {
+        let err = match SteppableFleet::from_configs(configs.clone(), n_threads) {
+            Ok(_) => panic!("attempt should fail"),
+            Err(err) => err,
+        };
+        assert_heterogeneous_physics_profiles(
+            err,
+            (0, 1, PhysicsProfile::Fast, 1, 2, PhysicsProfile::Accurate),
+        );
+    }
+
+    // Comparisons use item 0 as the baseline even when that home would fail
+    // to build: the profile check happens before any home builds.
+    let dir = tempdir().expect("temp dir");
+    let mut missing_first = build_missing_configs(1);
+    missing_first[0].settings.bldg_id = 30;
+    missing_first[0].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    let mut valid = build_valid_configs(dir.path(), 2);
+    valid[0].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    let mut configs = missing_first;
+    configs.extend(valid);
+    let err = SteppableFleet::from_configs(configs, 0)
+        .expect_err("the first differing item forms the reported pair");
+    assert_heterogeneous_physics_profiles(
+        err,
+        (0, 30, PhysicsProfile::Fast, 2, 2, PhysicsProfile::Accurate),
+    );
+}
+
+#[test]
+fn steppable_fleet_from_parsed_inputs_accepts_homogeneous_profiles_and_rejects_mixed() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempdir().expect("temp dir");
+    let configs = build_valid_configs(dir.path(), 1);
+    let (accurate, errors) = SteppableFleet::from_parsed_inputs(prepared_homes(&configs), 0)
+        .expect("a homogeneous Accurate prepared fleet builds");
+    assert!(errors.is_empty());
+    assert_eq!(
+        accurate.dwellings[0].sim_config().physics_profile,
+        PhysicsProfile::Accurate
+    );
+
+    let fast_dir = tempdir().expect("temp dir");
+    let fast_configs: Vec<_> = build_valid_configs(fast_dir.path(), 1)
+        .into_iter()
+        .map(|config| with_profile(config, PhysicsProfile::Fast))
+        .collect();
+    let (fast, errors) = SteppableFleet::from_parsed_inputs(prepared_homes(&fast_configs), 0)
+        .expect("a homogeneous Fast prepared fleet builds");
+    assert!(errors.is_empty());
+    assert_eq!(
+        fast.dwellings[0].sim_config().physics_profile,
+        PhysicsProfile::Fast
+    );
+
+    let mixed_dir = tempdir().expect("temp dir");
+    let mut mixed = build_valid_configs(mixed_dir.path(), 2);
+    mixed[1].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    for n_threads in [0, 4] {
+        let err = SteppableFleet::from_parsed_inputs(prepared_homes(&mixed), n_threads)
+            .expect_err("a mixed-profile prepared fleet is rejected");
+        assert_heterogeneous_physics_profiles(
+            err,
+            (0, 1, PhysicsProfile::Accurate, 1, 2, PhysicsProfile::Fast),
+        );
+    }
+}
+
+#[test]
+fn steppable_fleet_try_from_prepared_homogeneity_beats_preparation_failures() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempdir().expect("temp dir");
+    let mut valid = build_valid_configs(dir.path(), 2);
+    // Item 1 parses successfully but would fail blueprint validation. Its
+    // prepared settings, not its input settings or eventual build outcome,
+    // must supply the first successful profile.
+    valid[0].settings.sim_config.grid.voltage_pu = 0.4;
+    let mut missing = build_missing_configs(1);
+    missing[0].settings.bldg_id = 30;
+    missing[0].settings.sim_config.physics_profile = PhysicsProfile::Fast;
+    // Item 0 fails preparation; the first two successfully prepared homes are
+    // items 1 and 2 with differing profiles.
+    let mut items = missing;
+    items.extend(valid);
+
+    for n_threads in [0, 4] {
+        let cache = hares_input::ParsedInputsCache::new();
+        let err = SteppableFleet::try_from_prepared(
+            &items,
+            n_threads,
+            |config| config.settings.bldg_id,
+            |config| {
+                let inputs = cache.parsed_inputs(
+                    &config.hpxml,
+                    config.schedule.as_ref(),
+                    &config.weather,
+                    &config.defaults,
+                    Some(config.settings.schedule_generation()?),
+                )?;
+                let mut settings = config.settings.clone();
+                if settings.bldg_id == 1 {
+                    settings.sim_config.physics_profile = PhysicsProfile::Fast;
+                }
+                Ok(PreparedDwelling { inputs, settings })
+            },
+        )
+        .expect_err("a mixed-profile fleet is rejected ahead of preparation and build failures");
+        assert_heterogeneous_physics_profiles(
+            err,
+            (1, 1, PhysicsProfile::Fast, 2, 2, PhysicsProfile::Accurate),
+        );
+    }
+}
+
+#[test]
+fn steppable_fleet_try_from_prepared_accepts_homogeneous_profiles_and_keeps_partial_success() {
+    use hares_input::PhysicsProfile;
+
+    let _parse_count_exclusive = PARSE_COUNT_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let dir = tempdir().expect("temp dir");
+    let fast_configs: Vec<_> = build_valid_configs(dir.path(), 2)
+        .into_iter()
+        .map(|config| with_profile(config, PhysicsProfile::Fast))
+        .collect();
+    let items: Vec<PreparedDwelling> = prepared_homes(&fast_configs);
+    let (fleet, errors) = SteppableFleet::try_from_prepared(
+        &items,
+        0,
+        |home| home.settings.bldg_id,
+        |home| {
+            Ok(PreparedDwelling {
+                inputs: home.inputs.clone(),
+                settings: home.settings.clone(),
+            })
+        },
+    )
+    .expect("a homogeneous Fast prepared fleet builds");
+    assert!(errors.is_empty());
+    assert_eq!(fleet.len(), 2);
+    for dwelling in &fleet.dwellings {
+        assert_eq!(dwelling.sim_config().physics_profile, PhysicsProfile::Fast);
+    }
+
+    let mut missing = build_missing_configs(1);
+    missing[0].settings.bldg_id = 30;
+    missing.extend(fast_configs);
+    let cache = hares_input::ParsedInputsCache::new();
+    let (partial, errors) = SteppableFleet::try_from_prepared(
+        &missing,
+        0,
+        |config| config.settings.bldg_id,
+        |config| {
+            let inputs = cache.parsed_inputs(
+                &config.hpxml,
+                config.schedule.as_ref(),
+                &config.weather,
+                &config.defaults,
+                Some(config.settings.schedule_generation()?),
+            )?;
+            Ok(PreparedDwelling {
+                inputs,
+                settings: config.settings.clone(),
+            })
+        },
+    )
+    .expect("a homogeneous fleet with one preparation failure keeps partial success");
+    assert_eq!(partial.len(), 2);
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].bldg_id, 30, "the failing home's identity is kept");
+    for dwelling in &partial.dwellings {
+        assert_eq!(dwelling.sim_config().physics_profile, PhysicsProfile::Fast);
     }
 }
