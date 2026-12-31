@@ -134,10 +134,31 @@ const SEASONAL_SETPOINT_BAND_C: f64 = 5.0 * 5.0 / 9.0;
 // falling back to the Picard derivative where the TARP derivative is singular
 // or exceeds half the boundary conductance, and halving the relaxation factor
 // when the residual stalls.
+//
+// The TARP/DOE-2 cusp can trap that baseline damping in two ways: a monotone
+// folded-slope crawl that the stale rule misreads and dampens to `1/64`, and a
+// sign-alternating Picard oscillation whose slowly decaying envelope keeps the
+// stale rule from ever firing. A convergence failure therefore retries once
+// from the untouched starting iterate with a direction-aware damping policy:
+// over-relaxation capped at `4.0` through monotone same-sign progress, a
+// midpoint-safe pullback on sign flips, and a windowed stagnation guard.
 const SOLVER_TEMPERATURE_TOLERANCE_K: f64 = 1.0e-9;
 const SOLVER_MAX_OUTER_ITERATIONS: usize = 500;
 const SOLVER_MIN_OMEGA: f64 = 1.0 / 64.0;
 const SOLVER_STALE_ITERATIONS: usize = 3;
+const SOLVER_MAX_RESCUE_OMEGA: f64 = 4.0;
+const SOLVER_MAX_RESCUE_STEP_K: f64 = 0.02;
+const SOLVER_RESCUE_WINDOW: usize = 8;
+const SOLVER_RESCUE_PROGRESS_FACTOR: f64 = 0.8;
+
+/// Which damping policy an outer-iteration pass applies. `Baseline` is the
+/// primary pass and runs unchanged; `DirectionAwareRescue` runs once from the
+/// untouched starting iterate after a baseline non-convergence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DampingPolicy {
+    Baseline,
+    DirectionAwareRescue,
+}
 
 /// Exterior grade surface properties.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -360,7 +381,9 @@ pub struct InitializationReport {
     pub steady_state_day_of_year: Option<f64>,
     /// Number of accelerated implicit lead-in steps after the steady baseline.
     pub accelerated_steps: u8,
-    /// Total nonlinear outer iterations across all initialization solves.
+    /// Total nonlinear outer iterations across all initialization solves,
+    /// including both the baseline and any direction-aware rescue pass run
+    /// after a solve failed to converge within the baseline iteration limit.
     /// Zero for the approximate harmonic fallback.
     pub outer_iterations: usize,
 }
@@ -3412,15 +3435,35 @@ fn solve_nonlinear_banded_system(
     forcing: &GradeForcing,
     scratch: &mut BandedScratch,
 ) -> Result<usize, Kiva2DError> {
+    solve_nonlinear_banded_system_with_max_iterations(
+        geometry,
+        state,
+        dt_s,
+        forcing,
+        scratch,
+        SOLVER_MAX_OUTER_ITERATIONS,
+    )
+}
+
+/// Run the baseline pass, then — only on [`Kiva2DError::SolverDidNotConverge`] —
+/// one direction-aware rescue pass from the untouched starting iterate.
+/// `max_iterations` bounds each pass; production passes
+/// [`SOLVER_MAX_OUTER_ITERATIONS`] and the returned count sums both passes.
+fn solve_nonlinear_banded_system_with_max_iterations(
+    geometry: &Geometry,
+    state: &mut State,
+    dt_s: Option<f64>,
+    forcing: &GradeForcing,
+    scratch: &mut BandedScratch,
+    max_iterations: usize,
+) -> Result<usize, Kiva2DError> {
     let nx = geometry.nx;
     let nz = geometry.nz;
-    let n = nx * nz;
     let bw = nx;
     let stride = bw + 1;
     let inv_dt = dt_s.map_or(0.0, |dt| 1.0 / dt);
     let context = prepare_grade_context(geometry, state, forcing)?;
     state.scratch_star.copy_from_slice(&state.temperatures);
-    let half_cell_resistance = 0.5 * geometry.dz[0] / geometry.soil_conductivity_w_m_k;
     let ix_p = geometry.ix_perimeter;
     let iz_f = geometry.iz_floor;
     let floor_boundary = state.face_boundaries[0];
@@ -3537,17 +3580,104 @@ fn solve_nonlinear_banded_system(
     }
     scratch.rhs.fill(0.0);
 
+    match solve_nonlinear_banded_attempt(
+        geometry,
+        state,
+        &context,
+        scratch,
+        DampingPolicy::Baseline,
+        max_iterations,
+    ) {
+        Ok(iterations) => Ok(iterations),
+        Err(Kiva2DError::SolverDidNotConverge {
+            iterations: baseline_iterations,
+            max_delta_k: baseline_max_delta_k,
+        }) => {
+            tracing::debug!(
+                baseline_iterations,
+                baseline_max_delta_k,
+                "kiva 2d banded solver did not converge; retrying with direction-aware rescue damping"
+            );
+            state.scratch_star.copy_from_slice(&state.temperatures);
+            scratch.rhs.fill(0.0);
+            match solve_nonlinear_banded_attempt(
+                geometry,
+                state,
+                &context,
+                scratch,
+                DampingPolicy::DirectionAwareRescue,
+                max_iterations,
+            ) {
+                Ok(rescue_iterations) => Ok(baseline_iterations + rescue_iterations),
+                Err(Kiva2DError::SolverDidNotConverge {
+                    iterations: rescue_iterations,
+                    max_delta_k: rescue_max_delta_k,
+                }) => {
+                    tracing::debug!(
+                        total_iterations = baseline_iterations + rescue_iterations,
+                        rescue_max_delta_k,
+                        "kiva 2d banded solver failed both passes and did not converge"
+                    );
+                    Err(Kiva2DError::SolverDidNotConverge {
+                        iterations: baseline_iterations + rescue_iterations,
+                        max_delta_k: rescue_max_delta_k,
+                    })
+                }
+                Err(Kiva2DError::InvalidCholeskyPivot {
+                    iteration,
+                    index,
+                    pivot,
+                }) => Err(Kiva2DError::InvalidCholeskyPivot {
+                    iteration: baseline_iterations + iteration,
+                    index,
+                    pivot,
+                }),
+                Err(error) => Err(error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// One pass of the nonlinear banded Newton outer loop under `policy`.
+/// `Baseline` keeps the original damped-Newton arithmetic and stale-halving
+/// rule byte-for-byte; `DirectionAwareRescue` additionally accelerates
+/// monotone same-sign progress and pulls back on dominant-cell sign flips.
+fn solve_nonlinear_banded_attempt(
+    geometry: &Geometry,
+    state: &mut State,
+    context: &GradeStepContext,
+    scratch: &mut BandedScratch,
+    policy: DampingPolicy,
+    max_iterations: usize,
+) -> Result<usize, Kiva2DError> {
+    let nx = geometry.nx;
+    let nz = geometry.nz;
+    let n = nx * nz;
+    let bw = nx;
+    let stride = bw + 1;
+    let ix_p = geometry.ix_perimeter;
+    let half_cell_resistance = 0.5 * geometry.dz[0] / geometry.soil_conductivity_w_m_k;
+    let rescue = policy == DampingPolicy::DirectionAwareRescue;
     let mut omega = 1.0_f64;
     let mut best_delta = f64::INFINITY;
     let mut stale = 0usize;
     let mut last_delta = f64::INFINITY;
-    for iteration in 1..=SOLVER_MAX_OUTER_ITERATIONS {
+    let mut prev_dom_idx: Option<usize> = None;
+    let mut prev_dom_step = 0.0_f64;
+    let mut prev_applied_dom_step = 0.0_f64;
+    let mut prev_max_delta = f64::INFINITY;
+    let mut window_best = f64::INFINITY;
+    let mut last_improve_iter = 0usize;
+    let mut osc_count = 0usize;
+    let mut same_sign_count = 0usize;
+    for iteration in 1..=max_iterations {
         for ix in ix_p..nx {
             let idx = ix;
             let t_ref = state.scratch_star[idx];
             let area = geometry.dx[ix] * geometry.exposed_perimeter_m;
             let (g, t_eff) = grade_boundary_terms_prepared(
-                &context,
+                context,
                 t_ref,
                 area,
                 half_cell_resistance,
@@ -3556,7 +3686,7 @@ fn solve_nonlinear_banded_system(
             state.top_boundary_g[ix] = g;
             state.top_boundary_teff[ix] = t_eff;
             let extra = grade_boundary_newton_extra(
-                &context,
+                context,
                 t_ref,
                 area,
                 half_cell_resistance,
@@ -3631,10 +3761,12 @@ fn solve_nonlinear_banded_system(
             &mut scratch.rhs,
         );
         let mut max_delta = 0.0;
+        let mut dom_idx = 0usize;
+        let mut dom_step = 0.0_f64;
         for iz in 0..nz {
             let start = iz * nx + geometry.active_ix_start(iz);
             let end = (iz + 1) * nx;
-            for &delta in &scratch.rhs[start..end] {
+            for (offset, &delta) in scratch.rhs[start..end].iter().enumerate() {
                 if !delta.is_finite() {
                     return Err(Kiva2DError::NonFinite {
                         field: "ground_domain_newton_step",
@@ -3644,6 +3776,8 @@ fn solve_nonlinear_banded_system(
                 let magnitude = delta.abs();
                 if magnitude > max_delta {
                     max_delta = magnitude;
+                    dom_idx = start + offset;
+                    dom_step = delta;
                 }
             }
         }
@@ -3669,6 +3803,107 @@ fn solve_nonlinear_banded_system(
             }
             return Ok(iteration);
         }
+        let mut effective_omega = omega;
+        if rescue {
+            // Windowed stagnation guard: halve after eight iterations without
+            // an 80% drop in `max_delta`, escaping asymmetric cycles where
+            // neither sign-flip nor stale detection fires. The direction-aware
+            // branch below still runs on the updated `omega`.
+            if max_delta < window_best * SOLVER_RESCUE_PROGRESS_FACTOR {
+                window_best = max_delta;
+                last_improve_iter = iteration;
+            } else if iteration - last_improve_iter >= SOLVER_RESCUE_WINDOW {
+                omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+                window_best = max_delta;
+                last_improve_iter = iteration;
+                osc_count = 0;
+                same_sign_count = 0;
+                stale = 0;
+                best_delta = f64::INFINITY;
+            }
+            if let Some(prev_idx) = prev_dom_idx {
+                let curr_at_prev = scratch.rhs[prev_idx];
+                if prev_dom_step * curr_at_prev < 0.0 {
+                    // Sign flip at the previously dominant cell: oscillation.
+                    same_sign_count = 0;
+                    if omega > 1.0 {
+                        // Pull back to the midpoint between the previous and
+                        // current raw steps instead of plain halving, which
+                        // would badly undershoot after a cusp overshoot.
+                        omega = (0.5 * prev_applied_dom_step.abs()
+                            / curr_at_prev.abs().max(f64::MIN_POSITIVE))
+                        .clamp(SOLVER_MIN_OMEGA, 0.5);
+                        osc_count = 0;
+                        stale = 0;
+                        best_delta = f64::INFINITY;
+                    } else {
+                        if max_delta >= 0.5 * prev_max_delta {
+                            osc_count += 1;
+                        } else {
+                            osc_count = 0;
+                        }
+                        if osc_count >= SOLVER_STALE_ITERATIONS && omega > SOLVER_MIN_OMEGA {
+                            omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+                            osc_count = 0;
+                            stale = 0;
+                            best_delta = f64::INFINITY;
+                        }
+                        if max_delta < best_delta * (1.0 - 1.0e-3) {
+                            best_delta = max_delta;
+                            stale = 0;
+                        } else {
+                            stale += 1;
+                            if stale >= SOLVER_STALE_ITERATIONS && omega > SOLVER_MIN_OMEGA {
+                                omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+                                stale = 0;
+                                best_delta = f64::INFINITY;
+                            }
+                        }
+                    }
+                } else if prev_idx == dom_idx && prev_dom_step * curr_at_prev > 0.0 {
+                    // Same dominant cell moving monotonically in one direction:
+                    // monotone growth is progress through a folded slope, not
+                    // divergence, so accelerate up to the rescue cap.
+                    osc_count = 0;
+                    stale = 0;
+                    if max_delta >= 0.9 * prev_max_delta {
+                        same_sign_count += 1;
+                    } else {
+                        same_sign_count = 0;
+                    }
+                    if same_sign_count >= SOLVER_STALE_ITERATIONS && omega < SOLVER_MAX_RESCUE_OMEGA
+                    {
+                        omega = (omega * 2.0).min(SOLVER_MAX_RESCUE_OMEGA);
+                        same_sign_count = 0;
+                    }
+                } else {
+                    // Dominant cell switched without a sign flip at the
+                    // previous cell: fall back to the baseline stale rule.
+                    osc_count = 0;
+                    same_sign_count = 0;
+                    if max_delta < best_delta * (1.0 - 1.0e-3) {
+                        best_delta = max_delta;
+                        stale = 0;
+                    } else {
+                        stale += 1;
+                        if stale >= SOLVER_STALE_ITERATIONS && omega > SOLVER_MIN_OMEGA {
+                            omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+                            stale = 0;
+                            best_delta = f64::INFINITY;
+                        }
+                    }
+                }
+            }
+            effective_omega = omega;
+            if effective_omega > 1.0 {
+                let capped = (SOLVER_MAX_RESCUE_STEP_K / max_delta.max(f64::MIN_POSITIVE)).max(1.0);
+                effective_omega = effective_omega.min(capped);
+            }
+            prev_applied_dom_step = effective_omega * dom_step;
+        }
+        prev_dom_idx = Some(dom_idx);
+        prev_dom_step = dom_step;
+        prev_max_delta = max_delta;
         for iz in 0..nz {
             let start = iz * nx + geometry.active_ix_start(iz);
             let end = (iz + 1) * nx;
@@ -3676,23 +3911,25 @@ fn solve_nonlinear_banded_system(
                 .iter_mut()
                 .zip(scratch.rhs[start..end].iter())
             {
-                *star_slot += omega * delta;
+                *star_slot += effective_omega * delta;
             }
         }
-        if max_delta < best_delta * (1.0 - 1.0e-3) {
-            best_delta = max_delta;
-            stale = 0;
-        } else {
-            stale += 1;
-            if stale >= SOLVER_STALE_ITERATIONS && omega > SOLVER_MIN_OMEGA {
-                omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+        if !rescue {
+            if max_delta < best_delta * (1.0 - 1.0e-3) {
+                best_delta = max_delta;
                 stale = 0;
-                best_delta = f64::INFINITY;
+            } else {
+                stale += 1;
+                if stale >= SOLVER_STALE_ITERATIONS && omega > SOLVER_MIN_OMEGA {
+                    omega = (omega * 0.5).max(SOLVER_MIN_OMEGA);
+                    stale = 0;
+                    best_delta = f64::INFINITY;
+                }
             }
         }
     }
     Err(Kiva2DError::SolverDidNotConverge {
-        iterations: SOLVER_MAX_OUTER_ITERATIONS,
+        iterations: max_iterations,
         max_delta_k: last_delta,
     })
 }
@@ -4000,5 +4237,171 @@ fn require_above_absolute_zero(field: &'static str, value_c: f64) -> Result<(), 
         Ok(())
     } else {
         Err(Kiva2DError::TemperatureBelowAbsoluteZero { field, value_c })
+    }
+}
+
+#[cfg(test)]
+mod solver_tests {
+    use super::*;
+
+    fn slab_domain(indoor_c: f64) -> GroundDomain2D {
+        let config = GroundDomain2DConfig::new(140.0, 50.0, 0.0, 1.5, 0.05, 10.0);
+        let mut domain = GroundDomain2D::new(&config).expect("valid slab domain");
+        domain
+            .set_face_boundary(
+                FoundationFace::Floor,
+                FoundationFaceBoundary::Temperature {
+                    temperature_c: indoor_c,
+                    surface_resistance_m2_k_w: 0.17,
+                },
+            )
+            .expect("floor boundary");
+        domain
+    }
+
+    fn crossing_forcing() -> GradeForcing {
+        GradeForcing {
+            outdoor_air_temp_c: 13.0,
+            sky_temp_c: 3.0,
+            global_horizontal_solar_w_m2: 0.0,
+            local_wind_speed_m_s: 0.7,
+        }
+    }
+
+    fn solve_with_cap(
+        domain: &mut GroundDomain2D,
+        dt_s: Option<f64>,
+        forcing: &GradeForcing,
+        max_iterations: usize,
+    ) -> Result<usize, Kiva2DError> {
+        let mut scratch = BandedScratch::new(domain.geometry.as_ref());
+        solve_nonlinear_banded_system_with_max_iterations(
+            domain.geometry.as_ref(),
+            &mut domain.state,
+            dt_s,
+            forcing,
+            &mut scratch,
+            max_iterations,
+        )
+    }
+
+    fn temperature_bits(domain: &GroundDomain2D) -> Vec<u64> {
+        domain
+            .state
+            .temperatures
+            .iter()
+            .map(|temperature| temperature.to_bits())
+            .collect()
+    }
+
+    #[test]
+    fn double_failure_reports_combined_iterations_and_preserves_temperatures() {
+        let forcing = crossing_forcing();
+        let mut domain = slab_domain(25.56171);
+        let before = temperature_bits(&domain);
+        let error = solve_with_cap(&mut domain, None, &forcing, 2)
+            .expect_err("two iterations cannot converge at the TARP fold pinch");
+        match error {
+            Kiva2DError::SolverDidNotConverge {
+                iterations,
+                max_delta_k,
+            } => {
+                assert_eq!(
+                    iterations, 4,
+                    "combined baseline and rescue iterations must be reported honestly"
+                );
+                assert!(max_delta_k > SOLVER_TEMPERATURE_TOLERANCE_K);
+                assert!(max_delta_k.is_finite());
+            }
+            other => panic!("expected SolverDidNotConverge, got {other}"),
+        }
+        assert_eq!(
+            temperature_bits(&domain),
+            before,
+            "a failed double pass must leave temperatures bitwise unchanged"
+        );
+    }
+
+    #[test]
+    fn non_finite_interior_temperature_fails_on_the_newton_step() {
+        let forcing = crossing_forcing();
+        let mut domain = slab_domain(25.56171);
+        let last = domain.state.temperatures.len() - 1;
+        domain.state.temperatures[last] = f64::NAN;
+        let before = temperature_bits(&domain);
+        let error = solve_with_cap(&mut domain, None, &forcing, SOLVER_MAX_OUTER_ITERATIONS)
+            .expect_err("a non-finite interior temperature must fail closed");
+        match error {
+            Kiva2DError::NonFinite { field, value } => {
+                assert_eq!(field, "ground_domain_newton_step");
+                assert!(value.is_nan());
+            }
+            other => panic!("expected NonFinite, got {other}"),
+        }
+        assert_eq!(
+            temperature_bits(&domain),
+            before,
+            "a non-finite failure must leave temperatures bitwise unchanged"
+        );
+    }
+
+    #[test]
+    fn negative_dt_s_fails_on_the_baseline_pass_without_retrying() {
+        let forcing = crossing_forcing();
+        let mut domain = slab_domain(25.56171);
+        let before = temperature_bits(&domain);
+        let error = solve_with_cap(
+            &mut domain,
+            Some(-1.0),
+            &forcing,
+            SOLVER_MAX_OUTER_ITERATIONS,
+        )
+        .expect_err("a negative time step must fail a Cholesky pivot");
+        match error {
+            Kiva2DError::InvalidCholeskyPivot { iteration, .. } => {
+                assert_eq!(
+                    iteration, 1,
+                    "a baseline pivot failure must propagate without entering the rescue pass"
+                );
+            }
+            other => panic!("expected InvalidCholeskyPivot, got {other}"),
+        }
+        assert_eq!(
+            temperature_bits(&domain),
+            before,
+            "a pivot failure must leave temperatures bitwise unchanged"
+        );
+    }
+
+    #[test]
+    fn rescued_steady_state_has_small_raw_newton_residual() {
+        let forcing = crossing_forcing();
+        let mut domain = slab_domain(25.56171);
+        let iterations = solve_with_cap(&mut domain, None, &forcing, SOLVER_MAX_OUTER_ITERATIONS)
+            .expect("the TARP fold pinch must converge through the rescue pass");
+        assert!(
+            iterations > SOLVER_MAX_OUTER_ITERATIONS,
+            "the pinch witness must require the rescue pass, got {iterations} iterations"
+        );
+        // Near the Picard-clamped TARP cusp the Jacobian changes across one
+        // committed step, so the raw Newton step measured at the returned
+        // state can exceed the per-step 1e-9 K stopping tolerance by an order
+        // of magnitude; it must still be a tiny physical residual, proving
+        // convergence was not declared on an artificially damped step.
+        let residual = solve_with_cap(&mut domain, None, &forcing, 1)
+            .expect_err("a single-step pass reports the raw Newton step at the returned state");
+        match residual {
+            Kiva2DError::SolverDidNotConverge {
+                iterations,
+                max_delta_k,
+            } => {
+                assert_eq!(iterations, 2);
+                assert!(
+                    max_delta_k < 1.0e-7,
+                    "raw Newton residual at the rescued state must be tiny, got {max_delta_k:e} K"
+                );
+            }
+            other => panic!("expected SolverDidNotConverge, got {other}"),
+        }
     }
 }
