@@ -142,10 +142,17 @@ fn prepare_thermal_inputs_and_sync_ducts(
 }
 
 /// Whether a post-solver actor request addresses an indoor HVAC unit through
-/// the same name or end-use routing the dispatcher will apply.
-fn request_targets_indoor_hvac(d: &Dwelling, request: &DispatchRequest) -> bool {
-    d.equipment.iter().enumerate().any(|(idx, eq)| {
-        if !d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+/// the same name or end-use routing the dispatcher will apply. Takes the
+/// equipment vector and the indoor-HVAC roster flags directly so the Step 1f
+/// drain can call it while the scheduler plan still holds its borrow of the
+/// dwelling's scheduler field.
+fn request_targets_indoor_hvac(
+    equipment: &[Box<dyn Equipment>],
+    is_indoor_hvac: &[bool],
+    request: &DispatchRequest,
+) -> bool {
+    equipment.iter().enumerate().any(|(idx, eq)| {
+        if !is_indoor_hvac.get(idx).copied().unwrap_or(false) {
             return false;
         }
         match &request.target {
@@ -379,6 +386,11 @@ pub(super) struct StepPipeline {
     /// pre-thermal refresh. When true the refresh cannot skip its capacity
     /// pass just because the prepared port background is unchanged.
     ideal_capacity_solve_deferred: bool,
+    /// Whether Step 1f's solver-feedback dispatch addressed an indoor HVAC
+    /// unit on a call-previewing step. An arrived request can hold off a
+    /// call the Step 1c preview confirmed, so Step 2a must re-evaluate that
+    /// preview instead of trusting the pre-solver answer.
+    solver_feedback_touched_indoor_hvac: bool,
 }
 
 impl StepPipeline {
@@ -1122,6 +1134,15 @@ impl StepPipeline {
                     d.solver_feedback_actor
                         .decide(&d.latest_env, &mut d.actor_dispatch_buf);
                     for req in d.actor_dispatch_buf.drain(..) {
+                        // The same indoor-HVAC tracking gate Step 2a's
+                        // dispatch leg recomputes: outside it, no window
+                        // interlock depends on the call previews.
+                        self.solver_feedback_touched_indoor_hvac |= preview_calls
+                            && request_targets_indoor_hvac(
+                                &d.equipment,
+                                &d.roster.is_indoor_hvac,
+                                &req,
+                            );
                         d.control_dispatcher.queue(req);
                     }
                 }
@@ -1212,9 +1233,9 @@ impl StepPipeline {
             || (cfg!(feature = "observe")
                 && !d.thermal_solver.config().natural_ventilation.is_empty());
         let mut actor_touched_indoor_hvac = track_indoor_hvac_controls
-            && d.actor_dispatch_buf
-                .iter()
-                .any(|request| request_targets_indoor_hvac(d, request));
+            && d.actor_dispatch_buf.iter().any(|request| {
+                request_targets_indoor_hvac(&d.equipment, &d.roster.is_indoor_hvac, request)
+            });
 
         // Drain dispatch from all ActorDecide entries.
         for req in d.actor_dispatch_buf.drain(..) {
@@ -1337,8 +1358,8 @@ impl StepPipeline {
                     .check_protocol_native_registration(&capabilities)?;
             }
             for req in derived {
-                actor_touched_indoor_hvac |=
-                    track_indoor_hvac_controls && request_targets_indoor_hvac(d, &req);
+                actor_touched_indoor_hvac |= track_indoor_hvac_controls
+                    && request_targets_indoor_hvac(&d.equipment, &d.roster.is_indoor_hvac, &req);
                 d.control_dispatcher.queue(req);
             }
             #[cfg(feature = "observe")]
@@ -1376,10 +1397,14 @@ impl StepPipeline {
                 {
                     let mode_active = mode != OperatingMode::Off && mode != OperatingMode::Standby;
                     // An unchanged ordinary call already has the Step 1c
-                    // preview. Re-evaluate only a newly active unit or an
-                    // actor-touched step, where committed suppression can
-                    // change the answer.
-                    let call_already_confirmed = !actor_touched_indoor_hvac && snap.direct_call;
+                    // preview. Re-evaluate only a newly active unit, an
+                    // actor-touched step, or a step whose arrived
+                    // solver-feedback request can hold the confirmed call
+                    // off, where committed suppression can change the
+                    // answer.
+                    let call_already_confirmed = !actor_touched_indoor_hvac
+                        && !self.solver_feedback_touched_indoor_hvac
+                        && snap.direct_call;
                     let unit_direct_call = d.roster.sequential_hvac.group_of(idx).is_none()
                         && mode_active
                         && (call_already_confirmed
@@ -2014,9 +2039,9 @@ impl StepPipeline {
         if !d.actor_dispatch_buf.is_empty() {
             let pv_touched_indoor_hvac = phase == PvReevalPhase::BeforeThermalDelivery
                 && d.thermal_solver.natural_ventilation_closes_on_hvac()
-                && d.actor_dispatch_buf
-                    .iter()
-                    .any(|request| request_targets_indoor_hvac(d, request));
+                && d.actor_dispatch_buf.iter().any(|request| {
+                    request_targets_indoor_hvac(&d.equipment, &d.roster.is_indoor_hvac, request)
+                });
             for req in d.actor_dispatch_buf.drain(..) {
                 d.control_dispatcher.queue(req);
             }
