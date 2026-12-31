@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Hermetic EnergyPlus runtime/memory benchmark harness.
 
-Phase 0 provides the contract, CLI, parsers, fixture manifest loader,
+The harness provides the contract, CLI, parsers, fixture manifest loader,
 preparation, fresh-process measurement and report tooling for a reproducible
 paired benchmark against EnergyPlus. It never installs or downloads a
 toolchain and never manufactures timing or memory numbers: commands that
@@ -49,7 +49,11 @@ from eplus_benchmark import (
     write_text_atomic,
 )
 from eplus_prepare import DEFAULT_PREPARE_TIMEOUT_S, HarnessError, prepare_fixture
-from eplus_process import discover_tool
+from eplus_process import (
+    clear_cancellation_request,
+    discover_tool,
+    request_cancellation,
+)
 from eplus_run import (
     DEFAULT_REPEATS,
     DEFAULT_TIMEOUT_S,
@@ -99,12 +103,14 @@ def _install_cancellation_handlers(saved: dict[int, Any] | None = None) -> dict[
         saved = {}
     if threading.current_thread() is not threading.main_thread():
         return saved
+    clear_cancellation_request()
     cancelling = False
 
     def cancel(signum: int, _frame: FrameType | None) -> None:
         nonlocal cancelling
         if cancelling:
             return
+        request_cancellation(signum)
         cancelling = True
         raise SystemExit(128 + signum)
 
@@ -125,6 +131,7 @@ def _restore_cancellation_handlers(saved: dict[int, Any]) -> None:
         except (ValueError, OSError):
             pass
     saved.clear()
+    clear_cancellation_request()
 
 
 def _render_fixtures(manifest: BenchmarkManifest, *, check: bool) -> tuple[str, bool]:

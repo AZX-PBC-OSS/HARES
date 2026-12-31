@@ -326,6 +326,28 @@ def test_malformed_err_fails_closed(err_text: str, pattern: str) -> None:
         _sut.parse_err_text(err_text, source="bad.err")
 
 
+def test_unrelated_warning_continuations_are_not_warmup_comparisons() -> None:
+    err_text = (
+        "   ** Warning ** CheckGeometry: surface height mismatch\n"
+        "   **   ~~~   ** ..which does not match its construction height.\n"
+        + _severe_block("conditioned space")
+        + "\n   ** Warning ** SurfaceGeometry: unrelated notice\n"
+        "   **   ~~~   ** ..which does not match its construction height.\n"
+        "   **   ~~~   ** ..Geometry Comparison is not a warm-up value.\n"
+    )
+
+    err = _sut.parse_err_text(err_text, source="eplusout.err")
+
+    assert err.severe_message_count == 1
+    assert len(err.severe_warnings) == 1
+    assert [item.name for item in err.severe_warnings[0].comparisons] == [
+        "max_temperature",
+        "min_temperature",
+        "max_heat_load",
+        "max_cool_load",
+    ]
+
+
 def test_missing_files_fail_closed(tmp_path: Path) -> None:
     with pytest.raises(_sut.WarmupParseError, match="cannot read .eio"):
         _sut.parse_eio(tmp_path / "absent.eio")

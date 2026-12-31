@@ -327,7 +327,7 @@ def build_benchmark_record(
         output_write_timed=True,
     )
     summaries = summarize_samples(fixture.id, samples, effective_cores=effective_cores)
-    return BenchmarkRecord(
+    record = BenchmarkRecord(
         schema_version=RECORD_SCHEMA_VERSION,
         generated_utc=generated_utc,
         harness_git_commit=harness_git_commit,
@@ -339,6 +339,8 @@ def build_benchmark_record(
         paired_summary=summaries,
         output_comparison=tuple(output_comparisons),
     )
+    validate_record_dict(record.to_dict())
+    return record
 
 
 def _expect_keys_in_schema(data: Mapping[str, Any], required: frozenset[str], where: str) -> None:
@@ -431,6 +433,59 @@ def _require_optional_number(
     if value is None:
         return None
     return _require_number(value, where, minimum=minimum)
+
+
+def _require_derived_summary_number(
+    value: object, expected: float | None, where: str
+) -> None:
+    if expected is None:
+        if value is not None:
+            raise RecordValidationError(
+                f"{where} must be null for the recorded run_samples, got {value!r}"
+            )
+        return
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise RecordValidationError(f"{where} must be a number")
+    actual = float(value)
+    if actual != expected:
+        raise RecordValidationError(
+            f"{where} is {actual!r}, expected {expected!r} from recorded run_samples"
+        )
+
+
+def _validate_derived_summary_statistics(
+    summary: Mapping[str, Any], expected: PairedSummary, where: str
+) -> None:
+    expected_values: tuple[tuple[str, float | None], ...] = (
+        ("median_wall_s", expected.median_wall_s),
+        ("min_wall_s", expected.min_wall_s),
+        ("max_wall_s", expected.max_wall_s),
+        ("mad_wall_s", expected.mad_wall_s),
+        ("median_cpu_s", expected.median_cpu_s),
+        ("min_cpu_s", expected.min_cpu_s),
+        ("max_cpu_s", expected.max_cpu_s),
+        ("mad_cpu_s", expected.mad_cpu_s),
+        ("median_peak_rss_mib", expected.median_peak_rss_mib),
+        ("min_peak_rss_mib", expected.min_peak_rss_mib),
+        ("max_peak_rss_mib", expected.max_peak_rss_mib),
+        ("mad_peak_rss_mib", expected.mad_peak_rss_mib),
+        (
+            "paired_wall_ratio_hares_over_eplus",
+            expected.paired_wall_ratio_hares_over_eplus,
+        ),
+        (
+            "paired_cpu_ratio_hares_over_eplus",
+            expected.paired_cpu_ratio_hares_over_eplus,
+        ),
+        ("cpu_hours_per_million_home_years", expected.cpu_hours_per_million_home_years),
+        (
+            "wall_hours_per_million_at_effective_cores",
+            expected.wall_hours_per_million_at_effective_cores,
+        ),
+        ("memory_gib_per_1000_live_homes", expected.memory_gib_per_1000_live_homes),
+    )
+    for key, expected_value in expected_values:
+        _require_derived_summary_number(summary[key], expected_value, f"{where}.{key}")
 
 
 def _require_str_mapping(value: object, where: str) -> Mapping[str, str]:
@@ -583,11 +638,27 @@ def validate_record_dict(data: object) -> None:
         for key, timing in phase_timings.items():
             _require_number(timing, f"{where}.phase_timings_s.{key}", minimum=0.0)
         _require_optional_int(sample["exit_code"], f"{where}.exit_code")
-        if sample["status"] not in RUN_STATUSES:
-            raise RecordValidationError(f"{where}.status is invalid: {sample['status']!r}")
+        status = _require_str(sample["status"], f"{where}.status")
+        if status not in RUN_STATUSES:
+            raise RecordValidationError(f"{where}.status is invalid: {status!r}")
         _require_optional_int(sample["warmup_days"], f"{where}.warmup_days", minimum=1)
-        _require_optional_bool(sample["warmup_converged"], f"{where}.warmup_converged")
-        _require_optional_str(sample["error"], f"{where}.error", nonempty=False)
+        warmup_converged = _require_optional_bool(
+            sample["warmup_converged"], f"{where}.warmup_converged"
+        )
+        error_value = _require_optional_str(sample["error"], f"{where}.error", nonempty=False)
+        if status == "ok":
+            if warmup_converged is False:
+                raise RecordValidationError(
+                    f"{where}.status is 'ok' but warmup_converged is false"
+                )
+            if error_value is not None:
+                raise RecordValidationError(
+                    f"{where}.error must be null when status is 'ok', got {error_value!r}"
+                )
+        elif not error_value:
+            raise RecordValidationError(
+                f"{where}.error must describe why status is {status!r}"
+            )
         _require_optional_str(sample["output_hash"], f"{where}.output_hash")
         _require_str_list(sample["command"], f"{where}.command")
         _require_str_mapping(sample["thread_environment"], f"{where}.thread_environment")
@@ -600,10 +671,12 @@ def validate_record_dict(data: object) -> None:
                 "published_idf_replay; replay records are EnergyPlus-only"
             )
         counts = sample_counts.setdefault(engine_name, [0, 0])
-        if sample["status"] == "ok":
+        if status == "ok":
             counts[0] += 1
         else:
             counts[1] += 1
+
+    decoded_samples = tuple(_run_sample_from_dict(value) for value in samples)
 
     summaries = record["paired_summary"]
     if not isinstance(summaries, list):
@@ -660,7 +733,7 @@ def validate_record_dict(data: object) -> None:
             "paired_cpu_ratio_hares_over_eplus",
         ):
             _require_optional_number(summary[key], f"{where}.{key}", minimum=0.0)
-        _require_number(
+        effective_cores = _require_number(
             summary["effective_cores"], f"{where}.effective_cores", positive=True
         )
         for key in (
@@ -673,6 +746,18 @@ def validate_record_dict(data: object) -> None:
             isinstance(item, str) for item in summary["assumptions"]
         ):
             raise RecordValidationError(f"{where}.assumptions must be an array of strings")
+        expected_summaries = {
+            item.engine: item
+            for item in summarize_samples(
+                fixture_id, decoded_samples, effective_cores=effective_cores
+            )
+        }
+        expected_summary = expected_summaries.get(summary_engine)
+        if expected_summary is None:
+            raise RecordValidationError(
+                f"{where}.engine {summary_engine!r} has no run_samples to summarize"
+            )
+        _validate_derived_summary_statistics(summary, expected_summary, where)
 
     sampled_engines = set(sample_counts)
     if seen_summary_engines != sampled_engines:

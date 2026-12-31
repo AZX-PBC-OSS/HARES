@@ -3,8 +3,9 @@
 
 Run only as a child of ``bench_energyplus.py run``: it imports the shipped
 HARES extension after the parent has measured process startup separately, times
-the construction, warm-up/initialize, simulate and report-table phases, and
-writes the phase telemetry and warm-up outcome to a JSON file.
+the construction (including warm-up inside ``Dwelling.from_hpxml``), initialize
+state setup, simulate and report-table phases, and writes the phase telemetry
+and warm-up outcome to a JSON file.
 """
 
 from __future__ import annotations

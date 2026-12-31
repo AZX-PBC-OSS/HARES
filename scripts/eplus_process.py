@@ -28,7 +28,9 @@ __all__ = [
     "THREAD_ENV_KEYS",
     "ProcessMeasurement",
     "ToolLookup",
+    "clear_cancellation_request",
     "discover_tool",
+    "request_cancellation",
     "run_measured_process",
     "stderr_tail",
     "thread_environment",
@@ -45,6 +47,16 @@ _POLL_INTERVAL_S: Final[float] = 0.005
 _MAX_CAPTURE_CHARS: Final[int] = 32_000
 _STDERR_TAIL_LINES: Final[int] = 8
 _STDERR_TAIL_CHARS: Final[int] = 1_000
+_SPAWN_BLOCKED_SIGNALS: Final[tuple[int, ...]] = tuple(
+    int(signum)
+    for signum in (
+        signal.SIGINT,
+        signal.SIGTERM,
+        getattr(signal, "SIGHUP", None),
+    )
+    if signum is not None
+)
+_cancellation_signum: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +119,24 @@ def _decode_capture(path: Path) -> str:
     return text
 
 
+def request_cancellation(signum: int) -> None:
+    """Record the first cancellation signal for the measured-process wait path."""
+    global _cancellation_signum
+    if _cancellation_signum is None:
+        _cancellation_signum = signum
+
+
+def clear_cancellation_request() -> None:
+    """Clear any recorded cancellation signal."""
+    global _cancellation_signum
+    _cancellation_signum = None
+
+
+def _raise_if_cancellation_requested() -> None:
+    if _cancellation_signum is not None:
+        raise SystemExit(128 + _cancellation_signum)
+
+
 def run_measured_process(
     command: Sequence[str],
     *,
@@ -117,6 +147,7 @@ def run_measured_process(
     """Run *command* in a fresh process group and measure it."""
     if not math.isfinite(timeout_s) or timeout_s <= 0.0:
         raise ValueError(f"timeout_s must be positive and finite, got {timeout_s}")
+    _raise_if_cancellation_requested()
     child_env = dict(os.environ if env is None else env)
     out_path: Path | None = None
     err_path: Path | None = None
@@ -135,16 +166,29 @@ def run_measured_process(
             with out_path.open("wb") as stdout_handle, err_path.open("wb") as stderr_handle:
                 process: subprocess.Popen[bytes] | None = None
                 try:
-                    process = subprocess.Popen(
-                        list(command),
-                        cwd=None if cwd is None else str(cwd),
-                        env=child_env,
-                        stdout=stdout_handle,
-                        stderr=stderr_handle,
-                        start_new_session=True,
+                    saved_mask = signal.pthread_sigmask(
+                        signal.SIG_BLOCK, _SPAWN_BLOCKED_SIGNALS
                     )
+
+                    def restore_child_mask() -> None:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
+
+                    try:
+                        process = subprocess.Popen(
+                            list(command),
+                            cwd=None if cwd is None else str(cwd),
+                            env=child_env,
+                            stdout=stdout_handle,
+                            stderr=stderr_handle,
+                            start_new_session=True,
+                            preexec_fn=restore_child_mask,
+                        )
+                    finally:
+                        signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
+                    _raise_if_cancellation_requested()
                     timed_out = False
                     while True:
+                        _raise_if_cancellation_requested()
                         pid, status, usage = os.wait4(process.pid, os.WNOHANG)
                         if pid == process.pid:
                             break
@@ -157,6 +201,7 @@ def run_measured_process(
                             _, status, usage = os.wait4(process.pid, 0)
                             break
                         time.sleep(_POLL_INTERVAL_S)
+                    _raise_if_cancellation_requested()
                     exit_code = os.waitstatus_to_exitcode(status)
                     process.returncode = exit_code
                 except BaseException:
@@ -166,9 +211,11 @@ def run_measured_process(
                         except ProcessLookupError:
                             pass
                         try:
-                            os.wait4(process.pid, 0)
+                            _, status, _ = os.wait4(process.pid, 0)
                         except ChildProcessError:
                             pass
+                        else:
+                            process.returncode = os.waitstatus_to_exitcode(status)
                     raise
         except OSError as spawn_error:
             wall_s = (time.perf_counter_ns() - start_ns) / 1_000_000_000.0

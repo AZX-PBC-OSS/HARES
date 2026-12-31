@@ -114,6 +114,11 @@ _COMPARISON_RES: Final[dict[str, re.Pattern[str]]] = {
     )
     for name, label, tolerance_name in _COMPARISON_LABELS
 }
+_COMPARISON_SHAPE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\.\.(?:"
+    + "|".join(re.escape(label) for _, label, _ in _COMPARISON_LABELS)
+    + r")\b"
+)
 _EXPECTED_CONVERGENCE_HEADER_COLUMNS: Final[tuple[str, ...]] = (
     "Zone Name",
     "Environment Type/Name",
@@ -779,44 +784,41 @@ def parse_err_text(text: str, *, source: str = "<err>") -> ErrWarmup:
                 )
             builder.environment_kind = environment_match.group("kind")
             continue
-        is_comparison_line = (
-            message.startswith("..") and not message.startswith("...")
-        ) or "Comparison" in message
-        if is_comparison_line:
-            if builder is None:
+        if _COMPARISON_SHAPE_RE.match(message) is None:
+            # Hints and unrelated warning continuations carry no comparison values.
+            continue
+        if builder is None:
+            raise WarmupParseError(
+                f"{location}: warm-up comparison continuation without a preceding "
+                "non-convergence severe message"
+            )
+        matched = False
+        for name, pattern in _COMPARISON_RES.items():
+            comparison_match = pattern.match(message)
+            if comparison_match is None:
+                continue
+            if any(item.name == name for item in builder.comparisons):
                 raise WarmupParseError(
-                    f"{location}: warm-up comparison continuation without a preceding "
-                    "non-convergence severe message"
+                    f"{location}: duplicate {name} comparison in warm-up severe block"
                 )
-            matched = False
-            for name, pattern in _COMPARISON_RES.items():
-                comparison_match = pattern.match(message)
-                if comparison_match is None:
-                    continue
-                if any(item.name == name for item in builder.comparisons):
-                    raise WarmupParseError(
-                        f"{location}: duplicate {name} comparison in warm-up severe block"
-                    )
-                builder.comparisons.append(
-                    SevereWarmupComparison(
-                        name=name,
-                        value=_parse_float(
-                            comparison_match.group("value"), location, f"{name} value"
-                        ),
-                        tolerance=_parse_float(
-                            comparison_match.group("tolerance"), location, f"{name} tolerance"
-                        ),
-                        converged=comparison_match.group("verdict") == "Pass",
-                    )
+            builder.comparisons.append(
+                SevereWarmupComparison(
+                    name=name,
+                    value=_parse_float(
+                        comparison_match.group("value"), location, f"{name} value"
+                    ),
+                    tolerance=_parse_float(
+                        comparison_match.group("tolerance"), location, f"{name} tolerance"
+                    ),
+                    converged=comparison_match.group("verdict") == "Pass",
                 )
-                matched = True
-                break
-            if not matched:
-                raise WarmupParseError(
-                    f"{location}: malformed warm-up comparison continuation: {message!r}"
-                )
-        # Other continuation lines (environment name, hints) belong to the block
-        # but carry no comparison values.
+            )
+            matched = True
+            break
+        if not matched:
+            raise WarmupParseError(
+                f"{location}: malformed warm-up comparison continuation: {message!r}"
+            )
 
     finalize_builder()
     return ErrWarmup(

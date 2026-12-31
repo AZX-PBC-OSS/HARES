@@ -20,8 +20,9 @@ import signal
 import subprocess
 import sys
 import time
+import weakref
 import xml.etree.ElementTree as ET
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -203,6 +204,9 @@ def _write_manifest(root: Path, data: dict[str, Any]) -> Path:
 
 def _make_fixture(tmp_path: Path, **kwargs: Any) -> tuple[Path, _core.FixtureSpec]:
     files = _fixture_files(tmp_path)
+    modes = kwargs.get("modes")
+    if modes is not None and "matched_hpxml" in modes:
+        _write_annual_schedule_csv(files["schedule"], _SYNTHETIC_SCHEDULE_HEADER)
     data = _manifest_data(files, **kwargs)
     manifest_path = _write_manifest(tmp_path, data)
     manifest = _core.load_manifest(manifest_path)
@@ -334,14 +338,12 @@ def _write_fake_openstudio(tmp_path: Path) -> tuple[Path, Path]:
     return script, hpxml_dir
 
 
-def _prepare_matched(
-    tmp_path: Path,
-    fixture: _core.FixtureSpec,
-    monkeypatch: pytest.MonkeyPatch,
+def _fake_matched_commands(
+    openstudio: Path,
+    hpxml_dir: Path,
     *,
     generated_idf: str = _SCHEDULE_IDF,
-) -> tuple[Path, Path, Path]:
-    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+) -> Callable[..., _proc.ProcessMeasurement]:
     real_run = _prepare_module.run_measured_process
 
     def fake_commands(command: Sequence[str], **kwargs: Any) -> _proc.ProcessMeasurement:
@@ -383,7 +385,22 @@ def _prepare_matched(
             )
         return real_run(command, **kwargs)
 
-    monkeypatch.setattr(_prepare_module, "run_measured_process", fake_commands)
+    return fake_commands
+
+
+def _prepare_matched(
+    tmp_path: Path,
+    fixture: _core.FixtureSpec,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    generated_idf: str = _SCHEDULE_IDF,
+) -> tuple[Path, Path, Path]:
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    monkeypatch.setattr(
+        _prepare_module,
+        "run_measured_process",
+        _fake_matched_commands(openstudio, hpxml_dir, generated_idf=generated_idf),
+    )
     prepared_dir = tmp_path / "prepared"
     _bench.prepare_fixture(
         fixture,
@@ -558,6 +575,16 @@ def test_manifest_rejects_unknown_or_missing_keys(
         _core.load_manifest(manifest_path)
 
 
+def test_manifest_rejects_time_resolution_not_whole_minutes(tmp_path: Path) -> None:
+    files = _fixture_files(tmp_path)
+    data = _manifest_data(files)
+    data["fixtures"][0]["time_res_s"] = 200
+    manifest_path = _write_manifest(tmp_path, data)
+
+    with pytest.raises(_core.ManifestError, match="whole number of minutes"):
+        _core.load_manifest(manifest_path)
+
+
 def test_manifest_rejects_published_mode_without_idf(tmp_path: Path) -> None:
     files = _fixture_files(tmp_path)
     data = _manifest_data(files, include_idf=False)
@@ -708,9 +735,9 @@ def test_execute_sample_rejects_cpu_use_above_single_thread_bound(
 ) -> None:
     measurement = _proc.ProcessMeasurement(
         wall_s=1.0,
-        cpu_user_s=1.5,
+        cpu_user_s=2.0,
         cpu_sys_s=0.0,
-        cpu_total_s=1.5,
+        cpu_total_s=2.0,
         peak_rss_mib=1.0,
         peak_rss_source="wait4_ru_maxrss_kib",
         exit_code=0,
@@ -1676,6 +1703,7 @@ def test_prepare_replay_adds_missing_timestep_output_frequencies(tmp_path: Path)
 
 def test_prepare_matched_does_not_require_replay_only_files(tmp_path: Path) -> None:
     files = _fixture_files(tmp_path)
+    _write_annual_schedule_csv(files["schedule"], _SYNTHETIC_SCHEDULE_HEADER)
     files["osm"] = files["idf"].with_name("in.osm")
     files["osm"].write_text(
         "OS:Version,\n  {handle},\n  3.9.0;\n",
@@ -2017,58 +2045,220 @@ def test_hares_child_disables_hpxml_daylight_saving_for_epw_match(
     assert sample.output_bytes == 4096
 
 
+_VALID_HARES_REPORT_COLUMNS: tuple[str, ...] = (
+    "Time",
+    "Total Electric Power (kW)",
+    "Total Gas Power (therms/hour)",
+    "Outdoor Dry Bulb (C)",
+    "Temperature - Indoor (C)",
+    "HVAC Heating Delivered (W)",
+    "HVAC Cooling Delivered (W)",
+)
+
+
+def _valid_hares_telemetry() -> dict[str, Any]:
+    return {
+        "phase_timings_s": {
+            "construct": 1.0,
+            "initialize": 0.5,
+            "simulate": 2.0,
+            "report_table": 0.25,
+            "total": 3.75,
+        },
+        "warmup_days": 1,
+        "warmup_converged": True,
+        "output_mode": "annual_and_timestep",
+        "report_verbosity": 4,
+        "report_columns": list(_VALID_HARES_REPORT_COLUMNS),
+        "vm_hwm_kib": 1024,
+        "output_bytes": 0,
+    }
+
+
+def _telemetry_mutation(
+    mutate: Callable[[dict[str, Any]], None],
+) -> Callable[[Path], None]:
+    def write(path: Path) -> None:
+        payload = _valid_hares_telemetry()
+        mutate(payload)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    return write
+
+
+def _missing_telemetry(_path: Path) -> None:
+    return
+
+
+def _malformed_telemetry(path: Path) -> None:
+    path.write_text("{not json", encoding="utf-8")
+
+
+def _non_object_telemetry(path: Path) -> None:
+    path.write_text("[]", encoding="utf-8")
+
+
+@pytest.fixture(scope="module")
+def _prepared_matched_hares(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[_core.FixtureSpec, Path, _run_module.PreparedFixture]:
+    root = tmp_path_factory.mktemp("hares-verifier")
+    _, fixture = _make_fixture(root, modes=["matched_hpxml"])
+    openstudio, hpxml_dir = _write_fake_openstudio(root)
+    prepared_dir = root / "prepared"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(
+            _prepare_module,
+            "run_measured_process",
+            _fake_matched_commands(openstudio, hpxml_dir),
+        )
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            prepared_dir,
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+    return fixture, prepared_dir, _run_module.load_prepared(prepared_dir)
+
+
 @pytest.mark.parametrize(
-    ("columns", "phases", "expected_error"),
+    ("mutate", "expected_error"),
     [
+        (_missing_telemetry, "missing HARES telemetry file"),
+        (_malformed_telemetry, "cannot read HARES telemetry"),
+        (_non_object_telemetry, "HARES telemetry is not a JSON object"),
         (
-            ["Time", "Total Electric Power (kW)"],
-            {},
+            _telemetry_mutation(lambda payload: payload.__setitem__("output_mode", "annual")),
+            "does not match fixture output_mode",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__("report_verbosity", 2)
+            ),
+            "does not match output mode",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__("report_columns", "not-a-list")
+            ),
+            "valid report_columns list",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload["report_columns"].append(7)),
+            "valid report_columns list",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__(
+                    "report_columns", ["Time", "Total Electric Power (kW)"]
+                )
+            ),
             "missing required columns",
         ),
         (
-            [
-                "Time",
-                "Total Electric Power (kW)",
-                "Total Gas Power (therms/hour)",
-                "Outdoor Dry Bulb (C)",
-                "Temperature - Indoor (C)",
-                "HVAC Heating Delivered (W)",
-                "HVAC Cooling Delivered (W)",
-            ],
-            {"construct": 1.0},
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__("phase_timings_s", [])
+            ),
+            "valid phase_timings_s object",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload["phase_timings_s"].__setitem__(
+                    "simulate", -1.0
+                )
+            ),
+            "invalid phase timing for 'simulate'",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload["phase_timings_s"].__setitem__(
+                    "simulate", float("nan")
+                )
+            ),
+            "invalid phase timing for 'simulate'",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__(
+                    "phase_timings_s", {"construct": 1.0}
+                )
+            ),
             "missing phase timings",
         ),
+        (
+            _telemetry_mutation(lambda payload: payload.__setitem__("warmup_days", 0)),
+            "valid warmup_days reading",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__("warmup_days", "1")
+            ),
+            "valid warmup_days reading",
+        ),
+        (
+            _telemetry_mutation(
+                lambda payload: payload.__setitem__("warmup_converged", "true")
+            ),
+            "valid warmup_converged reading",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload.pop("vm_hwm_kib")),
+            "lacks a vm_hwm_kib reading",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload.__setitem__("vm_hwm_kib", -1)),
+            "invalid vm_hwm_kib reading",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload.__setitem__("vm_hwm_kib", True)),
+            "invalid vm_hwm_kib reading",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload.pop("output_bytes")),
+            "valid output_bytes reading",
+        ),
+        (
+            _telemetry_mutation(lambda payload: payload.__setitem__("output_bytes", -1)),
+            "valid output_bytes reading",
+        ),
     ],
-    ids=["missing-column", "missing-phase-timings"],
+    ids=[
+        "missing-file",
+        "malformed-json",
+        "non-object-json",
+        "output-mode-mismatch",
+        "verbosity-mismatch",
+        "columns-not-list",
+        "columns-non-string",
+        "missing-required-column",
+        "phases-not-object",
+        "phase-negative",
+        "phase-non-finite",
+        "missing-phase-timings",
+        "warmup-days-zero",
+        "warmup-days-string",
+        "warmup-converged-string",
+        "missing-vm-hwm-kib",
+        "negative-vm-hwm-kib",
+        "boolean-vm-hwm-kib",
+        "missing-output-bytes",
+        "negative-output-bytes",
+    ],
 )
 def test_hares_verifier_rejects_invalid_telemetry(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    columns: list[str],
-    phases: dict[str, float],
+    _prepared_matched_hares: tuple[_core.FixtureSpec, Path, _run_module.PreparedFixture],
+    mutate: Callable[[Path], None],
     expected_error: str,
 ) -> None:
-    _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
-    prepared_dir, _, _ = _prepare_matched(tmp_path, fixture, monkeypatch)
-    prepared = _run_module.load_prepared(prepared_dir)
+    fixture, prepared_dir, prepared = _prepared_matched_hares
 
     def succeed(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
         output_json = Path(command[command.index("--output-json") + 1])
-        output_json.write_text(
-            json.dumps(
-                {
-                    "phase_timings_s": phases,
-                    "warmup_days": 1,
-                    "warmup_converged": True,
-                    "output_mode": "annual_and_timestep",
-                    "report_verbosity": 4,
-                    "report_columns": columns,
-                    "vm_hwm_kib": 1024,
-                    "output_bytes": 0,
-                }
-            ),
-            encoding="utf-8",
-        )
+        mutate(output_json)
         return _proc.ProcessMeasurement(
             wall_s=1.0,
             cpu_user_s=0.5,
@@ -2351,6 +2541,55 @@ def test_record_round_trips_measurement_evidence_and_output_volume(tmp_path: Pat
     invalid["fixture"]["output_bytes"] = -1
     with pytest.raises(_core.RecordValidationError, match="output_bytes"):
         _core.validate_record_dict(invalid)
+
+
+def test_run_benchmark_rejects_invalid_record_before_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest_path, fixture = _make_fixture(tmp_path)
+    prepared_dir = tmp_path / "prepared"
+    _bench.prepare_fixture(fixture, "published_idf_replay", prepared_dir)
+    _stub_git_commands(monkeypatch)
+    monkeypatch.setattr(
+        _run_module,
+        "discover_tool",
+        lambda *_args, **_kwargs: _proc.ToolLookup(
+            name="EnergyPlus", path=Path(sys.executable), searched=("fake",)
+        ),
+    )
+    monkeypatch.setattr(
+        _run_module,
+        "_energyplus_provenance",
+        lambda *_args, **_kwargs: _core.EngineProvenance(
+            name="energyplus", version="EnergyPlus, Version 24.2.0"
+        ),
+    )
+    monkeypatch.setattr(
+        _run_module,
+        "_run_energyplus_sample",
+        lambda **kwargs: dataclasses.replace(
+            _sample("energyplus", kwargs["repeat"], 1.0), order=kwargs["order"]
+        ),
+    )
+    invalid_host = dataclasses.replace(_host(), cpu_model="")
+    monkeypatch.setattr(
+        _run_module, "collect_host_provenance", lambda _path=None: invalid_host
+    )
+    record_out = tmp_path / "record.json"
+
+    with pytest.raises(_core.RecordValidationError, match="cpu_model"):
+        _run_module.run_benchmark(
+            manifest=_core.load_manifest(manifest_path),
+            fixture_id=fixture.id,
+            mode="published_idf_replay",
+            prepared_dir=prepared_dir,
+            repeats=1,
+            timeout_s=10.0,
+            record_out=record_out,
+            scratch_root=tmp_path / "scratch",
+        )
+
+    assert not record_out.exists()
 
 
 def test_run_replay_default_selects_only_energyplus(
@@ -2661,6 +2900,49 @@ def test_energyplus_provenance_rejects_mismatched_version(
         _run_module._energyplus_provenance(fake_exe, fixture, prepared)
 
 
+@pytest.mark.parametrize(
+    ("reported_openstudio", "reported_hpxml", "pattern"),
+    [
+        ("3.9.10\n", "OpenStudio-HPXML 1.9.1\n", "OpenStudio version"),
+        ("3.9.01\n", "OpenStudio-HPXML 1.9.1\n", "OpenStudio version"),
+        ("3.9.0\n", "OpenStudio-HPXML 1.9.10\n", "OpenStudio-HPXML version"),
+    ],
+    ids=[
+        "openstudio-different-release",
+        "openstudio-longer-patch",
+        "hpxml-longer-patch",
+    ],
+)
+def test_matched_prepare_rejects_superset_tool_versions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    reported_openstudio: str,
+    reported_hpxml: str,
+    pattern: str,
+) -> None:
+    _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+
+    def fake_versions(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
+        args = list(command[1:])
+        if args == ["--version"]:
+            return _matched_measurement(stdout=reported_openstudio)
+        if args and args[-1] == "--version":
+            return _matched_measurement(stdout=reported_hpxml)
+        raise AssertionError("version pin mismatch must fail before generation")
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", fake_versions)
+
+    with pytest.raises(_bench.HarnessError, match=pattern):
+        _prepare_module._prepare_matched_idf(
+            fixture,
+            tmp_path / "work",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+
+
 def test_run_energyplus_sample_retains_err_diagnostics_before_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2724,6 +3006,24 @@ def test_collect_host_provenance_returns_none_when_host_facts_unavailable(
     assert host.free_disk_gib is None
     assert host.load_avg_start is None
     assert host.load_avg_end is None
+
+
+def test_collect_host_provenance_ignores_empty_proc_cpu_model(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fake_read(path: Path) -> str | None:
+        if path == Path("/proc/cpuinfo"):
+            return "processor\t: 0\nmodel name\t: \n"
+        return None
+
+    monkeypatch.setattr(_provenance_module, "_read_optional_text", fake_read)
+    monkeypatch.setattr(_provenance_module.platform, "processor", lambda: "")
+
+    host = _core.collect_host_provenance(tmp_path)
+    record = dataclasses.replace(_record(tmp_path), host=host)
+
+    assert host.cpu_model == "unknown"
+    _core.validate_record_dict(record.to_dict())
 
 
 @pytest.mark.parametrize(
@@ -3121,6 +3421,11 @@ def test_record_with_unavailable_host_facts_round_trips_and_renders(tmp_path: Pa
         lambda data: data["paired_summary"][0].__setitem__("fixture", "other"),
         lambda data: data.__setitem__("paired_summary", []),
         lambda data: data["output_comparison"][0].__setitem__("fixture", "other"),
+        lambda data: data["run_samples"][0].__setitem__("warmup_converged", False),
+        lambda data: data["run_samples"][0].__setitem__("error", "unexpected"),
+        lambda data: data["run_samples"][0].update(status="failed", error=None),
+        lambda data: data["paired_summary"][0].__setitem__("median_wall_s", 999.0),
+        lambda data: data["paired_summary"][0].__setitem__("mad_wall_s", 123.0),
     ],
     ids=[
         "empty-harness-commit",
@@ -3134,6 +3439,11 @@ def test_record_with_unavailable_host_facts_round_trips_and_renders(tmp_path: Pa
         "mismatched-summary-fixture",
         "missing-sample-summary",
         "mismatched-comparison-fixture",
+        "ok-sample-nonconverged-warmup",
+        "ok-sample-with-error",
+        "failed-sample-without-error",
+        "summary-median-wall-mismatch",
+        "summary-mad-wall-mismatch",
     ],
 )
 def test_validate_record_dict_rejects_inconsistent_fields(
@@ -3158,6 +3468,95 @@ def test_report_cli_rejects_overflow_record_with_validation_error(
 
     assert exit_code == 1
     assert "record" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("mutate", "pattern"),
+    [
+        (
+            lambda data: data["paired_summary"][0].__setitem__("median_wall_s", 999.0),
+            "median_wall_s",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__("mad_wall_s", 123.0),
+            "mad_wall_s",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__("min_cpu_s", 0.0),
+            "min_cpu_s",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__(
+                "cpu_hours_per_million_home_years", 1.0
+            ),
+            "cpu_hours_per_million_home_years",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__(
+                "wall_hours_per_million_at_effective_cores", 1.0
+            ),
+            "wall_hours_per_million_at_effective_cores",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__(
+                "memory_gib_per_1000_live_homes", 1.0
+            ),
+            "memory_gib_per_1000_live_homes",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__(
+                "paired_wall_ratio_hares_over_eplus", 7.0
+            ),
+            "paired_wall_ratio_hares_over_eplus",
+        ),
+        (
+            lambda data: data["paired_summary"][0].__setitem__(
+                "paired_cpu_ratio_hares_over_eplus", 7.0
+            ),
+            "paired_cpu_ratio_hares_over_eplus",
+        ),
+    ],
+    ids=[
+        "median-wall",
+        "mad-wall",
+        "min-cpu",
+        "cpu-hours-normalized",
+        "wall-hours-normalized",
+        "memory-normalized",
+        "paired-wall-ratio",
+        "paired-cpu-ratio",
+    ],
+)
+def test_validate_record_dict_rejects_tampered_summary_statistics(
+    tmp_path: Path, mutate: Any, pattern: str
+) -> None:
+    _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
+    hashes = {
+        key: _GIT_SHA for key in ("hpxml", "schedule", "weather_source", "weather_epw", "idf")
+    }
+    record = _core.build_benchmark_record(
+        generated_utc="2026-01-01T00:00:00Z",
+        harness_git_commit="abc123",
+        harness_dirty=False,
+        host=_host(),
+        engines={
+            "hares": _core.EngineProvenance(name="hares", version="0.1.0"),
+            "energyplus": _core.EngineProvenance(name="energyplus", version="24.2.0"),
+        },
+        fixture=fixture,
+        mode="matched_hpxml",
+        prepared_hashes=hashes,
+        run_samples=[
+            _sample("hares", 1, 10.0, 20.0, 1024.0),
+            _sample("energyplus", 1, 5.0, 10.0, 512.0, order=1),
+        ],
+        effective_cores=4.0,
+    )
+    data = record.to_dict()
+    mutate(data)
+
+    with pytest.raises(_core.RecordValidationError, match=pattern):
+        _core.validate_record_dict(data)
 
 
 def test_prepare_rejects_schedule_file_minutes_that_disagree_with_timestep(
@@ -3904,6 +4303,8 @@ def test_main_restores_cancellation_signal_handlers(
 def test_repeated_cancellation_signal_does_not_interrupt_cleanup() -> None:
     saved = _bench._install_cancellation_handlers()
     try:
+        for signum in _bench._CANCELLATION_SIGNALS:
+            assert callable(signal.getsignal(signum))
         cancel = signal.getsignal(signal.SIGTERM)
         assert callable(cancel)
         with pytest.raises(SystemExit) as exc_info:
@@ -3916,6 +4317,96 @@ def test_repeated_cancellation_signal_does_not_interrupt_cleanup() -> None:
         cancel(signal.SIGTERM, None)
     finally:
         _bench._restore_cancellation_handlers(saved)
+
+
+def test_cancellation_during_spawn_kills_and_reaps_child_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawned_pids: list[int] = []
+    real_popen = subprocess.Popen
+
+    def popen_then_signal(*args: Any, **kwargs: Any) -> object:
+        process = real_popen(*args, **kwargs)
+        spawned_pids.append(process.pid)
+        os.kill(os.getpid(), signal.SIGTERM)
+        return process
+
+    monkeypatch.setattr(_proc.subprocess, "Popen", popen_then_signal)
+    saved = _bench._install_cancellation_handlers()
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            _proc.run_measured_process(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout_s=10.0,
+            )
+        assert exc_info.value.code == 128 + int(signal.SIGTERM)
+    finally:
+        _bench._restore_cancellation_handlers(saved)
+
+    assert len(spawned_pids) == 1
+    assert not _pid_is_alive(spawned_pids[0])
+
+
+def test_measured_child_restores_unblocked_cancellation_signals() -> None:
+    probe = (
+        "import signal\n"
+        "print(signal.SIGTERM in signal.pthread_sigmask(signal.SIG_BLOCK, []))\n"
+    )
+    measurement = _proc.run_measured_process(
+        [sys.executable, "-c", probe],
+        timeout_s=10.0,
+    )
+
+    assert measurement.error is None
+    assert measurement.stdout.strip() == "False"
+
+
+def test_swallowed_cancellation_exception_is_observed_by_wait_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[BaseException] = []
+
+    def capture_unraisable(args: object) -> None:
+        exc_value = getattr(args, "exc_value", None)
+        if isinstance(exc_value, BaseException):
+            captured.append(exc_value)
+
+    monkeypatch.setattr(sys, "unraisablehook", capture_unraisable)
+    saved = _bench._install_cancellation_handlers()
+    triggered = False
+    try:
+        cancel = signal.getsignal(signal.SIGTERM)
+        assert callable(cancel)
+        real_sleep = _proc.time.sleep
+
+        class Target:
+            pass
+
+        def swallow_system_exit() -> None:
+            target = Target()
+            finalizer = weakref.finalize(target, cancel, signal.SIGTERM, None)
+            del target
+            assert not finalizer.alive
+
+        def trigger_once(seconds: float) -> None:
+            nonlocal triggered
+            if not triggered:
+                triggered = True
+                swallow_system_exit()
+            real_sleep(seconds)
+
+        monkeypatch.setattr(_proc.time, "sleep", trigger_once)
+        with pytest.raises(SystemExit) as exc_info:
+            _proc.run_measured_process(
+                [sys.executable, "-c", "import time; time.sleep(5)"],
+                timeout_s=10.0,
+            )
+        assert exc_info.value.code == 128 + int(signal.SIGTERM)
+    finally:
+        _bench._restore_cancellation_handlers(saved)
+
+    assert triggered
+    assert any(isinstance(error, SystemExit) for error in captured)
 
 
 def test_generation_diagnostics_ignores_run_log_outside_generation_dir(
@@ -4140,6 +4631,122 @@ def test_matched_prepare_rejects_generator_modified_load_columns(
             openstudio=openstudio,
             openstudio_hpxml=hpxml_dir,
             timeout_s=10.0,
+        )
+
+
+@pytest.mark.parametrize(
+    ("case", "pattern"),
+    [
+        ("detailed_setpoint", "detailed setpoint column 'heating_setpoint'"),
+        ("unknown_column", "unknown column 'not_a_v191_column'"),
+        ("row_count", "35039 data rows, expected 35040"),
+        ("dropped_column", "missing staged column 'occupants'"),
+    ],
+    ids=[
+        "detailed-setpoint-column",
+        "unknown-column",
+        "row-count-mismatch",
+        "dropped-staged-column",
+    ],
+)
+def test_matched_prepare_rejects_invalid_processed_schedule(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    pattern: str,
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_annual_schedule_csv(files["schedule"], _SYNTHETIC_SCHEDULE_HEADER)
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+
+    def invalid_generator(
+        command: Sequence[str], **_kwargs: Any
+    ) -> _proc.ProcessMeasurement:
+        args = list(command[1:])
+        if args == ["--version"]:
+            return _matched_measurement(stdout="3.9.0\n")
+        if args and args[-1] == "--version":
+            return _matched_measurement(stdout="OpenStudio-HPXML 1.9.1\n")
+        hpxml_path = Path(args[2])
+        run_dir = Path(args[3])
+        staged = hpxml_path.parent / "in.schedules.csv"
+        with staged.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+        header = rows[0]
+        data_rows = rows[1:]
+        if case == "detailed_setpoint":
+            header = [*header, "heating_setpoint"]
+            data_rows = [[*row, "20.0"] for row in data_rows]
+        elif case == "unknown_column":
+            header = [*header, "not_a_v191_column"]
+            data_rows = [[*row, "0.5"] for row in data_rows]
+        elif case == "row_count":
+            data_rows = data_rows[:-1]
+        else:
+            dropped = header.index("occupants")
+            header = header[:dropped] + header[dropped + 1 :]
+            data_rows = [row[:dropped] + row[dropped + 1 :] for row in data_rows]
+        run_dir.mkdir(parents=True, exist_ok=True)
+        with (run_dir / "in.schedules.csv").open(
+            "w", encoding="utf-8", newline=""
+        ) as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(header)
+            writer.writerows(data_rows)
+        col_num = header.index("lighting_interior") + 1
+        generated_idf = (
+            _MINIMAL_IDF
+            + "\nSchedule:File,\n"
+            + "  lighting_interior,\n"
+            + "  Fractional,\n"
+            + "  in.schedules.csv,\n"
+            + f"  {col_num},\n"
+            + "  1,\n"
+            + "  8760,\n"
+            + "  Comma,\n"
+            + "  Yes,\n"
+            + "  15,\n"
+            + "  Yes;\n"
+        )
+        (run_dir / "in.idf").write_text(generated_idf, encoding="utf-8")
+        return _matched_measurement()
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", invalid_generator)
+
+    with pytest.raises(_bench.HarnessError, match=pattern):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+
+
+def test_matched_prepare_rejects_wrong_cadence_without_indicator_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    header = ",".join(_SYNTHETIC_SCHEDULE_HEADER)
+    row = ",".join(["0.5"] * len(_SYNTHETIC_SCHEDULE_HEADER))
+    files["schedule"].write_text(
+        "\n".join([header, *([row] * 8760)]) + "\n", encoding="utf-8"
+    )
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    _forbid_generator_calls(monkeypatch)
+
+    with pytest.raises(_bench.HarnessError, match="8760 data rows, expected 35040"):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
         )
 
 

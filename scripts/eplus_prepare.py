@@ -375,6 +375,23 @@ def _describe_periods(periods: Sequence[_UnavailablePeriod]) -> str:
     )
 
 
+def _annual_schedule_dimensions(
+    fixture: FixtureSpec,
+) -> tuple[int, int, int, int]:
+    calendar_year = datetime.fromisoformat(fixture.start_time).year
+    time_res_s = fixture.time_res_s
+    if time_res_s <= 0 or 3600 % time_res_s != 0:
+        raise HarnessError(
+            f"fixture {fixture.id} time_res_s={time_res_s} is not a whole "
+            "positive divisor of an hour"
+        )
+    steps_per_hour = 3600 // time_res_s
+    steps_per_day = 24 * steps_per_hour
+    days_in_year = (datetime(calendar_year + 1, 1, 1) - datetime(calendar_year, 1, 1)).days
+    expected_rows = days_in_year * steps_per_day
+    return calendar_year, expected_rows, steps_per_day, steps_per_hour
+
+
 def _verify_unavailable_period_flags(
     schedule: _ScheduleCsv,
     indicator_columns: Sequence[str],
@@ -382,22 +399,7 @@ def _verify_unavailable_period_flags(
     fixture: FixtureSpec,
     schedule_path: Path,
 ) -> None:
-    calendar_year = datetime.fromisoformat(fixture.start_time).year
-    steps_per_hour_divisor = fixture.time_res_s
-    if steps_per_hour_divisor <= 0 or 3600 % steps_per_hour_divisor != 0:
-        raise HarnessError(
-            f"fixture {fixture.id} time_res_s={fixture.time_res_s} is not a whole "
-            "positive divisor of an hour"
-        )
-    steps_per_hour = 3600 // steps_per_hour_divisor
-    steps_per_day = 24 * steps_per_hour
-    days_in_year = (datetime(calendar_year + 1, 1, 1) - datetime(calendar_year, 1, 1)).days
-    expected_rows = days_in_year * steps_per_day
-    if len(schedule.rows) != expected_rows:
-        raise HarnessError(
-            f"schedule {schedule_path} has {len(schedule.rows)} data rows, expected "
-            f"{expected_rows} annual {fixture.time_res_s} s steps for {calendar_year}"
-        )
+    calendar_year, _, steps_per_day, steps_per_hour = _annual_schedule_dimensions(fixture)
     periods = _parse_unavailable_periods(normalized_hpxml, calendar_year=calendar_year)
     header_indices = {name: index for index, name in enumerate(schedule.header)}
     for column in indicator_columns:
@@ -441,6 +443,12 @@ def _stage_matched_schedule(
                 f"manifest schedule {source} column {column!r} is not an "
                 "OpenStudio-HPXML v1.9.1 schedule column"
             )
+    calendar_year, expected_rows, _, _ = _annual_schedule_dimensions(fixture)
+    if len(schedule.rows) != expected_rows:
+        raise HarnessError(
+            f"schedule {source} has {len(schedule.rows)} data rows, expected "
+            f"{expected_rows} annual {fixture.time_res_s} s steps for {calendar_year}"
+        )
     indicator_columns = [
         column for column in schedule.header if column in _UNAVAILABLE_PERIOD_COLUMNS
     ]
@@ -1051,6 +1059,10 @@ def _copy_file(source: Path, destination: Path) -> None:
         raise HarnessError(f"cannot copy {source} to {destination}: {error}") from error
 
 
+def _version_matches(actual: str, expected: str) -> bool:
+    return re.search(rf"(?<![0-9.]){re.escape(expected)}(?![0-9])", actual) is not None
+
+
 def _engine_provenance_dict(
     name: str,
     version: str,
@@ -1239,7 +1251,7 @@ def _prepare_matched_idf(
     openstudio_path = Path(tool.path).resolve()
     expected_openstudio = fixture.toolchain_versions["openstudio_version"]
     actual_openstudio = _read_version_command([str(openstudio_path), "--version"])
-    if expected_openstudio not in actual_openstudio:
+    if not _version_matches(actual_openstudio, expected_openstudio):
         raise HarnessError(
             f"OpenStudio version {actual_openstudio!r} does not match toolchain "
             f"{fixture.toolchain_name} expected {expected_openstudio!r}"
@@ -1263,7 +1275,7 @@ def _prepare_matched_idf(
         raise HarnessError(f"OpenStudio-HPXML meta_measure.rb not found: {meta_measure}")
     expected_hpxml = fixture.toolchain_versions["openstudio_hpxml_version"]
     actual_hpxml = _read_version_command([str(openstudio_path), str(workflow), "--version"])
-    if expected_hpxml not in actual_hpxml:
+    if not _version_matches(actual_hpxml, expected_hpxml):
         raise HarnessError(
             f"OpenStudio-HPXML version {actual_hpxml!r} does not match toolchain "
             f"{fixture.toolchain_name} expected {expected_hpxml!r}"

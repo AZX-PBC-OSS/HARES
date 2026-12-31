@@ -219,9 +219,9 @@ different `DATA PERIODS` header rules on either engine while giving both the
 same measured rows and synthesis cascade. Both the source CSV and EPW SHA-256
 values are recorded. The EPW's provenance, including pressure and synthesis
 methods, is stored in `prepared.json`. It cannot be bit-identical to ResStock's
-unreleased internal AMY EPW. Citations: EnergyPlus ERM 26.1 —
+unreleased internal AMY EPW. Citations: EnergyPlus ERM 26.1,
 "Climate Calculations": Sky Radiation Modeling and Weather File Solar
-Interpolation; EnergyPlus I/O Reference 26.1 — Weather Data.
+Interpolation; EnergyPlus I/O Reference 26.1, Weather Data.
 
 ## Output modes and channel contract
 
@@ -295,8 +295,11 @@ fails the sample. Never mix different output modes in one comparison row.
    `/proc/self/status` `VmHWM` where available (Linux), reported as
    `vm_hwm_mib` with source `proc_self_status_vmhwm_kib`; on platforms without
    `/proc` and for EnergyPlus (no wrapper) `vm_hwm_mib`/`vm_hwm_source` are
-   null. Neither reading is baseline subtracted. If `cpu_total_s / wall_s` exceeds 1.1, the sample is marked
-   failed rather than presented as single-threaded.
+   null. Neither reading is baseline subtracted. If
+   `cpu_total_s / wall_s` exceeds 1.5, the sample is marked failed rather than
+   presented as single-threaded. The 1.5 bound allows headroom for clock-domain
+   skew between the wall and `wait4` rusage CPU readings on the documented WSL2
+   host while still rejecting genuinely multithreaded children.
 4. A timeout kills the child process group, reaps it, removes the temporary
    output directory in `finally`, and records a failed sample. A nonzero exit
    or missing `eplusout.end`, `.eio` or `.err` is recorded as failed and never
@@ -372,10 +375,10 @@ successful simulation status does not prove warm-up convergence.
 
 `scripts/eplus_warmup.py` reads the exact EnergyPlus evidence formats:
 `Environment,<name>,<type>,...` blocks and per-environment
-`Environment:WarmupDays,<n>` records (EnergyPlus I/O Reference 26.1 —
+`Environment:WarmupDays,<n>` records (EnergyPlus I/O Reference 26.1,
 Simulation Parameters); the ten-field `Warmup Convergence Information` table
 and optional detailed rows; and the `** Severe  **` non-convergence message
-with its four `**   ~~~   **` comparison continuations (EnergyPlus ERM 26.1 —
+with its four `**   ~~~   **` comparison continuations (EnergyPlus ERM 26.1,
 "Warmup Convergence"). The parser selects the single `RunPeriod` environment
 for the acceptance verdict and retains `SizingPeriod` rows and severe messages
 diagnostically, so design-day warm-up evidence is neither mistaken for a

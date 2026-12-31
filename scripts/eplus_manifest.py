@@ -404,10 +404,14 @@ def load_manifest(path: Path) -> BenchmarkManifest:
         if duration_days < 1:
             raise ManifestError(f"{where}.duration_days must be >= 1, got {duration_days}")
         time_res_s = _require_int(entry["time_res_s"], f"{where}.time_res_s")
-        if not (60 <= time_res_s <= 3600 and 3600 % time_res_s == 0):
+        if not (
+            60 <= time_res_s <= 3600
+            and time_res_s % 60 == 0
+            and 3600 % time_res_s == 0
+        ):
             raise ManifestError(
-                f"{where}.time_res_s must be between 60 and 3600 and divide 3600 evenly, "
-                f"got {time_res_s}"
+                f"{where}.time_res_s must be between 60 and 3600, a whole number of "
+                f"minutes, and divide 3600 evenly, got {time_res_s}"
             )
         weather_year = _require_str(entry["weather_year"], f"{where}.weather_year")
         if weather_year not in WEATHER_YEARS:

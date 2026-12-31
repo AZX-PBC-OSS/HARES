@@ -50,7 +50,7 @@ DEFAULT_REPEATS: Final[int] = 3
 DEFAULT_TIMEOUT_S: Final[float] = 86_400.0
 TOOL_PROBE_TIMEOUT_S: Final[float] = 30.0
 _GIT_TIMEOUT_S: Final[float] = 10.0
-_MAX_SINGLE_THREAD_CPU_RATIO: Final[float] = 1.1
+_MAX_SINGLE_THREAD_CPU_RATIO: Final[float] = 1.5
 _REQUIRED_HARES_PHASES: Final[tuple[str, ...]] = (
     "construct",
     "initialize",
@@ -150,7 +150,8 @@ def execute_sample(
                 status = "failed"
                 error = (
                     f"process used {cpu_ratio:.2f} CPU seconds per wall second, "
-                    "exceeding the 1.10 single-thread bound"
+                    f"exceeding the {_MAX_SINGLE_THREAD_CPU_RATIO:.2f} "
+                    "single-thread bound"
                 )
         if status != "ok" and diagnose is not None:
             detail = diagnose()

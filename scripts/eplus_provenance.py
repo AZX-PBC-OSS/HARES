@@ -114,7 +114,7 @@ def _parse_cpu_info() -> tuple[str, int | None]:
     text = _read_optional_text(Path("/proc/cpuinfo"))
     if text is None:
         return platform.processor() or "unknown", None
-    model = "unknown"
+    model = ""
     cores: set[tuple[str, str]] = set()
     physical_id = "0"
     core_id = "0"
@@ -124,14 +124,14 @@ def _parse_cpu_info() -> tuple[str, int | None]:
         key, _, value = line.partition(":")
         key = key.strip()
         value = value.strip()
-        if key == "model name" and model == "unknown":
+        if key == "model name" and not model and value:
             model = value
         elif key == "physical id":
             physical_id = value
         elif key == "core id":
             core_id = value
             cores.add((physical_id, core_id))
-    return model, (len(cores) if cores else None)
+    return model or platform.processor() or "unknown", (len(cores) if cores else None)
 
 
 def _parse_memory_gib() -> float | None:
