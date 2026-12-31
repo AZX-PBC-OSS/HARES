@@ -1,29 +1,70 @@
 //! The hash-pinned measured-data loader and the data-integrity contract.
 //!
-//! The committed `MeasurementData.json` is byte-exact archive content
-//! (hash in `tests/fixtures/etna/README.md`), so the loader owns the one
-//! normalization the archive's own JSON needs: the summary band columns
-//! carry Python's non-standard `NaN` literal outside the best
-//! steady-state windows, which standard JSON grammar forbids; the
-//! loader replaces the token with `null` in memory before parsing. No
-//! string value in the file contains the substring, so the token
-//! replacement is unambiguous, and the integrity tests pin the per-group
-//! null counts.
+//! `tests/fixtures/etna/et_cases.toml` is the tracked contract. The
+//! byte-exact archive members `MeasurementData.json`,
+//! `ET_config.yaml`, and derived `ExampleSoftwareQhtr.json` are fetched
+//! and hash-verified by `scripts/fetch_etna_fixtures.py` into
+//! `HARES_ETNA_DATA_DIR` (default `~/.cache/hares/etna`), not tracked in
+//! git. The loader owns the one normalization the archive's own JSON
+//! needs: the summary band columns carry Python's non-standard `NaN`
+//! literal outside the best steady-state windows, which standard JSON
+//! grammar forbids; the loader replaces the token with `null` in memory
+//! before parsing. No string value in the file contains the substring,
+//! so the token replacement is unambiguous, and the integrity tests pin
+//! the per-group null counts.
 
-use std::path::PathBuf;
+use std::ffi::OsStr;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde_json::Value;
 
 use super::kernel::MeasuredWindow;
 
-/// The committed fixtures' directory.
+/// The fetch command named by fail-closed archive errors.
+const FETCH_SCRIPT: &str = "scripts/fetch_etna_fixtures.py";
+
+/// The tracked contract directory (`et_cases.toml`).
 pub fn fixture_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/etna")
 }
 
-/// The committed data files' sha256 pins (the archive's bytes, verified
-/// on every test run).
+/// The fetched archive-data directory: `HARES_ETNA_DATA_DIR` when set,
+/// otherwise `~/.cache/hares/etna`.
+pub fn data_dir() -> PathBuf {
+    let env_dir = std::env::var_os("HARES_ETNA_DATA_DIR");
+    let home = std::env::var_os("HOME");
+    resolve_data_dir(env_dir.as_deref(), home.as_deref()).unwrap_or_else(|err| panic!("{err}"))
+}
+
+fn resolve_data_dir(env_dir: Option<&OsStr>, home: Option<&OsStr>) -> Result<PathBuf, String> {
+    if let Some(dir) = env_dir.filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    let home = home.ok_or_else(|| {
+        format!(
+            "HARES_ETNA_DATA_DIR and HOME are both unset; run `python3 {FETCH_SCRIPT} --out-dir <dir>` and set HARES_ETNA_DATA_DIR"
+        )
+    })?;
+    Ok(PathBuf::from(home)
+        .join(".cache")
+        .join("hares")
+        .join("etna"))
+}
+
+fn read_required_text(dir: &Path, name: &str) -> Result<String, String> {
+    let path = dir.join(name);
+    std::fs::read_to_string(&path).map_err(|err| {
+        format!(
+            "cannot read ETNA fixture {} ({err}); run `python3 {FETCH_SCRIPT}` to fetch the ASHRAE Section 13 archive into {} (or set HARES_ETNA_DATA_DIR to its --out-dir), then run the ignored tests with --run-ignored all",
+            path.display(),
+            dir.display(),
+        )
+    })
+}
+
+/// The fetched data files' sha256 pins (the archive's bytes, verified in
+/// the archive-lane hash test).
 pub mod hashes {
     pub const MEASUREMENT_DATA: &str =
         "a189ddb514d38ec9ce97dca8d22f9b261a5f621b0d5866e52e85482e7dfa42d0";
@@ -31,7 +72,7 @@ pub mod hashes {
     pub const EXAMPLE_SOFTWARE_QHTR: &str =
         "ae49e0fded88f392d66acfd0c2b64acae940dcc025625faef294f5ca1b0bd6bd";
     /// The unmodified upstream `ExampleSoftwareData.json` (48 MB, not
-    /// committed); the extraction's provenance anchor.
+    /// written to the cache); the extraction's provenance anchor.
     pub const UPSTREAM_EXAMPLE_SOFTWARE_DATA: &str =
         "6db35b7331d0719b3fbe5778e29bac1fc687c9560d8be917d9f66fba1f823a4f";
     /// The bundle's sha256.
@@ -155,9 +196,8 @@ pub struct MeasuredArchive {
 pub fn archive() -> &'static MeasuredArchive {
     static ARCHIVE: OnceLock<MeasuredArchive> = OnceLock::new();
     ARCHIVE.get_or_init(|| {
-        let path = fixture_dir().join("MeasurementData.json");
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let raw = read_required_text(&data_dir(), "MeasurementData.json")
+            .unwrap_or_else(|err| panic!("{err}"));
         let normalized = normalized_json_text(&raw);
         let value: Value = serde_json::from_str(&normalized)
             .unwrap_or_else(|err| panic!("parse MeasurementData.json: {err}"));
@@ -179,9 +219,8 @@ pub struct ExampleSoftwareQhtr {
 pub fn example_software() -> &'static ExampleSoftwareQhtr {
     static EXAMPLES: OnceLock<ExampleSoftwareQhtr> = OnceLock::new();
     EXAMPLES.get_or_init(|| {
-        let path = fixture_dir().join("ExampleSoftwareQhtr.json");
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+        let raw = read_required_text(&data_dir(), "ExampleSoftwareQhtr.json")
+            .unwrap_or_else(|err| panic!("{err}"));
         let value: Value = serde_json::from_str(&raw)
             .unwrap_or_else(|err| panic!("parse ExampleSoftwareQhtr.json: {err}"));
         let cases = value
@@ -400,13 +439,14 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
     fn the_nan_token_replacement_is_unambiguous_in_the_archive_content() {
         // No string value in the archive carries the "NaN" substring:
-        // the committed bytes' only strings are timestamps and column
+        // the fetched archive bytes' only strings are timestamps and column
         // labels, so the loader's token replacement normalizes exactly
         // the summary placeholders and nothing else.
-        let raw = std::fs::read_to_string(fixture_dir().join("MeasurementData.json"))
-            .expect("the archive JSON reads");
+        let raw = read_required_text(&data_dir(), "MeasurementData.json")
+            .unwrap_or_else(|err| panic!("{err}"));
         let occurrences = raw.matches("NaN").count();
         // ET110A 364x3, ET110B 364x3, ET100A 184x3, ET100B 185x3.
         assert_eq!(
@@ -425,13 +465,22 @@ mod tests {
     }
 
     #[test]
-    fn the_committed_data_files_match_their_pinned_hashes() {
+    #[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
+    fn the_fetched_data_files_match_their_pinned_hashes() {
+        let dir = data_dir();
         for (name, pin) in [
             ("MeasurementData.json", hashes::MEASUREMENT_DATA),
             ("ET_config.yaml", hashes::ET_CONFIG),
             ("ExampleSoftwareQhtr.json", hashes::EXAMPLE_SOFTWARE_QHTR),
         ] {
-            let actual = sha256_of(&fixture_dir().join(name));
+            let path = dir.join(name);
+            assert!(
+                path.is_file(),
+                "cannot read ETNA fixture {}; run `python3 {FETCH_SCRIPT}` to fetch the ASHRAE Section 13 archive into {} and use --run-ignored all",
+                path.display(),
+                dir.display()
+            );
+            let actual = sha256_of(&path);
             assert_eq!(
                 actual, pin,
                 "{name}'s bytes moved from the pinned archive content; \
@@ -441,6 +490,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
     fn the_archive_datasets_carry_their_full_measured_durations() {
         // The full hourly series (the case INPUT data per the addendum's
         // Table 13-2): ET110A/B 01/26/2000 12 through 02/11/2000 09;
@@ -465,6 +515,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
     fn the_summary_band_columns_are_null_exactly_outside_the_windows() {
         // The archive's summary placeholders: null counts per group.
         let expected_nulls: &[(&str, usize)] = &[
@@ -482,5 +533,34 @@ mod tests {
                  out-of-window placeholders"
             );
         }
+    }
+
+    #[test]
+    fn missing_archive_error_names_the_fetch_script() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let err = read_required_text(dir.path(), "MeasurementData.json")
+            .expect_err("a missing fetched fixture fails closed");
+        assert!(
+            err.contains(FETCH_SCRIPT),
+            "the missing-fixture error names the fetch command, got: {err}"
+        );
+        assert!(
+            err.contains("MeasurementData.json"),
+            "the missing-fixture error names the file, got: {err}"
+        );
+    }
+
+    #[test]
+    fn data_dir_resolves_env_override_or_home_cache() {
+        assert_eq!(
+            resolve_data_dir(Some(OsStr::new("/tmp/etna-cache")), None).unwrap(),
+            PathBuf::from("/tmp/etna-cache")
+        );
+        assert_eq!(
+            resolve_data_dir(Some(OsStr::new("")), Some(OsStr::new("/home/tester"))).unwrap(),
+            PathBuf::from("/home/tester/.cache/hares/etna")
+        );
+        let err = resolve_data_dir(None, None).expect_err("no configured data directory");
+        assert!(err.contains(FETCH_SCRIPT), "got: {err}");
     }
 }

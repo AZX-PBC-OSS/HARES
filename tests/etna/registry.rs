@@ -142,8 +142,17 @@ fn every_case_contract_carries_its_table_13_1_identity() {
             "case {}: the interior-surface heat-transfer mode",
             contract.id
         );
-        // The contract's pinned measured bounds are the archive's
-        // in-window summary values.
+    }
+}
+
+/// Every case contract's window slices the archive to exactly the
+/// window's hours, the in-window summary band is constant and centered
+/// on the measured average, and the hourly mean equals the pinned
+/// measured average.
+#[test]
+#[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
+fn every_case_window_slices_the_archive_to_its_contract() {
+    for contract in case_contracts() {
         let window =
             measured_window(contract).unwrap_or_else(|err| panic!("case {}: {err}", contract.id));
         assert_eq!(window.case_id, contract.id);
@@ -161,18 +170,6 @@ fn every_case_contract_carries_its_table_13_1_identity() {
             contract.qhtr_measured_upper_wh,
             window.upper_wh
         );
-    }
-}
-
-/// Every case contract's window slices the archive to exactly the
-/// window's hours, the in-window summary band is constant and centered
-/// on the measured average, and the hourly mean equals the pinned
-/// measured average.
-#[test]
-fn every_case_window_slices_the_archive_to_its_contract() {
-    for contract in case_contracts() {
-        let window =
-            measured_window(contract).unwrap_or_else(|err| panic!("case {}: {err}", contract.id));
         assert_eq!(
             window.hourly_qhtr_wh.len(),
             contract.window_hours,
@@ -250,9 +247,10 @@ fn every_case_window_slices_the_archive_to_its_contract() {
 /// 13.2.2.1.2 method; the guards' measured means are pinned per
 /// dataset).
 #[test]
+#[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
 fn the_artificial_climate_setpoints_hold_through_the_windows() {
-    // The pinned in-window means [degC], recomputed from the committed
-    // bytes on every run: a corrupted temperature series fails here
+    // The pinned in-window means [degC], recomputed from the fetched
+    // archive bytes on every run: a corrupted temperature series fails here
     // before any comparison runs.
     let pins: &[(&str, &[(&str, f64); 7])] = &[
         (
@@ -376,6 +374,7 @@ fn the_artificial_climate_setpoints_hold_through_the_windows() {
 /// comparison derives nothing from HARES output: the software under
 /// test here is the archive's own example data.
 #[test]
+#[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
 fn the_kernel_reproduces_the_example_programs_independent_cv_values() {
     // (case, [(program, pinned CV(RMSE) as a fraction of the measured
     // average)]) computed with
@@ -511,6 +510,7 @@ fn the_kernel_reproduces_the_example_programs_independent_cv_values() {
 /// derives nothing from HARES output: the software under test here is
 /// the archive's own example data.
 #[test]
+#[ignore = "requires fetched ASHRAE Section 13 archive; run scripts/fetch_etna_fixtures.py and use --run-ignored all"]
 fn the_example_programs_compare_through_the_kernel() {
     let mut printed = Vec::new();
     let mut in_band = 0usize;

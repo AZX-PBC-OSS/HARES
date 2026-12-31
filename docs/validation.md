@@ -321,9 +321,9 @@ windows are the standard's own steady-state determination (the
 addendum's Sections 13.3.2.4.1 through 13.3.7.4.1, from Informative
 Annex B23.2's temporal uncertainty analysis); software results before
 the window are not part of the comparison. The artificial climate
-holds the test cell at 35 °C and the six guard zones at approximately
-10 °C, and the committed measured series pins those temperatures per
-dataset.
+holds the test cell at 35 degrees Celsius and the six guard zones near
+10 degrees Celsius through the comparison window, and the fetched measured
+series pins those temperatures per dataset.
 
 ### Provenance (hash-pinned)
 
@@ -336,13 +336,32 @@ dataset.
   the hourly measured series and propagated uncertainty bands
   (`MeasurementData.json`, byte-exact), the acceptance-threshold
   configuration (`ET_config.yaml`, byte-exact), and the example
-  programs' hourly results (`ExampleSoftwareData.json`, the six
-  comparison windows extracted).
+  programs' hourly results (`ExampleSoftwareData.json`, from which the
+  six comparison windows are derived).
 - The full hash table and the extraction procedure:
   `tests/fixtures/etna/README.md`.
 
-The tests never touch the network: the committed bytes are hash-verified
-on every run.
+ASHRAE Standard 140-2023 Addendum b reserves reproduction and distribution
+rights in the standard and its accompanying files without prior written
+permission. The byte-exact archive members (`MeasurementData.json` and
+`ET_config.yaml`) and the derived example comparison windows
+(`ExampleSoftwareQhtr.json`) are therefore fetched and hash-verified by
+`scripts/fetch_etna_fixtures.py` into `HARES_ETNA_DATA_DIR` (default
+`~/.cache/hares/etna`), not redistributed in git. The tracked
+`tests/fixtures/etna/et_cases.toml` holds the derived factual case
+contracts and cited numeric acceptance values.
+
+The kernel and contract tests never touch the network and run offline.
+The archive-dependent tests are marked ignored in the default lane and
+fail closed naming `scripts/fetch_etna_fixtures.py` when run without fetched
+files. Fetch the pinned archive (or pass a local copy with `--from-zip`),
+verify the fetched files, and run the archive lane:
+
+```bash
+python3 scripts/fetch_etna_fixtures.py
+python3 scripts/fetch_etna_fixtures.py --check
+cargo nextest run -p hares-core --test etna --locked --run-ignored all
+```
 
 ### The comparison kernel
 
@@ -391,8 +410,19 @@ conformance claim is made or implied until then.
 
 ### Running the empirical suite
 
+Default offline kernel and contract tests:
+
 ```bash
-cargo nextest run -p hares-core --test etna
+cargo nextest run -p hares-core --test etna --locked
+```
+
+Full archive hash checks and example-program comparisons after fetching the
+Section 13 Analysis Files bundle (honors `HARES_ETNA_DATA_DIR`):
+
+```bash
+python3 scripts/fetch_etna_fixtures.py
+python3 scripts/fetch_etna_fixtures.py --check
+cargo nextest run -p hares-core --test etna --locked --run-ignored all
 ```
 
 ---

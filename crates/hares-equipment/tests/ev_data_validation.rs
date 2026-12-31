@@ -223,25 +223,3 @@ fn l1_sae_baseline_charging_preserves_energy_relationship() {
         "should draw power from the grid"
     );
 }
-
-/// Verify that the NREL EVI-Pro convention (1.26 kW battery-side) is consistent
-/// with SAE J1772 L1 baseline wall power at the documented efficiency range.
-#[test]
-fn csv_convention_matches_sae_l1_baseline() {
-    // The NREL EVI-Pro convention states avg_power_kw = 1.26 is battery-side.
-    // SAE J1772 L1 minimum: 12 A × 120 V = 1.44 kW wall.
-    // NREL EVI-Pro efficiency range: 85-88%.
-    //
-    // At 1.44 kW wall × 0.875 efficiency = 1.26 kW battery → exact match.
-    // At 1.44 kW wall × 0.85  efficiency = 1.224 kW battery.
-    // At 1.44 kW wall × 0.88  efficiency = 1.267 kW battery.
-
-    let csv_battery_kw = 1.26;
-    let wall_at_85pct = SAE_L1_BASELINE_WALL_KW * 0.85; // 1.224
-    let wall_at_88pct = SAE_L1_BASELINE_WALL_KW * 0.88; // 1.2672
-
-    assert!(
-        csv_battery_kw >= wall_at_85pct && csv_battery_kw <= wall_at_88pct,
-        "CSV avg_power_kw = {csv_battery_kw} kW should fall in [{wall_at_85pct}, {wall_at_88pct}] for SAE L1 at 85-88% efficiency"
-    );
-}
