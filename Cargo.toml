@@ -76,7 +76,8 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 serde_path_to_error = "0.1.20"
 chrono = "0.4"
 chrono-tz = "0.10"
-# Coordinate -> IANA timezone lookup (Natural Earth tz polygons). Used by the
+# Coordinate -> IANA timezone lookup (timezone-boundary-builder/OSM tz
+# polygons, ODbL-1.0; see THIRD_PARTY_NOTICES.md). Used by the
 # site-location resolver to derive a civil UTC offset from lat/lon when neither
 # the HPXML nor the weather file supplies one. Default features are off so the
 # unused `clap` CLI dependency stays out; `bundled` embeds the lite dataset.

@@ -160,4 +160,10 @@ types → physics → envelope
 
 ## License
 
-BSD-3-Clause
+HARES is BSD-3-Clause; see [LICENSE](LICENSE).
+
+Third-party data and code HARES redistributes keep their own licenses,
+collected once in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The
+optional Python extras (such as `pybamm`, `resstock`, `helics`, and
+`notebook`) are not bundled with HARES; if installed, they are separate
+works under their own licenses.

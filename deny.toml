@@ -67,7 +67,8 @@ allow = [
     "CC0-1.0",
     "Unicode-3.0",
 ]
-# tzf-dist ships the Natural Earth timezone polygon data under the Open
+# tzf-dist ships timezone polygon data derived from
+# evansiroky/timezone-boundary-builder (OpenStreetMap) under the Open
 # Database License (ODbL-1.0), which is copyleft for the data rather than
 # the code. hares-input's tzf-rs coordinate lookup enables tzf-rs's
 # `bundled` feature explicitly (its default features are off, to drop the

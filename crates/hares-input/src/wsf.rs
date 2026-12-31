@@ -12,7 +12,7 @@ use crate::weather::{WeatherError, WeatherTimeSeries};
 
 /// OS-HPXML v1.12.0 `HPXMLtoOpenStudio/resources/data/ashrae622_wsf.csv`,
 /// unchanged; `scripts/check_os_hpxml_tables.sh` regenerates it and the
-/// licence notice is `data/OS-HPXML-LICENSE.md`.
+/// licence notice is the root `THIRD_PARTY_NOTICES.md`.
 const ASHRAE622_WSF_CSV: &str = include_str!("../data/ashrae622_wsf.csv");
 
 fn tabulated_wsf() -> &'static HashMap<&'static str, f64> {

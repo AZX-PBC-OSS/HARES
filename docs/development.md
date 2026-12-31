@@ -251,11 +251,12 @@ It is the same command CI runs, so a local run reproduces the gate exactly.
 
 `deny.toml` allows a permissive licence set (MIT, NCSA, Apache-2.0, the LLVM
 exception, BSD-2/3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0) with a single
-crate-scoped exception for `tzf-dist`, which ships its Natural Earth
-timezone polygons under ODbL-1.0. `NCSA` is the LLVM libFuzzer runtime's
-licence, reached only by the standalone `fuzz` workspace. Advisories that are
-accepted rather than fixed carry a written exposure analysis and a revisit
-trigger; a yanked crate fails the check outright. Duplicate dependency
+crate-scoped exception for `tzf-dist`, which ships timezone polygon data
+derived from OpenStreetMap (via timezone-boundary-builder) under ODbL-1.0.
+`NCSA` is the LLVM libFuzzer runtime's licence, reached only by the
+standalone `fuzz` workspace. Advisories accepted rather than fixed carry a
+written exposure analysis and a revisit trigger; a yanked crate fails the
+check outright. Duplicate dependency
 versions are reported as warnings, and wildcard requirements are denied
 (publishable runtime path requirements carry versions; the private
 `tools/panic_hook_gate`, dev-only `frame_golden` and standalone `fuzz` path

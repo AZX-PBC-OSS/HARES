@@ -14,7 +14,7 @@ use super::Building;
 /// d453ec428e9ddf21375dc1a3c606cb7ec628eed280cd49ca26d3e2c5ff094ecd), the
 /// row `lookup_weather_data_from_wmo` (defaults.rb:5471-5500) returns.
 /// `scripts/check_os_hpxml_tables.sh` regenerates it; the licence notice is
-/// `data/OS-HPXML-LICENSE.md`.
+/// the root `THIRD_PARTY_NOTICES.md`.
 const WMO_IECC_ZONES_CSV: &str = include_str!("../../data/wmo_iecc_zones.csv");
 
 fn wmo_iecc_zones() -> &'static HashMap<&'static str, &'static str> {
