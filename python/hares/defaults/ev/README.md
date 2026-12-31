@@ -7,8 +7,8 @@ profile archetype (`pdf_Veh1` through `pdf_Veh4`), and key parameters: battery
 capacity, charger power, and charging efficiency.
 
 `vehicle_mapping.csv` is derived from NREL EVI-Pro data; the exact release and
-source URL are not recorded. License and attribution are recorded in the
-repository root third-party notices.
+source URL are not recorded. License and attribution are recorded in
+[THIRD_PARTY_NOTICES.md](../../../../THIRD_PARTY_NOTICES.md).
 
 The raw NREL EVI-Pro profile and session CSVs are not shipped here. They remain
 in the OCHRE submodule at `vendors/OCHRE/ochre/defaults/EV/`.

@@ -607,7 +607,7 @@ graph LR
 
 **HARES advantage**: dual-path (LUT + raw computation) means it can model novel assemblies not in the OCHRE database, while maintaining OCHRE parity for standard constructions.
 
-**OCHRE advantage**: the material database is comprehensive and EnergyPlus-validated. HARES's raw computation path produces equivalent results for simple assemblies but may diverge for complex constructions with air gaps, framing factors, or non-uniform layers.
+**OCHRE advantage**: OCHRE's material database is comprehensive. HARES's raw computation path produces equivalent results for simple assemblies but may diverge for complex constructions with air gaps, framing factors, or non-uniform layers.
 
 ### Steady-State Initialization (Identical Approach)
 

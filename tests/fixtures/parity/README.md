@@ -14,6 +14,15 @@ For published-tool-validated correctness testing, see:
 - `tests/fixtures/parity/ashrae_rc_reference.json`: independently derived RC
   reference (ASHRAE HoF + EnergyPlus Eng. Ref.) for static envelope checks.
 
+## License
+
+The OCHRE-generated reference outputs and shared Denver weather are
+covered by OCHRE's BSD-3-Clause notice. The
+`resstock_bldg0112631_24h` building and schedule are ResStock-derived and
+carry the [ResStock CC-BY-4.0 attribution](../resstock/README.md).
+Repository-wide third-party notices and license texts are collected in
+[THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md).
+
 ## Fixture layout
 
 Each fixture directory is identified by climate/equipment mix and holds:
