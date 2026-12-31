@@ -392,7 +392,10 @@ pub enum DaylightSavingMode {
 /// provisional legacy-simplified wiring inside the same solver (frozen
 /// ASHRAE Simple interior films, 293.15 K linearized StarMesh longwave,
 /// static U-factor window film, slab-only linear injection and no per-step
-/// projection); it is unadvertised and carries no measured parity claim.
+/// projection). It is unadvertised: the committed measured validation
+/// envelope records legitimate cases above the pre-registered ceilings, so
+/// Fast makes no BESTEST, A3, EnergyPlus-parity, or performance claim (see
+/// `docs/validation.md`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PhysicsProfile {
@@ -631,9 +634,12 @@ pub struct SimulationConfig {
     /// The physics fidelity profile the run executes (default: `accurate`).
     ///
     /// `accurate` runs the exact interior-exchange physics; `fast` is an
-    /// explicit provisional opt-in with no measured parity claim. The
-    /// value always serialises so a persisted config or manifest names its
-    /// profile explicitly. See `docs/validation.md` for the profile matrix.
+    /// explicit provisional opt-in whose committed measured validation
+    /// envelope records legitimate cases above the pre-registered ceilings,
+    /// so it makes no BESTEST, A3, EnergyPlus-parity, or performance claim.
+    /// The value always serialises so a persisted config or manifest names its
+    /// profile explicitly. See `docs/validation.md` for the profile matrix and
+    /// measured validation summary.
     #[serde(default)]
     pub physics_profile: PhysicsProfile,
 }
@@ -923,7 +929,9 @@ impl hares_types::DescribeFields for SimulationConfig {
                              opt-in legacy-simplified profile (frozen ASHRAE Simple interior \
                              films, 293.15 K linearized StarMesh longwave, static U-factor \
                              window film, slab-only linear injection and no per-step projection) \
-                             with no measured parity claim. See docs/validation.md",
+                             with no BESTEST, A3, EnergyPlus-parity, or performance claim; \
+                             the committed measured validation envelope records legitimate \
+                             cases above the pre-registered ceilings. See docs/validation.md",
                         ),
                         ..Default::default()
                     },
@@ -1945,6 +1953,8 @@ max_consecutive_step_failures = 0
             "linear injection",
             "no per-step projection",
             "parity",
+            "measured validation envelope",
+            "pre-registered ceilings",
             "docs/validation.md",
         ] {
             assert!(

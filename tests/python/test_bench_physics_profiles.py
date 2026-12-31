@@ -332,12 +332,14 @@ def test_analyze_campaign_derives_verdict_formulas_and_pending_status() -> None:
                 "workload": "single_building/1_year",
                 "wall": {
                     "ratio_median": 0.80,
+                    "per_round_ratios": [0.80, 0.80, 0.80],
                     "fast_median": 8.0,
                     "accurate_median": 10.0,
                     "rounds": 3,
                 },
                 "rss": {
                     "ratio_median": 0.95,
+                    "per_round_ratios": [0.95, 0.95, 0.95],
                     "fast_median": 95.0,
                     "accurate_median": 100.0,
                     "rounds": 3,
@@ -347,12 +349,14 @@ def test_analyze_campaign_derives_verdict_formulas_and_pending_status() -> None:
                 "workload": "rl_step/dwelling_step_single",
                 "wall": {
                     "ratio_median": 0.92,
+                    "per_round_ratios": [0.92, 0.92, 0.92],
                     "fast_median": 92.0,
                     "accurate_median": 100.0,
                     "rounds": 3,
                 },
                 "rss": {
                     "ratio_median": 1.00,
+                    "per_round_ratios": [1.00, 1.00, 1.00],
                     "fast_median": 100.0,
                     "accurate_median": 100.0,
                     "rounds": 3,
@@ -369,17 +373,22 @@ def test_analyze_campaign_derives_verdict_formulas_and_pending_status() -> None:
                 "simulated_years": 1.0,
                 "wall": {
                     "ratio_median": 0.90,
+                    "per_round_ratios": [0.90, 0.90, 0.90],
                     "fast_median": 360.0,
                     "accurate_median": 400.0,
                     "rounds": 3,
                 },
-                "rss": {"ratio_median": 1.0, "rounds": 3},
+                "rss": {
+                    "ratio_median": 1.0,
+                    "per_round_ratios": [1.0, 1.0, 1.0],
+                    "rounds": 3,
+                },
                 "cpu": {"fast_median": 320.0, "accurate_median": 360.0},
             }
         ],
     }
     analysis = _bench.analyze_campaign(document)
-    assert analysis["j10_acceptance"]["passed"] is True
+    assert analysis["j10_acceptance"]["complete"] is False
     assert analysis["retention_review"]["single_building/1_year"]["triggered"] is False
     assert analysis["retention_review"]["rl_step/dwelling_step_single"]["triggered"] is True
     formulas = analysis["utility_formulas"]["fleet/42@900s"]
@@ -406,11 +415,16 @@ def test_analyze_campaign_uses_simulated_horizon_and_measured_cpu() -> None:
                 "simulated_years": 1.0 / 365.0,
                 "wall": {
                     "ratio_median": 0.5,
+                    "per_round_ratios": [0.5, 0.5, 0.5],
                     "fast_median": 36.5,
                     "accurate_median": 73.0,
                     "rounds": 3,
                 },
-                "rss": {"ratio_median": 1.0, "rounds": 3},
+                "rss": {
+                    "ratio_median": 1.0,
+                    "per_round_ratios": [1.0, 1.0, 1.0],
+                    "rounds": 3,
+                },
                 "cpu": {"fast_median": 18.25, "accurate_median": 36.5},
             }
         ]
@@ -441,13 +455,85 @@ def test_analyze_campaign_rejects_incomplete_round_summaries() -> None:
         _bench.analyze_campaign(document)
 
 
-def test_analyze_campaign_rejects_malformed_paired_row() -> None:
+def test_analyze_campaign_rejects_missing_per_round_ratios() -> None:
     document = {
         "bench_pairs": [
             {
                 "workload": "single_building/1_year",
                 "wall": {"ratio_median": 0.8, "rounds": 3},
                 "rss": {"ratio_median": 0.9, "rounds": 3},
+            }
+        ]
+    }
+
+    with pytest.raises(_bench.MeasurementError, match="per_round_ratios"):
+        _bench.analyze_campaign(document)
+
+
+def test_analyze_campaign_rejects_ratio_median_that_disagrees_with_round_evidence() -> None:
+    document = {
+        "bench_pairs": [
+            {
+                "workload": "single_building/1_year",
+                "wall": {
+                    "ratio_median": 0.75,
+                    "per_round_ratios": [0.7, 0.8, 0.9],
+                    "rounds": 3,
+                },
+                "rss": {
+                    "ratio_median": 0.9,
+                    "per_round_ratios": [0.9, 0.9, 0.9],
+                    "rounds": 3,
+                },
+            }
+        ]
+    }
+
+    with pytest.raises(_bench.MeasurementError, match="ratio_median does not match"):
+        _bench.analyze_campaign(document)
+
+
+def test_analyze_campaign_does_not_accept_an_incomplete_workload_set() -> None:
+    document = {
+        "bench_pairs": [
+            {
+                "workload": "single_building/1_year",
+                "wall": {
+                    "ratio_median": 0.8,
+                    "per_round_ratios": [0.8, 0.8, 0.8],
+                    "rounds": 3,
+                },
+                "rss": {
+                    "ratio_median": 0.9,
+                    "per_round_ratios": [0.9, 0.9, 0.9],
+                    "rounds": 3,
+                },
+            }
+        ]
+    }
+
+    acceptance = _bench.analyze_campaign(document)["j10_acceptance"]
+
+    assert acceptance["complete"] is False
+    assert acceptance["passed"] is False
+    assert any("missing affected workloads" in failure for failure in acceptance["failures"])
+
+
+def test_analyze_campaign_rejects_malformed_paired_row() -> None:
+    document = {
+        "bench_pairs": [
+            {
+                "workload": "single_building/1_year",
+                "wall": {
+                    "ratio_median": 0.8,
+                    "per_round_ratios": [0.8, 0.8, 0.8],
+                    "rounds": 3,
+                },
+                "rss": {
+                    "ratio_median": 0.9,
+                    "per_round_ratios": [0.9, 0.9, 0.9],
+                    "rounds": 3,
+                },
             },
             {
                 "workload": "rl_step/dwelling_step_single",

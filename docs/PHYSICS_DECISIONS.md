@@ -7779,12 +7779,16 @@ environment variable, Cargo feature, or global selector changes it, and a
 fleet never mixes profiles.
 
 `fast` is a first-class typed opt-in inside the same solver, not a separate
-implementation and not a silent downgrade. In this release it is
-**provisional and unadvertised**: it carries no measured validation envelope,
-no BESTEST/A3/EnergyPlus-parity claim, no performance claim, and no committed
-Fast golden fixtures. Its pre-registered validation plan and ceilings are in
-`docs/validation.md`; public Fast acceptance waits for that validation campaign.
-Accurate remains the correctness default. Both profiles keep the same solver,
+implementation and not a silent downgrade. In this release it remains
+**provisional and unadvertised**: the committed measured validation envelope
+records legitimate cases above the pre-registered ceilings (Case 195 and 950
+cooling hourly load MBE and delivered-energy ratio, and the delivered-energy
+active median), and the paired resource campaign does not pass every affected
+wall/RSS comparison, so Fast carries no BESTEST, A3, EnergyPlus-parity, or
+performance claim and is not publicly accepted. Its measured summary, declared
+envelope, and pre-registered ceilings are in `docs/validation.md`; three
+committed Fast golden manifests and short-window Fast pins lock representative
+outputs. Accurate remains the correctness default. Both profiles keep the same solver,
 the same shared non-interior-exchange physics (exterior skin/convection and
 longwave, solar, infiltration, multi-zone doorway mixing and partitions,
 ground coupling, ducts, HVAC, equipment, and weather), the same closure and
@@ -8076,9 +8080,10 @@ header/manifest mismatch fails with typed
 profile, and manifest profile before any run, digest, or frame write in
 Compare, Delta, compare_all_one, and materialize. The ResStock adapter passes
 the manifest's profile to `Fleet::from_resstock`. All twelve committed golden
-manifests and headers explicitly declare `accurate`; no golden format version
-field exists, and Fast golden manifests are deferred to the validation
-campaign.
+manifests and headers explicitly declare `accurate`, and three Fast manifests
+and headers explicitly declare `fast`; no golden format version field exists,
+and all fifteen compare bitwise identical under `frame_golden compare-all`
+(fourteen in the default lane and `full_year_900s_dst` in the `-F dst` lane).
 
 Pinning tests: `crates/hares-input/src/config.rs`,
 `crates/hares-core/src/dwelling/physics_plan.rs`,

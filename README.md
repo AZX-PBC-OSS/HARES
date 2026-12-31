@@ -89,8 +89,10 @@ The default `accurate` profile runs the exact interior-exchange model
 longwave, and dynamic ISO 15099 window interior convection). Profile
 configuration, resolved-model read-back, and validation status are documented
 in [docs/python.md](docs/python.md), [docs/validation.md](docs/validation.md),
-and [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md). Non-default
-profiles are provisional and unadvertised in this release.
+and [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md). The `fast`
+profile is provisional and unadvertised: the committed measured validation
+envelope records legitimate cases above its pre-registered ceilings, so it
+makes no BESTEST, A3, EnergyPlus-parity, or performance claim.
 
 ## ResStock and weather data
 

@@ -173,11 +173,14 @@ There is no environment-variable, CLI, feature-flag, HPXML, or override
 selector.
 
 `"fast"` is an explicit typed opt-in that restores the legacy simplified
-interior-exchange wiring inside the same solver. **In this release it is
-provisional and unadvertised: it makes no measured validation-envelope,
-BESTEST/A3/EnergyPlus-parity, or performance claim.** `"accurate"` remains
-the correctness default. See [docs/validation.md](validation.md) for the
-profile matrix and pre-registered validation plan, and
+interior-exchange wiring inside the same solver. **In this release it remains
+provisional and unadvertised: the committed measured validation envelope
+records legitimate cases above its pre-registered ceilings and the paired
+resource campaign does not pass every affected wall/RSS comparison, so
+`"fast"` makes no BESTEST, A3, EnergyPlus-parity, or performance claim.**
+`"accurate"` remains the correctness default. See
+[docs/validation.md](validation.md) for the profile matrix, measured
+validation summary, and pre-registered ceilings, and
 [docs/PHYSICS_DECISIONS.md](PHYSICS_DECISIONS.md) for the exact interior
 exchange and each Fast simplification's equation, rationale, and limits.
 

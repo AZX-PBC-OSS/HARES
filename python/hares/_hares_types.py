@@ -402,8 +402,10 @@ class ResolvedPhysicsDict(TypedDict):
     Read from ``Dwelling.resolved_model()["physics"]`` and
     ``DwellingBlueprint.validate()["physics"]``. ``profile`` is the effective
     identity: the configured ``"accurate"`` (default) or the explicitly
-    opted-in provisional ``"fast"`` profile (no parity claim), or the
-    readback-only ``"experimental_script_f"`` label for the experimental
+    opted-in provisional ``"fast"`` profile, whose committed measured
+    validation envelope records legitimate cases above its pre-registered
+    ceilings with no BESTEST, A3, EnergyPlus-parity, or performance claim, or
+    the readback-only ``"experimental_script_f"`` label for the experimental
     ScriptF construction, which cannot be persisted. ``interior_longwave``,
     ``interior_convection`` and ``window_interior_convection`` name the
     models the built solver actually runs; a zero-eligible category reports

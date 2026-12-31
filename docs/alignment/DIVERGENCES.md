@@ -4342,14 +4342,24 @@ the references' differing scopes.
   bitwise compatibility promise is made.
 - **Class:** (c) architecture/product contract with (a) physical fidelity.
 - **Measured impact:** Accurate is the default; all twelve committed golden
-  manifests and headers explicitly declare `accurate` and compare bitwise
-  identical under both default and `-F dst` lanes. Existing benchmark criterion
+  manifests and headers explicitly declare `accurate`, and three committed Fast
+  manifests and headers explicitly declare `fast`; all fifteen compare bitwise
+  identical under `frame_golden compare-all` (fourteen in the default lane and
+  `full_year_900s_dst` in the `-F dst` lane). Existing benchmark criterion
   IDs stay byte-for-byte stable on the Fast arm, with final-segment `/accurate`
   variants only for the bounded profile-sensitive workloads; the benchmark
-  threshold (`1.20`) and accepted-ratio list are unchanged. In this release
-  `fast` is provisional and unadvertised with no measured validation envelope
-  or performance claim; no committed Fast golden manifests exist, and its
-  pre-registered validation plan and ceilings are in `docs/validation.md`.
+  threshold (`1.20`) and accepted-ratio list are unchanged. The committed
+  measured validation envelope
+  (`tests/fixtures/profile-validation/fast-envelope.json`) records legitimate
+  Fast cases above the pre-registered ceilings (Case 195 and 950 cooling hourly
+  load MBE and delivered-energy ratio, and the delivered-energy active median),
+  so Fast remains provisional and unadvertised and makes no BESTEST, A3,
+  EnergyPlus-parity, or performance claim. The paired release campaign does
+  not pass every affected wall/RSS comparison (15 of 26 affected comparisons
+  pass both ratios and 11 fail, including `checkpoint/save/large` wall ratio
+  1.0164 and several peak-RSS ratios above 1.00); the retention-review trigger
+  did not fire, and the external EnergyPlus comparison is pending with no
+  parity or speed claim. The full measured summary is in `docs/validation.md`.
   `CHECKPOINT_VERSION` advances from `44` to `45` for the required checkpoint
   profile identity with same-profile restore bitwise and cross-profile restore
   failing before mutation; raw schema-11 snapshot migration remains
@@ -4365,5 +4375,7 @@ the references' differing scopes.
   `crates/hares-fleet/src/fleet/tests/construction.rs`,
   `crates/hares-fleet/src/fleet/tests/snapshot.rs`,
   `crates/hares-fleet/tests/physics_profile_e2e.rs`,
-  `tools/frame_golden/tests/` and
+  `tests/profile_validation.rs`, `tests/bestest/fast_pins.rs`,
+  `scripts/nzertf_measured_baseline.py`,
+  `scripts/bench_physics_profiles.py`, `tools/frame_golden/tests/` and
   `tests/python/test_physics_profile_e2e.py`.

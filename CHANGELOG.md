@@ -65,9 +65,12 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   exact-minus-linear T^4 StarMesh longwave, dynamic ISO 15099 window
   convection). Users needing the legacy simplified interior wiring must opt in
   explicitly with `physics_profile = "fast"`. In this release `fast` is a
-  provisional, unadvertised opt-in with no measured validation-envelope,
-  BESTEST/A3/EnergyPlus-parity, or performance claim; no committed Fast golden
-  manifests exist yet.
+  provisional, unadvertised opt-in: the committed measured validation envelope
+  records legitimate cases above its pre-registered ceilings, and the paired
+  resource campaign does not pass every affected wall/RSS comparison, so it
+  makes no BESTEST, A3, EnergyPlus-parity, or performance claim. Three
+  committed Fast golden manifests and short-window Fast pins lock
+  representative outputs.
 - Changed (migration): there is no pre-exact bitwise compatibility promise.
   `fast` omits the retired slab floor-buoyancy projection and does not promise
   bitwise identity with pre-profile builds on slab homes or any eligible exact
@@ -103,6 +106,43 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   All twelve committed manifests now declare explicit `"accurate"` profiles,
   and their golden documents were re-captured cleanly with matching headers;
   payload digests are unchanged.
+- Added: physics-profile validation harness `tests/profile_validation.rs`
+  with `tests/profile_validation/{corpus.rs,metrics.rs,envelope.rs}` covering
+  the two-profile metric kernel, corpus SHA-256 fingerprints, declared-envelope
+  schema and integrity checks, short paired integration and invariant runs,
+  and the explicitly ignored full annual paired A/B/C release/manual gate; the
+  `physics-profile-validation` CI job runs the fast tests on pull requests.
+  The committed declared envelope
+  `tests/fixtures/profile-validation/fast-envelope.json` records the frozen
+  corpus run, observed maxima, and ceiling verdict: Fast records legitimate
+  cases above the pre-registered ceilings (Case 195 and 950 cooling hourly load
+  MBE and delivered-energy ratio, and the delivered-energy active median), so
+  Fast remains provisional and unadvertised with no BESTEST, A3,
+  EnergyPlus-parity, or performance claim. No schema, checkpoint, Accurate
+  golden, band, tolerance, or benchmark threshold changed.
+- Added: `scripts/nzertf_measured_baseline.py`, a thin host-only adapter that
+  merges NZERTF measured-baseline 20-probe indoor RMSE and whole-home/sub-meter
+  diagnostics for both profiles from the established calibration evaluator
+  into the declared envelope without re-baselining Accurate, with pure unit
+  tests in `tests/python/test_nzertf_measured_baseline.py`.
+- Added: Fast timestep convergence coverage across the two live BESTEST
+  sweep suites and the ResStock 72-hour load checks, plus dedicated short-window
+  Fast zero-ULP pins in `tests/bestest/fast_pins.rs` and three representative
+  Fast golden manifests (`fast_profile_dwelling_900s`,
+  `fast_profile_fleet_300s`, `fast_profile_resstock_hourly`) whose headers
+  declare `fast`; all fifteen compare bitwise identical under
+  `frame_golden compare-all` (fourteen in the default lane and
+  `full_year_900s_dst` in the `-F dst` lane).
+- Added: paired release performance, peak-RSS, allocation census, and
+  checkpoint measurement runner `scripts/bench_physics_profiles.py`,
+  profile-aware `crates/hares-core/examples/profile_sim.rs`, and pure unit tests
+  in `tests/python/test_bench_physics_profiles.py`, with the measured section
+  in `docs/validation.md`. The campaign measured 15 of 26 affected workload
+  comparisons passing both wall and peak-RSS ratios and 11 failing, reported
+  as measured without widening any threshold; the retention-review trigger did
+  not fire, the benchmark gate keeps `THRESHOLD_RATIO=1.20` and
+  `ACCEPTED_RATIOS=()`, and the external EnergyPlus comparison remains pending
+  with no parity or speed claim.
 
 - Added: multi-head mini-split support with one shared variable-speed outdoor
   condenser serving `N >= 2` indoor heads on unique conditioned zones. HPXML

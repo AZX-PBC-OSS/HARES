@@ -80,6 +80,14 @@ CAMPAIGN_PHASES: Final[frozenset[str]] = frozenset(
         "python",
     }
 )
+DERIVED_ANALYSIS_KEYS: Final[tuple[str, ...]] = (
+    "paired_workloads",
+    "j10_acceptance",
+    "retention_review",
+    "utility_formulas",
+    "energyplus_comparison",
+    "neutral_controls",
+)
 
 
 class MeasurementError(Exception):
@@ -475,6 +483,26 @@ DEFAULT_BENCH_WORKLOADS: Final[tuple[BenchWorkload, ...]] = (
         "fleet_snapshot/postcard_snapshot/100",
     ),
     BenchWorkload("invariant_cost/on/large", "invariant_cost", "invariant_cost/on/large"),
+)
+
+REQUIRED_CAMPAIGN_WORKLOADS: Final[frozenset[str]] = frozenset(
+    [workload.name for workload in DEFAULT_BENCH_WORKLOADS]
+    + [
+        "single_building/30_day@30s",
+        "single_building/30_day@60s",
+        "single_building/30_day@900s",
+        "single_building/1_year@30s",
+        "single_building/1_year@60s",
+        "single_building/1_year@900s",
+        "fleet/10@900s",
+        "fleet/100@900s",
+        "fleet/1000@900s",
+        "checkpoint",
+        "corpus_b/nzertf_year1",
+        "corpus_b/nzertf_year2",
+        "corpus_c/tier1b",
+        "corpus_c/tier2",
+    ]
 )
 
 
@@ -1244,6 +1272,36 @@ def analyze_campaign(document: dict[str, Any]) -> dict[str, Any]:
                     raise MeasurementError(
                         f"{workload} {channel}: at least 3 paired rounds, got {rounds!r}"
                     )
+                raw_ratios = summary.get("per_round_ratios")
+                if not isinstance(raw_ratios, list):
+                    raise MeasurementError(
+                        f"{workload} {channel}: per_round_ratios must be a list"
+                    )
+                ratios = _require_finite_values(
+                    raw_ratios, f"{workload} {channel} per_round_ratios"
+                )
+                if len(ratios) != rounds:
+                    raise MeasurementError(
+                        f"{workload} {channel}: declared {rounds} rounds but "
+                        f"per_round_ratios has {len(ratios)} values"
+                    )
+                if any(value <= 0.0 for value in ratios):
+                    raise MeasurementError(
+                        f"{workload} {channel}: per-round ratios must be positive"
+                    )
+                declared_median = summary.get("ratio_median")
+                if (
+                    isinstance(declared_median, bool)
+                    or not isinstance(declared_median, (int, float))
+                    or not math.isfinite(float(declared_median))
+                ):
+                    raise MeasurementError(
+                        f"{workload} {channel}: ratio_median must be finite numeric"
+                    )
+                if median(ratios) != float(declared_median):
+                    raise MeasurementError(
+                        f"{workload} {channel}: ratio_median does not match per_round_ratios"
+                    )
             paired_rows.append(
                 {
                     "workload": workload,
@@ -1259,6 +1317,14 @@ def analyze_campaign(document: dict[str, Any]) -> dict[str, Any]:
         if row["workload"] not in ("thermal_step", "rc_solver", "allocations", "retained_memory")
     ]
     acceptance = evaluate_j10_acceptance(affected)
+    measured_workloads = {row["workload"] for row in affected}
+    missing_workloads = sorted(REQUIRED_CAMPAIGN_WORKLOADS - measured_workloads)
+    acceptance["complete"] = not missing_workloads
+    if missing_workloads:
+        acceptance["passed"] = False
+        acceptance["failures"].append(
+            "incomplete campaign; missing affected workloads: " + ", ".join(missing_workloads)
+        )
     retention_workloads: dict[str, Any] = {}
     for name in (
         "single_building/1_year",
@@ -1344,6 +1410,9 @@ def run_campaign(args: argparse.Namespace) -> int:
         raise MeasurementError(f"--rounds must be at least 3, got {rounds}")
     if "retained" in phases and args.retained_homes <= 0:
         raise MeasurementError(f"--retained-homes must be positive, got {args.retained_homes}")
+    if phases != {"metadata"}:
+        for key in DERIVED_ANALYSIS_KEYS:
+            document.pop(key, None)
     metadata = document.get("metadata") or collect_host_metadata()
     metadata["host_load_before"] = list(os.getloadavg())
     document["metadata"] = metadata

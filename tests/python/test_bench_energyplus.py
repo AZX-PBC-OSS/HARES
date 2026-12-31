@@ -4196,6 +4196,42 @@ def test_profile_campaign_metadata_only_writes_record(
     assert "j10_acceptance" not in document
 
 
+def test_profile_campaign_failure_removes_stale_acceptance(tmp_path: Path) -> None:
+    output = tmp_path / "campaign.json"
+    output.write_text(
+        json.dumps(
+            {
+                "metadata": {"git_sha": "previous"},
+                "paired_workloads": [{"workload": "previous"}],
+                "j10_acceptance": {"passed": True},
+                "utility_formulas": {"previous": {}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    args = _profile.build_parser().parse_args(
+        [
+            "campaign",
+            "--phases",
+            "bench",
+            "--bench-dir",
+            str(tmp_path),
+            "--bench-workloads",
+            "single=missing-bench:group/id",
+            "--output",
+            str(output),
+        ]
+    )
+
+    with pytest.raises(_profile.MeasurementError, match="bench binary missing"):
+        _profile.run_campaign(args)
+
+    document = json.loads(output.read_text(encoding="utf-8"))
+    assert "j10_acceptance" not in document
+    assert "paired_workloads" not in document
+    assert "utility_formulas" not in document
+
+
 def test_profile_campaign_rejects_unknown_phase(tmp_path: Path) -> None:
     with pytest.raises(_profile.MeasurementError, match="unknown campaign phase"):
         args = _profile.build_parser().parse_args(

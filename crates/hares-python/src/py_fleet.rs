@@ -212,9 +212,11 @@ impl PyFleet {
     ///
     /// ``physics_profile`` names the physics fidelity profile every built
     /// home runs: ``"accurate"`` (the default exact interior exchange) or
-    /// the explicitly provisional ``"fast"`` opt-in (no measured parity
-    /// claim). Every home in one fleet shares the one profile; another
-    /// value is a ``ValueError`` naming both accepted labels.
+    /// the explicitly provisional ``"fast"`` opt-in, whose committed measured
+    /// validation envelope records legitimate cases above the pre-registered
+    /// ceilings with no BESTEST, A3, EnergyPlus-parity, or performance claim.
+    /// Every home in one fleet shares the one profile; another value is a
+    /// ``ValueError`` naming both accepted labels.
     ///
     /// ``master_seed`` seeds each home's event-load streams (they derive
     /// from the seed and the home's building id); ``None``

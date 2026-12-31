@@ -665,10 +665,15 @@ fn validate_diagnostics(diagnostics: &EnvelopeDiagnostics) -> Result<(), Envelop
 
     let corpus_c = &diagnostics.corpus_c;
     let base = "diagnostics.corpus_c";
-    if corpus_c.home_count == 0 || corpus_c.per_home.len() != corpus_c.home_count {
+    if corpus_c.home_count != crate::metrics::CORPUS_C_HOME_COUNT
+        || corpus_c.per_home.len() != corpus_c.home_count
+    {
         return Err(invalid(
             base,
-            "home_count must be positive and equal per_home length",
+            format!(
+                "home_count must be exactly {} and equal per_home length",
+                crate::metrics::CORPUS_C_HOME_COUNT
+            ),
         ));
     }
     for (key, value) in [
@@ -963,6 +968,12 @@ impl Envelope {
                 "a candidate verified against a committed envelope must retain the measured baseline",
             ));
         }
+        if pinned.diagnostics.is_some() && candidate.diagnostics.is_none() {
+            return Err(invalid(
+                "diagnostics",
+                "a candidate verified against a committed envelope must retain the per-corpus diagnostics",
+            ));
+        }
         candidate.validate_against_corpus(&pinned.corpus_fingerprints)?;
         let pinned_values: BTreeMap<&str, f64> = observed_values(&pinned.observed_max_abs_error)
             .into_iter()
@@ -1101,6 +1112,20 @@ mod tests {
     }
 
     fn diagnostics() -> EnvelopeDiagnostics {
+        let per_home = (0..crate::metrics::CORPUS_C_HOME_COUNT)
+            .map(|index| CorpusCHomeDiagnosticSummary {
+                bldg_id: index as i64,
+                pooled_rmse_c: 0.4,
+                delivered_ratio: 0.04,
+                site_ratio: 0.02,
+                site_energy_accurate_kwh: 10000.0,
+                site_energy_fast_kwh: 10200.0,
+                delivered_energy_accurate_kwh: 4000.0,
+                delivered_energy_fast_kwh: 4200.0,
+                hourly_load_mbe: [0.01, -0.02],
+                hourly_load_rmse_kwh: [0.03, 0.04],
+            })
+            .collect();
         EnvelopeDiagnostics {
             corpus_a_bestest: vec![BestestBandDistance {
                 case_id: "600".to_string(),
@@ -1136,24 +1161,13 @@ mod tests {
                 }],
             },
             corpus_c: CorpusCDistributionSummary {
-                home_count: 1,
+                home_count: crate::metrics::CORPUS_C_HOME_COUNT,
                 delivered_median: 0.04,
                 delivered_p95: 0.04,
                 site_median: 0.02,
                 pooled_temp_rmse_c: 0.4,
                 per_home_rmse_p95_c: 0.4,
-                per_home: vec![CorpusCHomeDiagnosticSummary {
-                    bldg_id: 49,
-                    pooled_rmse_c: 0.4,
-                    delivered_ratio: 0.04,
-                    site_ratio: 0.02,
-                    site_energy_accurate_kwh: 10000.0,
-                    site_energy_fast_kwh: 10200.0,
-                    delivered_energy_accurate_kwh: 4000.0,
-                    delivered_energy_fast_kwh: 4200.0,
-                    hourly_load_mbe: [0.01, -0.02],
-                    hourly_load_rmse_kwh: [0.03, 0.04],
-                }],
+                per_home,
             },
         }
     }
@@ -1417,6 +1431,34 @@ mod tests {
 
         let err = Envelope::verify_candidate_against_pinned(&pinned, &candidate)
             .expect_err("a candidate without the pinned measured baseline must fail");
+        assert!(matches!(err, EnvelopeError::Invalid { .. }));
+    }
+
+    #[test]
+    fn pinned_verification_does_not_drop_per_corpus_diagnostics() {
+        let pinned = envelope();
+        let mut candidate = envelope();
+        candidate.diagnostics = None;
+
+        let err = Envelope::verify_candidate_against_pinned(&pinned, &candidate)
+            .expect_err("a candidate without the pinned per-corpus diagnostics must fail");
+        assert!(matches!(err, EnvelopeError::Invalid { .. }));
+    }
+
+    #[test]
+    fn committed_validation_requires_exactly_42_corpus_c_homes() {
+        let mut candidate = envelope();
+        let corpus_c = &mut candidate
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_c;
+        corpus_c.home_count = 1;
+        corpus_c.per_home.truncate(1);
+
+        let err = candidate
+            .validate_committed()
+            .expect_err("a one-home distribution is not the committed 42-home Corpus C summary");
         assert!(matches!(err, EnvelopeError::Invalid { .. }));
     }
 

@@ -22,7 +22,7 @@ conservation laws are enforced at runtime via invariant checks.
 | [Whole-building parity](#ochre-parity-tests) | End-to-end energy, power columns | OCHRE ballpark reference | `tests/python/test_ochre_parity.py` |
 | [BESTEST](#bestest-ashrae-140) | Annual loads, peak temperatures | ASHRAE 140-2023 | `tests/bestest/` |
 | [A3 acceptance](#the-normative-a3-acceptance-mode) | The normative software acceptance criteria (single-value ranges, the two dates' hourly comparisons, the minimum-case rule) | ASHRAE 140-2023 Addendum a | `tests/bestest/a3/` |
-| [Empirical validation](#empirical-validation-ashrae-140-section-13) | Steady-state heater energy vs measured ETNA data within measurement uncertainty | ASHRAE 140-2023 Addendum b Section 13 | `tests/etna/` |
+| [Empirical validation](#empirical-validation-ashrae-140-section-13) | ETNA measured-data integrity, acceptance kernel, and example-software cross-checks; HARES case comparison pending model surface | ASHRAE 140-2023 Addendum b Section 13 | `tests/etna/` |
 | [Conservation laws](#conservation-of-energy) | Energy balance, temperature bounds | First principles | `hares-envelope/tests/solver_energy_conservation.rs` |
 | [Runtime invariants](#runtime-invariants) | Per-timestep numerical sanity | First principles | `hares-core/src/invariants.rs` |
 
@@ -64,7 +64,7 @@ the pre-registered validation gates pass.
 | Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
 | Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
 | Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | Three committed Fast golden manifests and headers explicitly declare `fast` |
-| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195 and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA kernel and example-software, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195 and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
 
 `accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
 parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
@@ -75,13 +75,14 @@ unchanged measured baseline.
 
 ### Pre-registered Fast-vs-Accurate validation plan
 
-The validation campaign compares both profiles on identical inputs (same
+The validation plan compares both profiles on identical inputs (same
 release binary, inputs, weather, start, duration, resolution, warm-up,
 reports, and seeds) across four corpora:
 
 - **Corpus A:** the ten active BESTEST fixtures with their unchanged B8
-  bands, strict witnesses, A3 Section 7 checks, and ETNA empirical cases,
-  plus the three live timestep convergence suites below.
+  bands, strict witnesses, A3 Section 7 checks, and the ETNA kernel and
+  explicit pending case disposition, plus the three live timestep
+  convergence suites below.
 - **Corpus B:** the NZERTF measured homes (Year 1 and Year 2), recorded
   without a silent re-baseline; the open NZERTF gaps keep their own owner.
 - **Corpus C:** the ResStock 2025.1 Tier 1B 42-home corpus, with Tier 2
@@ -153,8 +154,147 @@ nearest-rank p95 selects `sorted[ceil(0.95 * N) - 1]` (zero-based). Corpus C
 contains exactly 42 homes. The declared envelope pins the maximum absolute
 observed error per metric (including `|MBE|`, never a signed maximum),
 with the corpus fingerprint, profile-contract version, build identity, and
-date; a later movement fails tests and requires an explicit decision/docs
-update.
+date; a later result above those maxima or a changed corpus fingerprint fails
+verification and requires an explicit decision/docs update.
+
+### Measured validation results
+
+The committed declared envelope
+`tests/fixtures/profile-validation/fast-envelope.json` (schema version 1)
+records the frozen-corpus two-profile run from 2026-12-31 under profile
+contract `hares-profile-contract-1`, release build `0.1.0` at commit
+`dea058aca7b128faef07a59f4c2b26ea73662985` with `rustc 1.99.0
+(b940084d7 2026-09-28)`. The frozen corpus SHA-256 fingerprints are:
+
+| Corpus | SHA-256 |
+|--------|---------|
+| Corpus A | `ec20b3ac7c3b7ab031ffb29fef153bd7b3f0c653aaa7a845149cecdf20700ad0` |
+| Corpus B | `f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab` |
+| Corpus C | `c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd` |
+
+The four NIST measured-baseline files carry their own SHA-256 fingerprints in
+the same envelope. The committed-envelope test validates the schema,
+fingerprints, finite nonnegative maxima, both NZERTF study years and profiles,
+and the observed-ceiling verdict. A later result above those maxima or a
+changed corpus fingerprint fails verification and requires an explicit decision
+and docs update.
+
+Pre-registered Fast-vs-Accurate ceilings against the observed maxima:
+
+| Metric | Ceiling | Observed maximum | Verdict |
+|--------|---------|------------------|---------|
+| A/B hourly load `\|MBE\|` | `<= 0.10` | `0.195886` | FAIL: Case 195 cooling; Case 950 cooling `0.158894` |
+| A/B hourly zone-temperature RMSE | `<= 0.5 K` | `0.366535 K` | pass |
+| A/B free-float peak delta | `<= 1.5 K` | `0.520856 K` | pass |
+| A/B free-float minimum delta | `<= 1.5 K` | `0.285003 K` | pass |
+| A/B per-channel delivered-energy ratio | `<= 0.10` | `0.195886` | FAIL: Case 195 cooling; Case 950 cooling `0.158894` |
+| A/B delivered-energy active median | `<= 0.05` | `0.059958` | FAIL |
+| Corpus C delivered-energy median | `<= 0.10` | `0.071501` | pass |
+| Corpus C delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
+| Corpus C site-energy median | `<= 0.05` | `0.037730` | pass |
+| Corpus C pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+
+The envelope records `passed = false` with the complete failing-case list:
+Case 195 cooling hourly load MBE and delivered-energy ratio `0.195886`, Case
+950 cooling hourly load MBE and delivered-energy ratio `0.158894`, and the
+Corpus A/B delivered-energy active median `0.059958`. No ceiling was widened
+after measurement. Fast is therefore not accepted publicly and remains
+provisional and unadvertised, with no BESTEST, A3, EnergyPlus-parity, or
+performance claim.
+
+#### Corpus A: BESTEST, A3, and ETNA
+
+The ten active BESTEST cases ran against the unchanged B8 bands. Accurate is
+inside every band except the open Case 640 heating-energy residual (`65.274`
+kWh above the 2682 kWh bound, unchanged from its recorded baseline). Fast
+stays inside the B8 bands for 395 heating and cooling, 600 cooling, 600FF peak
+and minimum, 650 heating and cooling, 900 cooling, 900FF peak, 920 cooling,
+and 950 heating; its outside-band distances (negative means below the lower
+bound) are:
+
+| Case | Metric | Fast value | B8 band | Fast distance |
+|------|--------|------------|---------|---------------|
+| 195 | annual heating load (kWh) | 4406.890 | 3951 to 4217 | +189.890 |
+| 195 | annual cooling load (kWh) | 717.629 | 592 to 712 | +5.629 |
+| 600 | annual heating load (kWh) | 4690.368 | 3993 to 4504 | +186.368 |
+| 640 | annual heating energy (kWh) | 2918.048 | 2403 to 2682 | +236.048 |
+| 900 | annual heating load (kWh) | 1922.952 | 1379 to 1814 | +108.952 |
+| 920 | annual heating load (kWh) | 3680.512 | 2956 to 3607 | +73.512 |
+| 950 | annual cooling load (kWh) | 807.305 | 586 to 707 | +100.305 |
+| 900FF | minimum zone temperature (C) | 0.513 | 0.6 to 2.2 | -0.087 |
+
+On the normative A3 Section 7 checks Fast stays inside all 10 single-value
+ranges and 4 of 5 hourly time-series checks. The one outside case is Case 900
+July 14, where the hourly RMSE is `0.142529 kWh` against the `0.0967 kWh`
+limit (Pearson `0.978058` passes the `0.879` minimum).
+
+The Corpus A ETNA disposition is `pending_model_surface` in both
+`tests/fixtures/profile-validation/corpus-manifest.json` and the declared
+envelope. Per-surface guard-zone boundary temperatures and per-surface
+constant combined film coefficients are not expressible through the current
+input surfaces: the engine's exterior boundary carries one shared outdoor
+temperature, the films are engine-computed, and the synthetic fixture builder
+constructs a single conditioned zone (see `tests/etna/mod.rs`). No ETNA
+conformance claim is made for either profile. The untouched `tests/etna/`
+suite continues to pin the measured data, thresholds, comparison kernel,
+and example-software cross-checks without HARES case runs.
+
+#### Corpus B: NZERTF measured baseline
+
+`scripts/nzertf_measured_baseline.py` is the thin host-only adapter that
+selects both profiles explicitly through the rebuilt extension, asserts that
+each run's resolved-model readback matches the requested profile, and
+delegates NIST probe mapping, fixed-EST alignment, masks, channel reduction,
+and scoring to the established calibration evaluator offline; Accurate is not
+re-baselined. The committed envelope records the profile-keyed results, NIST
+file hashes, and both masks for Year 1 and Year 2.
+
+20-probe indoor air temperature RMSE (C):
+
+| Study year | Profile | Sensor-clean | Anomaly-excluded |
+|------------|---------|--------------|------------------|
+| 1 | accurate | 0.950180 | 0.960776 |
+| 1 | fast | 0.930465 | 0.939933 |
+| 2 | accurate | 1.139977 | 1.150420 |
+| 2 | fast | 1.109750 | 1.117796 |
+
+Whole-home daily CV(RMSE) / NMBE (%) and sub-meter daily CV(RMSE) (%),
+sensor-clean mask:
+
+| Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
+|------|---------|--------------------|------------------|------|-----|------|----|
+| 1 | accurate | 31.70 / 24.99 | 1177.14 / 637.34 | 11.91 | 51.67 | 63.47 | 26.98 |
+| 1 | fast | 29.94 / 23.39 | 1143.01 / 595.85 | 11.91 | 51.79 | 59.91 | 26.98 |
+| 2 | accurate | 22.71 / 17.52 | 314.19 / 111.81 | 15.26 | 45.86 | 44.08 | 28.53 |
+| 2 | fast | 21.62 / 16.43 | 305.69 / 103.11 | 15.26 | 45.69 | 41.94 | 28.53 |
+
+Whole-home daily CV(RMSE) / NMBE (%) and sub-meter daily CV(RMSE) (%),
+anomaly-excluded mask:
+
+| Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
+|------|---------|--------------------|------------------|------|-----|------|----|
+| 1 | accurate | 31.63 / 24.60 | 891.01 / 468.33 | 12.11 | 51.71 | 64.31 | 27.39 |
+| 1 | fast | 29.86 / 23.00 | 865.71 / 437.65 | 12.11 | 51.85 | 60.72 | 27.39 |
+| 2 | accurate | 22.49 / 17.19 | 179.65 / 56.15 | 15.50 | 48.76 | 45.16 | 23.48 |
+| 2 | fast | 21.48 / 16.20 | 174.78 / 50.78 | 15.50 | 48.57 | 43.11 | 23.48 |
+
+The envelope also records hourly and 15-minute NMBE/CV(RMSE) and daily NMBE
+for every whole-home and sub-meter channel, plus the indoor-temperature
+channel's 20-probe RMSE and CV(RMSE)/NMBE for both masks.
+
+#### Corpus C: 42-home ResStock Tier 1B
+
+| Metric | Pre-registered ceiling | Observed | Verdict |
+|--------|------------------------|----------|---------|
+| Per-home delivered-energy median | `<= 0.10` | `0.071501` | pass |
+| Per-home delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
+| Per-home site-energy median | `<= 0.05` | `0.037730` | pass |
+| Pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+
+The per-home indoor-temperature RMSE p95 is `0.273472 C`, and the envelope
+carries the full 42-home per-home distribution, hourly load MBE/RMSE
+diagnostics, and site/delivered energy totals. Those per-home hourly
+diagnostics remain non-blocking.
 
 ### Live timestep convergence suites
 
@@ -167,15 +307,41 @@ acceptance; Accurate vectors and thresholds do not change.
 | Routine conditioned BESTEST fortnights and annual BESTEST provenance | `3600 -> 900 -> 300 s`, reference `300 s` | Existing 5% bound and `min_fine_abs = 1.0 kWh`; annual cases run in the annual validation gate |
 | Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
 
-The profile validation test suite, metric kernel, declared-envelope artifact,
-and dedicated CI job are in the repository. The committed measured envelope
-records the observed maxima and the failing legitimate cases (Case 195 cooling
-hourly load MBE and delivered-energy ratio 0.195886, Case 950 cooling 0.158894,
-and delivered-energy active median 0.059958 against their pre-registered
-ceilings), so Fast is not accepted publicly: a Fast failure narrows Fast's
-documented scope or prevents public Fast acceptance. Measured ceilings are
-never widened after measurement, and the existing Accurate bands, tolerances,
-golden fixtures, and benchmark gate remain unchanged.
+The profile validation test suite (`tests/profile_validation.rs` with
+`corpus.rs`, `metrics.rs`, and `envelope.rs`), declared envelope
+`tests/fixtures/profile-validation/fast-envelope.json`, short-window Fast
+zero-ULP pins (`tests/bestest/fast_pins.rs`), three committed Fast golden
+manifests (`fast_profile_dwelling_900s`, `fast_profile_fleet_300s`,
+`fast_profile_resstock_hourly`), and dedicated CI job
+`physics-profile-validation` are in the repository. The CI job runs the metric
+unit tests, committed-envelope integrity checks, and short paired
+Accurate-vs-Fast integration and invariant runs on pull requests; the full
+annual paired A/B/C corpus gate is explicitly ignored and runs as the
+release/manual gate. The ordinary golden job compares all fifteen committed
+manifests bitwise identical under `frame_golden compare-all`: fourteen in the
+default lane and `full_year_900s_dst` in the `-F dst` lane.
+
+All routine Fast timestep convergence suites passed with the unchanged bounds:
+the free-float `600FF`/`900FF` `3600 -> 900 -> 300 -> 60 s` checks, the
+conditioned `3600 -> 900 -> 300 s` checks, and the ResStock 72-hour winter and
+summer `3600 s` versus `300 s` load checks. The four short-window 14-day Fast
+pins also pass. The release-mode annual Fast BESTEST provenance sweep passed
+inside the unchanged 5 percent bound:
+
+| Case | Channel or metric | 3600 s | 900 s | 300 s | Max deviation from 300 s |
+|------|-------------------|--------|-------|-------|--------------------------|
+| 600 | heating (kWh) | 4690.368336 | 4692.376620 | 4703.735177 | 13.366841 kWh |
+| 600 | cooling (kWh) | 5997.492378 | 6030.894009 | 6058.690542 | 61.198164 kWh |
+| 900 | heating (kWh) | 1922.952299 | 1898.249553 | 1896.019507 | 26.932792 kWh |
+| 900 | cooling (kWh) | 2566.476387 | 2563.545336 | 2572.635386 | 9.090049 kWh |
+| 650 | cooling (kWh) | 4872.322692 | 4860.674871 | 4874.976353 | 14.301482 kWh |
+| 950 | cooling (kWh) | 807.304691 | 800.332288 | 801.507112 | 5.797580 kWh |
+| 600FF | peak temperature (C) | 66.497927 | 66.285466 | 66.231689 | 0.266238 C |
+| 900FF | peak temperature (C) | 44.618710 | 44.433884 | 44.401849 | 0.216861 C |
+
+Measured ceilings are never widened after measurement, and the existing
+Accurate bands, tolerances, golden fixtures, and benchmark gate remain
+unchanged.
 
 ### Paired release performance and resource measurements
 
