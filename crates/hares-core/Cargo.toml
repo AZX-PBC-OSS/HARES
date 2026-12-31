@@ -102,6 +102,10 @@ name = "etna"
 path = "../../tests/etna/mod.rs"
 
 [[test]]
+name = "profile_validation"
+path = "../../tests/profile_validation.rs"
+
+[[test]]
 name = "conditioned_oracle"
 path = "../../tests/conditioned_oracle.rs"
 
