@@ -1125,9 +1125,10 @@ fn ideal_hvac_forced_off_cannot_be_rearmed_by_a_late_ideal_capacity() {
     );
 }
 
-/// The heat-pump preview mirrors the committing pass's forced-mode branch,
-/// which maps only the HP/ER heating modes to a call: `Heating` and `On` land
-/// Off, and `HeatingER` delivers only with backup capacity configured.
+/// The heat-pump preview mirrors the committing pass's forced-mode branch:
+/// generic `Heating` engages the compressor and configured backup like
+/// `HeatingHPAndER`, `On` lands Off, and `HeatingER` delivers only with backup
+/// capacity configured.
 #[test]
 fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
     let cfg = ashp_heater_preview_config("ashp_forced");
@@ -1137,7 +1138,7 @@ fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
     for (override_mode, expected_call) in [
         (OperatingMode::HeatingHP, true),
         (OperatingMode::HeatingHPAndER, true),
-        (OperatingMode::Heating, false),
+        (OperatingMode::Heating, true),
         (OperatingMode::On, false),
         (OperatingMode::HeatingER, false),
     ] {
@@ -1169,6 +1170,98 @@ fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
             "ideal delivery must match the forced {override_mode:?} commit ({mode:?})"
         );
     }
+}
+
+/// A generic `Heating` override drives the compressor, and also engages the
+/// backup element when backup capacity is configured. A unit with no backup
+/// capacity runs compressor-only. This is the freeze-protection override path
+/// the safety monitor dispatches.
+#[test]
+fn heat_pump_generic_heating_override_engages_backup_as_capacity_allows() {
+    for (backup_capacity_w, expected_mode) in [
+        (0.0, OperatingMode::HeatingHP),
+        (5_000.0, OperatingMode::HeatingHPAndER),
+    ] {
+        let cfg = ashp_heater_lockout_config(
+            &format!("ashp_generic_heating_{backup_capacity_w}"),
+            backup_capacity_w,
+            -100.0,
+            0.0,
+        );
+        let mut env = env_with_timestep(23.0, 300);
+        env.weather.outdoor_temp_c = 5.0;
+        let mut eq = EquipmentRegistry::new()
+            .create("ASHP Heater", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &env).unwrap();
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 15_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            eq.preview_hvac_call(&env),
+            "generic Heating must preview a call with backup {backup_capacity_w} W"
+        );
+        assert_eq!(
+            eq.update_control(&env),
+            expected_mode,
+            "generic Heating must commit {expected_mode:?} with backup {backup_capacity_w} W"
+        );
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        assert!(
+            ports.thermal[0].sensible_gain_w > 0.0,
+            "generic Heating must deliver heat with backup {backup_capacity_w} W"
+        );
+        let backup_er_w = eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0);
+        if backup_capacity_w > 0.0 {
+            assert!(
+                backup_er_w > 0.0,
+                "generic Heating must engage configured backup heat"
+            );
+        } else {
+            assert_eq!(
+                backup_er_w, 0.0,
+                "generic Heating must stay compressor-only without backup capacity"
+            );
+        }
+    }
+}
+
+/// A generic heating override without a solver request uses the full-duty
+/// fallback for both the compressor and configured backup heat.
+#[test]
+fn heat_pump_generic_heating_without_solver_request_engages_configured_backup() {
+    let cfg =
+        ashp_heater_lockout_config("ashp_generic_heating_without_request", 5_000.0, -100.0, 0.0);
+    let mut env = env_with_timestep(23.0, 300);
+    env.weather.outdoor_temp_c = 5.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Heating,
+    })
+    .unwrap();
+
+    eq.prepare_control(&env);
+    assert!(eq.preview_hvac_call(&env));
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+
+    assert_eq!(
+        eq.telemetry().get(tk::BACKUP_ER_KW),
+        Some(5_000.0),
+        "configured backup must run at full rating when no solver request arrives"
+    );
 }
 
 /// The cooling preview mirrors the committing pass, which honors only a

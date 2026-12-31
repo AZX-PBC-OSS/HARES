@@ -3464,7 +3464,7 @@ impl HeatPumpHeaterCore {
         // uses continuous residual fill, which this branch matches.
         let mut er_capacity_w;
         let mut er_stages_on: u8 = 0;
-        if er_on && self.use_ideal {
+        if er_on && self.use_ideal && self.ideal_capacity_signal_arrived {
             let residual_w = if let Some(dynamic_er_w) = dynamic_er_override {
                 dynamic_er_w.max(0.0)
             } else {
@@ -3486,8 +3486,8 @@ impl HeatPumpHeaterCore {
                     .clamp(1, self.er_stages.max(1))
             };
         } else if er_on {
-            // Direct-step fallback before any control pass selects ideal routing:
-            // all stages energize together at full rated capacity.
+            // Without an arrived solver request, forced and thermostat calls
+            // energize every backup stage at full rated capacity.
             er_capacity_w = self.backup_capacity_w;
             er_stages_on = self.er_stages;
         } else {
@@ -4962,7 +4962,7 @@ impl HeatPumpHeaterCore {
         } else {
             self.backup_capacity_w
         };
-        if has_ideal_request && forced_mode == OperatingMode::HeatingHPAndER {
+        if has_ideal_request && control.hp_on && control.er_on {
             // With the compressor fully curtailed, only the residual above
             // its available capacity reaches the unscaled backup element.
             let Some(compressor_ceiling_w) = compressor_ceiling_w else {
@@ -5001,7 +5001,6 @@ impl HeatPumpHeaterCore {
 
     fn forced_control(&self, forced_mode: OperatingMode) -> HeaterControl {
         match forced_mode {
-            OperatingMode::Off => HeaterControl::off(),
             OperatingMode::HeatingHP => HeaterControl {
                 hp_on: true,
                 er_on: false,
@@ -5016,14 +5015,25 @@ impl HeatPumpHeaterCore {
                 speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
-            OperatingMode::HeatingHPAndER => HeaterControl {
+            // A generic heating call (including the safety monitor's freeze
+            // protection override) runs the compressor and engages backup
+            // whenever backup capacity is configured.
+            OperatingMode::Heating | OperatingMode::HeatingHPAndER => HeaterControl {
                 hp_on: true,
                 er_on: self.backup_capacity_w > 0.0,
                 speed_index: self.max_heating_speed_index(),
                 speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
-            _ => HeaterControl::off(),
+            OperatingMode::Off
+            | OperatingMode::Cooling
+            | OperatingMode::Defrost
+            | OperatingMode::Standby
+            | OperatingMode::Charging
+            | OperatingMode::Discharging
+            | OperatingMode::HeatPumpWH
+            | OperatingMode::BackupElement
+            | OperatingMode::On => HeaterControl::off(),
         }
     }
 
