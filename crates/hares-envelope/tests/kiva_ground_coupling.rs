@@ -30,6 +30,9 @@ use nalgebra::{DMatrix, DVector};
 
 mod common;
 
+#[cfg(feature = "profiling")]
+use hares_envelope::KivaGroundCounters;
+
 const DT_S: f64 = 60.0;
 const ZONE: ZoneId = ZoneId(1);
 const AREA_M2: f64 = 48.0;
@@ -1523,4 +1526,223 @@ fn non_finite_kiva_interior_lwr_input_returns_envelope_error_without_panicking()
         "expected HaresError::Envelope, got {err:?}"
     );
     assert_snapshot_bitwise_eq(&solver.snapshot_state(), &before);
+}
+
+/// Two-slab cross-source fixture: two Kiva ground domains, each driven by its
+/// own massless floor interface with a cross-source reconstruction term, plus
+/// a floor-buoyancy surface writing the shared source column. The
+/// profiling-gated Kiva ground counters are measured here so per-step domain
+/// advances, coupled-driver refreshes, and backup captures are all exercised
+/// on the multi-domain path.
+#[cfg(feature = "profiling")]
+fn build_two_domain_cross_source_kiva_solver() -> (ThermalSolver, EnvironmentState) {
+    let drivers = [
+        GroundDriver::kiva_interface(0, FoundationFace::Floor),
+        GroundDriver::kiva_interface(1, FoundationFace::Floor),
+    ];
+    let setup = kiva_setup(
+        domain_config(0.0),
+        GroundDomainInitialization::ApproximateHarmonic(harmonic_constant(10.0)),
+        1.0,
+    );
+    let reconstruction = GroundInterfaceReconstruction {
+        temp_from_state: vec![(0, 1.0)],
+        temp_from_ext: Vec::new(),
+        cross_sources: vec![(1, 0.5)],
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        floor_buoyancy_surfaces: vec![FloorBuoyancySurface {
+            surface_input_col: 1,
+            zone_state_row: 0,
+            zone_input_col: 2,
+            diagnostic_index: None,
+            area_m2: AREA_M2,
+            c_up_w_m2_k43: 1.52,
+            h_static_w_m2_k: 0.948,
+            x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
+            r_th_k_w: 0.01,
+            temp_from_state: vec![(0, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_surface_inputs: Vec::new(),
+        }],
+        ground_domains: vec![setup.clone(), setup],
+        ground_interfaces: vec![
+            GroundInterface {
+                driver: drivers[0],
+                state_index: 0,
+                conductance_w_k: 10.0,
+                reconstruction: Some(reconstruction.clone()),
+            },
+            GroundInterface {
+                driver: drivers[1],
+                state_index: 0,
+                conductance_w_k: 10.0,
+                reconstruction: Some(reconstruction),
+            },
+        ],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let a_c = DMatrix::from_row_slice(1, 1, &[-20.0 / 200_000.0]);
+    let b_c = DMatrix::from_row_slice(
+        1,
+        4,
+        &[10.0 / 200_000.0, 0.0, 1.0 / 200_000.0, 10.0 / 200_000.0],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: Vec::new(),
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 2)]),
+        ground_temp_input_indices: vec![0, 3],
+        ground_drivers: drivers.to_vec(),
+        c_zone_j_k: HashMap::from([(ZONE, 200_000.0)]),
+        ..Default::default()
+    };
+    let mut env = common::floor_buoyancy_env(10.0, 10.0);
+    env.time_res = ChronoDuration::seconds(DT_S as i64);
+    let solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 10.0).unwrap();
+    (solver, env)
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn kiva_ground_counters_stay_zero_without_kiva_ground_work() {
+    let mut solver = common::design_day_solver_with_opaque_surface(None, 0.8);
+    let mut env = common::design_day_env(21.0, -10.0, -10.0);
+    env.time_res = ChronoDuration::seconds(3600);
+    let p = ports();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    solver.prepare_inputs(&p, &env).expect("prepare");
+    solver.integrate(&p, &env, &mut out).expect("integrate");
+
+    assert_eq!(
+        solver.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "a solver with no Kiva domains or drivers must not report Kiva ground work"
+    );
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn kiva_ground_counters_track_single_domain_steps_and_reset() {
+    let (mut solver, env, _info) = build_solver(
+        InterfacePath::DirectZone,
+        false,
+        InitializationKind::ApproximateHarmonic,
+        None,
+    )
+    .unwrap();
+    let p = ports();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    assert_eq!(
+        solver.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "a fresh solver starts with zeroed Kiva ground counters"
+    );
+
+    const STEPS: usize = 3;
+    for _ in 0..STEPS {
+        solver.prepare_inputs(&p, &env).expect("prepare");
+        solver.integrate(&p, &env, &mut out).expect("integrate");
+    }
+    let after = solver.kiva_ground_counters();
+    // Baseline per-step work on the single-domain fixture: one committed ADI
+    // advance and one coupled driver re-solve during prepare's input build
+    // (integrate adopts the prepared build). Debug-assertion builds capture
+    // one backup and copy the single domain before each advance so a failed
+    // step can restore its boundaries; release builds skip that capture.
+    let expected_captures = if cfg!(debug_assertions) { STEPS } else { 0 };
+    assert_eq!(
+        after.domain_advances, STEPS,
+        "one domain advance per stepped step"
+    );
+    assert_eq!(
+        after.coupled_driver_refreshes, STEPS,
+        "one coupled refresh per step's prepare input build"
+    );
+    assert_eq!(
+        after.backup_captures, expected_captures,
+        "debug-assertion builds capture once per step; release skips it"
+    );
+    assert_eq!(
+        after.backup_domain_copies, expected_captures,
+        "the single domain is copied once per capture"
+    );
+
+    // The reset surface is the assembly-time reference: `clone_with_state`
+    // runs the same reset that clears `ideal_capacity_counters`, so the
+    // cloned reference must carry zeroed Kiva ground counters.
+    let state = solver.state_vector().to_vec();
+    let reset = solver.clone_with_state(&state).expect("clone with state");
+    assert_eq!(
+        reset.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "the reset reference must zero every Kiva ground counter"
+    );
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
+    let (mut solver, env) = build_two_domain_cross_source_kiva_solver();
+    let p = ports();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    assert_eq!(
+        solver.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "a fresh solver starts with zeroed Kiva ground counters"
+    );
+
+    const STEPS: usize = 3;
+    for _ in 0..STEPS {
+        solver.prepare_inputs(&p, &env).expect("prepare");
+        solver.integrate(&p, &env, &mut out).expect("integrate");
+    }
+    let after = solver.kiva_ground_counters();
+    // Baseline per-step work on the two-slab cross-source fixture: both
+    // domains advance every step, and buoyancy rewrites the cross-source
+    // column, so prepare re-solves the coupled drivers three times (the
+    // outdoor-input seeding, the post-source re-solve, and the buoyancy
+    // projection) while integrate re-solves twice (its post-source re-solve
+    // and its buoyancy projection). The multi-domain step always captures a
+    // backup of both domains first.
+    assert_eq!(
+        after.domain_advances,
+        2 * STEPS,
+        "both domains advance per stepped step"
+    );
+    assert_eq!(
+        after.coupled_driver_refreshes,
+        5 * STEPS,
+        "three prepare re-solves plus two integrate re-solves per step"
+    );
+    assert_eq!(
+        after.backup_captures, STEPS,
+        "the multi-domain path captures a backup every step"
+    );
+    assert_eq!(
+        after.backup_domain_copies,
+        2 * STEPS,
+        "each capture copies both domains"
+    );
+
+    // The reset surface is the assembly-time reference: `clone_with_state`
+    // runs the same reset that clears `ideal_capacity_counters`, so the
+    // cloned reference must carry zeroed Kiva ground counters.
+    let state = solver.state_vector().to_vec();
+    let reset = solver.clone_with_state(&state).expect("clone with state");
+    assert_eq!(
+        reset.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "the reset reference must zero every Kiva ground counter"
+    );
 }

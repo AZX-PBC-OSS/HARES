@@ -78,6 +78,26 @@ struct GroundDomainBackup {
     outcome: StepOutcome,
 }
 
+/// Work counters for the Kiva ground path, compiled only for unit tests and
+/// the `profiling` feature so the default release layout is unchanged.
+#[cfg(any(test, feature = "profiling"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KivaGroundCounters {
+    /// Per-domain ADI advances that ran to completion (one per domain per
+    /// stepped step, including a domain whose step result was later rolled
+    /// back by a sibling domain's failure: the ADI work was performed).
+    pub domain_advances: usize,
+    /// Complete coupled Kiva driver temperature re-solves (each re-solves
+    /// every registered driver through the shared coupled system).
+    pub coupled_driver_refreshes: usize,
+    /// Backup captures of every domain's committed state into the rollback
+    /// buffers.
+    pub backup_captures: usize,
+    /// Domains copied into the rollback buffers by backup captures.
+    pub backup_domain_copies: usize,
+}
+
 /// Immutable post-construction lookup and weight tables shared by clones of a
 /// [`GroundSystem`]; only the domains and runtime buffers are per-instance.
 #[derive(Debug, Clone)]
@@ -126,6 +146,8 @@ impl Default for GroundSystem {
             has_cross_surface_sources: false,
             coupled_temperatures_buf: Vec::new(),
             coupled_rhs_buf: Vec::new(),
+            #[cfg(any(test, feature = "profiling"))]
+            counters: KivaGroundCounters::default(),
         }
     }
 }
@@ -143,6 +165,10 @@ pub(crate) struct GroundSystem {
     has_cross_surface_sources: bool,
     coupled_temperatures_buf: Vec<f64>,
     coupled_rhs_buf: Vec<f64>,
+    /// Work counters, compiled only for unit tests and the `profiling`
+    /// feature so the default release layout is unchanged.
+    #[cfg(any(test, feature = "profiling"))]
+    counters: KivaGroundCounters,
 }
 
 impl GroundSystem {
@@ -324,6 +350,8 @@ impl GroundSystem {
             has_cross_surface_sources,
             coupled_temperatures_buf,
             coupled_rhs_buf,
+            #[cfg(any(test, feature = "profiling"))]
+            counters: KivaGroundCounters::default(),
         })
     }
 
@@ -353,6 +381,20 @@ impl GroundSystem {
 
     pub(crate) fn has_cross_surface_sources(&self) -> bool {
         self.has_cross_surface_sources
+    }
+
+    /// Accumulated Kiva ground work counters. Available only to unit tests
+    /// and `profiling` builds; the default release layout carries no counters.
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn kiva_ground_counters(&self) -> KivaGroundCounters {
+        self.counters
+    }
+
+    /// Zero every Kiva ground work counter. Called from the solver's
+    /// assembly-time reference reset beside the ideal-capacity counters.
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn reset_kiva_ground_counters(&mut self) {
+        self.counters = KivaGroundCounters::default();
     }
 
     /// Re-solve the coupled Kiva driver temperatures from `state` and the
@@ -405,6 +447,10 @@ impl GroundSystem {
     /// Copy every domain's committed state into the preallocated rollback
     /// buffers without allocating.
     pub(crate) fn capture_backup(&mut self) -> Result<(), HaresError> {
+        #[cfg(any(test, feature = "profiling"))]
+        {
+            self.counters.backup_captures += 1;
+        }
         for (index, ((domain, backup), outcome)) in self
             .domains
             .iter()
@@ -437,6 +483,10 @@ impl GroundSystem {
                     })?;
             }
             backup.outcome = *outcome;
+            #[cfg(any(test, feature = "profiling"))]
+            {
+                self.counters.backup_domain_copies += 1;
+            }
         }
         Ok(())
     }
@@ -607,6 +657,10 @@ impl GroundSystem {
                 ))
             })?;
             self.last_outcomes[domain_idx] = outcome;
+            #[cfg(any(test, feature = "profiling"))]
+            {
+                self.counters.domain_advances += 1;
+            }
         }
         Ok(())
     }
@@ -861,7 +915,12 @@ impl GroundSystem {
             Ok(())
         })();
         self.coupled_rhs_buf = rhs;
-        result
+        result?;
+        #[cfg(any(test, feature = "profiling"))]
+        if !self.shared.kiva_drivers.is_empty() {
+            self.counters.coupled_driver_refreshes += 1;
+        }
+        Ok(())
     }
 }
 

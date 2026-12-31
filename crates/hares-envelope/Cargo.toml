@@ -24,9 +24,9 @@ chrono.workspace = true
 # module, so this crate's observe gate carries the leaf's.
 observe = ["hares-types/observe"]
 observe_detailed = ["observe"]
-# Exposes the thermal solver's ideal-capacity work counters to profiling
-# harnesses and tests. An empty gate: it changes no algorithm and is off in
-# the default release build, so the default solver layout is unchanged.
+# Exposes the thermal solver's work counters to profiling harnesses and
+# tests. An empty gate: it changes no algorithm and is off in the default
+# release build, so the default solver layout is unchanged.
 profiling = []
 
 [dev-dependencies]

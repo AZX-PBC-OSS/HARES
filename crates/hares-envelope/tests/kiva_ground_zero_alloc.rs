@@ -219,6 +219,8 @@ fn cross_source_kiva_refresh_and_late_delta_cycle_performs_zero_heap_allocations
     }
 
     let before = thread_allocations().expect("the test installs the counting allocator");
+    #[cfg(feature = "profiling")]
+    let counters_before = solver.kiva_ground_counters();
     for _ in 0..10 {
         solver.prepare_inputs(&empty_ports, &env).expect("prepare");
         let capacity = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
@@ -236,6 +238,13 @@ fn cross_source_kiva_refresh_and_late_delta_cycle_performs_zero_heap_allocations
         solver
             .integrate(&empty_ports, &env, &mut out)
             .expect("integrate");
+        // Reading the profiling-gated counters inside the measured bracket
+        // proves the increments and the read itself stay allocation-free.
+        #[cfg(feature = "profiling")]
+        assert!(
+            solver.kiva_ground_counters().domain_advances > counters_before.domain_advances,
+            "the measured steps must commit Kiva ground advances"
+        );
     }
     let after = thread_allocations().expect("the test installs the counting allocator");
     let allocations = after - before;

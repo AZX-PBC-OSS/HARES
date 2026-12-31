@@ -90,6 +90,8 @@ use crate::state_space::{
     WoodburyScratch,
 };
 
+#[cfg(any(test, feature = "profiling"))]
+pub use ground::KivaGroundCounters;
 use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
 use infiltration::{
     InfiltrationCoupling, apply_infiltration_and_ventilation,
@@ -1778,6 +1780,7 @@ impl ThermalSolver {
         #[cfg(any(test, feature = "profiling"))]
         {
             self.ideal_capacity_counters = IdealCapacityCounters::default();
+            self.ground_system.reset_kiva_ground_counters();
         }
         self.last_prepared_natural_vent_flow_m3_s = 0.0;
         self.last_prepared_duct_step_context =
@@ -2260,6 +2263,18 @@ impl ThermalSolver {
     #[must_use]
     pub fn ideal_capacity_counters(&self) -> IdealCapacityCounters {
         self.ideal_capacity_counters
+    }
+
+    /// Accumulated Kiva ground work counters: completed per-domain ADI
+    /// advances, including advances later rolled back when a sibling domain
+    /// fails, coupled Kiva driver temperature re-solves, and rollback backup
+    /// captures (with the domains copied per capture). Available only to unit
+    /// tests and `profiling` builds; the default release layout carries no
+    /// counters.
+    #[cfg(any(test, feature = "profiling"))]
+    #[must_use]
+    pub fn kiva_ground_counters(&self) -> KivaGroundCounters {
+        self.ground_system.kiva_ground_counters()
     }
 
     /// Returns true when the zone's most recent `solve_ideal_capacity_for_target`

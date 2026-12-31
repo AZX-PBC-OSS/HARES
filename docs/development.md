@@ -409,6 +409,16 @@ times output finalisation, and accumulates per-actor scheduler-entry
 totals over the run, all reported by `Dwelling::profiling_summary()`
 (and `PyDwelling.profiling_summary()` in Python builds).
 
+It also exposes work counters on the envelope solver:
+`ThermalSolver::kiva_ground_counters()` returns a `KivaGroundCounters`
+value accumulating completed per-domain Kiva ADI advances, including
+advances later rolled back when a sibling domain fails, coupled Kiva
+driver temperature re-solves, and rollback backup captures (with the
+domains copied per capture). Like the timing phases,
+the counters exist only in `profiling` builds and unit tests
+(`cfg(any(test, feature = "profiling"))`), so default release builds
+carry no counter state and their layout and outputs are unchanged.
+
 ```bash
 cargo build --release -F profiling
 ```
