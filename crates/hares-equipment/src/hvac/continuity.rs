@@ -894,7 +894,7 @@ mod tests {
         hvac.runtime.time_at_current_speed_s = 300.0;
         hvac.runtime.prev_zone_temp_c = Some(19.0);
         hvac.runtime.dr_setpoint_offset_c = 1.5;
-        hvac.runtime.ideal_capacity_signal_arrived = true;
+        hvac.runtime.ideal_capacity_request_w = Some(0.0);
         hvac.runtime.heating_capacity_fractions = vec![0.5];
         hvac.runtime.cooling_capacity_fractions = vec![0.5];
         hvac.control.max_capacity_fraction = 0.3;
@@ -987,7 +987,7 @@ mod tests {
         assert_eq!(hvac.runtime.time_at_current_speed_s, 0.0);
         assert_eq!(hvac.runtime.prev_zone_temp_c, None);
         assert_eq!(hvac.runtime.dr_setpoint_offset_c, 0.0);
-        assert!(!hvac.runtime.ideal_capacity_signal_arrived);
+        assert!(hvac.runtime.ideal_capacity_request_w.is_none());
         assert!(hvac.runtime.heating_capacity_fractions.is_empty());
         assert!(hvac.runtime.cooling_capacity_fractions.is_empty());
         assert_eq!(hvac.control.max_capacity_fraction, 1.0);

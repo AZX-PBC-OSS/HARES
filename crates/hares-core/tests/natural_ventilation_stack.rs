@@ -2699,3 +2699,138 @@ fn sixty_second_ideal_capacity_delivery_governs_window_closure() {
         "the load-restored positive delivery must close the windows again"
     );
 }
+
+/// On a warming morning after a heating step, a simple heating unit's
+/// thermostat remains latched in `Heating` at the 20 C setpoint (below its
+/// deadband turn-off), so Step 1c previews a direct heating call and closes
+/// the operable windows. When warm outdoor air and solar gains then make the
+/// closed-window ideal-capacity solve return zero heat, Step 2 dispatches
+/// `IdealCapacity(0 W)` from SolverFeedback with no actor touching indoor
+/// HVAC. Step 2a/2c must not reuse the pre-solver preview to leave the
+/// windows closed while the unit delivers nothing.
+#[test]
+fn zero_ideal_request_reopens_windows_after_early_heating_call_preview() {
+    let toml = r#"
+building_id = 1
+
+[simulation]
+start_time = "2024-06-21T08:00:00Z"
+time_res = 3600
+duration = 21600
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "ElectricResistance"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[weather]
+outdoor_temp_c = 19.0
+diurnal_amplitude_c = 12.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 4.0
+occupants_present = true
+
+[[windows]]
+id = "win-1"
+area_m2 = 6.0
+azimuth_deg = 180.0
+u_factor_w_m2_k = 3.0
+shgc = 0.7
+attached_to_wall_id = "wall-south"
+fraction_operable = 0.67
+
+[natural_ventilation]
+mode = "forced_open"
+open_fraction = 1.0
+close_on_hvac = true
+"#;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("zero_ideal_interlock.toml");
+    std::fs::write(&path, toml).expect("write synthetic zero-ideal interlock TOML");
+    let mut dwelling = Dwelling::from_toml_config(&path)
+        .expect("the synthetic zero-ideal interlock dwelling builds");
+
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().equipment_type == "Electric Baseboard"),
+        "expected a ductless Electric Baseboard indoor heating unit"
+    );
+
+    // Advance through the cool-morning heating steps so the baseboard's
+    // thermostat is latched in `Heating` at the 20 C setpoint (below its
+    // deadband turn-off) entering the first warm step where the closed-window
+    // ideal solve drops to zero.
+    let mut saw_prior_heating_step = false;
+    let mut zero_request_step = None;
+    for _ in 0..6 {
+        let step = dwelling.step().expect("morning transition step succeeds");
+        let flow = dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s();
+        if step.hvac_heating_w > 0.0 {
+            assert_eq!(
+                flow, 0.0,
+                "active heating steps must keep the interlocked windows closed"
+            );
+            saw_prior_heating_step = true;
+            continue;
+        }
+        if saw_prior_heating_step {
+            zero_request_step = Some((step, flow));
+            break;
+        }
+    }
+
+    let (step, flow) = zero_request_step
+        .expect("the warming morning must transition from active heating to a zero-request step");
+    let outdoor_temp_c = dwelling.latest_env().weather.outdoor_temp_c;
+    assert!(
+        outdoor_temp_c > 25.0,
+        "outdoor air ({outdoor_temp_c} C) must exceed the 20 C heating setpoint so opening the \
+         windows neither induces a heating load nor lacks a stack temperature difference"
+    );
+    assert_eq!(
+        step.hvac_heating_w, 0.0,
+        "the zero ideal-capacity request must hold off heating delivery"
+    );
+    assert_eq!(
+        step.hvac_cooling_w, 0.0,
+        "no cooling runs on the zero-request heating step"
+    );
+    assert!(
+        flow > 0.0,
+        "a zero ideal-capacity request that holds off heating delivery must reopen the \
+         interlocked windows rather than leaving them closed from the pre-solver preview"
+    );
+
+    #[cfg(feature = "observe")]
+    {
+        let gains = dwelling.thermal_solver().component_gains();
+        assert!(
+            !gains.natural_ventilation_hvac_interlocked,
+            "the zero-request step must not remain marked HVAC-interlocked"
+        );
+        assert!(
+            !gains.natural_ventilation_hvac_delivery_call,
+            "the zero-request step must not report an active HVAC delivery call"
+        );
+    }
+}

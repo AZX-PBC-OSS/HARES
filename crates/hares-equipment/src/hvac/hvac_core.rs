@@ -536,12 +536,14 @@ pub struct HvacRuntimeState {
     /// step without mutating `runtime_setpoints` (which is reserved for
     /// `ThermalSetpoint`/`ThermalSetpointDelta` signals).
     pub dr_setpoint_offset_c: f64,
-    /// Whether an `IdealCapacity` signal arrived for the current step.
-    /// Simple heating equipment uses this transient flag to distinguish a
-    /// solver-driven step from a standalone direct call. Not checkpointed:
-    /// each equipment step clears it on every exit path, and restore/reset
-    /// clear it so a previous run cannot leak an arrival.
-    pub ideal_capacity_signal_arrived: bool,
+    /// The arrived `IdealCapacity` solver request in watts, `None` when no
+    /// signal arrived for the current step. Simple heating equipment records
+    /// it when the signal arrives, and both the preview's zero-request hold-off
+    /// and the committing duty preservation read this single transient to tell
+    /// a solver-driven step from a standalone direct call. Not checkpointed:
+    /// each simple-heating step clears it on every exit path, and restore/reset
+    /// clear it so a previous run cannot leak a request.
+    pub ideal_capacity_request_w: Option<f64>,
     /// The capacity-fraction caches ([`capacity_fractions_for`]'s output
     /// for the config's heating and cooling capacity lists): config-frozen
     /// data. The equipment-specific inits set the capacity lists after
@@ -685,7 +687,7 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
-        self.runtime.ideal_capacity_signal_arrived = false;
+        self.runtime.ideal_capacity_request_w = None;
     }
 
     /// Resets every elapsed equipment-local timer, shared control baseline
@@ -708,7 +710,7 @@ impl HvacEquipment {
         self.runtime.time_at_current_speed_s = 0.0;
         self.runtime.prev_zone_temp_c = None;
         self.runtime.dr_setpoint_offset_c = 0.0;
-        self.runtime.ideal_capacity_signal_arrived = false;
+        self.runtime.ideal_capacity_request_w = None;
         self.runtime.heating_capacity_fractions.clear();
         self.runtime.cooling_capacity_fractions.clear();
         self.control.max_capacity_fraction = 1.0;
@@ -934,7 +936,7 @@ impl HvacEquipment {
                 time_at_current_speed_s: 0.0,
                 prev_zone_temp_c: None,
                 dr_setpoint_offset_c: 0.0,
-                ideal_capacity_signal_arrived: false,
+                ideal_capacity_request_w: None,
                 heating_capacity_fractions: Vec::new(),
                 cooling_capacity_fractions: Vec::new(),
             },

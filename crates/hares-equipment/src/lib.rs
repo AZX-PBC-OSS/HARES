@@ -1070,12 +1070,18 @@ pub trait Equipment: Send + Sync {
     /// the step's prepared or committed control state.
     ///
     /// Returns `true` iff the unit currently has a direct call (thermostat
-    /// call, humidistat call, or forced-On override), evaluating the same
-    /// eligibility gates the committing Step 2a [`Self::update_control`]
+    /// call, humidistat call, or forced-On override). Evaluation applies the
+    /// same eligibility gates the committing Step 2a [`Self::update_control`]
     /// applies without mutating any FSM, deadband, lockout, economizer, or
-    /// humidistat state. Step 1c reads the prepared state; the interlock's
-    /// post-commit reconciliation reads the committed state. A non-HVAC unit
-    /// returns `false`. Multi-target equipment also returns `false` here:
+    /// humidistat state.
+    /// Step 1c reads the prepared state; the interlock's post-commit
+    /// reconciliation reads the committed state. Heating units whose
+    /// committing delivery an arrived ideal-capacity request can suppress
+    /// (the simple heating units and the heat-pump heater) also hold the
+    /// preview off on such a request; the cooling units and ideal HVAC
+    /// preview the call alone and leave an arrived request's hold-off to
+    /// the committing pass. A non-HVAC unit returns `false`. Multi-target
+    /// equipment also returns `false` here:
     /// its per-head delivery is evaluated after the joint solve through
     /// [`Self::ideal_capacity_has_delivery_for_zone`], not through this
     /// scalar direct-call preview.

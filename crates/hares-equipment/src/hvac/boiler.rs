@@ -549,7 +549,7 @@ impl Equipment for ElectricBoiler {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
@@ -980,7 +980,7 @@ impl Equipment for ElectricBoiler {
         // switch time also restores the min-on/min-off clock's start.
         self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         // The moment's assembled base restores with the draw it un-scales;
         // a non-finite or non-positive report is no base.
@@ -1070,11 +1070,7 @@ impl Equipment for ElectricBoiler {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
-            SimpleHeatingPreviewInputs {
-                fan_power_w: 0.0,
-                served_full_on_sensible_w: 0.0,
-                ideal_capacity_w: None,
-            },
+            SimpleHeatingPreviewInputs::ductless(),
         )
     }
 
@@ -1429,7 +1425,7 @@ impl Equipment for GasBoiler {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
@@ -1865,7 +1861,7 @@ impl Equipment for GasBoiler {
         // switch time also restores the min-on/min-off clock's start.
         self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
@@ -1953,11 +1949,7 @@ impl Equipment for GasBoiler {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
-            SimpleHeatingPreviewInputs {
-                fan_power_w: 0.0,
-                served_full_on_sensible_w: 0.0,
-                ideal_capacity_w: None,
-            },
+            SimpleHeatingPreviewInputs::ductless(),
         )
     }
 
@@ -3829,6 +3821,101 @@ mod tests {
         }
     }
 
+    /// An arrived zero ideal request holds both boiler classes off: the
+    /// preview reports no call and the committed step delivers no heat, while
+    /// a positive request keeps the preview and the committed delivery in step.
+    #[test]
+    fn zero_ideal_request_holds_off_boiler_preview_and_step() {
+        for (class, cfg) in [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(8_000.0, 0.8)),
+        ] {
+            let environment = env(18.0);
+            for (request_w, expected_call) in [(0.0, false), (4_000.0, true)] {
+                let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                eq.prepare_control(&environment);
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request_w,
+                    degraded: false,
+                })
+                .unwrap();
+
+                assert_eq!(
+                    eq.preview_hvac_call(&environment),
+                    expected_call,
+                    "{class}: request {request_w} W preview"
+                );
+                eq.update_control(&environment);
+                let mut ports = PortSlots {
+                    thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                    fluid: vec![hares_types::FluidAccumulator::new(
+                        LoopId(1),
+                        FluidType::Water,
+                    )],
+                    ..PortSlots::default()
+                };
+                eq.step(&environment, Duration::from_secs(60), &mut ports)
+                    .unwrap();
+                assert_eq!(
+                    eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap() > 0.0,
+                    expected_call,
+                    "{class}: request {request_w} W stepped delivery"
+                );
+            }
+        }
+    }
+
+    /// A forced `Heating` override re-arms full duty in the committing control
+    /// pass, so the preview keeps reporting a call beside an arrived zero
+    /// request and the step delivers at full rated output.
+    #[test]
+    fn forced_heating_override_keeps_boiler_call_beside_zero_ideal_request() {
+        for (class, cfg) in [
+            ("Electric Boiler", eb_config(8_000.0, 1.0)),
+            ("Gas Boiler", gb_config(8_000.0, 0.8)),
+        ] {
+            let environment = env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.prepare_control(&environment);
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Heating,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 0.0,
+                degraded: false,
+            })
+            .unwrap();
+
+            assert!(
+                eq.preview_hvac_call(&environment),
+                "{class}: the forced heating override keeps the boiler call active"
+            );
+            assert_eq!(
+                eq.update_control(&environment),
+                OperatingMode::Heating,
+                "{class}"
+            );
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                fluid: vec![hares_types::FluidAccumulator::new(
+                    LoopId(1),
+                    FluidType::Water,
+                )],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            assert_eq!(
+                eq.telemetry().get(tk::THERMAL_OUTPUT_W),
+                Some(8_000.0),
+                "{class}: the forced heating commit must deliver rated output"
+            );
+        }
+    }
+
     #[test]
     fn test_supply_temp_glycol_vs_water() {
         const CAPACITY_W: f64 = 8_000.0;
@@ -4757,16 +4844,16 @@ mod tests {
         }
     }
 
-    /// The transient arrival flag is consumed by a successful step and is
+    /// The transient ideal request is consumed by a successful step and is
     /// cleared on the early control-error exit, checkpoint restore, and the
     /// warm-up stochastic reset for both boiler variants.
     #[test]
-    fn boiler_arrival_flag_clears_on_step_error_restore_and_reset() {
+    fn boiler_ideal_request_clears_on_step_error_restore_and_reset() {
         let environment = env(18.0);
-        macro_rules! assert_flag_clears {
+        macro_rules! assert_request_clears {
             ($eq:expr) => {{
                 let eq = &mut $eq;
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.step(
                     &environment,
                     Duration::from_secs(60),
@@ -4774,12 +4861,12 @@ mod tests {
                 )
                 .unwrap();
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "a completed step must consume the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "a completed step must consume the ideal request"
                 );
 
                 let state = eq.save_state().unwrap();
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.hvac
                     .record_control_error(HaresError::Equipment("parked test error".to_string()));
                 assert!(
@@ -4792,27 +4879,27 @@ mod tests {
                     "the parked control error must fail the step"
                 );
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "the early control-error exit must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "the early control-error exit must clear the ideal request"
                 );
 
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.hvac.control_forced_off = true;
                 eq.load_state(&state).unwrap();
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "checkpoint restore must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "checkpoint restore must clear the ideal request"
                 );
                 assert!(
                     !eq.hvac.control_forced_off,
                     "checkpoint restore must clear the prepared forced-off cache"
                 );
 
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 Equipment::reset_stochastic_state(eq);
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "the warm-up reset must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "the warm-up reset must clear the ideal request"
                 );
             }};
         }
@@ -4820,12 +4907,12 @@ mod tests {
         let electric_cfg = eb_config(8_000.0, 1.0);
         let mut electric = ElectricBoiler::new(electric_cfg.clone());
         electric.init(&electric_cfg, &environment).unwrap();
-        assert_flag_clears!(electric);
+        assert_request_clears!(electric);
 
         let gas_cfg = gb_config(10_000.0, 0.8);
         let mut gas = GasBoiler::new(gas_cfg.clone());
         gas.init(&gas_cfg, &environment).unwrap();
-        assert_flag_clears!(gas);
+        assert_request_clears!(gas);
     }
 
     #[test]
@@ -5566,7 +5653,7 @@ mod tests {
                 replacement.hvac.thermostat_fsm.min_off_time_s = 180.0;
                 replacement.hvac.thermostat_fsm.mode = ThermostatMode::Heating;
                 replacement.hvac.runtime.duty_cycle = 0.8;
-                replacement.hvac.runtime.ideal_capacity_signal_arrived = true;
+                replacement.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 replacement.hvac.control.max_capacity_fraction = 0.3;
                 replacement.operating_mode = OperatingMode::Heating;
                 replacement.run_time_s = 600.0;
@@ -5611,7 +5698,7 @@ mod tests {
                 );
                 assert_eq!(replacement.hvac.runtime.duty_cycle, 0.0, "{}", $label);
                 assert!(
-                    !replacement.hvac.runtime.ideal_capacity_signal_arrived,
+                    replacement.hvac.runtime.ideal_capacity_request_w.is_none(),
                     "{}",
                     $label
                 );

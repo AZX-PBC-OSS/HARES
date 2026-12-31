@@ -49,7 +49,7 @@ fn hvac_continuity_resets_heat_pump_timers_and_keeps_configured_bounds() {
     replacement.core.hvac.runtime.last_speed_frac = 0.5;
     replacement.core.hvac.runtime.prev_zone_temp_c = Some(20.0);
     replacement.core.hvac.runtime.dr_setpoint_offset_c = 1.2;
-    replacement.core.hvac.runtime.ideal_capacity_signal_arrived = true;
+    replacement.core.hvac.runtime.ideal_capacity_request_w = Some(0.0);
     replacement.core.hvac.runtime.heating_capacity_fractions = vec![0.5];
     replacement.core.hvac.runtime.cooling_capacity_fractions = vec![0.5];
     replacement.core.hvac.control.max_capacity_fraction = 0.3;
@@ -128,7 +128,14 @@ fn hvac_continuity_resets_heat_pump_timers_and_keeps_configured_bounds() {
     assert_eq!(replacement.core.hvac.runtime.last_speed_frac, 0.0);
     assert_eq!(replacement.core.hvac.runtime.prev_zone_temp_c, None);
     assert_eq!(replacement.core.hvac.runtime.dr_setpoint_offset_c, 0.0);
-    assert!(!replacement.core.hvac.runtime.ideal_capacity_signal_arrived);
+    assert!(
+        replacement
+            .core
+            .hvac
+            .runtime
+            .ideal_capacity_request_w
+            .is_none()
+    );
     assert!(
         replacement
             .core

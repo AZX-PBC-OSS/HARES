@@ -425,7 +425,7 @@ pub fn update_heating_control(
     // control reads are complete.
     let result = match hvac.update_mode_at_current_schedule(env) {
         Ok(super::thermostat::ThermostatMode::Heating) => {
-            hvac.runtime.duty_cycle = if hvac.runtime.ideal_capacity_signal_arrived {
+            hvac.runtime.duty_cycle = if hvac.runtime.ideal_capacity_request_w.is_some() {
                 hvac.runtime.duty_cycle.clamp(0.0, 1.0)
             } else {
                 1.0
@@ -433,7 +433,7 @@ pub fn update_heating_control(
             Ok(OperatingMode::Heating)
         }
         Ok(_) => {
-            if hvac.control_forced_off || !hvac.runtime.ideal_capacity_signal_arrived {
+            if hvac.control_forced_off || hvac.runtime.ideal_capacity_request_w.is_none() {
                 hvac.runtime.duty_cycle = 0.0;
             }
             Ok(OperatingMode::Off)
@@ -451,8 +451,8 @@ pub fn update_heating_control(
 /// `capacity_w` is interpreted as post-DSE delivered heating capacity [W]. The
 /// control inverts the effective duct DSE to recover the pre-DSE capacity the
 /// unit must generate, then converts that to a duty-cycle fraction against the
-/// rated thermal capacity. Receipt also sets the transient arrival flag so
-/// the control pass preserves the solver duty. A `forced_off` unit (a zero
+/// rated thermal capacity. Receipt also records the transient request so the
+/// control pass preserves the solver duty. A `forced_off` unit (a zero
 /// declared fraction, a forced mode override, a GridEmergency shed, a
 /// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
 /// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
@@ -470,7 +470,7 @@ pub fn apply_simple_heating_ideal_capacity_control(
             hvac.pre_dse_capacity_w(*capacity_w).max(0.0) / rated_capacity_w
         };
         hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
-        hvac.runtime.ideal_capacity_signal_arrived = true;
+        hvac.runtime.ideal_capacity_request_w = Some(*capacity_w);
         hvac.runtime.duty_cycle = duty.clamp(0.0, 1.0);
     }
 }
@@ -563,15 +563,27 @@ pub fn simple_heating_ideal_forced_off(
     dr_level == hares_types::DRLevel::GridEmergency
 }
 
-/// Inputs for the dynamic-duct composition of a simple heating preview.
+/// The duct-side terms of a simple heating preview; the arrived ideal solver
+/// request is read from the unit's runtime state by
+/// [`preview_simple_heating_call`].
 #[derive(Clone, Copy)]
 pub struct SimpleHeatingPreviewInputs {
     /// Rated indoor blower heat at full duty [W].
     pub fan_power_w: f64,
     /// Full-on coil and blower heat after voltage and bus-availability response [W].
     pub served_full_on_sensible_w: f64,
-    /// Arrived ideal solver request [W], when one is pending.
-    pub ideal_capacity_w: Option<f64>,
+}
+
+impl SimpleHeatingPreviewInputs {
+    /// Inputs for a ductless simple heating unit (baseboard, boiler): no
+    /// indoor blower and no duct-distributed coil delivery.
+    #[must_use]
+    pub const fn ductless() -> Self {
+        Self {
+            fan_power_w: 0.0,
+            served_full_on_sensible_w: 0.0,
+        }
+    }
 }
 
 /// Pure Step 1c preview of a simple heating unit's direct call, matching the
@@ -582,10 +594,12 @@ pub struct SimpleHeatingPreviewInputs {
 /// period, a forced `Off`, a GridEmergency shed, a conditioned-zone safety
 /// cutoff, a zero space fraction, or a non-positive rated capacity returns
 /// `false`; otherwise the forced `Heating`/`On` override or thermostat's
-/// prepared mode decides. Evaluation uses full duty unless an arrived
-/// `ideal_capacity_w` request drives the dynamic-duct inverse. Dynamic ducts
-/// additionally require the committed forward model to deliver positive net
-/// heat; a missing or invalid duct context fails closed.
+/// prepared mode decides. An arrived ideal request that authorizes no heat
+/// (zero, wrong-sign, or non-finite) returns `false` unless a forced
+/// `Heating`/`On` override re-arms full duty in the committing pass on a
+/// ductless unit. Otherwise a ductless unit calls at full duty, and dynamic
+/// ducts additionally require the committed forward model to deliver positive
+/// net heat; a missing or invalid duct context fails closed.
 #[must_use]
 pub fn preview_simple_heating_call(
     hvac: &HvacEquipment,
@@ -636,14 +650,20 @@ pub fn preview_simple_heating_call(
     if !called {
         return false;
     }
+    let request_w = hvac.runtime.ideal_capacity_request_w;
+    let request_holds_off =
+        request_w.is_some_and(|request_w| !request_w.is_finite() || request_w <= f64::EPSILON);
     if !hvac.dynamic_ducts_active() {
-        return true;
+        // A forced `Heating`/`On` override re-arms full duty in the committing
+        // control pass, so its preview stays a call; otherwise an arrived
+        // request that authorizes no heat leaves the committed duty at zero.
+        return forced_heating || !request_holds_off;
+    }
+    if request_holds_off {
+        return false;
     }
     let full_on_sensible_w = rated_capacity_w + inputs.fan_power_w;
-    if let Some(request_w) = inputs.ideal_capacity_w {
-        if request_w <= f64::EPSILON {
-            return false;
-        }
+    if let Some(request_w) = request_w {
         return simple_heating_dynamic_request_delivery(
             hvac,
             env,
@@ -1214,7 +1234,7 @@ mod tests {
 
             let mut arrived = HvacEquipment::new(eq_type, ZoneId(1));
             arrived.runtime.duty_cycle = 0.3;
-            arrived.runtime.ideal_capacity_signal_arrived = true;
+            arrived.runtime.ideal_capacity_request_w = Some(0.0);
             assert_eq!(
                 update_heating_control(&mut arrived, &cold, "test").unwrap(),
                 OperatingMode::Heating,
@@ -1226,7 +1246,7 @@ mod tests {
             );
 
             arrived.runtime.duty_cycle = 1.4;
-            arrived.runtime.ideal_capacity_signal_arrived = true;
+            arrived.runtime.ideal_capacity_request_w = Some(0.0);
             assert_eq!(
                 update_heating_control(&mut arrived, &cold, "test").unwrap(),
                 OperatingMode::Heating,
@@ -1239,7 +1259,7 @@ mod tests {
 
             let mut arrived_off = HvacEquipment::new(eq_type, ZoneId(1));
             arrived_off.runtime.duty_cycle = 0.3;
-            arrived_off.runtime.ideal_capacity_signal_arrived = true;
+            arrived_off.runtime.ideal_capacity_request_w = Some(0.0);
             assert_eq!(
                 update_heating_control(&mut arrived_off, &warm, "test").unwrap(),
                 OperatingMode::Off,
@@ -1268,7 +1288,7 @@ mod tests {
             10_000.0,
             false,
         );
-        assert!(hvac.runtime.ideal_capacity_signal_arrived);
+        assert_eq!(hvac.runtime.ideal_capacity_request_w, Some(5_000.0));
         assert!((hvac.runtime.duty_cycle - 0.5).abs() < 1e-12);
 
         let mut forced = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
@@ -1282,7 +1302,7 @@ mod tests {
             10_000.0,
             true,
         );
-        assert!(forced.runtime.ideal_capacity_signal_arrived);
+        assert_eq!(forced.runtime.ideal_capacity_request_w, Some(5_000.0));
         assert_eq!(forced.runtime.duty_cycle, 0.0);
     }
 

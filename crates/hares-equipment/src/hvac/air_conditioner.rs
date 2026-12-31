@@ -12850,7 +12850,7 @@ mod tests {
                 core.hvac.thermostat_fsm.min_off_time_s = 180.0;
                 core.hvac.thermostat_fsm.mode = ThermostatMode::Cooling;
                 core.hvac.runtime.duty_cycle = 0.8;
-                core.hvac.runtime.ideal_capacity_signal_arrived = true;
+                core.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 core.hvac.control.max_capacity_fraction = 0.3;
                 core.operating_mode = OperatingMode::Cooling;
                 core.run_time_s = 600.0;
@@ -12932,7 +12932,7 @@ mod tests {
                 );
                 assert_eq!(core.hvac.runtime.duty_cycle, 0.0, "{}", $label);
                 assert!(
-                    !core.hvac.runtime.ideal_capacity_signal_arrived,
+                    core.hvac.runtime.ideal_capacity_request_w.is_none(),
                     "{}",
                     $label
                 );
