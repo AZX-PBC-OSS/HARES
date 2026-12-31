@@ -675,18 +675,18 @@ pub fn preview_simple_heating_call(
         return false;
     }
     let full_on_sensible_w = rated_capacity_w + inputs.fan_power_w;
-    if let Some(request_w) = request_w {
-        if !request_holds_off {
-            return simple_heating_dynamic_request_delivery(
-                hvac,
-                env,
-                full_on_sensible_w,
-                inputs.served_full_on_sensible_w,
-                request_w,
-                hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
-            )
-            .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
-        }
+    if let Some(request_w) = request_w
+        && !request_holds_off
+    {
+        return simple_heating_dynamic_request_delivery(
+            hvac,
+            env,
+            full_on_sensible_w,
+            inputs.served_full_on_sensible_w,
+            request_w,
+            hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
+        )
+        .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
     }
     simple_heating_full_on_dynamic_delivery_w(
         hvac,

@@ -1116,13 +1116,20 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    // The solve is deferred to the pre-thermal refresh so it
-                    // runs once against the current non-HVAC ports instead of
-                    // being repeated after independent equipment steps. The
-                    // refresh also owns the open-window delivery latch, so it
-                    // can close the windows and re-solve before thermal
-                    // delivery.
-                    self.ideal_capacity_solve_deferred = true;
+                    // When the predictive interlock already closed the windows
+                    // the early solve runs before dispatch so the Step 1f
+                    // solver-feedback decision can drive the Step 2a preview
+                    // re-evaluation; otherwise the solve is deferred to the
+                    // pre-thermal refresh so it runs once against the current
+                    // non-HVAC ports. The refresh also owns the open-window
+                    // delivery latch, so it can close the windows and re-solve
+                    // before thermal delivery.
+                    let interlock_consumes_solve = nv_closes && close_windows;
+                    if interlock_consumes_solve {
+                        d.solver_feedback_actor
+                            .collect_and_solve(&d.equipment, &mut d.thermal_solver)?;
+                    }
+                    self.ideal_capacity_solve_deferred = !interlock_consumes_solve;
                     // Step 1f: decide and queue solver feedback signals. The
                     // open-window delivery latch lives in the pre-thermal
                     // refresh, after the deferred solve has read the current

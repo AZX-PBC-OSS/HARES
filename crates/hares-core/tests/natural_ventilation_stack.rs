@@ -2723,6 +2723,9 @@ fn sixty_second_ideal_capacity_delivery_governs_window_closure() {
 /// windows closed while the unit delivers nothing.
 #[test]
 fn zero_ideal_request_reopens_windows_after_early_heating_call_preview() {
+    // The exact interior-exchange physics ends the heating call earlier than
+    // the legacy model, so a 16 C mean keeps the prior heating step and puts
+    // the zero-request step above 25 C.
     let toml = r#"
 building_id = 1
 
@@ -2746,7 +2749,7 @@ fuel = "electricity"
 heating_capacity_kbtu_h = 30.0
 
 [weather]
-outdoor_temp_c = 19.0
+outdoor_temp_c = 16.0
 diurnal_amplitude_c = 12.0
 dew_point_c = 8.0
 rel_humidity_pct = 50.0
