@@ -37,9 +37,17 @@ mod denver_offset;
     feature = "observe",
     any(debug_assertions, feature = "observe_detailed")
 ))]
+#[path = "support/ochre_hold.rs"]
+mod ochre_hold;
+
+#[cfg(all(
+    feature = "observe",
+    any(debug_assertions, feature = "observe_detailed")
+))]
 #[cfg(test)]
 mod tests {
     use super::denver_offset::denver_offset;
+    use super::ochre_hold::{HeldWeatherFiles, denver_hourly_epw};
     use hares_core::DwellingSettings;
     use hares_input::{DefaultsSource, InputSource, WeatherInput};
     use std::collections::BTreeMap;
@@ -67,7 +75,11 @@ mod tests {
         project_root().join(format!("tests/fixtures/conditioned_{mode}/{scenario}"))
     }
 
-    fn beopt_conditioned_config(scenario: &str, csv_path: PathBuf) -> DwellingConfig {
+    fn beopt_conditioned_config(
+        scenario: &str,
+        csv_path: PathBuf,
+        weather_path: PathBuf,
+    ) -> DwellingConfig {
         // Both HARES and OCHRE treat timestamps as local time internally --
         // .hour() is used directly for schedule evaluation regardless of offset.
         // We use Denver's real offset for clarity, but only the wall-clock
@@ -94,13 +106,7 @@ mod tests {
             schedule: Some(InputSource::Path(
                 examples_dir().join("BEopt_example_schedule.csv"),
             )),
-            weather: WeatherInput::Path(
-                // The OCHRE reference's zero-order hold of the weather, prepared
-                // by the Python adapter's hold_weather and committed: this test
-                // compares against OCHRE output, so it reads the held file
-                // instead of asking the engine for an override.
-                project_root().join("tests/fixtures/ochre_hold/USA_CO_Denver_60s.epw"),
-            ),
+            weather: WeatherInput::Path(weather_path),
             defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(
                 SimulationConfig {
@@ -364,7 +370,16 @@ mod tests {
             .path()
             .join(format!("hares_conditioned_{mode_name}_{scenario}.csv"));
 
-        let config = beopt_conditioned_config(scenario, csv_path.clone());
+        // The OCHRE reference's zero-order hold of the weather, generated on
+        // demand by the shared helper and kept alive for the whole run: this
+        // test compares against OCHRE output, so it reads the held file
+        // instead of asking the engine for an override.
+        let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+        let weather_path = held_weather
+            .path(&denver_hourly_epw(), 60)
+            .expect("the 60 s OCHRE hold of the Denver weather generates")
+            .to_path_buf();
+        let config = beopt_conditioned_config(scenario, csv_path.clone(), weather_path);
         let n_steps = {
             let dur = config.settings.sim_config.duration;
             let res = config.settings.sim_config.time_res;

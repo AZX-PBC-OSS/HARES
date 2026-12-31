@@ -7,7 +7,7 @@ import pytest
 from hares import Fleet
 
 ROOT = Path(__file__).resolve().parents[2]
-CZ4A_TYPICAL_EPW = ROOT / "tests" / "fixtures" / "parity" / "cz4a_ashp_hpwh" / "weather.epw"
+SHARED_DENVER_EPW = ROOT / "data" / "examples" / "USA_CO_Denver.epw"
 
 _RESSTOCK_HPXML = """<?xml version="1.0" encoding="UTF-8"?>
 <HPXML xmlns="http://hpxmlonline.com/2023/09" schemaVersion="4.0">
@@ -61,7 +61,7 @@ def test_fleet_from_resstock_accepts_2024_2(tmp_path: Path) -> None:
     _write_extracted_building(tmp_path, 12345)
     weather_dir = tmp_path / "weather"
     weather_dir.mkdir()
-    (weather_dir / "G0900090.epw").write_bytes(CZ4A_TYPICAL_EPW.read_bytes())
+    (weather_dir / "G0900090.epw").write_bytes(SHARED_DENVER_EPW.read_bytes())
 
     fleet = Fleet.from_resstock(
         str(metadata),

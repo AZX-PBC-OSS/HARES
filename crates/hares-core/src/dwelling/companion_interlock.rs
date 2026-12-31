@@ -564,7 +564,7 @@ mod tests {
             let config = crate::DwellingConfig {
                 hpxml: InputSource::Path(home.join("building.xml")),
                 schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-                weather: WeatherInput::Path(home.join("weather.epw")),
+                weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: crate::DwellingSettings::new(sim_config, None, 1, None),
                 zone_manifest: None,

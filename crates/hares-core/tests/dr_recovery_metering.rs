@@ -65,7 +65,7 @@ fn build() -> Dwelling {
     Dwelling::from_hpxml(
         &fixture.join("building.xml"),
         &fixture.join("schedule.csv"),
-        &fixture.join("weather.epw"),
+        &root.join("data/examples/USA_CO_Denver.epw"),
         start,
         TimeDelta::seconds(STEP_SECS as i64),
         TimeDelta::seconds((WARM_IN_STEPS as i64 + 400) * STEP_SECS as i64),

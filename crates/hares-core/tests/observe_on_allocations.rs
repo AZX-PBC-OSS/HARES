@@ -68,7 +68,9 @@ fn window_dwelling(fixture: &str, start_time: Option<&str>, steps: usize) -> Dwe
     let config = DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),

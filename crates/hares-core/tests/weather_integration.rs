@@ -1446,6 +1446,10 @@ fn cz4a_fixture() -> std::path::PathBuf {
     project_root_path().join("tests/fixtures/parity/cz4a_ashp_hpwh")
 }
 
+fn canonical_weather() -> std::path::PathBuf {
+    project_root_path().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn resstock_fixture() -> std::path::PathBuf {
     project_root_path().join("tests/fixtures/resstock/2025.1/bldg0176227")
 }
@@ -1644,7 +1648,7 @@ fn external_weather_autosizes_heating_without_file_design_conditions() {
     let fixture = cz4a_fixture();
     let hpxml = fixture.join("building.xml");
     let schedule = fixture.join("schedule.csv");
-    let site = fixture_site(&hpxml, &fixture.join("weather.epw"));
+    let site = fixture_site(&hpxml, &canonical_weather());
     let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("valid start");
     let sim_config = simulation_config(
         start,
@@ -1666,7 +1670,7 @@ fn external_weather_autosizes_heating_without_file_design_conditions() {
     );
     config.hpxml = InputSource::Text(without_capacities.into());
     let mut file_config = config.clone();
-    file_config.weather = WeatherInput::Path(fixture.join("weather.epw"));
+    file_config.weather = WeatherInput::Path(canonical_weather());
     let file_dwelling = Dwelling::from_config(file_config)
         .expect("the identical HPXML autosizes with its EPW design conditions");
     let dwelling = Dwelling::from_config(config)
@@ -2072,7 +2076,7 @@ fn external_weather_fails_closed_for_file_entry_points() {
 #[test]
 fn file_backed_step_with_weather_overrides_exactly_one_step() {
     let fixture = cz4a_fixture();
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = canonical_weather();
     let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("valid start");
     let sim_config = simulation_config(
         start,
@@ -2251,7 +2255,7 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
     let fixture = cz4a_fixture();
     let hpxml = fixture.join("building.xml");
     let schedule = fixture.join("schedule.csv");
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = canonical_weather();
     let site = fixture_site(&hpxml, &weather_path);
     let start = DateTime::parse_from_rfc3339("2023-01-01T08:00:00-07:00").expect("valid start");
     let parsed_handle = ParsedWeather::parse(&WeatherInput::Path(weather_path.clone()))
@@ -2505,7 +2509,7 @@ fn supplied_dew_point_drives_step_humidity_wet_bulb_enthalpy_and_sky() {
     let fixture = cz4a_fixture();
     let hpxml = fixture.join("building.xml");
     let schedule = fixture.join("schedule.csv");
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = canonical_weather();
     let site = fixture_site(&hpxml, &weather_path);
     let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("valid start");
     let sim_config = simulation_config(
@@ -2579,7 +2583,7 @@ fn sub_zero_external_tick_psychrometrics_and_solar_projection() {
     let fixture = cz4a_fixture();
     let hpxml = fixture.join("building.xml");
     let schedule = fixture.join("schedule.csv");
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = canonical_weather();
     let site = fixture_site(&hpxml, &weather_path);
     let start = DateTime::parse_from_rfc3339("2023-01-01T12:00:00-07:00").expect("valid start");
     let sim_config = simulation_config(

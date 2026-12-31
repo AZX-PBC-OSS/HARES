@@ -12,12 +12,14 @@ import sys
 import types
 from pathlib import Path
 
+import generate_parity_reference
 import pytest
 from generate_parity_reference import (
     _ensure_ochre_importable,
     _hpwh_initial_tank_temp_c,
     _run_ochre_for_fixture,
 )
+from parity_paths import SHARED_WEATHER_EPW, WEATHER_OVERRIDE_FILENAME
 
 
 def _write_minimal_fixture(fixture_dir: Path, extra_toml: str = "") -> Path:
@@ -41,7 +43,6 @@ def _write_minimal_fixture(fixture_dir: Path, extra_toml: str = "") -> Path:
     (fixture_dir / "config.toml").write_text(config_text)
     (fixture_dir / "building.xml").write_text("<HPXML/>")
     (fixture_dir / "schedule.csv").write_text("Time\n")
-    (fixture_dir / "weather.epw").write_text("")
     return fixture_dir
 
 
@@ -106,6 +107,16 @@ def test_tank_temp_under_unrecognized_override_key_fails_closed() -> None:
     assert "initial_tank_temp_c" in str(excinfo.value)
 
 
+def test_discover_fixtures_accepts_a_fixture_without_a_local_weather_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture_dir = _write_minimal_fixture(tmp_path / "cz4a_ashp_hpwh")
+    monkeypatch.setattr(generate_parity_reference, "FIXTURE_ROOT", tmp_path)
+
+    assert generate_parity_reference._discover_fixtures() == [fixture_dir]
+
+
 def test_run_ochre_for_fixture_passes_water_tank_kwarg_when_configured(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -135,6 +146,7 @@ def test_run_ochre_for_fixture_runs_hvac_on_the_ideal_capacity_path(
 
     assert result is expected_df
     assert len(captured_calls) == 1
+    assert captured_calls[0]["weather_file"] == str(SHARED_WEATHER_EPW.resolve())
     equipment = captured_calls[0]["Equipment"]
     assert isinstance(equipment, dict)
     assert equipment == {
@@ -144,6 +156,22 @@ def test_run_ochre_for_fixture_runs_hvac_on_the_ideal_capacity_path(
     # Water heaters keep OCHRE's default non-ideal path; only HVAC changes.
     assert "Water Heating" not in equipment
     assert "Heat Pump Water Heater" not in equipment
+
+
+def test_run_ochre_for_fixture_uses_a_case_local_weather_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_calls, expected_df = _install_ochre_boundary_double(monkeypatch)
+    fixture_dir = _write_minimal_fixture(tmp_path / "cz4a_local_weather")
+    override = fixture_dir / WEATHER_OVERRIDE_FILENAME
+    override.write_text("")
+
+    result = _run_ochre_for_fixture(fixture_dir)
+
+    assert result is expected_df
+    assert len(captured_calls) == 1
+    assert captured_calls[0]["weather_file"] == str(override.resolve())
 
 
 def test_run_ochre_for_fixture_omits_water_tank_kwarg_when_absent(

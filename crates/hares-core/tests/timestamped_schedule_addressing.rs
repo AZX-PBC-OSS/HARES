@@ -172,7 +172,7 @@ destination = "memory"
     DwellingConfig {
         hpxml: InputSource::Path(hpxml),
         schedule: Some(InputSource::Path(schedule)),
-        weather: WeatherInput::Path(fixture().join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig::from_toml(&sim_toml).expect("the config parses"),

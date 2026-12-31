@@ -21,6 +21,7 @@ from conftest import as_float
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 DEFAULTS = str(ROOT / "python" / "hares" / "defaults")
 
 HPWH_POWER_KW = "Heat Pump Water Heater Electric Power (kW)"
@@ -61,7 +62,7 @@ def _run_hourly(time_res_s: int) -> pl.DataFrame:
     dwelling = Dwelling.from_hpxml(
         str(FIXTURE / "building.xml"),
         str(FIXTURE / "schedule.csv"),
-        str(FIXTURE / "weather.epw"),
+        WEATHER,
         defaults=DEFAULTS,
         bldg_id=1,
         config=SimulationConfig(

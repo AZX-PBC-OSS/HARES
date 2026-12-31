@@ -2,7 +2,7 @@
 //!
 //! - Sky temperature formula: Stefan-Boltzmann inversion of horizontal infrared
 //! - Clark-Allen fallback formula for low-IR conditions
-//! - EPW column parsing with SI units (uses fixture at tests/fixtures/weather/test_location.epw)
+//! - EPW column parsing with SI units (uses the canonical data/examples/USA_CO_Denver.epw)
 //! - Ground temperature model properties
 //!
 //! Sky temp formulas are tested by reproducing the math from epw.rs constants.
@@ -182,15 +182,15 @@ fn clark_allen_sky_temp_dew_point_at_dry_bulb_gives_maximum() {
 // - Sky temperature computed from horizontal infrared
 // - Ground temperature series has the same length as dry-bulb
 //
-// EPW fixture lives at tests/fixtures/weather/test_location.epw.
+// EPW fixture lives at data/examples/USA_CO_Denver.epw.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn epw_all_columns_parsed_with_correct_si_units() {
     use std::path::PathBuf;
 
-    let epw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/weather/test_location.epw");
+    let epw_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
 
     let weather = hares_input::parse_epw(&epw_path).expect("EPW should parse");
 
@@ -279,8 +279,8 @@ fn epw_all_columns_parsed_with_correct_si_units() {
 fn sky_temp_matches_stefan_boltzmann_for_high_ir_rows() {
     use std::path::PathBuf;
 
-    let epw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/weather/test_location.epw");
+    let epw_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
 
     let weather = hares_input::parse_epw(&epw_path).expect("EPW should parse");
 
@@ -320,8 +320,8 @@ fn sky_temp_matches_stefan_boltzmann_for_high_ir_rows() {
 fn sky_temp_matches_clark_allen_for_low_ir_rows() {
     use std::path::PathBuf;
 
-    let epw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/weather/test_location.epw");
+    let epw_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
 
     let weather = hares_input::parse_epw(&epw_path).expect("EPW should parse");
 
@@ -369,8 +369,8 @@ fn test_start() -> chrono::NaiveDateTime {
 fn real_epw_interpolated_to_60s_stays_within_record_bounds() {
     use std::path::PathBuf;
 
-    let epw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/weather/test_location.epw");
+    let epw_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
 
     let weather = hares_input::parse_epw(&epw_path).expect("EPW should parse");
     let resampled = weather
@@ -493,8 +493,8 @@ fn real_epw_interpolated_to_60s_stays_within_record_bounds() {
 fn hourly_step_reads_the_record_of_the_hour_it_ends() {
     use std::path::PathBuf;
 
-    let epw_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/weather/test_location.epw");
+    let epw_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
     let weather = hares_input::parse_epw(&epw_path).expect("EPW should parse");
     let resampled = weather
         .resample(

@@ -30,7 +30,7 @@ fn cz4a_config(metrics: bool) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {

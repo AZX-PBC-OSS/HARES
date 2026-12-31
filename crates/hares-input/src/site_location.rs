@@ -63,8 +63,9 @@ fn tz_finder() -> &'static tzf_rs::EmbeddedFinder {
 
 /// Derive a site's **standard-time** UTC offset (hours) from coordinates.
 ///
-/// Looks up the IANA timezone for `(lat, lon)` via [`tzf-rs`] (Natural Earth
-/// timezone polygons), then evaluates that zone's offset on a mid-winter date
+/// Looks up the IANA timezone for `(lat, lon)` via [`tzf-rs`] (the
+/// timezone-boundary-builder/OpenStreetMap polygons bundled by `tzf-dist`),
+/// then evaluates that zone's offset on a mid-winter date
 /// (January 1) so the result is the standard-time offset with no daylight
 /// saving applied — matching the HPXML `UTCOffset` convention and the local
 /// standard time that weather files are stamped in.

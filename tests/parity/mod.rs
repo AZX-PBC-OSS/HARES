@@ -3,6 +3,9 @@ mod metrics;
 mod tolerance;
 mod water_heater_policy;
 
+#[path = "../support/ochre_hold.rs"]
+mod ochre_hold;
+
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,6 +25,7 @@ use metrics::{
     INDOOR_TEMPERATURE_COLUMN, ReconciledInstance, compare_metrics, integrate_kw_series,
     require_finite_series, required_metrics,
 };
+use ochre_hold::HeldWeatherFiles;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 use tolerance::MetricCheck;
@@ -142,8 +146,9 @@ fn parity_outputs_against_reference_corpus() {
 
     let mut failures = Vec::new();
     let mut total_checks = 0usize;
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
     for fixture in &complete {
-        match run_and_compare_fixture(fixture) {
+        match run_and_compare_fixture(fixture, &mut held_weather) {
             Ok(checks) => {
                 total_checks += checks.len();
                 eprintln!("[parity] fixture={} checks={}", fixture.id, checks.len());
@@ -359,8 +364,9 @@ fn ochre_fixtures_reconcile_every_end_use() {
     );
 
     let mut failures: Vec<String> = Vec::new();
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
     for fixture in &complete {
-        if let Err(errs) = reconcile_fixture(fixture) {
+        if let Err(errs) = reconcile_fixture(fixture, &mut held_weather) {
             failures.extend(errs);
         }
     }
@@ -422,13 +428,15 @@ fn option_series(series: &[Option<f64>]) -> Vec<f64> {
 /// corpus comparison does not read, at two multiplier settings.
 fn run_fixture_columns(
     fixture: &ParityFixture,
+    held_weather: &mut HeldWeatherFiles,
     extra: Option<serde_json::Value>,
 ) -> Result<BTreeMap<String, Vec<Option<f64>>>, String> {
-    run_fixture_columns_with_verbosity(fixture, extra, None)
+    run_fixture_columns_with_verbosity(fixture, held_weather, extra, None)
 }
 
 fn run_fixture_columns_with_verbosity(
     fixture: &ParityFixture,
+    held_weather: &mut HeldWeatherFiles,
     extra: Option<serde_json::Value>,
     verbosity: Option<u8>,
 ) -> Result<BTreeMap<String, Vec<Option<f64>>>, String> {
@@ -445,11 +453,21 @@ fn run_fixture_columns_with_verbosity(
             report.selection = Selection::Verbosity(verbosity);
         }
     }
+    let weather_path = held_weather
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
+        .map_err(|err| format!("{}: held weather: {err}", fixture.id))?
+        .to_path_buf();
     let output_dir =
         tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
     let frame_path = output_dir.path().join(format!("{}.parquet", fixture.id));
-    let dwelling_config =
-        fixture_dwelling_config(fixture, &config, sim_config, &frame_path, extra)?;
+    let dwelling_config = fixture_dwelling_config(
+        fixture,
+        &config,
+        sim_config,
+        &frame_path,
+        &weather_path,
+        extra,
+    )?;
     let engine = SimulationEngine::new();
     let outcome = engine
         .run(dwelling_config)
@@ -476,7 +494,8 @@ fn inverted_setpoint_fixture_avoids_spurious_and_simultaneous_cooling() {
             _ => None,
         })
         .expect("the resstock_bldg0112631_24h parity fixture is committed");
-    let columns = run_fixture_columns_with_verbosity(&fixture, None, Some(4))
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let columns = run_fixture_columns_with_verbosity(&fixture, &mut held_weather, None, Some(4))
         .expect("the inverted-setpoint fixture runs with delivered-HVAC telemetry");
     let expected_rows = columns.values().next().map_or(0, Vec::len);
     let heating = require_finite_series(
@@ -536,9 +555,12 @@ fn resstock_mels_usage_multiplier_improves_other_parity() {
         .expect("the resstock_bldg0112631_24h parity fixture is committed");
 
     let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
-    let scaled = run_fixture_columns(&fixture, None).expect("the declared-multiplier run");
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let scaled = run_fixture_columns(&fixture, &mut held_weather, None)
+        .expect("the declared-multiplier run");
     let unscaled = run_fixture_columns(
         &fixture,
+        &mut held_weather,
         Some(serde_json::json!({"MELs": {"usage_multiplier": 1.0}})),
     )
     .expect("the unscaled baseline run");
@@ -634,14 +656,18 @@ fn unconfigured_gas_water_heater_burns_no_pilot() {
         })
         .expect("the resstock_bldg0112631_24h parity fixture is committed");
 
-    let unconfigured = run_fixture_columns(&fixture, None).expect("the unconfigured fixture run");
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let unconfigured = run_fixture_columns(&fixture, &mut held_weather, None)
+        .expect("the unconfigured fixture run");
     let zero_pilot = run_fixture_columns(
         &fixture,
+        &mut held_weather,
         Some(serde_json::json!({"Gas Water Heater": {"pilot_power_w": 0.0}})),
     )
     .expect("the explicit zero-pilot run");
     let standing_pilot = run_fixture_columns(
         &fixture,
+        &mut held_weather,
         Some(serde_json::json!({"Gas Water Heater": {"pilot_power_w": 150.0}})),
     )
     .expect("the explicit standing-pilot run");
@@ -700,7 +726,9 @@ fn gas_water_heater_pilot_removal_moves_energy_toward_reference() {
         .expect("the cz5a_minisplit_gas_wh parity fixture is committed");
 
     let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
-    let actual = run_fixture_columns(&fixture, None).expect("the current fixture run");
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let actual =
+        run_fixture_columns(&fixture, &mut held_weather, None).expect("the current fixture run");
     let reference = read_parquet_option_columns(&fixture.reference_output_parquet)
         .expect("the committed reference reads");
     let actual_therms = integrate_kw_series(
@@ -766,9 +794,12 @@ fn furnace_declared_specific_fan_power_reaches_the_parity_run() {
         .expect("the cz2a gas-furnace parity fixture is committed");
 
     let time_res_s = fixture_time_res_s(&fixture).expect("the fixture's time resolution");
-    let actual = run_fixture_columns(&fixture, None).expect("the declared fan-power run");
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let actual =
+        run_fixture_columns(&fixture, &mut held_weather, None).expect("the declared fan-power run");
     let pre_fix_default = run_fixture_columns(
         &fixture,
+        &mut held_weather,
         Some(serde_json::json!({
             "Gas Furnace": {
                 "fan_power_w_per_m3_s":
@@ -808,7 +839,10 @@ fn furnace_declared_specific_fan_power_reaches_the_parity_run() {
 /// Runs one fixture at a verbosity-8 frame and reconciles it. All
 /// failures come back as strings so one fixture's violations report
 /// beside the others instead of stopping the corpus at the first.
-fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
+fn reconcile_fixture(
+    fixture: &ParityFixture,
+    held_weather: &mut HeldWeatherFiles,
+) -> Result<(), Vec<String>> {
     let config_contents = fs::read_to_string(&fixture.config_toml)
         .map_err(|err| vec![format!("{}: read config: {err}", fixture.id)])?;
     let config = parse_fixture_config(&config_contents)
@@ -835,12 +869,16 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
         None => return Err(vec![format!("{}: no report in config", fixture.id)]),
     };
 
+    let weather_path = held_weather
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
+        .map_err(|err| vec![format!("{}: held weather: {err}", fixture.id)])?
+        .to_path_buf();
     let defaults_path =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults");
     let dwelling_config = DwellingConfig {
         hpxml: InputSource::Path(fixture.building_xml.clone()),
         schedule: Some(InputSource::Path(fixture.schedule_csv.clone())),
-        weather: WeatherInput::Path(fixture.weather_ochre_hold.clone()),
+        weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
             sim_config,
@@ -1709,6 +1747,7 @@ fn fixture_dwelling_config(
     config: &FixtureConfig,
     sim_config: SimulationConfig,
     frame_path: &Path,
+    weather_path: &Path,
     extra: Option<serde_json::Value>,
 ) -> Result<DwellingConfig, String> {
     let mut sim_config = sim_config;
@@ -1729,11 +1768,12 @@ fn fixture_dwelling_config(
         hpxml: InputSource::Path(fixture.building_xml.clone()),
         schedule: Some(InputSource::Path(fixture.schedule_csv.clone())),
         weather: WeatherInput::Path(
-            // The weather the engine reads is the case's hourly file held at the
-            // case's step by the Python adapter's OCHRE hold (committed beside
-            // the source): the OCHRE comparison's zero-order hold now lives in
-            // the adapter, not in an engine override.
-            fixture.weather_ochre_hold.clone(),
+            // The weather the engine reads is the fixture's hourly source
+            // (shared Denver unless the case supplies an override), held at
+            // its step by the shared Rust helper: the OCHRE comparison's
+            // zero-order hold lives in the adapter, not in an engine override,
+            // and is generated on demand.
+            weather_path.to_path_buf(),
         ),
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
@@ -1840,7 +1880,10 @@ fn building_has_attic_zone(building_xml: &Path) -> Result<bool, String> {
         .any(|zone| zone.kind == hares_types::SpaceKind::Attic))
 }
 
-fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, String> {
+fn run_and_compare_fixture(
+    fixture: &ParityFixture,
+    held_weather: &mut HeldWeatherFiles,
+) -> Result<Vec<MetricCheck>, String> {
     let config_contents = fs::read_to_string(&fixture.config_toml).map_err(|err| {
         format!(
             "failed to read fixture config '{}': {err}",
@@ -1851,13 +1894,18 @@ fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, 
     let sim_config = parse_simulation_config(&config_contents, &config)?;
     let (time_res_s, expected_rows) = fixture_time_grid(&sim_config)?;
     let verbosity = report_verbosity(&sim_config)?;
+    let weather_path = held_weather
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
+        .map_err(|err| format!("{}: held weather: {err}", fixture.id))?
+        .to_path_buf();
 
     let output_dir =
         tempfile::tempdir().map_err(|err| format!("failed to create output directory: {err}"))?;
     let csv_path = output_dir.path().join(format!("{}.parquet", fixture.id));
     // The harness reads the run's parquet file: the fixture's report (its
     // verbosity selection) redirected to the harness's own destination.
-    let dwelling_config = fixture_dwelling_config(fixture, &config, sim_config, &csv_path, None)?;
+    let dwelling_config =
+        fixture_dwelling_config(fixture, &config, sim_config, &csv_path, &weather_path, None)?;
 
     // One prepared dwelling per fixture, before the engine consumes the
     // config: the roster the metric contract and the water-heating resolver

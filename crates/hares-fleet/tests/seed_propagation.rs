@@ -40,7 +40,9 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
     DwellingConfig {
         hpxml: hares_input::InputSource::Path(fixture.join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(fixture.join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(fixture.join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: hares_input::DefaultsSource::directory(
             project_root().join("python/hares/defaults"),
         ),

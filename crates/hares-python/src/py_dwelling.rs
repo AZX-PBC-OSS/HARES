@@ -6071,7 +6071,13 @@ mod profiling_summary_tests {
                     PyString::new(py, fixture.join("schedule.csv").to_str().expect("utf8"))
                         .as_any(),
                 ),
-                PyString::new(py, fixture.join("weather.epw").to_str().expect("utf8")).as_any(),
+                PyString::new(
+                    py,
+                    root.join("data/examples/USA_CO_Denver.epw")
+                        .to_str()
+                        .expect("utf8"),
+                )
+                .as_any(),
                 sim_config,
                 1,
                 Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),
@@ -6213,7 +6219,13 @@ mod profiling_summary_tests {
                     PyString::new(py, fixture.join("schedule.csv").to_str().expect("utf8"))
                         .as_any(),
                 ),
-                PyString::new(py, fixture.join("weather.epw").to_str().expect("utf8")).as_any(),
+                PyString::new(
+                    py,
+                    root.join("data/examples/USA_CO_Denver.epw")
+                        .to_str()
+                        .expect("utf8"),
+                )
+                .as_any(),
                 sim_config,
                 1,
                 Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),
@@ -6290,7 +6302,7 @@ mod construction_gil_tests {
         (
             fixture.join("building.xml"),
             fixture.join("schedule.csv"),
-            fixture.join("weather.epw"),
+            root.join("data/examples/USA_CO_Denver.epw"),
             root.join("python/hares/defaults"),
         )
     }
@@ -6555,7 +6567,13 @@ mod construction_gil_tests {
                     PyString::new(py, fixture.join("schedule.csv").to_str().expect("utf8"))
                         .as_any(),
                 ),
-                PyString::new(py, fixture.join("weather.epw").to_str().expect("utf8")).as_any(),
+                PyString::new(
+                    py,
+                    root.join("data/examples/USA_CO_Denver.epw")
+                        .to_str()
+                        .expect("utf8"),
+                )
+                .as_any(),
                 sim_config,
                 1,
                 Some(
@@ -6758,7 +6776,7 @@ mod blueprint_readback_tests {
         let fixture = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
         (
             fixture.join("building.xml"),
-            fixture.join("weather.epw"),
+            root.join("data/examples/USA_CO_Denver.epw"),
             root.join("python/hares/defaults"),
         )
     }
@@ -7135,7 +7153,13 @@ mod blueprint_readback_tests {
             &py.get_type::<PyDwelling>(),
             PyString::new(py, fixture.join("building.xml").to_str().expect("utf8")).as_any(),
             Some(PyString::new(py, fixture.join("schedule.csv").to_str().expect("utf8")).as_any()),
-            PyString::new(py, fixture.join("weather.epw").to_str().expect("utf8")).as_any(),
+            PyString::new(
+                py,
+                root.join("data/examples/USA_CO_Denver.epw")
+                    .to_str()
+                    .expect("utf8"),
+            )
+            .as_any(),
             sim_config,
             1,
             Some(
@@ -7251,7 +7275,7 @@ mod blueprint_readback_tests {
                 None,
                 PyString::new(
                     py,
-                    root.join("tests/fixtures/parity/cz5a_ev_charging/weather.epw")
+                    root.join("data/examples/USA_CO_Denver.epw")
                         .to_str()
                         .expect("utf8"),
                 )

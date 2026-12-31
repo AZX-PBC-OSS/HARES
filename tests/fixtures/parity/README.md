@@ -14,18 +14,36 @@ For published-tool-validated correctness testing, see:
 - `tests/fixtures/parity/ashrae_rc_reference.json`: independently derived RC
   reference (ASHRAE HoF + EnergyPlus Eng. Ref.) for static envelope checks.
 
+## License
+
+The OCHRE-generated reference outputs are covered by OCHRE's BSD-3-Clause
+notice. The shared `data/examples/USA_CO_Denver.epw` weather source is NREL
+TMY3 data with NREL NSRDB attribution and CC BY terms, and the Denver copy
+is also covered by OCHRE's BSD-3-Clause notice. The
+`resstock_bldg0112631_24h` building and schedule are ResStock-derived and
+carry the [ResStock CC-BY-4.0 attribution](../resstock/README.md).
+Repository-wide third-party notices and license texts are collected in
+[THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md).
+
 ## Fixture layout
 
 Each fixture directory is identified by climate/equipment mix and holds:
 
 - `building.xml`
 - `schedule.csv`
-- `weather.epw`
-- `weather_ochre_hold_<time_res>s.epw`: the Python adapter's zero-order hold
-  of `weather.epw` onto the fixture's step; HARES reads this held file to
-  match the stepped weather in OCHRE's reference
 - `reference_output.parquet`: OCHRE output (ballpark reference only)
 - `config.toml`
+
+Every fixture shares the canonical hourly weather file
+`data/examples/USA_CO_Denver.epw`. A fixture may carry its own `weather.epw`
+to override the shared source for that case.
+
+The test harness generates the zero-order-held weather on demand from the
+fixture's hourly weather source (the shared canonical file unless the fixture
+carries its own override) at the fixture's step (`[simulation] time_res`),
+through the shared Rust helper matching the Python adapter's `hold_weather`
+bytes and OCHRE's 30-minute phase. No held EPW is committed: HARES reads the
+generated held file to match the stepped weather in OCHRE's reference.
 
 The 13 complete fixtures are:
 
@@ -74,7 +92,9 @@ The per-metric checks are:
 
 `tests/python/generate_parity_reference.py` regenerates every
 `reference_output.parquet` from the fixture's `building.xml`, `schedule.csv`,
-`weather.epw`, and `config.toml`. OCHRE's single- and two-speed HVAC defaults to discrete bang-bang thermostat
+its weather source (the canonical `data/examples/USA_CO_Denver.epw` unless the
+fixture carries its own `weather.epw` override), and `config.toml`. OCHRE's
+single- and two-speed HVAC defaults to discrete bang-bang thermostat
 cycling below a 5-minute timestep (`use_ideal_capacity = False`), whereas
 HARES's unified sub-300 s controller holds the load-to-setpoint path through
 the thermostat deadband. The generator therefore sets OCHRE's

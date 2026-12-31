@@ -1008,7 +1008,13 @@ mod tests {
             &cls,
             PyString::new(py, fixture.join("building.xml").to_str().expect("utf8")).as_any(),
             Some(PyString::new(py, fixture.join("schedule.csv").to_str().expect("utf8")).as_any()),
-            PyString::new(py, fixture.join("weather.epw").to_str().expect("utf8")).as_any(),
+            PyString::new(
+                py,
+                root.join("data/examples/USA_CO_Denver.epw")
+                    .to_str()
+                    .expect("utf8"),
+            )
+            .as_any(),
             config,
             1,
             Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),

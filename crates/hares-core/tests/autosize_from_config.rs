@@ -286,7 +286,9 @@ warmup = "disabled"
     let config = DwellingConfig {
         hpxml: InputSource::Path(hpxml_path.unwrap_or_else(|| home.join("building.xml"))),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, overrides, 42, None),
         zone_manifest: None,
@@ -1176,7 +1178,9 @@ share = 0.2
     DwellingConfig {
         hpxml: InputSource::Text(std::sync::Arc::from(cz2a_two_system_autosize_xml())),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, None, 42, None),
         zone_manifest: Some(InputSource::Text(std::sync::Arc::from(manifest))),

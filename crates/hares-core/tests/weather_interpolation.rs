@@ -12,6 +12,9 @@ use chrono::{DateTime, Duration};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, SimulationConfig, resample_weather};
 use hares_input::FirstHour;
 
+#[path = "../../../tests/support/ochre_hold.rs"]
+mod ochre_hold;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -22,6 +25,10 @@ fn cz4a_dir() -> PathBuf {
 
 fn psm3_fixture() -> PathBuf {
     project_root().join("tests/fixtures/weather/psm3_15min_2019.csv")
+}
+
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
 }
 
 fn config(time_res: i64, duration_secs: i64, start: &str) -> SimulationConfig {
@@ -87,7 +94,11 @@ fn dry_bulb_bits(batch: &RecordBatch) -> Vec<u64> {
 /// step on. No record wraps to the file's end and no record lags.
 #[test]
 fn subhourly_epw_record_covers_the_step() {
-    let weather = cz4a_dir().join("weather_ochre_hold_60s.epw");
+    let mut held_weather = ochre_hold::HeldWeatherFiles::new().expect("held-weather temp dir");
+    let weather = held_weather
+        .path(&ochre_hold::denver_hourly_epw(), 60)
+        .expect("the 60 s OCHRE hold of the Denver weather generates")
+        .to_path_buf();
     let site = resolved_site(&cz4a_dir().join("building.xml"), &weather);
     let cfg = config(60, 86_400, "1995-01-01T00:00:00-07:00");
     let batch = resample_weather(
@@ -178,7 +189,7 @@ fn subhour_step_must_divide_the_hour() {
 /// reads the record of the hour it ends in, from the run's first row on.
 #[test]
 fn hourly_step_reads_the_record_of_the_hour_it_ends() {
-    let weather_path = cz4a_dir().join("weather.epw");
+    let weather_path = canonical_weather();
     let parsed = hares_input::parse_weather(&weather_path).expect("the weather parses");
     let mut cfg = config(3600, 86_400, "2023-01-01T00:00:00-07:00");
     cfg.reports = vec![hares_input::ReportSpec {
@@ -219,7 +230,7 @@ fn hourly_step_reads_the_record_of_the_hour_it_ends() {
 /// Jan 1's records, never a Dec 31 record.
 #[test]
 fn first_hour_uses_hour24_of_the_first_day_by_default() {
-    let weather_path = cz4a_dir().join("weather.epw");
+    let weather_path = canonical_weather();
     let parsed = hares_input::parse_weather(&weather_path).expect("the weather parses");
     let (h1, h24) = (parsed.dry_bulb_c[0], parsed.dry_bulb_c[23]);
     let read = first_hour_run_frame(FirstHour::Hour24);
@@ -240,7 +251,7 @@ fn first_hour_uses_hour24_of_the_first_day_by_default() {
 /// the other three follow the usual weights toward hour 1's own record.
 #[test]
 fn first_hour_uses_hour1_when_selected() {
-    let weather_path = cz4a_dir().join("weather.epw");
+    let weather_path = canonical_weather();
     let parsed = hares_input::parse_weather(&weather_path).expect("the weather parses");
     let (h1, h2) = (parsed.dry_bulb_c[0], parsed.dry_bulb_c[1]);
     let read = first_hour_run_frame(FirstHour::Hour1);
@@ -263,7 +274,7 @@ fn first_hour_uses_hour1_when_selected() {
 /// The run's outdoor dry-bulb column for one day at 900 s from the cz4a
 /// fixtures, warm-up disabled, with the first-hour rule given.
 fn first_hour_run_frame(first_hour: hares_input::FirstHour) -> Vec<u64> {
-    let weather_path = cz4a_dir().join("weather.epw");
+    let weather_path = canonical_weather();
     let mut cfg = config(900, 86_400, "2023-01-01T00:00:00-07:00");
     cfg.first_hour_interpolation = first_hour;
     cfg.reports = vec![hares_input::ReportSpec {

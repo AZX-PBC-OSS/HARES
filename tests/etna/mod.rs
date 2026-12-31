@@ -15,6 +15,13 @@
 //! - `registry`: the six-case contract registry and the
 //!   example-software cross-checks.
 //!
+//! `tests/fixtures/etna/et_cases.toml` is tracked and read offline. The
+//! byte-exact archive members are fetched and hash-verified into
+//! `HARES_ETNA_DATA_DIR` (default `~/.cache/hares/etna`) by
+//! `scripts/fetch_etna_fixtures.py`; archive-dependent tests are ignored
+//! in the default offline lane and fail closed naming that script when run
+//! without fetched files (use `--run-ignored all` after fetching).
+//!
 //! The HARES case runs' disposition: the ETNA comparison needs the
 //! guard zones' measured hourly temperatures applied as boundary
 //! conditions on each test-cell surface (the addendum's recommended

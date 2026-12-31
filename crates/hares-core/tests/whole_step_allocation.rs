@@ -174,7 +174,9 @@ fn window_config(
     DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
@@ -2623,7 +2625,7 @@ fn the_external_weather_step_allocates_nothing_in_steady_state() {
 
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = root.join("data/examples/USA_CO_Denver.epw");
     let building =
         hares_input::parse_hpxml(&fixture.join("building.xml")).expect("the fixture HPXML parses");
     let weather = hares_input::parse_weather(&weather_path).expect("the fixture EPW parses");

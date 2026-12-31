@@ -1,0 +1,115 @@
+# cargo-about configuration for THIRD_PARTY_RUST_NOTICES.txt.
+#
+# Mirrors the allowed licenses in deny.toml, with the same crate-scoped
+# exception for tzf-dist (MIT for the crate code, ODbL-1.0 for the embedded
+# timezone-boundary-builder/OpenStreetMap polygon data). The bundle covers the
+# third-party crates in the shipped hares-python dependency graph, including
+# platform-specific dependencies: first-party workspace crates, dev-only and
+# build-only dependencies are excluded.
+
+accepted = [
+    "MIT",
+    "NCSA",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "CC0-1.0",
+    "Unicode-3.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+# The workspace members inherit `publish = false` from workspace.package, so
+# cargo-about treats them as private and omits them from the notice bundle.
+private = { ignore = true }
+# Split chrono's combined MIT/Apache license file using the built-in workaround.
+workarounds = ["chrono"]
+
+[tzf-dist]
+accepted = ["MIT", "ODbL-1.0"]
+
+# Several crates ship a license file whose combined formatting confuses the
+# scanner, omit the file, or ship it beside a sibling crate in the same
+# repository. These clarifications pin the exact local registry bytes (or the
+# sibling package's license file) so every notice carries real attribution
+# instead of canonical template placeholders.
+[alloc-stdlib.clarify]
+license = "BSD-3-Clause"
+
+[[alloc-stdlib.clarify.files]]
+path = "../alloc-no-stdlib-2.0.4/LICENSE"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[brotli-decompressor.clarify]
+license = "BSD-3-Clause"
+
+[[brotli-decompressor.clarify.files]]
+path = "LICENSE"
+checksum = "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+
+[chrono-tz.clarify]
+license = "MIT"
+
+[[chrono-tz.clarify.files]]
+path = "LICENSE"
+start = "Chrono-TZ is dual-licensed under the MIT License and Apache 2.0 Licence."
+end = "DEALINGS IN THE\nSOFTWARE."
+checksum = "6284b82612e13657f4dd6dc0cc46cade8b92cb8535d20600d7b06ffe8aed4877"
+
+[libm.clarify]
+license = "MIT"
+
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[r-efi.clarify]
+license = "MIT"
+
+[[r-efi.clarify.files]]
+path = "AUTHORS"
+checksum = "cfb1806058da831762bbfd08d2f44da0f4cba49339e0782d8985ed84d42de75e"
+
+[windows-core.clarify]
+license = "MIT"
+
+[[windows-core.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-implement.clarify]
+license = "MIT"
+
+[[windows-implement.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-interface.clarify]
+license = "MIT"
+
+[[windows-interface.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-link.clarify]
+license = "MIT"
+
+[[windows-link.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-result.clarify]
+license = "MIT"
+
+[[windows-result.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"
+
+[windows-strings.clarify]
+license = "MIT"
+
+[[windows-strings.clarify.files]]
+path = "license-mit"
+checksum = "c2cfccb812fe482101a8f04597dfc5a9991a6b2748266c47ac91b6a5aae15383"

@@ -237,8 +237,8 @@ fn a_stamp_unaligned_to_its_own_step_still_expands() {
 /// series without rebuilding the dated-record index on every call.
 #[test]
 fn same_step_actual_weather_cache_hits_allocate_nothing() {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw");
+    let path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
     let weather = ParsedWeather::parse(&WeatherInput::Path(path)).expect("the weather parses");
     let start = chrono::NaiveDate::from_ymd_opt(2023, 1, 1)
         .expect("the date exists")
@@ -373,7 +373,7 @@ fn unavailable_flags_hold_the_source_resolution_not_the_step_resolution() {
 fn full_year_one_second_build_is_compact_lazy_and_bounded() {
     let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let fixture = repo.join("tests/fixtures/parity/cz4a_ashp_hpwh");
-    let weather_path = fixture.join("weather.epw");
+    let weather_path = repo.join("data/examples/USA_CO_Denver.epw");
     let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("start parses");
 
     let (weather_bytes, _, grid) = measured(|| {

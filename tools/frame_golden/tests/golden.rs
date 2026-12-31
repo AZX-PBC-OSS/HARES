@@ -49,7 +49,7 @@ destination = "memory"
 bldg_id = 1
 hpxml = "tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"
 schedule = "tests/fixtures/parity/cz4a_ashp_hpwh/schedule.csv"
-weather = "tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"
+weather = "data/examples/USA_CO_Denver.epw"
 overrides = {{}}
 "#
     )
@@ -207,7 +207,7 @@ destination = "memory"
 bldg_id = 1
 hpxml = "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"
 schedule = "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/schedule.csv"
-weather = "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/weather.epw"
+weather = "data/examples/USA_CO_Denver.epw"
 overrides = {{}}
 "#
     )

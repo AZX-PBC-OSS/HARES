@@ -13,6 +13,10 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: distributed wheels now declare PEP 639 `license = "BSD-3-Clause"`
+  and `license-files`, and ship `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
+  `THIRD_PARTY_RUST_NOTICES.txt` under `dist-info/licenses/`.
+
 - Added: warm-up non-convergence diagnostics identify every failing zone and
   its failed checks through `WarmupResiduals.failing_zones`, the frozen
   `WarmupZoneResiduals` result class, and the `WarmupCheck` enum; the warning

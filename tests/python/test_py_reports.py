@@ -20,7 +20,7 @@ HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
 HPXML = str(FIXTURE / "building.xml")
 SCHEDULE = str(FIXTURE / "schedule.csv")
-WEATHER = str(FIXTURE / "weather.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
 
 def test_python_memory_report_returns_frame() -> None:

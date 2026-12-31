@@ -22,7 +22,7 @@ DEFAULTS = HARES_ROOT / "python" / "hares" / "defaults"
 
 HPXML = EXAMPLES / "pv_battery_example.xml"
 SCHEDULE = EXAMPLES / "BEopt_example_schedule.csv"
-WEATHER = EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"
+WEATHER = EXAMPLES / "USA_CO_Denver.epw"
 URDB_TOU = FIXTURES / "urdb" / "pge_e_tou_c.json"
 
 TIME_RES_S = 900
@@ -450,7 +450,7 @@ class TestNaturalVentilationCheckpointResume:
             dw = Dwelling.from_hpxml(
                 str(cls.FIXTURE / "building.xml"),
                 str(cls.FIXTURE / "schedule.csv"),
-                str(cls.FIXTURE / "weather.epw"),
+                str(WEATHER),
                 defaults=str(DEFAULTS),
                 bldg_id=1,
                 natural_ventilation=NaturalVentilationConfig(

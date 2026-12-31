@@ -1,93 +1,21 @@
 //! Data validation tests for EV charging defaults.
 //!
-//! Verifies the Level 1 charging power convention documented in
-//! `defaults/ev/README.md`: `avg_power_kw` represents battery-side delivered
-//! power after charging losses, not wall-side power. At SAE J1772 L1 baseline
+//! Verifies the Level 1 charging power convention: the NREL EVI-Pro
+//! `avg_power_kw` figure represents battery-side delivered power after
+//! charging losses, not wall-side power. At SAE J1772 L1 baseline
 //! (12 A at 120 V = 1.44 kW wall), typical grid-to-battery efficiency of
-//! 85-88% yields 1.22-1.27 kW battery-side. The CSV value 1.26 kW corresponds
+//! 85-88% yields 1.22-1.27 kW battery-side. The 1.26 kW figure corresponds
 //! to ~87.5% efficiency at 1.44 kW wall, consistent with
-//! EVI-Pro/EVERMI L1 efficiency assumptions.
+//! NREL EVI-Pro L1 efficiency assumptions.
 //!
 //! Source: SAE J1772 Standard (Level 1: 120 V AC, 12-16 A = 1.44-1.92 kW)
-//! Source: EVI-Pro/EVERMI L1 grid-to-battery efficiency ~85-88%
+//! Source: NREL EVI-Pro L1 grid-to-battery efficiency ~85-88%
 
-use std::fs;
 use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_equipment::{Equipment, EquipmentConfig, EvConfig, ev::Ev};
 use hares_types::{EnvironmentState, GridState, PortSlots, WeatherState, ZoneId, ZoneState};
-
-// ─── CSV data validation helpers ────────────────────────────────────────
-
-struct CsvIndex {
-    vehicle_id: usize,
-    avg_power_w: usize,
-    charge_time: usize,
-    total_charge: usize,
-    capacity_energy_j: usize,
-}
-
-/// Parse a single CSV line into fields, handling quoted fields containing commas.
-fn parse_csv_line(line: &str) -> Vec<String> {
-    let mut fields = Vec::new();
-    let mut current = String::new();
-    let mut in_quotes = false;
-
-    for ch in line.chars() {
-        match ch {
-            '"' => in_quotes = !in_quotes,
-            ',' if !in_quotes => {
-                fields.push(current.trim().to_string());
-                current.clear();
-            }
-            _ => current.push(ch),
-        }
-    }
-    fields.push(current.trim().to_string());
-    fields
-}
-
-fn read_csv_rows(path: &str) -> Vec<Vec<String>> {
-    let content = fs::read_to_string(path).expect("should be able to read CSV file");
-    let mut lines: Vec<&str> = content.lines().collect();
-    if !lines.is_empty() {
-        lines.remove(0);
-    }
-    lines
-        .iter()
-        .filter(|l| !l.trim().is_empty())
-        .map(|line| parse_csv_line(line))
-        .collect()
-}
-
-fn parse_header_indices(path: &str) -> CsvIndex {
-    let content = fs::read_to_string(path).expect("should be able to read CSV file");
-    let header_line = content.lines().next().expect("CSV should have a header");
-    let headers = parse_csv_line(header_line);
-
-    let find = |name: &str| -> usize {
-        headers
-            .iter()
-            .position(|h| *h == name)
-            .unwrap_or_else(|| panic!("column '{name}' not found in header of {path}"))
-    };
-
-    CsvIndex {
-        vehicle_id: find("vehicle_id"),
-        avg_power_w: find("avg_power_kw"),
-        charge_time: find("charge_time"),
-        total_charge: find("total_charge"),
-        capacity_energy_j: find("Capacity (kWh)"),
-    }
-}
-
-fn csv_path(filename: &str) -> String {
-    format!(
-        "{}/../../python/hares/defaults/ev/{filename}",
-        env!("CARGO_MANIFEST_DIR")
-    )
-}
 
 // ─── Integration test fixtures ──────────────────────────────────────────
 
@@ -160,7 +88,7 @@ fn l1_ev_config(
         "EV".to_string(),
         EvConfig {
             equipment_id: None,
-            // The CSV's Capacity (kWh) column is the external figure;
+            // The source data's Capacity (kWh) figure is the external value;
             // the config is J (SI), converted once here.
             capacity_j: uom::si::f64::Energy::new::<uom::si::energy::kilowatt_hour>(capacity_kwh)
                 .get::<uom::si::energy::joule>(),
@@ -208,148 +136,6 @@ fn l1_ev_config(
 }
 
 // ────────────────────────────────────────────────────────────────────────
-// CSV data validation tests
-// ────────────────────────────────────────────────────────────────────────
-
-#[test]
-fn bev_level1_avg_power_kw_is_1_26_kw_battery_side() {
-    let path = csv_path("BEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    assert!(
-        rows.len() > 100,
-        "BEV_level_1.csv should have >100 data rows"
-    );
-
-    for row in &rows {
-        let avg_power: f64 = row[idx.avg_power_w]
-            .parse()
-            .expect("avg_power_kw should parse as f64");
-        assert!(
-            (avg_power - 1.26).abs() < 1e-9,
-            "vehicle {}: expected avg_power_kw = 1.26 (battery-side), got {avg_power}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-#[test]
-fn phev_level1_avg_power_kw_is_1_26_kw_battery_side() {
-    let path = csv_path("PHEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    assert!(
-        rows.len() > 100,
-        "PHEV_level_1.csv should have >100 data rows"
-    );
-
-    for row in &rows {
-        let avg_power: f64 = row[idx.avg_power_w]
-            .parse()
-            .expect("avg_power_kw should parse as f64");
-        assert!(
-            (avg_power - 1.26).abs() < 1e-9,
-            "vehicle {}: expected avg_power_kw = 1.26 (battery-side), got {avg_power}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-#[test]
-fn bev_level1_total_charge_consistent_with_avg_power() {
-    // total_charge = avg_power_kw × charge_time / 60 (exact, because
-    // EVI-Pro pre-computed these values at 100% apparent efficiency).
-    let path = csv_path("BEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    for row in &rows {
-        let avg_power: f64 = row[idx.avg_power_w]
-            .parse()
-            .expect("avg_power_kw should parse as f64");
-        let charge_time: f64 = row[idx.charge_time]
-            .parse()
-            .expect("charge_time should parse as f64");
-        let total_charge: f64 = row[idx.total_charge]
-            .parse()
-            .expect("total_charge should parse as f64");
-
-        let expected = avg_power * charge_time / 60.0;
-        let delta = (total_charge - expected).abs();
-        assert!(
-            delta < 1e-3 || delta / total_charge.max(1e-9) < 1e-10,
-            "vehicle {}: total_charge={total_charge}, expected {expected}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-#[test]
-fn phev_level1_total_charge_consistent_with_avg_power() {
-    let path = csv_path("PHEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    for row in &rows {
-        let avg_power: f64 = row[idx.avg_power_w]
-            .parse()
-            .expect("avg_power_kw should parse as f64");
-        let charge_time: f64 = row[idx.charge_time]
-            .parse()
-            .expect("charge_time should parse as f64");
-        let total_charge: f64 = row[idx.total_charge]
-            .parse()
-            .expect("total_charge should parse as f64");
-
-        let expected = avg_power * charge_time / 60.0;
-        let delta = (total_charge - expected).abs();
-        assert!(
-            delta < 1e-3 || delta / total_charge.max(1e-9) < 1e-10,
-            "vehicle {}: total_charge={total_charge}, expected {expected}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-#[test]
-fn bev_level1_capacity_j_is_117_6() {
-    let path = csv_path("BEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    for row in &rows {
-        let capacity: f64 = row[idx.capacity_energy_j]
-            .parse()
-            .expect("Capacity (kWh) should parse as f64");
-        assert!(
-            (capacity - 117.6).abs() < 1e-6,
-            "vehicle {}: expected Capacity (kWh) = 117.6, got {capacity}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-#[test]
-fn phev_level1_capacity_j_is_14_8() {
-    let path = csv_path("PHEV_level_1.csv");
-    let idx = parse_header_indices(&path);
-    let rows = read_csv_rows(&path);
-
-    for row in &rows {
-        let capacity: f64 = row[idx.capacity_energy_j]
-            .parse()
-            .expect("Capacity (kWh) should parse as f64");
-        assert!(
-            (capacity - 14.8).abs() < 1e-6,
-            "vehicle {}: expected Capacity (kWh) = 14.8, got {capacity}",
-            row[idx.vehicle_id]
-        );
-    }
-}
-
-// ────────────────────────────────────────────────────────────────────────
 // Integration tests: wall-power to battery-power relationship
 // ────────────────────────────────────────────────────────────────────────
 
@@ -357,8 +143,8 @@ fn phev_level1_capacity_j_is_14_8() {
 /// Source: SAE J1772 Standard.
 const SAE_L1_BASELINE_WALL_KW: f64 = 1.44;
 
-/// Typical L1 grid-to-battery efficiency from EVI-Pro/EVERMI.
-/// Source: EVI-Pro/EVERMI L1 efficiency assumptions ~85-88%.
+/// Typical L1 grid-to-battery efficiency from NREL EVI-Pro.
+/// Source: NREL EVI-Pro L1 efficiency assumptions ~85-88%.
 const TYPICAL_L1_EFFICIENCY: f64 = 0.875;
 
 /// Verify that an EV configured with the SAE J1772 L1 baseline wall power
@@ -368,7 +154,7 @@ const TYPICAL_L1_EFFICIENCY: f64 = 0.875;
 ///   battery_energy = wall_power × time × efficiency
 #[test]
 fn l1_sae_baseline_charging_preserves_energy_relationship() {
-    // The CSV's Capacity (kWh) figure.
+    // The source data's Capacity (kWh) figure.
     let capacity_kwh = 117.6;
     let initial_soc = 0.5;
     let config = l1_ev_config(
@@ -423,7 +209,7 @@ fn l1_sae_baseline_charging_preserves_energy_relationship() {
          usable-capacity = {expected_soc_delta}"
     );
 
-    // Verify the battery-side effective power matches the CSV convention:
+    // Verify the battery-side effective power matches the NREL EVI-Pro convention:
     // 1.44 kW wall × 0.875 efficiency = 1.26 kW battery-side.
     let battery_side_kw = wall_w * TYPICAL_L1_EFFICIENCY / 1000.0;
     assert!(
@@ -435,27 +221,5 @@ fn l1_sae_baseline_charging_preserves_energy_relationship() {
     assert!(
         ports.electrical.load_power_w > 0.0,
         "should draw power from the grid"
-    );
-}
-
-/// Verify that the CSV convention (1.26 kW battery-side) is consistent
-/// with SAE J1772 L1 baseline wall power at the documented efficiency range.
-#[test]
-fn csv_convention_matches_sae_l1_baseline() {
-    // The CSV documentation states avg_power_kw = 1.26 is battery-side.
-    // SAE J1772 L1 minimum: 12 A × 120 V = 1.44 kW wall.
-    // EVI-Pro/EVERMI efficiency range: 85-88%.
-    //
-    // At 1.44 kW wall × 0.875 efficiency = 1.26 kW battery → exact match.
-    // At 1.44 kW wall × 0.85  efficiency = 1.224 kW battery.
-    // At 1.44 kW wall × 0.88  efficiency = 1.267 kW battery.
-
-    let csv_battery_kw = 1.26;
-    let wall_at_85pct = SAE_L1_BASELINE_WALL_KW * 0.85; // 1.224
-    let wall_at_88pct = SAE_L1_BASELINE_WALL_KW * 0.88; // 1.2672
-
-    assert!(
-        csv_battery_kw >= wall_at_85pct && csv_battery_kw <= wall_at_88pct,
-        "CSV avg_power_kw = {csv_battery_kw} kW should fall in [{wall_at_85pct}, {wall_at_88pct}] for SAE L1 at 85-88% efficiency"
     );
 }

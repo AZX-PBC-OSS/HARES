@@ -14,7 +14,12 @@ dependencies = [
     "tomli-w>=1.2.0",
     "typing-extensions>=4.16.0",
 ]
-license = {text = "BSD-3-Clause"}
+license = "BSD-3-Clause"
+license-files = [
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_RUST_NOTICES.txt",
+]
 classifiers = [
     "Programming Language :: Rust",
     "Programming Language :: Python :: Implementation :: CPython",

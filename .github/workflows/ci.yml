@@ -86,10 +86,11 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked --release -F dst -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
       - run: cargo clippy --workspace --all-targets --locked --release -F observe -- -D warnings -A clippy::disallowed_methods -A clippy::disallowed_types
 
-  # The four supply-chain checks in one job. `make deny` is the same command
-  # the local gate runs, so a contributor reproduces CI exactly. It covers
-  # the root workspace, tools/panic_hook_gate and fuzz (separate workspaces
-  # with their own lockfiles) against the shared deny.toml.
+  # The four supply-chain checks and the Rust notice bundle freshness check
+  # in one job. `make deny` is the same command the local gate runs, so a
+  # contributor reproduces CI exactly. It covers the root workspace,
+  # tools/panic_hook_gate and fuzz (separate workspaces with their own
+  # lockfiles) against the shared deny.toml.
   deny:
     name: "cargo deny (licenses, advisories, bans, sources)"
     runs-on: ubuntu-latest
@@ -98,8 +99,10 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
         with:
-          tool: cargo-deny
+          tool: cargo-deny,cargo-about@0.9.3
       - run: make deny
+      - name: Rust notice bundle freshness
+        run: make check-rust-notices
 
   # Parser fuzzing smoke: each of the six targets gets a short libFuzzer run
   # on nightly. cargo-fuzz drives nightly-only sanitizer flags and -Zbuild-std,

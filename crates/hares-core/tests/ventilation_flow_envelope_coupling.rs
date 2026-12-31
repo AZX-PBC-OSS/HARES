@@ -141,7 +141,7 @@ fn built_dwelling(hours_in_operation: Option<f64>, balanced: Option<bool>) -> Dw
     fan_override_dwelling(
         hrv_payload(hours_in_operation, balanced),
         None,
-        WeatherInput::Path(project_root().join(HPXML_FIXTURE).join("weather.epw")),
+        WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
     )
 }
 
@@ -371,9 +371,9 @@ const HPXML_FIXTURE: &str = "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh";
 /// air-conditioned zone holds, the regime an ERV's latent recovery exists for.
 const HUMID_SUMMER_EPW: &str = "tests/fixtures/resstock/2024.2/weather/G1200310.epw";
 
-/// The fixture's own weather year: deep winter for the frost-derating and
+/// The shared Denver weather year: deep winter for the frost-derating and
 /// balanced-fan runs.
-const FIXTURE_WINTER_EPW: &str = "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/weather.epw";
+const FIXTURE_WINTER_EPW: &str = "data/examples/USA_CO_Denver.epw";
 
 /// The humid summer window: late July, days of sustained high dew
 /// points.

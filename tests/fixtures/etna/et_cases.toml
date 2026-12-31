@@ -17,10 +17,12 @@
 #   (case specifications, Table 13-1, the comparison windows in
 #   13.3.2.4.1/13.3.3.4.1/13.3.4.3.1/13.3.5.3.1/13.3.6.4.1/13.3.7.4.1,
 #   the u(Qhtr) percentages in the Qhtr-comparison notes)
-# - The archive's MeasurementData.json (byte-exact in this directory):
-#   the hourly measured series and the propagated uncertainty bands.
-# - The archive's ET_config.yaml (byte-exact in this directory): the
-#   best_ss_time_periods and the AccCrit_Ke_CVRMSE thresholds.
+# - The archive's MeasurementData.json (fetched by
+#   scripts/fetch_etna_fixtures.py into HARES_ETNA_DATA_DIR): the hourly
+#   measured series and the propagated uncertainty bands.
+# - The archive's ET_config.yaml (fetched by scripts/fetch_etna_fixtures.py
+#   into HARES_ETNA_DATA_DIR): the best_ss_time_periods and the
+#   AccCrit_Ke_CVRMSE thresholds.
 #
 # Time convention: GMT+1, preceding-hour (hour 10:00 = 09:00-10:00),
 # addendum Sections 13.2.1.1 and 13.3.1.c.

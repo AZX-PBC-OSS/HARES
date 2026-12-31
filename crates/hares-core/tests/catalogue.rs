@@ -280,12 +280,13 @@ fn catalogue_schema_equals_pinned_schema_at_every_verbosity() {
 #[test]
 fn catalogue_queryable_before_run() {
     let fixture = std::path::Path::new("../../tests/fixtures/parity/cz4a_ashp_hpwh");
+    let weather = std::path::Path::new("../../data/examples/USA_CO_Denver.epw");
     let verbosity = 2;
     let mut dwelling = Dwelling::from_hpxml_with_reports(
         hares_core::HpxmlInputs {
             hpxml_path: &fixture.join("building.xml"),
             schedule_path: &fixture.join("schedule.csv"),
-            weather_path: &fixture.join("weather.epw"),
+            weather_path: weather,
         },
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
@@ -341,6 +342,7 @@ fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
     use arrow::array::{Array, Float64Array};
 
     let fixture = std::path::Path::new("../../tests/fixtures/parity/cz4a_ashp_hpwh");
+    let weather = std::path::Path::new("../../data/examples/USA_CO_Denver.epw");
     let defaults = std::path::Path::new("../../python/hares/defaults")
         .canonicalize()
         .expect("the repo defaults directory exists");
@@ -350,7 +352,7 @@ fn natural_ventilation_diagnostics_reach_the_recorded_frame() {
             hares_core::HpxmlInputs {
                 hpxml_path: &fixture.join("building.xml"),
                 schedule_path: &fixture.join("schedule.csv"),
-                weather_path: &fixture.join("weather.epw"),
+                weather_path: weather,
             },
             chrono::DateTime::parse_from_rfc3339(start_rfc3339)
                 .expect("the fixture start time parses"),
@@ -2023,8 +2025,10 @@ share = 0.5
     }
 
     let weather = Arc::new(
-        ParsedWeather::parse(&WeatherInput::Path(fixture.join("weather.epw")))
-            .expect("fixture weather parses"),
+        ParsedWeather::parse(&WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.epw"),
+        ))
+        .expect("fixture weather parses"),
     );
     let schedule = Arc::new(
         ParsedSchedule::parse(

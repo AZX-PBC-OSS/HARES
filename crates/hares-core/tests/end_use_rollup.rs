@@ -29,7 +29,7 @@ fn project_root() -> PathBuf {
 }
 
 /// The run the entry's acceptance list names: the HPXML fixture with
-/// `tests/fixtures/weather/test_location.epw`, from
+/// `data/examples/USA_CO_Denver.epw`, from
 /// 2023-01-01T00:00:00-07:00 for 2 days at 3600 s, warm-up disabled, with
 /// a Timestep memory report of the verbosity-8 selection (the only
 /// selection that holds every name-gated column).
@@ -47,9 +47,7 @@ fn run_fixture(hpxml_name: &str) -> Arc<RunResult> {
         schedule: Some(InputSource::Path(
             project_root().join("data/examples/BEopt_example_schedule.csv"),
         )),
-        weather: WeatherInput::Path(
-            project_root().join("tests/fixtures/weather/test_location.epw"),
-        ),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(
@@ -294,9 +292,7 @@ fn dual_fuel_heat_pump_backup_reconciles_step_and_frame_gas_totals() {
             schedule: Some(InputSource::Path(
                 project_root().join("data/examples/BEopt_example_schedule.csv"),
             )),
-            weather: WeatherInput::Path(
-                project_root().join("tests/fixtures/weather/test_location.epw"),
-            ),
+            weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(
                 hares_input::SimulationConfig::from_toml(
@@ -471,9 +467,7 @@ fn build_dwelling_with_overrides(
         schedule: Some(InputSource::Path(
             project_root().join("data/examples/BEopt_example_schedule.csv"),
         )),
-        weather: WeatherInput::Path(
-            project_root().join("tests/fixtures/weather/test_location.epw"),
-        ),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(&format!(

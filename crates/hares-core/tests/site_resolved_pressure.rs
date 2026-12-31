@@ -271,7 +271,7 @@ fn explicit_epw_pressure_survives_a_site_elevation_override() {
         DwellingConfig {
             hpxml: InputSource::Path(fixture.join("building.xml")),
             schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-            weather: WeatherInput::Path(fixture.join("weather.epw")),
+            weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(config, None, 1, None),
             zone_manifest: None,

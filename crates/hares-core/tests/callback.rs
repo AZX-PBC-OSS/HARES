@@ -109,7 +109,7 @@ fn dwelling(sim_config: SimulationConfig, bldg_id: i64) -> Dwelling {
     Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, bldg_id, None),
         zone_manifest: None,

@@ -2,6 +2,8 @@
 mod bestest_cases;
 #[path = "../../../tests/bestest/reference_bands.rs"]
 mod bestest_reference_bands;
+#[path = "../../../tests/support/ochre_hold.rs"]
+mod ochre_hold;
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -16,6 +18,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::{Actor, Dwelling, DwellingConfig, SimulationEngine, StepResult};
 use hares_input::SimulationConfig;
 use hares_types::{ControlSignal, DRLevel, EndUse, OperatingMode, TelemetryField};
+use ochre_hold::{HeldWeatherFiles, HoldWeatherError, parity_hourly_epw};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
@@ -103,24 +106,25 @@ impl ParityFixture {
         self.root.join("schedule.csv")
     }
 
-    fn weather_ochre_hold(&self) -> PathBuf {
-        self.root
-            .join(format!("weather_ochre_hold_{}s.epw", self.time_res_s()))
+    fn hourly_weather_epw(&self) -> Result<PathBuf, HoldWeatherError> {
+        parity_hourly_epw(&self.root)
     }
 
     /// The fixture's step, from its config: the held weather file's interval
     /// is the run's step, so the environment resample is a no-op.
-    fn time_res_s(&self) -> i64 {
+    fn time_res_s(&self) -> u32 {
         let config_contents =
             fs::read_to_string(self.config_toml()).expect("fixture config.toml must be readable");
         let config = toml::from_str::<FixtureConfig>(&config_contents)
             .expect("fixture config.toml must parse");
-        config
+        let time_res = config
             .simulation
             .as_ref()
             .and_then(|sim| sim.get("time_res"))
             .and_then(|v| v.as_integer())
-            .expect("fixture config.toml must state [simulation] time_res")
+            .expect("fixture config.toml must state [simulation] time_res");
+        u32::try_from(time_res)
+            .expect("fixture [simulation] time_res must be a positive whole number of seconds")
     }
 
     fn reference_output_parquet(&self) -> PathBuf {
@@ -138,7 +142,7 @@ impl ParityFixture {
 #[test]
 fn ochre_battery_fixture_time_axis_matches_config_and_reference_cadence() {
     let fixture = ParityFixture::new("cz4a_battery_only");
-    let dwelling_config = build_dwelling_config(&fixture);
+    let (_held_weather, dwelling_config) = build_dwelling_config(&fixture);
     let expected_start_time = dwelling_config.settings.sim_config.start_time.naive_local();
 
     let Some(reference_time) =
@@ -589,7 +593,7 @@ fn run_fixture_to_columns_with_verbosity(
     fixture: &ParityFixture,
     verbosity_override: Option<u8>,
 ) -> BTreeMap<String, Vec<f64>> {
-    let mut dwelling_config = build_dwelling_config(fixture);
+    let (_held_weather, mut dwelling_config) = build_dwelling_config(fixture);
     let mut sim_config = dwelling_config.settings.sim_config.clone();
     let output_dir = tempfile::tempdir().expect("temp dir");
     let csv_path = output_dir.path().join(format!("{}.parquet", fixture.id));
@@ -634,7 +638,7 @@ fn simulate_fixture_steps(
     // Recording is off (no report is configured: nothing is recorded and
     // no file is written). The step history is gone: the horizon's step
     // results are what the stepping loop itself collects.
-    let mut dwelling_config = build_dwelling_config(fixture);
+    let (_held_weather, mut dwelling_config) = build_dwelling_config(fixture);
     dwelling_config.settings.sim_config.reports = Vec::new();
     let mut dwelling = Dwelling::from_config(dwelling_config).expect("fixture dwelling must load");
     if let Some(actor) = actor {
@@ -690,7 +694,7 @@ fn read_reference_time_axis_local_opt(path: &Path) -> Option<Vec<NaiveDateTime>>
     )
 }
 
-fn build_dwelling_config(fixture: &ParityFixture) -> DwellingConfig {
+fn build_dwelling_config(fixture: &ParityFixture) -> (HeldWeatherFiles, DwellingConfig) {
     let config_contents =
         fs::read_to_string(fixture.config_toml()).expect("fixture config.toml must be readable");
     let config = parse_fixture_config(&config_contents).expect("fixture config.toml must parse");
@@ -706,17 +710,24 @@ fn build_dwelling_config(fixture: &ParityFixture) -> DwellingConfig {
     let mut sim_config = sim_config;
     sim_config.reports = Vec::new();
 
-    DwellingConfig {
+    // These tests compare against OCHRE reference output, so the fixture's
+    // hourly weather source (shared Denver unless the case supplies an
+    // override) is held at its step by the shared Rust helper: the
+    // comparison's zero-order hold lives in the adapter, not in an engine
+    // override. The guard keeps the temporary held file alive for the run.
+    let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let hourly_weather = fixture
+        .hourly_weather_epw()
+        .expect("the fixture's hourly weather resolves");
+    let weather_path = held_weather
+        .path(&hourly_weather, fixture.time_res_s())
+        .expect("the fixture's OCHRE-held weather generates")
+        .to_path_buf();
+
+    let dwelling_config = DwellingConfig {
         hpxml: InputSource::Path(fixture.building_xml()),
         schedule: Some(InputSource::Path(fixture.schedule_csv())),
-        weather: WeatherInput::Path(
-            // These tests compare against OCHRE reference output, so the weather
-            // is the fixture's hourly file held at the fixture's step by the
-            // Python adapter's OCHRE hold (committed beside the source): the
-            // comparison's zero-order hold lives in the adapter, not in an
-            // engine override.
-            fixture.weather_ochre_hold(),
-        ),
+        weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(defaults_path),
         settings: DwellingSettings::new(
             sim_config,
@@ -730,7 +741,8 @@ fn build_dwelling_config(fixture: &ParityFixture) -> DwellingConfig {
             None,
         ),
         zone_manifest: None,
-    }
+    };
+    (held_weather, dwelling_config)
 }
 
 fn parse_fixture_config(contents: &str) -> Result<FixtureConfig, toml::de::Error> {

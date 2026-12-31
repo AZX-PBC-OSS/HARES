@@ -642,7 +642,8 @@ fn replay_natural_ventilation_override_round_trips() {
 #[test]
 fn replay_of_text_weather_round_trips() {
     let fixture = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
-    let weather_text = std::fs::read_to_string(fixture.join("weather.epw")).expect("the epw reads");
+    let weather_text = std::fs::read_to_string(repo_root().join("data/examples/USA_CO_Denver.epw"))
+        .expect("the epw reads");
     let sim_config = SimulationConfig::from_toml(
         r#"
 start_time = "2023-01-01T00:00:00-07:00"
@@ -1628,7 +1629,7 @@ fn replay_derivation_chain_reproduces_every_stream() {
     )
     .expect("the schedule copies");
     std::fs::copy(
-        fixture.join("weather.epw"),
+        repo_root().join("data/examples/USA_CO_Denver.epw"),
         inputs.path().join("weather.epw"),
     )
     .expect("the weather copies");

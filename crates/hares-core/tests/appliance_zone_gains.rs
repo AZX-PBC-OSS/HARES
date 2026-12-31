@@ -225,7 +225,7 @@ fn assert_appliance_gains_reach_conditioned_zone(
 fn hpxml_appliance_gains_reach_the_conditioned_zone() {
     let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
     let run = Run {
-        weather: fixture.join("weather.epw"),
+        weather: project_root().join("data/examples/USA_CO_Denver.epw"),
         fixture,
         hpxml: "building.xml",
         schedule: "schedule.csv",
@@ -272,7 +272,7 @@ const REPLAYED: [&str; 4] = [
 fn daily_replay_wh(start: &'static str, days: i64) -> Vec<[f64; 4]> {
     let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
     let run = Run {
-        weather: fixture.join("weather.epw"),
+        weather: project_root().join("data/examples/USA_CO_Denver.epw"),
         fixture,
         hpxml: "building.xml",
         schedule: "schedule.csv",
@@ -345,7 +345,7 @@ fn event_replay_wraps_at_the_year_end() {
 fn cz2a_day(overrides: Option<serde_json::Value>) -> Run {
     let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
     Run {
-        weather: fixture.join("weather.epw"),
+        weather: project_root().join("data/examples/USA_CO_Denver.epw"),
         fixture,
         hpxml: "building.xml",
         schedule: "schedule.csv",

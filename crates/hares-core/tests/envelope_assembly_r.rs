@@ -795,7 +795,7 @@ fn foundation_groups_assemble_kiva_domains() {
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(dir.join("building.xml"));
     config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
-    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    config.weather = WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw"));
     assert_ground_group_assembles_kiva_domains(config);
 }
 
@@ -860,7 +860,7 @@ fn ground_foundation_wall_resolves_through_kiva_ground_model() {
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(dir.join("building.xml"));
     config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
-    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    config.weather = WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw"));
     let model = resolved_for(config);
     let kiva_walls: Vec<&ResolvedBoundary> = model
         .boundaries

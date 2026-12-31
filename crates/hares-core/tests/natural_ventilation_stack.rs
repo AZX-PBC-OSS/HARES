@@ -37,6 +37,10 @@ fn fixture_dir(name: &str) -> PathBuf {
     project_root().join("tests/fixtures").join(name)
 }
 
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn build(hpxml: &Path, schedule: &Path, weather: &Path) -> Dwelling {
     build_with_overrides(hpxml, schedule, weather, None)
 }
@@ -46,7 +50,7 @@ fn build_cz4a() -> Dwelling {
     build(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
     )
 }
 
@@ -64,7 +68,7 @@ fn build_resstock_parity() -> Dwelling {
     build(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
     )
 }
 
@@ -243,7 +247,7 @@ fn fractional_storeys_preserve_area_and_weight_the_partial_band() {
     let fractional = build(
         &edited_path,
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
     );
     let nv = natural_ventilation(&fractional);
 
@@ -345,11 +349,7 @@ fn overhang_distances_set_the_aperture_height() {
 fn absent_overhangs_use_the_default_and_raise_no_warning() {
     let hpxml = project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml");
     let cz4a = fixture_dir("parity/cz4a_ashp_hpwh");
-    let mut dwelling = build(
-        &hpxml,
-        &cz4a.join("schedule.csv"),
-        &cz4a.join("weather.epw"),
-    );
+    let mut dwelling = build(&hpxml, &cz4a.join("schedule.csv"), &canonical_weather());
     let nv = natural_ventilation(&dwelling);
     assert!(
         !nv.openings.is_empty(),
@@ -416,7 +416,7 @@ fn cz4a_with_overrides(overrides: serde_json::Value) -> Dwelling {
     build_with_overrides(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
         Some(overrides),
     )
 }
@@ -600,7 +600,7 @@ fn cz4a_with_natural_ventilation(hours: i64, overrides: serde_json::Value) -> Dw
     Dwelling::from_hpxml(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),
@@ -1645,7 +1645,7 @@ fn heat_pump_load_shed_reopens_the_interlocked_windows() {
     let mut dwelling = Dwelling::from_hpxml(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),
@@ -1882,7 +1882,7 @@ fn active_dehumidifier_closes_the_windows() {
     let mut dwelling = Dwelling::from_hpxml(
         &root.join("tests/fixtures/hpxml/ochre_samples/base-appliances-dehumidifier.xml"),
         &root.join("data/examples/BEopt_example_schedule.csv"),
-        &root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        &root.join("data/examples/USA_CO_Denver.epw"),
         chrono::DateTime::parse_from_rfc3339("2023-06-01T12:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),
@@ -2124,7 +2124,7 @@ fn pv_reeval_actor_load_restoration_closes_windows_before_ideal_delivery() {
         Dwelling::from_hpxml(
             &dir.join("building.xml"),
             &dir.join("schedule.csv"),
-            &dir.join("weather.epw"),
+            &canonical_weather(),
             chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
                 .expect("the fixture start time parses"),
             chrono::Duration::hours(1),
@@ -2161,7 +2161,7 @@ fn pv_reeval_actor_load_restoration_closes_windows_before_ideal_delivery() {
     let mut open_ref = Dwelling::from_hpxml(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),
@@ -2559,7 +2559,7 @@ fn cz4a_forced_open_at(time_res: chrono::Duration, duration: chrono::Duration) -
     Dwelling::from_hpxml(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         time_res,

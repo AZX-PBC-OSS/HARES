@@ -298,8 +298,7 @@ fn ashp_xml_config() -> DwellingConfig {
     let mut config = base_xml_config();
     config.hpxml =
         InputSource::Path(project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"));
-    config.weather =
-        WeatherInput::Path(project_root().join("tests/fixtures/weather/test_location.epw"));
+    config.weather = WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw"));
     config.settings.sim_config.start_time =
         DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("valid start time");
     config.settings.sim_config.duration = Duration::hours(48);

@@ -18,6 +18,10 @@ fn fixture_dir() -> PathBuf {
     project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
 }
 
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn config(time_res: i64) -> SimulationConfig {
     SimulationConfig {
         metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
@@ -67,8 +71,7 @@ fn report_config(time_res: i64, weather_columns: &[&str]) -> SimulationConfig {
 fn resolved_site() -> hares_input::SiteLocation {
     let building =
         hares_input::parse_hpxml(&fixture_dir().join("building.xml")).expect("the fixture parses");
-    let weather =
-        hares_input::parse_weather(fixture_dir().join("weather.epw")).expect("the weather parses");
+    let weather = hares_input::parse_weather(canonical_weather()).expect("the weather parses");
     hares_input::resolve_site_location(
         &building.site,
         &weather.meta,
@@ -124,7 +127,7 @@ fn run_batches(config: &SimulationConfig) -> RecordBatch {
         config,
         &fixture_dir().join("building.xml"),
         &fixture_dir().join("schedule.csv"),
-        &fixture_dir().join("weather.epw"),
+        &canonical_weather(),
     )
 }
 
@@ -195,7 +198,7 @@ fn resample_weather_equals_run_weather_columns_at_900_and_3600() {
     for time_res in [900, 3600] {
         let run = run_batches(&report_config(time_res, &WEATHER_VARIABLES));
         let batch = resample_weather(
-            &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+            &hares_input::WeatherInput::Path(canonical_weather()),
             &site,
             &config(time_res),
         )
@@ -230,7 +233,7 @@ fn resample_weather_equals_run_weather_columns_at_900_and_3600() {
 fn resample_weather_columns_are_the_catalogue_names_in_order() {
     let site = resolved_site();
     let batch = resample_weather(
-        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &hares_input::WeatherInput::Path(canonical_weather()),
         &site,
         &config(3600),
     )
@@ -408,7 +411,7 @@ fn resample_weather_rejects_a_full_year_one_second_output_batch_over_64_mib() {
     let mut cfg = config(1);
     cfg.duration = Duration::days(365);
     let error = resample_weather(
-        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &hares_input::WeatherInput::Path(canonical_weather()),
         &site,
         &cfg,
     )
@@ -428,7 +431,7 @@ fn resample_weather_accepts_a_small_one_second_output_batch() {
     let mut cfg = config(1);
     cfg.duration = Duration::hours(48);
     let batch = resample_weather(
-        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &hares_input::WeatherInput::Path(canonical_weather()),
         &site,
         &cfg,
     )
@@ -444,7 +447,7 @@ fn resample_weather_rejects_an_eager_output_batch_over_64_mib() {
     let mut cfg = config(900);
     cfg.duration = Duration::days(22 * 365);
     let error = resample_weather(
-        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &hares_input::WeatherInput::Path(canonical_weather()),
         &site,
         &cfg,
     )

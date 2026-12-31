@@ -14,7 +14,7 @@ mod beopt_config;
 
 #[cfg(test)]
 mod tests {
-    use super::beopt_config::{beopt_config, project_root};
+    use super::beopt_config::{beopt_config, beopt_held_weather, project_root};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
@@ -332,9 +332,10 @@ mod tests {
         let output_dir = tempfile::tempdir().expect("temp dir");
         let csv_path = output_dir.path().join("hares_envelope_oracle_beopt.csv");
 
+        let (_held_weather, weather_path) = beopt_held_weather();
         let engine = SimulationEngine::new();
         let result = engine
-            .run(beopt_config(csv_path.clone()))
+            .run(beopt_config(csv_path.clone(), weather_path))
             .expect("engine.run should succeed");
 
         let published = result
@@ -784,7 +785,8 @@ mod tests {
         let output_dir = tempfile::tempdir().expect("temp dir");
         let csv_path = output_dir.path().join("hares_per_equip_oracle.csv");
 
-        let config = beopt_config(csv_path.clone());
+        let (_held_weather, weather_path) = beopt_held_weather();
+        let config = beopt_config(csv_path.clone(), weather_path);
         let mut dwelling = Dwelling::from_config(config).expect("dwelling init");
         dwelling.enable_observer(60);
 

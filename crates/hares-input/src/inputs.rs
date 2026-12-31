@@ -2489,7 +2489,7 @@ mod tests {
     #[test]
     fn resampled_weather_cache_promotes_reuse_and_bounds_retention() {
         let weather = ParsedWeather::parse(&WeatherInput::Path(
-            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
         ))
         .expect("the weather parses");
         let series_for = |day: u32| {
@@ -2551,7 +2551,7 @@ mod tests {
     #[test]
     fn eager_resample_over_budget_fails_closed_and_leaves_the_lazy_grid() {
         let weather = ParsedWeather::parse(&WeatherInput::Path(
-            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
         ))
         .expect("the weather parses");
         let start = NaiveDateTime::parse_from_str("2023-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
@@ -2593,7 +2593,7 @@ mod tests {
     #[test]
     fn resampled_same_step_shares_the_source_series_and_fails_closed() {
         let weather = ParsedWeather::parse(&WeatherInput::Path(
-            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
         ))
         .expect("the weather parses");
         let start = NaiveDateTime::parse_from_str("2023-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
@@ -2864,7 +2864,7 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let weather = ParsedWeather::parse(&WeatherInput::Path(
-            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
         ))
         .expect("the weather parses");
         let row = crate::forcing::ForcingRow {

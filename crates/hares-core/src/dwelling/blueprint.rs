@@ -2192,7 +2192,7 @@ mod tests {
         DwellingBlueprintBuilder::from_config(DwellingConfig {
             hpxml: InputSource::Path(home.join("building.xml")),
             schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-            weather: WeatherInput::Path(home.join("weather.epw")),
+            weather: WeatherInput::Path(fixture_root().join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(fixture_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(sim_config, None, 1, None),
             zone_manifest: None,

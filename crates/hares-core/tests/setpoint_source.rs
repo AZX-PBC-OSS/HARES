@@ -219,7 +219,9 @@ destination = "memory"
     let config = DwellingConfig {
         hpxml: hares_input::InputSource::Path(fixture().join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(schedule_path)),
-        weather: hares_input::WeatherInput::Path(fixture().join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(&sim_toml).expect("the config parses"),
@@ -655,7 +657,9 @@ destination = "memory"
     let config = DwellingConfig {
         hpxml: hares_input::InputSource::Path(root.join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(root.join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(root.join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(sim_toml).expect("the config parses"),

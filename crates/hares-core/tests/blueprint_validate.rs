@@ -188,7 +188,7 @@ fn resolved_boundaries_carry_identity_and_layers() {
 
 /// Assemble a blueprint from a programmatic mutation of the overhung fixture:
 /// the mutation runs on a clone of the parsed building, and the handles reuse
-/// the fixture's own weather, schedule and defaults. Returns the blueprint and
+/// the shared canonical weather and the fixture's schedule and defaults. Returns the blueprint and
 /// the boundary index the mutation returned (the surface id the wiring uses).
 fn blueprint_from_mutated_building(
     mutate: impl FnOnce(&mut Building) -> usize,
@@ -200,8 +200,10 @@ fn blueprint_from_mutated_building(
     let index = mutate(&mut building);
 
     let weather = Arc::new(
-        ParsedWeather::parse(&WeatherInput::Path(fixture.join("weather.epw")))
-            .expect("the weather parses"),
+        ParsedWeather::parse(&WeatherInput::Path(
+            project_root().join("data/examples/USA_CO_Denver.epw"),
+        ))
+        .expect("the weather parses"),
     );
     let schedule = Arc::new(
         ParsedSchedule::parse(

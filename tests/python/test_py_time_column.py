@@ -17,7 +17,7 @@ HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 FIXTURE = ROOT / "tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh"
 HPXML = str(FIXTURE / "building.xml")
 SCHEDULE = str(FIXTURE / "schedule.csv")
-WEATHER = str(FIXTURE / "weather.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
 
 def make_dwelling(duration_s: int = 48 * 3600):

@@ -47,6 +47,10 @@ fn cz4a_pv() -> PathBuf {
     repo_root().join("tests/fixtures/parity/cz4a_pv_only")
 }
 
+fn canonical_weather() -> PathBuf {
+    repo_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn start_at(rfc3339: &str) -> DateTime<chrono::FixedOffset> {
     DateTime::parse_from_rfc3339(rfc3339).expect("start time")
 }
@@ -108,7 +112,7 @@ fn cz4a_config_with_hpxml(
     hares_core::DwellingConfig {
         hpxml: hares_input::InputSource::Path(hpxml),
         schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(cz4a().join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(canonical_weather()),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: cz4a_settings(start_time, days),
         zone_manifest: None,
@@ -156,7 +160,7 @@ fn cz4a_pv_config(
         schedule: Some(hares_input::InputSource::Path(
             cz4a_pv().join("schedule.csv"),
         )),
-        weather: hares_input::WeatherInput::Path(cz4a_pv().join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(canonical_weather()),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: cz4a_settings(start_time, days),
         zone_manifest: None,
@@ -342,9 +346,9 @@ struct SharedCz4a {
 impl SharedCz4a {
     fn new() -> Self {
         let weather = Arc::new(
-            hares_input::ParsedWeather::parse(&hares_input::WeatherInput::Path(
-                cz4a().join("weather.epw"),
-            ))
+            hares_input::ParsedWeather::parse(
+                &hares_input::WeatherInput::Path(canonical_weather()),
+            )
             .expect("weather parses"),
         );
         let schedule = Arc::new(
