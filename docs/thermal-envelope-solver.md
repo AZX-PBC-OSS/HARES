@@ -503,7 +503,18 @@ distinct modelled zones keep separate domains while programmatic `Floor`
 boundaries and BESTEST keep the legacy Kusuda path. A massless StarMesh face
 uses its floating-surface Schur reconstruction to include the radiation star's
 exchange, with sibling solar and radiant source terms included after the
-complete source vector is assembled. The equal-and-opposite exterior-face
+complete source vector is assembled. On a fresh environment-half evaluation,
+the coupled driver temperatures are solved once for the complete environment
+half (outdoor, solar, and exterior longwave inputs) before the environment
+input capture, so the captured vector
+carries driver columns consistent with its referenced inputs. After interior
+longwave, port application, a floor-buoyancy projection, an incremental port
+refresh, or a late-arrival delta, the coupled drivers are re-solved only when
+a changed input column is referenced by an interface's `cross_sources` or
+non-Kiva `temp_from_ext` terms, or when a driver input column itself changed;
+a non-finite referenced value still forces the solve and its fail-closed
+check. Skipped refreshes mirror the already-solved driver columns into the
+cached ground-temperature registry. The equal-and-opposite exterior-face
 flux advances the domain by the
 exact step `dt_s` only on a committed integrate.
 
@@ -907,8 +918,12 @@ opposite-mode demand from a neighboring zone does not become capacity for
 the active design day. Doorway mixing uses the assembly-resolved
 `DoorwayConfig::sizing_open_fraction` rather than the
 runtime schedule, and cooling adds each zone's own sensible internal gain.
-Floor buoyancy and Kiva ground refresh follow the same paths as the scalar
-design day.
+Floor buoyancy follows the same projection paths as the scalar design day.
+Each design-day timestep resets every ground input column to the design
+outdoor temperature before solving; the coupled Kiva driver refresh in the
+floor-buoyancy path is then that timestep's only coupled solve (not a
+duplicate of an earlier refresh), so it runs once per timestep when
+floor-buoyancy surfaces and cross-surface sources are configured.
 
 ### EnvelopeComponentGains
 

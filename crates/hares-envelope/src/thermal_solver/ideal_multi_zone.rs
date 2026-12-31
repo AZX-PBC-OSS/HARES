@@ -374,7 +374,7 @@ impl ThermalSolver {
     }
 
     fn joint_background_prefix(&mut self) -> Result<(), ThermalSolverError> {
-        let mut late_delta_applied = false;
+        let mut late_delta_changed_coupled_refresh = false;
         {
             let base_background = if !self.config.has_nonlinear_interior_exchange() {
                 &self.last_u
@@ -383,19 +383,15 @@ impl ThermalSolver {
             };
             self.ideal_background_buf.copy_from(base_background);
             if self.input_phase == ThermalInputPhase::Prepared {
-                for (value, &late) in self
-                    .ideal_background_buf
-                    .iter_mut()
-                    .zip(self.late_non_hvac_port_input_delta.iter())
-                {
-                    if late != 0.0 {
-                        late_delta_applied = true;
-                    }
-                    *value += late;
-                }
+                late_delta_changed_coupled_refresh = self
+                    .ground_system
+                    .apply_late_delta_tracking_coupled_refresh(
+                        &mut self.ideal_background_buf,
+                        &self.late_non_hvac_port_input_delta,
+                    );
             }
         }
-        if late_delta_applied && self.ground_system.has_cross_surface_sources() {
+        if late_delta_changed_coupled_refresh {
             let result = self.ground_system.refresh_coupled_driver_columns(
                 &self.x,
                 &mut self.ideal_background_buf,

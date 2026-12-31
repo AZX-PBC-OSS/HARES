@@ -1311,7 +1311,7 @@ impl ThermalSolver {
         // then the pre-transfer value the integration projects, so the
         // nonlinear transfer is not counted twice. Without nonlinear interior
         // exchange it is `last_u`.
-        let mut late_delta_applied = false;
+        let mut late_delta_changed_coupled_refresh = false;
         {
             let base_background = if !self.config.has_nonlinear_interior_exchange() {
                 &self.last_u
@@ -1319,35 +1319,28 @@ impl ThermalSolver {
                 &self.interior_convection_pre_u
             };
             self.ideal_background_buf.copy_from(base_background);
-            match self.input_phase {
-                ThermalInputPhase::Prepared => {
-                    for (value, &late) in self
-                        .ideal_background_buf
-                        .iter_mut()
-                        .zip(self.late_non_hvac_port_input_delta.iter())
-                    {
-                        if late != 0.0 {
-                            late_delta_applied = true;
-                        }
-                        *value += late;
-                    }
-                }
-                ThermalInputPhase::Unprepared | ThermalInputPhase::Integrated => {}
+            if self.input_phase == ThermalInputPhase::Prepared {
+                late_delta_changed_coupled_refresh = self
+                    .ground_system
+                    .apply_late_delta_tracking_coupled_refresh(
+                        &mut self.ideal_background_buf,
+                        &self.late_non_hvac_port_input_delta,
+                    );
             }
         }
-        // A non-zero late delta can move a cross-source input that drives a
-        // massless Kiva ground interface, so re-solve the coupled driver
-        // columns before building the prefix and running the solve tails.
-        let background_refresh_result =
-            if late_delta_applied && self.ground_system.has_cross_surface_sources() {
-                self.ground_system.refresh_coupled_driver_columns(
-                    &self.x,
-                    &mut self.ideal_background_buf,
-                    &mut self.kiva_temperatures_buf,
-                )
-            } else {
-                Ok(())
-            };
+        // A late delta can move a cross-source or non-Kiva reconstruction
+        // input that drives a massless Kiva ground interface, so re-solve the
+        // coupled driver columns before building the prefix and running the
+        // solve tails when any referenced column changed.
+        let background_refresh_result = if late_delta_changed_coupled_refresh {
+            self.ground_system.refresh_coupled_driver_columns(
+                &self.x,
+                &mut self.ideal_background_buf,
+                &mut self.kiva_temperatures_buf,
+            )
+        } else {
+            Ok(())
+        };
         if background_refresh_result.is_err() {
             self.invalidate_solve_prefix();
         }
@@ -2049,10 +2042,14 @@ impl ThermalSolver {
                 self.apply_interior_exchange_forcing(&mut u, env)?;
             }
             // The projection rewrites the sibling source columns used by a
-            // massless Kiva reconstruction. Refresh only the corrected vector;
-            // the separate pre-projection background remains the ideal solve's
+            // massless Kiva reconstruction. Refresh only the corrected vector
+            // when the projection changed a coupled refresh column; the
+            // separate pre-projection background remains the ideal solve's
             // input.
-            if self.ground_system.has_cross_surface_sources() {
+            if self
+                .ground_system
+                .interior_projection_changes_coupled_refresh(&u, &self.interior_convection_pre_u)
+            {
                 self.refresh_kiva_ground_temperatures(&mut u)?;
             }
             // The prefix was built from the prepared vector; when the previous
@@ -2303,8 +2300,14 @@ impl ThermalSolver {
         };
         // The integrate-time interior projection can change the same sibling
         // sources as the prepare-time projection. Keep the committed ground
-        // driver and the exact soil-energy integral on the corrected vector.
-        if has_interior_exchange && self.ground_system.has_cross_surface_sources() {
+        // driver and the exact soil-energy integral on the corrected vector
+        // only when an active interior projection changes a coupled refresh
+        // column.
+        if has_interior_exchange
+            && self
+                .ground_system
+                .interior_projection_changes_coupled_refresh(&u, &self.interior_convection_pre_u)
+        {
             self.refresh_kiva_ground_temperatures(&mut u)?;
         }
 

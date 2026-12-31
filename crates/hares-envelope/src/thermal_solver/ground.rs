@@ -104,6 +104,13 @@ struct GroundSystemShared {
     face_interface_members: Vec<Vec<usize>>,
     /// Input-column to coupled-driver lookup; `None` for ordinary inputs.
     kiva_driver_by_input_col: Vec<Option<usize>>,
+    /// Dense membership mask of input columns whose contents can affect the
+    /// coupled Kiva driver RHS or carry a Kiva driver output. A refresh is
+    /// required whenever any of these columns changes.
+    coupled_refresh_column_mask: Vec<bool>,
+    /// Sorted input columns selected by `coupled_refresh_column_mask`, built
+    /// once at construction so change checks scan only relevant columns.
+    coupled_refresh_columns: Vec<usize>,
     kiva_drivers: Vec<GroundDriver>,
     /// Input columns of the Kiva drivers, parallel to `kiva_drivers`.
     kiva_driver_input_cols: Vec<usize>,
@@ -120,6 +127,8 @@ impl Default for GroundSystemShared {
             face_flux_conductances_w_k: Vec::new(),
             face_interface_members: Vec::new(),
             kiva_driver_by_input_col: Vec::new(),
+            coupled_refresh_column_mask: Vec::new(),
+            coupled_refresh_columns: Vec::new(),
             kiva_drivers: Vec::new(),
             kiva_driver_input_cols: Vec::new(),
             coupled_inverse: DMatrix::zeros(0, 0),
@@ -292,6 +301,32 @@ impl GroundSystem {
             kiva_driver_input_cols.push(input_col);
             kiva_driver_by_input_col[input_col] = Some(kiva_idx);
         }
+        let mut coupled_refresh_column_mask = vec![false; n_inputs];
+        for interface in &interfaces {
+            if let Some(reconstruction) = &interface.reconstruction {
+                for &(col, _) in &reconstruction.cross_sources {
+                    coupled_refresh_column_mask[col] = true;
+                }
+                for &(col, _) in &reconstruction.temp_from_ext {
+                    if kiva_driver_by_input_col
+                        .get(col)
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        coupled_refresh_column_mask[col] = true;
+                    }
+                }
+            }
+        }
+        for &col in &kiva_driver_input_cols {
+            coupled_refresh_column_mask[col] = true;
+        }
+        let coupled_refresh_columns: Vec<usize> = coupled_refresh_column_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(col, &used)| used.then_some(col))
+            .collect();
         let coupled_inverse = build_coupled_driver_inverse(
             &kiva_driver_input_cols,
             &kiva_drivers,
@@ -323,6 +358,8 @@ impl GroundSystem {
                 face_flux_conductances_w_k,
                 face_interface_members,
                 kiva_driver_by_input_col,
+                coupled_refresh_column_mask,
+                coupled_refresh_columns,
                 kiva_drivers,
                 kiva_driver_input_cols,
                 coupled_inverse,
@@ -363,6 +400,107 @@ impl GroundSystem {
 
     pub(crate) fn has_cross_surface_sources(&self) -> bool {
         self.has_cross_surface_sources
+    }
+
+    /// Whether any input column or Kiva driver output column participates in
+    /// the coupled driver refresh.
+    pub(crate) fn has_coupled_refresh_columns(&self) -> bool {
+        !self.shared.coupled_refresh_columns.is_empty()
+    }
+
+    pub(crate) fn coupled_refresh_uses_column(&self, input_col: usize) -> bool {
+        self.shared
+            .coupled_refresh_column_mask
+            .get(input_col)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether any coupled refresh column differs bitwise between `current`
+    /// and the `reference` vector that produced the last refresh.
+    pub(crate) fn coupled_refresh_inputs_changed(
+        &self,
+        current: &DVector<f64>,
+        reference: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&now), Some(&before)) = (current.get(col), reference.get(col)) else {
+                return true;
+            };
+            if now.to_bits() != before.to_bits() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Add a late-arrival delta onto `background` and report whether any
+    /// coupled refresh column changed bitwise or carries a non-finite value.
+    pub(crate) fn apply_late_delta_tracking_coupled_refresh(
+        &self,
+        background: &mut DVector<f64>,
+        delta: &DVector<f64>,
+    ) -> bool {
+        let mut changed = false;
+        for (col, (value, &late)) in background.iter_mut().zip(delta.iter()).enumerate() {
+            let before_bits = value.to_bits();
+            *value += late;
+            if self.coupled_refresh_uses_column(col)
+                && (value.to_bits() != before_bits || !value.is_finite())
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether applying the port change from `previous` to `current` on top
+    /// of `background` changes any coupled refresh column. Bitwise changes,
+    /// non-finite inputs, and non-finite background columns force a refresh
+    /// so the coupled solve fails closed identically to an unconditional one.
+    pub(crate) fn port_delta_changes_coupled_refresh(
+        &self,
+        current: &DVector<f64>,
+        previous: &DVector<f64>,
+        background: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&new), Some(&old), Some(&base)) =
+                (current.get(col), previous.get(col), background.get(col))
+            else {
+                return true;
+            };
+            if !new.is_finite() || !old.is_finite() || !base.is_finite() {
+                return true;
+            }
+            let mut after = base;
+            after += new - old;
+            if after.to_bits() != base.to_bits() || !after.is_finite() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the interior-exchange projection changed any coupled refresh
+    /// column bitwise, or produced a non-finite referenced value. Non-finite
+    /// inputs force the solve so the coupled path fails closed identically to
+    /// an unconditional refresh.
+    pub(crate) fn interior_projection_changes_coupled_refresh(
+        &self,
+        projected: &DVector<f64>,
+        pre_projection: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&after), Some(&before)) = (projected.get(col), pre_projection.get(col))
+            else {
+                return true;
+            };
+            if !after.is_finite() || !before.is_finite() || after.to_bits() != before.to_bits() {
+                return true;
+            }
+        }
+        false
     }
 
     /// Accumulated Kiva ground work counters. Available only to unit tests

@@ -1347,6 +1347,103 @@ fn radiant_ports(w: f64) -> PortSlots {
     }
 }
 
+fn sensible_ports(w: f64) -> PortSlots {
+    let mut acc = ThermalAccumulator::new(ZONE);
+    acc.sensible_gain_w = w;
+    PortSlots {
+        thermal: vec![acc],
+        ..Default::default()
+    }
+}
+
+/// Single-slab cross-source fixture with the floor-buoyancy projection active
+/// from the initial zone temperature. Inputs: 0 = Kiva driver, 1 = floor
+/// surface source (also the buoyancy transfer surface column), 2 = zone
+/// sensible input, 3 = optional cross-source column. Passing `cross_source_col
+/// = 1` couples buoyancy to a Kiva-referenced column; `cross_source_col = 3`
+/// keeps the active buoyancy transfer on columns no Kiva interface reads.
+fn build_buoyancy_kiva_solver(cross_source_col: usize) -> (ThermalSolver, EnvironmentState) {
+    let driver = GroundDriver::kiva_interface(0, FoundationFace::Floor);
+    let setup = kiva_setup(
+        domain_config(0.0),
+        GroundDomainInitialization::ApproximateHarmonic(harmonic_constant(10.0)),
+        1.0,
+    );
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        interior_convection_surfaces: vec![InteriorConvectionSurface {
+            surface_input_col: 1,
+            zone_state_row: 0,
+            zone_input_col: 2,
+            diagnostic_index: None,
+            area_m2: AREA_M2,
+            tilt_deg: 180.0,
+            h_static_w_m2_k: 0.948,
+            r_th_k_w: 0.01,
+            temp_from_state: vec![(1, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_surface_inputs: Vec::new(),
+        }],
+        ground_domains: vec![setup],
+        ground_interfaces: vec![GroundInterface {
+            driver,
+            state_index: 0,
+            conductance_w_k: 10.0,
+            reconstruction: Some(GroundInterfaceReconstruction {
+                temp_from_state: vec![(0, 1.0)],
+                temp_from_ext: Vec::new(),
+                cross_sources: vec![(cross_source_col, 0.5)],
+            }),
+        }],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let a_c = DMatrix::from_row_slice(2, 2, &[-20.0 / 200_000.0, 0.0, 0.0, -20.0 / 200_000.0]);
+    let b_c = DMatrix::from_row_slice(
+        2,
+        4,
+        &[
+            10.0 / 200_000.0,
+            0.0,
+            1.0 / 200_000.0,
+            0.0,
+            0.0,
+            1.0 / 200_000.0,
+            0.0,
+            0.0,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 2,
+        node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+        input_to_output: Vec::new(),
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 2)]),
+        ground_temp_input_indices: vec![0],
+        ground_drivers: vec![driver],
+        c_zone_j_k: HashMap::from([(ZONE, 200_000.0)]),
+        node_capacitances: HashMap::from([
+            (hares_envelope::NodeId(0), 200_000.0),
+            (hares_envelope::NodeId(1), 200_000.0),
+        ]),
+        node_index: HashMap::from([
+            (hares_envelope::NodeId(0), 0),
+            (hares_envelope::NodeId(1), 1),
+        ]),
+        ..Default::default()
+    };
+    let mut env = common::floor_buoyancy_env(10.0, 10.0);
+    env.time_res = ChronoDuration::seconds(DT_S as i64);
+    let solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 10.0).unwrap();
+    let solver = solver
+        .clone_with_state(&[10.0, 100.0])
+        .expect("assembly-time reference with a warm slab state");
+    (solver, env)
+}
+
 /// Expected coupled Kiva driver temperature [C] for the cross-source fixture:
 /// `G_soil * T_soil + G_iface * (T_state + 0.5 * source)`, over the coupled
 /// denominator.
@@ -1644,15 +1741,14 @@ fn build_two_domain_cross_source_kiva_solver() -> (ThermalSolver, EnvironmentSta
     };
     let config = ThermalSolverConfig {
         indoor_zone_id: ZONE,
-        floor_buoyancy_surfaces: vec![FloorBuoyancySurface {
+        interior_convection_surfaces: vec![InteriorConvectionSurface {
             surface_input_col: 1,
             zone_state_row: 0,
             zone_input_col: 2,
             diagnostic_index: None,
             area_m2: AREA_M2,
-            c_up_w_m2_k43: 1.52,
+            tilt_deg: 180.0,
             h_static_w_m2_k: 0.948,
-            x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: vec![(0, 1.0)],
             temp_from_ext: Vec::new(),
@@ -1798,22 +1894,21 @@ fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
         solver.integrate(&p, &env, &mut out).expect("integrate");
     }
     let after = solver.kiva_ground_counters();
-    // Baseline per-step work on the two-slab cross-source fixture: both
-    // domains advance every step, and buoyancy rewrites the cross-source
-    // column, so prepare re-solves the coupled drivers three times (the
-    // outdoor-input seeding, the post-source re-solve, and the buoyancy
-    // projection) while integrate re-solves twice (its post-source re-solve
-    // and its buoyancy projection). Two-phase prepare/commit stepping
-    // captures no backup of either domain.
+    // Per-step work on the two-slab cross-source fixture: both domains
+    // advance every step, the environment-half solve refreshes the coupled
+    // drivers once on the prepare miss, and the post-port and post-buoyancy
+    // refresh sites skip because the blank ports and inactive buoyancy leave
+    // every coupled refresh column bitwise unchanged (the integrate build
+    // adopts the coherent environment-half capture). Two-phase prepare/commit
+    // stepping captures no backup of either domain.
     assert_eq!(
         after.domain_advances,
         2 * STEPS,
         "both domains commit an advance per stepped step"
     );
     assert_eq!(
-        after.coupled_driver_refreshes,
-        5 * STEPS,
-        "three prepare re-solves plus two integrate re-solves per step"
+        after.coupled_driver_refreshes, STEPS,
+        "one environment-half coupled refresh per step; unchanged follow-up sites skip"
     );
     assert_eq!(
         after.backup_captures, 0,
@@ -1834,4 +1929,278 @@ fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
         KivaGroundCounters::default(),
         "the reset reference must zero every Kiva ground counter"
     );
+}
+
+#[cfg(feature = "profiling")]
+#[test]
+fn kiva_coupled_refresh_skips_unchanged_env_cache_miss_and_integrate_hit() {
+    let fixtures = [
+        (
+            "single-slab cross-source with floor buoyancy",
+            build_cross_source_kiva_solver(true, false),
+            1usize,
+        ),
+        (
+            "two-slab cross-source",
+            build_two_domain_cross_source_kiva_solver(),
+            2usize,
+        ),
+    ];
+    for (label, (mut solver, env), domain_count) in fixtures {
+        let p = ports();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        solver.prepare_inputs(&p, &env).expect("prepare");
+        let after_prepare = solver.kiva_ground_counters();
+        assert_eq!(
+            after_prepare.coupled_driver_refreshes, 1,
+            "{label}: the environment-half solve is the only refresh on an unchanged prepare miss"
+        );
+        assert_eq!(
+            after_prepare.domain_advances, 0,
+            "{label}: prepare commits no soil advance"
+        );
+
+        solver.integrate(&p, &env, &mut out).expect("integrate");
+        let after_integrate = solver.kiva_ground_counters();
+        assert_eq!(
+            after_integrate.coupled_driver_refreshes, 1,
+            "{label}: the integrate hit adopts the environment capture without re-solving"
+        );
+        assert_eq!(
+            after_integrate.domain_advances, domain_count,
+            "{label}: integrate commits one advance per domain"
+        );
+    }
+}
+
+#[test]
+fn active_buoyancy_disjoint_from_kiva_columns_skips_coupled_refresh() {
+    let (mut solver, env) = build_buoyancy_kiva_solver(3);
+    let p = ports();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    solver.prepare_inputs(&p, &env).expect("prepare");
+    let prepared = solver.snapshot_state();
+    assert_ne!(
+        prepared.last_u[1].to_bits(),
+        prepared.floor_buoyancy_pre_u[1].to_bits(),
+        "the fixture must engage an active buoyancy transfer on the surface column"
+    );
+    assert_eq!(
+        prepared.last_u[2].to_bits(),
+        (prepared.floor_buoyancy_pre_u[2]
+            + (prepared.floor_buoyancy_pre_u[1] - prepared.last_u[1]))
+            .to_bits(),
+        "the active transfer must be equal and opposite across the surface and zone columns"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        1,
+        "active buoyancy on columns no Kiva interface reads must not trigger a refresh"
+    );
+
+    solver.integrate(&p, &env, &mut out).expect("integrate");
+    let integrated = solver.snapshot_state();
+    assert_ne!(
+        integrated.last_u[1].to_bits(),
+        integrated.floor_buoyancy_pre_u[1].to_bits(),
+        "the integrate path must also engage the active buoyancy transfer"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        1,
+        "the integrate buoyancy projection on non-Kiva columns must not refresh"
+    );
+}
+
+#[test]
+fn active_buoyancy_on_kiva_column_refreshes_coupled_driver() {
+    let (mut solver, env) = build_buoyancy_kiva_solver(1);
+    let p = ports();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    solver.prepare_inputs(&p, &env).expect("prepare");
+    let prepared = solver.snapshot_state();
+    let buoyancy_delta = prepared.last_u[1] - prepared.floor_buoyancy_pre_u[1];
+    assert!(
+        buoyancy_delta != 0.0 && buoyancy_delta.is_finite(),
+        "the fixture must engage an active buoyancy transfer on the referenced column"
+    );
+    let expected_post_buoyancy = expected_cross_source_driver_c(&solver, prepared.last_u[1]);
+    assert!(
+        (prepared.last_u[0] - expected_post_buoyancy).abs() < 1e-9,
+        "the coupled driver must re-solve against the buoyancy-corrected source: got {}, expected {}",
+        prepared.last_u[0],
+        expected_post_buoyancy,
+    );
+    let expected_pre_buoyancy =
+        expected_cross_source_driver_c(&solver, prepared.floor_buoyancy_pre_u[1]);
+    assert!(
+        (solver.component_gains().driving_ground_temp_c - expected_pre_buoyancy).abs() < 1e-9,
+        "the component diagnostic must mirror the pre-buoyancy coupled driver: got {}, expected {}",
+        solver.component_gains().driving_ground_temp_c,
+        expected_pre_buoyancy,
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        2,
+        "prepare must solve the environment half and then re-solve the active buoyancy change"
+    );
+
+    let soil_before = solver
+        .ground_domain(0)
+        .unwrap()
+        .face_cell_temperature_c(FoundationFace::Floor)
+        .unwrap();
+    let soil_conductance_before = solver
+        .ground_domain(0)
+        .unwrap()
+        .face_flux_conductance_w_k(FoundationFace::Floor)
+        .unwrap();
+    let state_before = solver.state_vector()[0];
+    let expected_integrate_driver = |source_w: f64| {
+        (soil_conductance_before * soil_before + 10.0 * (state_before + 0.5 * source_w))
+            / (soil_conductance_before + 10.0)
+    };
+    solver.integrate(&p, &env, &mut out).expect("integrate");
+    let integrated = solver.snapshot_state();
+    let integrate_delta = integrated.last_u[1] - integrated.floor_buoyancy_pre_u[1];
+    assert!(
+        integrate_delta != 0.0 && integrate_delta.is_finite(),
+        "the integrate path must engage an active buoyancy transfer on the referenced column"
+    );
+    assert!(
+        (integrated.last_u[0] - expected_integrate_driver(integrated.last_u[1])).abs() < 1e-9,
+        "the integrated coupled driver must match the buoyancy-corrected source: got {}, expected {}",
+        integrated.last_u[0],
+        expected_integrate_driver(integrated.last_u[1]),
+    );
+    assert!(
+        (solver.component_gains().driving_ground_temp_c
+            - expected_integrate_driver(integrated.floor_buoyancy_pre_u[1]))
+        .abs()
+            < 1e-9,
+        "the integrated component diagnostic must mirror the pre-buoyancy coupled driver"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        3,
+        "integrate must refresh only after its active buoyancy change on the referenced column"
+    );
+}
+
+#[test]
+fn refresh_prepared_port_inputs_filters_coupled_refresh_by_referenced_columns() {
+    let (mut solver, env) = build_cross_source_kiva_solver(true, false);
+    let empty = radiant_ports(0.0);
+    solver.prepare_inputs(&empty, &env).expect("blank prepare");
+    let before = solver.snapshot_state();
+
+    let sensible = sensible_ports(100.0);
+    assert!(
+        solver
+            .refresh_prepared_port_inputs(&sensible, &env)
+            .expect("sensible refresh"),
+        "a changed non-Kiva port must still update the prepared background"
+    );
+    let after_sensible = solver.snapshot_state();
+    assert!(
+        (after_sensible.floor_buoyancy_pre_u[2] - before.floor_buoyancy_pre_u[2]).abs() > 1.0,
+        "the non-Kiva port gain must reach the zone input column"
+    );
+    assert_eq!(
+        after_sensible.floor_buoyancy_pre_u[0].to_bits(),
+        before.floor_buoyancy_pre_u[0].to_bits(),
+        "the coupled driver must stay unchanged when no referenced column changes"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        1,
+        "a non-Kiva port refresh must not re-solve the coupled drivers"
+    );
+
+    let radiant = radiant_ports(100.0);
+    assert!(
+        solver
+            .refresh_prepared_port_inputs(&radiant, &env)
+            .expect("radiant refresh"),
+        "a changed Kiva cross-source port refreshes the background"
+    );
+    let after_radiant = solver.snapshot_state();
+    assert!(
+        (after_radiant.floor_buoyancy_pre_u[0]
+            - expected_cross_source_driver_c(&solver, after_radiant.floor_buoyancy_pre_u[1]))
+        .abs()
+            < 1e-9,
+        "the Kiva cross-source port change must re-solve the coupled driver"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        solver.kiva_ground_counters().coupled_driver_refreshes,
+        2,
+        "a referenced port change must re-solve the coupled drivers"
+    );
+}
+
+#[test]
+fn ideal_capacity_filters_late_delta_coupled_refresh_by_referenced_columns() {
+    for (ports, expect_refresh) in [(sensible_ports(100.0), false), (radiant_ports(100.0), true)] {
+        #[cfg(not(feature = "profiling"))]
+        let _ = expect_refresh;
+        let (mut late_solver, env) = build_cross_source_kiva_solver(false, false);
+        let (mut direct_solver, _) = build_cross_source_kiva_solver(false, false);
+        let empty = radiant_ports(0.0);
+
+        late_solver
+            .prepare_inputs(&empty, &env)
+            .expect("late solver step 1 prepare");
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        late_solver
+            .integrate(&ports, &env, &mut out)
+            .expect("late solver step 1 integrate");
+        direct_solver
+            .prepare_inputs(&ports, &env)
+            .expect("direct solver step 1 prepare");
+        let mut direct_out = DomainUpdate::empty(hares_types::THERMAL);
+        direct_solver
+            .integrate(&ports, &env, &mut direct_out)
+            .expect("direct solver step 1 integrate");
+
+        late_solver
+            .prepare_inputs(&empty, &env)
+            .expect("late solver step 2 prepare");
+        direct_solver
+            .prepare_inputs(&ports, &env)
+            .expect("direct solver step 2 prepare");
+
+        #[cfg(feature = "profiling")]
+        let refreshes_before = late_solver.kiva_ground_counters().coupled_driver_refreshes;
+        let late_capacity = late_solver.solve_ideal_capacity_for_target(ZONE, 20.0);
+        let direct_capacity = direct_solver.solve_ideal_capacity_for_target(ZONE, 20.0);
+        assert!(
+            (late_capacity - direct_capacity).abs() < 1e-6,
+            "late-delta capacity must match a direct prepare: late {late_capacity} W vs direct {direct_capacity} W"
+        );
+        #[cfg(feature = "profiling")]
+        {
+            let refreshes_after = late_solver.kiva_ground_counters().coupled_driver_refreshes;
+            if expect_refresh {
+                assert!(
+                    refreshes_after > refreshes_before,
+                    "a late delta on a referenced column must re-solve the coupled drivers"
+                );
+            } else {
+                assert_eq!(
+                    refreshes_after, refreshes_before,
+                    "a late delta on an unreferenced column must not re-solve the coupled drivers"
+                );
+            }
+        }
+    }
 }
