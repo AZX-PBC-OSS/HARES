@@ -330,6 +330,40 @@ def test_fetch_rejects_missing_required_member(tmp_path: Path) -> None:
     assert not out_dir.exists()
 
 
+def test_write_failure_removes_the_staged_temporary_file(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_named_temporary_file = sut.tempfile.NamedTemporaryFile
+
+    class FailingTemporaryFile:
+        def __init__(self, *, mode: str, prefix: str, dir: Path, delete: bool) -> None:
+            self._handle = real_named_temporary_file(
+                mode=mode,
+                prefix=prefix,
+                dir=dir,
+                delete=delete,
+            )
+            self.name = self._handle.name
+
+        def __enter__(self) -> FailingTemporaryFile:
+            return self
+
+        def __exit__(self, exc_type: object, exc_value: object, traceback: object) -> None:
+            self._handle.close()
+
+        def write(self, _content: bytes) -> None:
+            raise OSError("simulated write failure")
+
+    monkeypatch.setattr(sut.tempfile, "NamedTemporaryFile", FailingTemporaryFile)
+    out_dir = tmp_path / "cache"
+
+    with pytest.raises(sut.FixtureError, match="cannot write ETNA fixtures"):
+        sut._write_outputs(out_dir, {sut.OUTPUT_MEASUREMENT_DATA: b"partial"})
+
+    assert list(out_dir.iterdir()) == []
+
+
 def test_fetch_reuses_verified_cache_without_download(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

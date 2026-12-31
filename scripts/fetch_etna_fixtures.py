@@ -538,9 +538,9 @@ def _write_outputs(out_dir: Path, outputs: dict[str, bytes]) -> None:
                 delete=False,
             )
             temp_path = Path(handle.name)
+            staged.append((temp_path, out_dir / name))
             with handle:
                 handle.write(content)
-            staged.append((temp_path, out_dir / name))
         for temp_path, destination in staged:
             os.replace(temp_path, destination)
     except OSError as err:
