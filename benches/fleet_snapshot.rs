@@ -19,8 +19,10 @@
 //! representation (`json`, `postcard`, `postcard-report`, `handle`); left
 //! unset, the mode spawns one fresh process per representation so a single
 //! command prints the whole comparison. The timed regions keep the captures'
-//! large drops outside the measurement (`iter_with_large_drop`, the checkpoint
-//! bench's convention), and the fixture's round-trip witness
+//! large drops outside the measurement (`iter_batched` with
+//! `BatchSize::PerIteration`, so each captured output drops after the stopwatch
+//! without retaining batched outputs inside the timed region), and the
+//! fixture's round-trip witness
 //! (`common::assert_fleet_snapshot_round_trip`) runs once before anything is
 //! timed so the bench cannot time a path that no longer round-trips.
 //!
@@ -80,7 +82,11 @@ fn bench_size(
     group.bench_function(
         BenchmarkId::new("json_snapshot", profile_arm.id(homes)),
         |b| {
-            b.iter_with_large_drop(|| json_snapshot(&dwellings));
+            b.iter_batched(
+                || (),
+                |_| json_snapshot(&dwellings),
+                BatchSize::PerIteration,
+            );
         },
     );
 
@@ -96,11 +102,15 @@ fn bench_size(
     group.bench_function(
         BenchmarkId::new("postcard_snapshot", profile_arm.id(homes)),
         |b| {
-            b.iter_with_large_drop(|| {
-                fleet
-                    .snapshot_state(None)
-                    .expect("the snapshot bench's frame captures")
-            });
+            b.iter_batched(
+                || (),
+                |_| {
+                    fleet
+                        .snapshot_state(None)
+                        .expect("the snapshot bench's frame captures")
+                },
+                BatchSize::PerIteration,
+            );
         },
     );
 
@@ -120,7 +130,11 @@ fn bench_size(
     group.bench_function(
         BenchmarkId::new("handle_snapshot", profile_arm.id(homes)),
         |b| {
-            b.iter_with_large_drop(|| fleet.snapshot(None).expect("the snapshot bench captures"));
+            b.iter_batched(
+                || (),
+                |_| fleet.snapshot(None).expect("the snapshot bench captures"),
+                BatchSize::PerIteration,
+            );
         },
     );
 
