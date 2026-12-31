@@ -24,6 +24,7 @@ from eplus_process import (
     ProcessMeasurement,
     discover_tool,
     run_measured_process,
+    stderr_tail,
     thread_environment,
 )
 from eplus_provenance import EngineProvenance, collect_host_provenance, utc_now_iso
@@ -72,15 +73,7 @@ class SampleExtras:
     output_bytes: int | None = None
 
 
-_STDERR_TAIL_LINES: Final[int] = 8
 _STDERR_TAIL_CHARS: Final[int] = 1_000
-
-
-def _stderr_tail(measurement: ProcessMeasurement) -> str:
-    lines = [line.strip() for line in measurement.stderr.splitlines() if line.strip()]
-    if not lines:
-        return ""
-    return "\n".join(lines[-_STDERR_TAIL_LINES:])[-_STDERR_TAIL_CHARS:]
 
 
 def _err_diagnostics(path: Path) -> str:
@@ -138,16 +131,18 @@ def execute_sample(
         status = "ok"
         if measurement.timed_out:
             status = "timeout"
-            error = measurement.error or f"timed out after {timeout_s} s"
+            base_error = measurement.error or f"timed out after {timeout_s} s"
+            tail = stderr_tail(measurement)
+            error = base_error if not tail else f"{base_error}: {tail}"
         elif measurement.error is not None:
             status = "failed"
-            tail = _stderr_tail(measurement)
+            tail = stderr_tail(measurement)
             error = measurement.error if not tail else f"{measurement.error}: {tail}"
         elif verify is not None:
             verify_error, extras = verify(measurement)
             if verify_error is not None:
                 status = "failed"
-                tail = _stderr_tail(measurement)
+                tail = stderr_tail(measurement)
                 error = verify_error if not tail else f"{verify_error}: {tail}"
         if status == "ok" and measurement.wall_s > 0.0:
             cpu_ratio = measurement.cpu_total_s / measurement.wall_s
@@ -207,9 +202,13 @@ def execute_sample(
 def read_tool_version(executable: Path, args: Sequence[str], timeout_s: float) -> str:
     measurement = run_measured_process([str(executable), *args], timeout_s=timeout_s)
     if measurement.timed_out:
-        raise HarnessError(f"{executable} {' '.join(args)} timed out after {timeout_s} s")
+        tail = stderr_tail(measurement)
+        raise HarnessError(
+            f"{executable} {' '.join(args)} timed out after {timeout_s} s"
+            + (f": {tail}" if tail else "")
+        )
     if measurement.error is not None:
-        tail = _stderr_tail(measurement)
+        tail = stderr_tail(measurement)
         raise HarnessError(
             f"{executable} {' '.join(args)} failed: {measurement.error}"
             + (f": {tail}" if tail else "")
@@ -236,9 +235,13 @@ def _selected_hares_provenance(python_executable: Path) -> EngineProvenance:
         timeout_s=TOOL_PROBE_TIMEOUT_S,
     )
     if measurement.timed_out:
-        raise HarnessError(f"HARES provenance collection timed out after {TOOL_PROBE_TIMEOUT_S} s")
+        tail = stderr_tail(measurement)
+        raise HarnessError(
+            f"HARES provenance collection timed out after {TOOL_PROBE_TIMEOUT_S} s"
+            + (f": {tail}" if tail else "")
+        )
     if measurement.error is not None:
-        tail = _stderr_tail(measurement)
+        tail = stderr_tail(measurement)
         raise HarnessError(
             f"HARES provenance collection failed: {measurement.error}"
             + (f": {tail}" if tail else "")

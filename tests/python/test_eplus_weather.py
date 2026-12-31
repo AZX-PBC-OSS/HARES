@@ -386,21 +386,29 @@ def _aligned_epw(weather_csv: Path, tmp_path: Path) -> Path:
 def test_validate_epw_alignment_accepts_exact_dry_bulb_boundary(
     weather_csv: Path, tmp_path: Path
 ) -> None:
-    epw = _aligned_epw(weather_csv, tmp_path)
+    source_lines = weather_csv.read_text(encoding="utf-8").splitlines()
+    first_fields = source_lines[1].split(",")
+    first_fields[1] = "0.00"
+    source_lines[1] = ",".join(first_fields)
+    source_csv = tmp_path / "boundary.csv"
+    source_csv.write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+
+    epw = tmp_path / "weather.epw"
+    _sut.convert_resstock_csv_to_epw(source_csv, _station(), epw)
     lines = epw.read_text(encoding="utf-8").splitlines()
     fields = lines[8].split(",")
-    fields[6] = "-4.95"
+    fields[6] = "0.05"
     lines[8] = ",".join(fields)
     epw.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
     alignment = _sut.validate_epw_alignment(
-        weather_csv,
+        source_csv,
         epw,
         requested_start="2018-01-01T00:00:00-07:00",
         duration_days=365,
     )
 
-    assert alignment.max_abs_dry_bulb_diff_c == pytest.approx(0.05, abs=1e-9)
+    assert alignment.max_abs_dry_bulb_diff_c == 0.05
 
 
 def test_validate_epw_alignment_rejects_dry_bulb_above_boundary(

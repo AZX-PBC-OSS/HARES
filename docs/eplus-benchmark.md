@@ -73,15 +73,20 @@ its blank maximum/minimum day fields and therefore the EnergyPlus defaults of
 25/1 days. The shared output mode is `annual_and_timestep` (SQLite tabular
 output plus 15-minute zone and meter requests).
 
-Station elevation is the IDF `Site:Location` elevation (or the EPW `LOCATION`
-header). It is **not** the HPXML building-site elevation; for example Phoenix
-has a 346 m weather station and a 1135.2 ft (346 m) building site, so mixing
-the two would change the synthesized pressure and sky model. NZERTF uses the
-134 m ERA5 grid-cell elevation from its weather synthesis; the HPXML value
-439.63 is feet (the same site elevation), not 439.63 m. The HARES child receives the
-manifest station latitude, longitude, elevation and UTC offset as an explicit
-`SiteLocationOverride`, so its pressure and solar geometry use the same station
-as EnergyPlus rather than the HPXML building-site values.
+Weather-station elevation is written to the EPW `LOCATION` header. In
+`matched_hpxml`, `_normalize_hpxml` does not rewrite HPXML site fields, so
+pinned OpenStudio-HPXML v1.9.1 sets IDF `Site:Location` from the HPXML
+building-site latitude, longitude and elevation (converting elevation from
+feet to metres and retaining it via `setKeepSiteLocationInformation(true)`),
+whereas the HARES child receives the manifest station latitude, longitude,
+elevation and UTC offset as an explicit `SiteLocationOverride`, matching the
+reconstructed EPW header. All six currently pinned fixtures have HPXML
+building-site values that coincide with their manifest stations: Phoenix
+`1135.2 ft` is `346 m`, NZERTF `439.63 ft` is `134 m` (its value is feet, not
+metres), and the other fixtures likewise match their station latitude,
+longitude and elevation. Custom matched fixtures must preserve that agreement;
+mixing different station and building-site values would change the synthesized
+pressure and sky model.
 
 ## Version and toolchain matrix
 
@@ -124,7 +129,7 @@ assets recorded from the release metadata on 2026-12-28:
   400,204,960 bytes.
 - OpenStudio-HPXML v1.13.0 (`OpenStudio-HPXML-v1.13.0.zip`, 15,537,792 bytes)
   pairs OpenStudio 3.11.0, EnergyPlus 25.2.0 and HPXML 5.0. v1.9.1 pairs
-  OpenStudio 3.9.0, EnergyPlus 24.2.0 and HPXML 4.1-rc1.
+  OpenStudio 3.9.0, EnergyPlus 24.2.0 and HPXML 4.0.
 
 Sources: <https://energyplus.net/epupdate.htm>,
 <https://github.com/NatLabRockies/EnergyPlus/releases>,
@@ -264,8 +269,13 @@ fails the sample. Never mix different output modes in one comparison row.
    and the cached `RunPeriod` must match the manifest start/duration. Both modes check IDF `Version`,
    `Timestep`, `RunPeriod`, and every `Schedule:File` reference (inside the
    prepared directory and pointing at the prepared schedule with matching
-   minutes per item), and requires at least one `Schedule:File` so the staged
-   schedule cannot be silently ignored. A dry-bulb/timestamp alignment preflight compares the
+   minutes per item, a valid 1-based column number within the schedule header,
+   and a non-negative rows-to-skip count with data rows present), and requires
+   at least one `Schedule:File` so the staged schedule cannot be silently
+   ignored. `matched_hpxml` also verifies any unavailable-period flag columns
+   against HPXML `<UnavailablePeriods>`, stages a v1.9.1-compatible schedule
+   for generation, preserves the generator-processed `in.schedules.csv`, and
+   checks that the processed schedule did not change any staged load column. A dry-bulb/timestamp alignment preflight compares the
    prepared EPW to its source 8-column CSV (max dry-bulb difference <= 0.05 C
    and full requested run coverage) during `prepare` and again before timing
    in `run`. Only files consumed by the selected mode are required, and a
@@ -341,9 +351,9 @@ accuracy verdict. Existing accuracy gates remain in the calibration
 repository.
 
 When annual values are supplied for `published_idf_replay`, the classifier
-reports EnergyPlus annual totals side by side with both the stored truth
-parquet and the harness run so the weather-reconstruction delta is visible.
-With `published_replay=True`, `abs_diff` and `rel_diff` use EnergyPlus minus
+reports the harness EnergyPlus run's annual totals side by side with the stored
+published truth parquet so the weather-reconstruction delta is visible. With
+`published_replay=True`, `abs_diff` and `rel_diff` use EnergyPlus minus
 published truth and the row is a `known-difference`, not a parity failure. A
 matched run with missing HARES values stays `not-comparable`.
 Replay records include the cached OSM `OS:Version` and a ResStock provenance

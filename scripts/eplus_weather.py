@@ -20,9 +20,9 @@ parses the CSV:
   illuminance, precipitable water and aerosol optical depth are zero. The
   remaining missing-data fields use EnergyPlus-neutral placeholders.
 
-The station elevation is the weather-station elevation (the IDF
-``Site:Location`` or EPW ``LOCATION`` value), never the building-site HPXML
-elevation: the two differ by hundreds of metres across the ResStock corpus.
+The station elevation is the weather-station elevation written to EPW
+``LOCATION``. It is independent of HPXML building-site metadata, which matched
+OpenStudio-HPXML generation uses separately for IDF ``Site:Location``.
 
 Every input row, timestamp, range and header field is validated; malformed
 input raises :class:`WeatherConversionError` naming the row or field rather

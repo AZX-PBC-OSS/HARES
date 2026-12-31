@@ -409,7 +409,10 @@ def _require_number(
 ) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise RecordValidationError(f"{where} must be a number")
-    number = float(value)
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise RecordValidationError(f"{where} overflows float range") from error
     if not math.isfinite(number):
         raise RecordValidationError(f"{where} must be finite, got {value!r}")
     if positive and number <= 0.0:

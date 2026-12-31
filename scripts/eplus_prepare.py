@@ -3,12 +3,14 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import os
 import re
 import shutil
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -16,7 +18,7 @@ from typing import Final
 
 from eplus_manifest import FixtureSpec, require_fixture_files, sha256_file, sha256_text
 from eplus_outputs import SQLITE_REQUEST, output_mode_spec
-from eplus_process import discover_tool, run_measured_process, thread_environment
+from eplus_process import discover_tool, run_measured_process, stderr_tail, thread_environment
 from eplus_record import write_json_atomic
 from eplus_weather import (
     convert_resstock_csv_to_epw,
@@ -35,6 +37,68 @@ __all__ = [
 DEFAULT_PREPARE_TIMEOUT_S: Final[float] = 3_600.0
 PREPARED_SCHEMA_VERSION: Final[int] = 3
 _RUN_LOG_TAIL_CHARS: Final[int] = 1_000
+
+# OpenStudio-HPXML v1.9.1 SchedulesFile::Columns (HPXMLtoOpenStudio/resources/schedules.rb).
+_V191_SCHEDULE_COLUMNS: Final[frozenset[str]] = frozenset(
+    {
+        "occupants",
+        "lighting_interior",
+        "lighting_exterior",
+        "lighting_garage",
+        "lighting_exterior_holiday",
+        "cooking_range",
+        "refrigerator",
+        "extra_refrigerator",
+        "freezer",
+        "dishwasher",
+        "clothes_washer",
+        "clothes_dryer",
+        "ceiling_fan",
+        "plug_loads_other",
+        "plug_loads_tv",
+        "plug_loads_vehicle",
+        "plug_loads_well_pump",
+        "fuel_loads_grill",
+        "fuel_loads_lighting",
+        "fuel_loads_fireplace",
+        "pool_pump",
+        "pool_heater",
+        "permanent_spa_pump",
+        "permanent_spa_heater",
+        "hot_water_dishwasher",
+        "hot_water_clothes_washer",
+        "hot_water_fixtures",
+        "hot_water_recirculation_pump",
+        "general_water_use",
+        "sleeping",
+        "heating_setpoint",
+        "cooling_setpoint",
+        "water_heater_setpoint",
+        "water_heater_operating_mode",
+        "battery",
+        "battery_charging",
+        "battery_discharging",
+        "space_heating",
+        "space_cooling",
+        "hvac_maximum_power_ratio",
+        "water_heater",
+        "dehumidifier",
+        "kitchen_fan",
+        "bath_fan",
+        "house_fan",
+        "whole_house_fan",
+    }
+)
+_DETAILED_SETPOINT_COLUMNS: Final[frozenset[str]] = frozenset(
+    {"heating_setpoint", "cooling_setpoint", "water_heater_setpoint"}
+)
+_UNAVAILABLE_PERIOD_COLUMNS: Final[tuple[str, ...]] = (
+    "Vacancy",
+    "Power Outage",
+    "No Space Heating",
+    "No Space Cooling",
+)
+_SCHEDULE_NUMERIC_REL_TOL: Final[float] = 1e-9
 
 _TRANSLATE_ONLY_DRIVER: Final[str] = '''hpxml_dir = ARGV[0]
 hpxml_path = ARGV[1]
@@ -79,6 +143,414 @@ class PreparedFixture:
 
 def _local_name(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
+
+
+@dataclass(frozen=True, slots=True)
+class _ScheduleCsv:
+    header: tuple[str, ...]
+    rows: tuple[tuple[str, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _UnavailablePeriod:
+    column: str
+    begin_month: int
+    begin_day: int
+    begin_hour: int
+    end_month: int
+    end_day: int
+    end_hour: int
+    begin_ordinal: int
+    end_ordinal: int
+
+
+def _read_schedule_csv(path: Path, *, what: str) -> _ScheduleCsv:
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            rows = [tuple(row) for row in csv.reader(handle)]
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise HarnessError(f"cannot read {what} {path}: {error}") from error
+    if not rows or not rows[0] or any(not name for name in rows[0]):
+        raise HarnessError(f"{what} {path} has no valid header row")
+    header = rows[0]
+    if len(set(header)) != len(header):
+        raise HarnessError(f"{what} {path} has duplicate column headers")
+    data_rows = rows[1:]
+    if not data_rows:
+        raise HarnessError(f"{what} {path} has no data rows")
+    for row_index, row in enumerate(data_rows, start=2):
+        if len(row) != len(header):
+            raise HarnessError(
+                f"{what} {path} row {row_index} has {len(row)} columns, expected {len(header)}"
+            )
+    return _ScheduleCsv(header=header, rows=tuple(data_rows))
+
+
+def _schedule_csv_shape(path: Path, *, rows_to_skip: int) -> tuple[int, int]:
+    """Return the data width and row count after applying the IDF's row skipping."""
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as handle:
+            reader = csv.reader(handle)
+            header: list[str] | None = None
+            for _ in range(rows_to_skip):
+                skipped = next(reader, None)
+                if skipped is None:
+                    break
+                if rows_to_skip == 1:
+                    header = skipped
+            if rows_to_skip == 1:
+                if header is None or not header or any(not name for name in header):
+                    raise HarnessError(f"schedule {path} has no valid header row")
+                if len(set(header)) != len(header):
+                    raise HarnessError(f"schedule {path} has duplicate column headers")
+            expected_width = None if header is None else len(header)
+            data_rows = 0
+            for row_index, row in enumerate(reader, start=rows_to_skip + 1):
+                if expected_width is None:
+                    if not row:
+                        raise HarnessError(f"schedule {path} row {row_index} is empty")
+                    expected_width = len(row)
+                if len(row) != expected_width:
+                    raise HarnessError(
+                        f"schedule {path} row {row_index} has {len(row)} columns, "
+                        f"expected {expected_width}"
+                    )
+                data_rows += 1
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        raise HarnessError(f"cannot read schedule {path}: {error}") from error
+    return expected_width or 0, data_rows
+
+
+def _parse_schedule_number(raw: str, *, where: str) -> float:
+    try:
+        value = float(raw.strip())
+    except ValueError as error:
+        raise HarnessError(f"{where} is not numeric: {raw!r}") from error
+    if not math.isfinite(value):
+        raise HarnessError(f"{where} is not finite: {raw!r}")
+    return value
+
+
+def _parse_flag_value(raw: str, *, where: str) -> bool:
+    value = _parse_schedule_number(raw, where=where)
+    if value == 0.0:
+        return False
+    if value == 1.0:
+        return True
+    raise HarnessError(f"{where} must be 0 or 1, got {raw!r}")
+
+
+def _period_int(
+    fields: Mapping[str, str],
+    name: str,
+    *,
+    period_index: int,
+    hpxml_path: Path,
+    default: int | None = None,
+) -> int:
+    raw = fields.get(name, "")
+    if not raw:
+        if default is not None:
+            return default
+        raise HarnessError(
+            f"HPXML {hpxml_path} unavailable period {period_index} is missing <{name}>"
+        )
+    try:
+        return int(raw)
+    except ValueError as error:
+        raise HarnessError(
+            f"HPXML {hpxml_path} unavailable period {period_index} <{name}> is not an "
+            f"integer: {raw!r}"
+        ) from error
+
+
+def _parse_unavailable_periods(
+    hpxml_path: Path,
+    *,
+    calendar_year: int,
+) -> list[_UnavailablePeriod]:
+    try:
+        root = ET.parse(hpxml_path).getroot()
+    except (OSError, ET.ParseError) as error:
+        raise HarnessError(f"cannot parse HPXML {hpxml_path}: {error}") from error
+    periods_node = next(
+        (element for element in root.iter() if _local_name(element.tag) == "UnavailablePeriods"),
+        None,
+    )
+    if periods_node is None:
+        return []
+    periods: list[_UnavailablePeriod] = []
+    nodes = [
+        child for child in periods_node if _local_name(child.tag) == "UnavailablePeriod"
+    ]
+    for index, node in enumerate(nodes, start=1):
+        fields = {
+            _local_name(child.tag): (child.text or "").strip()
+            for child in node
+        }
+        column = fields.get("ColumnName", "")
+        if column not in _UNAVAILABLE_PERIOD_COLUMNS:
+            raise HarnessError(
+                f"HPXML {hpxml_path} unavailable period {index} has unsupported "
+                f"ColumnName {column!r}; expected one of "
+                f"{', '.join(_UNAVAILABLE_PERIOD_COLUMNS)}"
+            )
+        begin_month = _period_int(
+            fields, "BeginMonth", period_index=index, hpxml_path=hpxml_path
+        )
+        begin_day = _period_int(
+            fields, "BeginDayOfMonth", period_index=index, hpxml_path=hpxml_path
+        )
+        end_month = _period_int(fields, "EndMonth", period_index=index, hpxml_path=hpxml_path)
+        end_day = _period_int(
+            fields, "EndDayOfMonth", period_index=index, hpxml_path=hpxml_path
+        )
+        begin_hour = _period_int(
+            fields,
+            "BeginHourOfDay",
+            period_index=index,
+            hpxml_path=hpxml_path,
+            default=0,
+        )
+        end_hour = _period_int(
+            fields,
+            "EndHourOfDay",
+            period_index=index,
+            hpxml_path=hpxml_path,
+            default=24,
+        )
+        if not 0 <= begin_hour <= 23:
+            raise HarnessError(
+                f"HPXML {hpxml_path} unavailable period {index} BeginHourOfDay "
+                f"must be in 0..23, got {begin_hour}"
+            )
+        if not 1 <= end_hour <= 24:
+            raise HarnessError(
+                f"HPXML {hpxml_path} unavailable period {index} EndHourOfDay "
+                f"must be in 1..24, got {end_hour}"
+            )
+        try:
+            begin_date = datetime(calendar_year, begin_month, begin_day)
+            end_date = datetime(calendar_year, end_month, end_day)
+        except ValueError as error:
+            raise HarnessError(
+                f"HPXML {hpxml_path} unavailable period {index} has an invalid "
+                f"{calendar_year} calendar date: {error}"
+            ) from error
+        periods.append(
+            _UnavailablePeriod(
+                column=column,
+                begin_month=begin_month,
+                begin_day=begin_day,
+                begin_hour=begin_hour,
+                end_month=end_month,
+                end_day=end_day,
+                end_hour=end_hour,
+                begin_ordinal=begin_date.timetuple().tm_yday,
+                end_ordinal=end_date.timetuple().tm_yday,
+            )
+        )
+    return periods
+
+
+def _period_contains(period: _UnavailablePeriod, day_ordinal: int, hour: int) -> bool:
+    after_begin = day_ordinal > period.begin_ordinal or (
+        day_ordinal == period.begin_ordinal and hour >= period.begin_hour
+    )
+    before_end = day_ordinal < period.end_ordinal or (
+        day_ordinal == period.end_ordinal and hour < period.end_hour
+    )
+    if period.end_ordinal < period.begin_ordinal:
+        return after_begin or before_end
+    return after_begin and before_end
+
+
+def _describe_periods(periods: Sequence[_UnavailablePeriod]) -> str:
+    if not periods:
+        return "none"
+    return "; ".join(
+        f"{period.column} {period.begin_month}/{period.begin_day} {period.begin_hour}h "
+        f"to {period.end_month}/{period.end_day} {period.end_hour}h"
+        for period in periods
+    )
+
+
+def _verify_unavailable_period_flags(
+    schedule: _ScheduleCsv,
+    indicator_columns: Sequence[str],
+    normalized_hpxml: Path,
+    fixture: FixtureSpec,
+    schedule_path: Path,
+) -> None:
+    calendar_year = datetime.fromisoformat(fixture.start_time).year
+    steps_per_hour_divisor = fixture.time_res_s
+    if steps_per_hour_divisor <= 0 or 3600 % steps_per_hour_divisor != 0:
+        raise HarnessError(
+            f"fixture {fixture.id} time_res_s={fixture.time_res_s} is not a whole "
+            "positive divisor of an hour"
+        )
+    steps_per_hour = 3600 // steps_per_hour_divisor
+    steps_per_day = 24 * steps_per_hour
+    days_in_year = (datetime(calendar_year + 1, 1, 1) - datetime(calendar_year, 1, 1)).days
+    expected_rows = days_in_year * steps_per_day
+    if len(schedule.rows) != expected_rows:
+        raise HarnessError(
+            f"schedule {schedule_path} has {len(schedule.rows)} data rows, expected "
+            f"{expected_rows} annual {fixture.time_res_s} s steps for {calendar_year}"
+        )
+    periods = _parse_unavailable_periods(normalized_hpxml, calendar_year=calendar_year)
+    header_indices = {name: index for index, name in enumerate(schedule.header)}
+    for column in indicator_columns:
+        column_index = header_indices[column]
+        column_periods = [period for period in periods if period.column == column]
+        for row_index, row in enumerate(schedule.rows):
+            raw = row[column_index]
+            where = f"schedule {schedule_path} column {column!r} row {row_index}"
+            flagged = _parse_flag_value(raw, where=where)
+            day_ordinal = row_index // steps_per_day + 1
+            hour = (row_index % steps_per_day) // steps_per_hour
+            expected = any(
+                _period_contains(period, day_ordinal, hour) for period in column_periods
+            )
+            if flagged != expected:
+                raise HarnessError(
+                    f"{where}: flag is {int(flagged)} where HPXML <UnavailablePeriods> "
+                    f"give {int(expected)}; the periods are {_describe_periods(periods)}"
+                )
+
+
+def _stage_matched_schedule(
+    source: Path,
+    normalized_hpxml: Path,
+    destination: Path,
+    fixture: FixtureSpec,
+) -> None:
+    schedule = _read_schedule_csv(source, what="manifest schedule")
+    for column in schedule.header:
+        if column in _DETAILED_SETPOINT_COLUMNS:
+            raise HarnessError(
+                f"manifest schedule {source} carries detailed setpoint column {column!r}; "
+                "OpenStudio-HPXML converts setpoints from Fahrenheit to Celsius in its "
+                "processed schedule while HARES also converts them at parse time, so a "
+                "single schedule shared by both engines would double-convert them"
+            )
+        if column in _UNAVAILABLE_PERIOD_COLUMNS:
+            continue
+        if column not in _V191_SCHEDULE_COLUMNS:
+            raise HarnessError(
+                f"manifest schedule {source} column {column!r} is not an "
+                "OpenStudio-HPXML v1.9.1 schedule column"
+            )
+    indicator_columns = [
+        column for column in schedule.header if column in _UNAVAILABLE_PERIOD_COLUMNS
+    ]
+    if indicator_columns:
+        _verify_unavailable_period_flags(
+            schedule,
+            indicator_columns,
+            normalized_hpxml,
+            fixture,
+            source,
+        )
+    retained = [
+        column for column in schedule.header if column not in _UNAVAILABLE_PERIOD_COLUMNS
+    ]
+    if not retained:
+        raise HarnessError(
+            f"manifest schedule {source} has no load columns after removing "
+            "unavailable-period indicator columns"
+        )
+    retained_indices = [schedule.header.index(column) for column in retained]
+    try:
+        with destination.open("w", encoding="utf-8", newline="") as handle:
+            writer = csv.writer(handle, lineterminator="\n")
+            writer.writerow(retained)
+            for row in schedule.rows:
+                writer.writerow([row[index] for index in retained_indices])
+    except OSError as error:
+        raise HarnessError(f"cannot write staged schedule {destination}: {error}") from error
+
+
+def _validate_processed_schedule(
+    staged_path: Path,
+    processed_path: Path,
+) -> None:
+    staged = _read_schedule_csv(staged_path, what="staged schedule")
+    processed = _read_schedule_csv(processed_path, what="OpenStudio-HPXML processed schedule")
+    for column in processed.header:
+        if column in _DETAILED_SETPOINT_COLUMNS:
+            raise HarnessError(
+                f"OpenStudio-HPXML processed schedule {processed_path} contains detailed "
+                f"setpoint column {column!r}; the single-schedule matched_hpxml contract "
+                "cannot safely feed generator-converted setpoints to HARES"
+            )
+        if column not in _V191_SCHEDULE_COLUMNS and column not in _UNAVAILABLE_PERIOD_COLUMNS:
+            raise HarnessError(
+                f"OpenStudio-HPXML processed schedule {processed_path} contains unknown "
+                f"column {column!r}"
+            )
+    if len(processed.rows) != len(staged.rows):
+        raise HarnessError(
+            f"OpenStudio-HPXML processed schedule {processed_path} has "
+            f"{len(processed.rows)} data rows, expected {len(staged.rows)} from "
+            f"{staged_path}"
+        )
+    processed_indices = {name: index for index, name in enumerate(processed.header)}
+    column_pairs: list[tuple[str, int, int]] = []
+    for column_index, column in enumerate(staged.header):
+        processed_index = processed_indices.get(column)
+        if processed_index is None:
+            raise HarnessError(
+                f"OpenStudio-HPXML processed schedule {processed_path} is missing staged "
+                f"column {column!r}; the single-schedule matched_hpxml contract cannot "
+                "safely feed generator-modified load columns to HARES without a separate "
+                "two-schedule design"
+            )
+        column_pairs.append((column, column_index, processed_index))
+    for row_index, staged_row in enumerate(staged.rows):
+        processed_row = processed.rows[row_index]
+        for column, column_index, processed_index in column_pairs:
+            where_staged = f"staged schedule {staged_path} column {column!r} row {row_index}"
+            where_processed = (
+                f"OpenStudio-HPXML processed schedule {processed_path} column "
+                f"{column!r} row {row_index}"
+            )
+            staged_value = _parse_schedule_number(staged_row[column_index], where=where_staged)
+            processed_value = _parse_schedule_number(
+                processed_row[processed_index], where=where_processed
+            )
+            if not math.isclose(
+                staged_value,
+                processed_value,
+                rel_tol=_SCHEDULE_NUMERIC_REL_TOL,
+            ):
+                raise HarnessError(
+                    f"{where_processed}: OpenStudio-HPXML changed staged value "
+                    f"{staged_row[column_index]!r} to {processed_row[processed_index]!r}; "
+                    "the single-schedule matched_hpxml contract cannot safely feed "
+                    "generator-modified load columns (for example zeroing rows during an "
+                    "active unavailable period) to HARES, whose design levels are sized "
+                    "from pre-period columns, without a separate two-schedule design"
+                )
+
+
+def _require_generated_file(
+    run_dir: Path,
+    name: str,
+    diagnostics: str,
+) -> Path:
+    candidate = run_dir / name
+    if not candidate.is_file():
+        raise HarnessError(
+            f"OpenStudio-HPXML generation did not produce {candidate}{diagnostics}"
+        )
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(run_dir.resolve()):
+        raise HarnessError(
+            f"OpenStudio-HPXML generation produced {name} resolving outside run "
+            f"directory {run_dir}: {resolved}{diagnostics}"
+        )
+    return resolved
 
 
 def _namespace_tag(parent: ET.Element, name: str) -> str:
@@ -451,12 +923,20 @@ def _validate_schedule_references(
 ) -> None:
     work_root = work_dir.resolve()
     expected_schedule = schedule_path.resolve()
+    if not expected_schedule.is_relative_to(work_root):
+        raise HarnessError(
+            f"prepared schedule {schedule_path} resolves outside prepared directory "
+            f"{work_root}: {expected_schedule}"
+        )
+    if not expected_schedule.is_file():
+        raise HarnessError(f"prepared schedule is missing: {expected_schedule}")
     references = _idf_objects_of_type(idf_text, "Schedule:File")
     if not references:
         raise HarnessError(
             f"IDF {idf_path} must consume the prepared schedule through at least one "
             "Schedule:File object"
         )
+    schedule_shapes: dict[int, tuple[int, int]] = {}
     expected_minutes = fixture.time_res_s // 60
     for fields in references:
         filename = _idf_field(fields, 3)
@@ -492,6 +972,42 @@ def _validate_schedule_references(
             raise HarnessError(
                 f"IDF {idf_path} Schedule:File minutes per item is {minutes}, "
                 f"expected {expected_minutes} for time_res_s={fixture.time_res_s}"
+            )
+        column_raw = _idf_field(fields, 4)
+        try:
+            column_number = int(column_raw)
+        except ValueError as error:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File column number is not an integer: "
+                f"{column_raw!r}"
+            ) from error
+        rows_to_skip_raw = _idf_field(fields, 5)
+        try:
+            rows_to_skip = int(rows_to_skip_raw)
+        except ValueError as error:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File rows to skip at top is not an integer: "
+                f"{rows_to_skip_raw!r}"
+            ) from error
+        if rows_to_skip < 0:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File rows to skip at top must be non-negative, "
+                f"got {rows_to_skip}"
+            )
+        if rows_to_skip not in schedule_shapes:
+            schedule_shapes[rows_to_skip] = _schedule_csv_shape(
+                expected_schedule, rows_to_skip=rows_to_skip
+            )
+        header_width, data_rows = schedule_shapes[rows_to_skip]
+        if data_rows == 0:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File reference {filename!r} has no data rows "
+                f"after skipping {rows_to_skip} row(s) in {expected_schedule}"
+            )
+        if not 1 <= column_number <= header_width:
+            raise HarnessError(
+                f"IDF {idf_path} Schedule:File column number {column_number} is outside "
+                f"schedule {expected_schedule} header width {header_width}"
             )
 
 
@@ -563,8 +1079,10 @@ def _read_version_command(command: list[str]) -> str:
         timeout_s=_TOOL_VERSION_TIMEOUT_S,
     )
     if measurement.timed_out:
+        tail = stderr_tail(measurement)
         raise HarnessError(
             f"version command {' '.join(command)} timed out after {_TOOL_VERSION_TIMEOUT_S} s"
+            + (f": {tail}" if tail else "")
         )
     if measurement.error is not None:
         detail = measurement.stderr.strip().splitlines()
@@ -686,10 +1204,13 @@ def _source_tree_sha256(root: Path) -> str:
 def _generation_diagnostics(generation_dir: Path, stderr: str) -> str:
     parts: list[str] = []
     log_path = generation_dir / "run" / "run.log"
-    try:
-        log_text = log_path.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        log_text = ""
+    log_text = ""
+    resolved_log = log_path.resolve()
+    if resolved_log.is_relative_to(generation_dir.resolve()) and resolved_log.is_file():
+        try:
+            log_text = resolved_log.read_text(encoding="utf-8", errors="replace").strip()
+        except OSError:
+            log_text = ""
     if log_text:
         parts.append(f"run.log tail: {log_text[-_RUN_LOG_TAIL_CHARS:]}")
     stderr_text = stderr.strip()
@@ -706,6 +1227,7 @@ def _prepare_matched_idf(
     openstudio_hpxml: str | Path | None,
     timeout_s: float,
 ) -> tuple[Path, dict[str, dict[str, object]]]:
+    work_dir = work_dir.expanduser().resolve()
     tool = discover_tool(
         "OpenStudio",
         explicit=openstudio,
@@ -807,13 +1329,13 @@ def _prepare_matched_idf(
             raise HarnessError(
                 f"OpenStudio-HPXML generation failed: {measurement.error}{diagnostics}"
             )
-        generated = run_dir / "in.idf"
-        if not generated.is_file():
-            raise HarnessError(
-                f"OpenStudio-HPXML generation did not produce {generated}{diagnostics}"
-            )
+        generated_idf = _require_generated_file(run_dir, "in.idf", diagnostics)
+        generated_schedule = _require_generated_file(run_dir, "in.schedules.csv", diagnostics)
+        staged_schedule = work_dir / "in.schedules.csv"
+        _validate_processed_schedule(staged_schedule, generated_schedule)
         destination = work_dir / "in.idf"
-        _copy_file(generated, destination)
+        _copy_file(generated_idf, destination)
+        _copy_file(generated_schedule, staged_schedule)
         return destination, generator_provenance
     except BaseException as error:
         caught = error
@@ -840,6 +1362,7 @@ def prepare_fixture(
     timeout_s: float = DEFAULT_PREPARE_TIMEOUT_S,
 ) -> dict[str, object]:
     """Create a prepared fixture, removing partial outputs on failure."""
+    work_dir = work_dir.expanduser().resolve()
     work_dir_existed = work_dir.exists()
     had_contents = work_dir_existed and any(work_dir.iterdir())
     try:
@@ -908,7 +1431,12 @@ def _prepare_fixture(
         disable_dst=mode == "matched_hpxml",
     )
     schedule_copy = work_dir / "in.schedules.csv"
-    _copy_file(source_paths["schedule"], schedule_copy)
+    if mode == "matched_hpxml":
+        _stage_matched_schedule(
+            source_paths["schedule"], normalized_hpxml, schedule_copy, fixture
+        )
+    else:
+        _copy_file(source_paths["schedule"], schedule_copy)
     weather_source_copy = work_dir / "weather.csv"
     _copy_file(source_paths["weather"], weather_source_copy)
     weather_path = work_dir / "weather.epw"

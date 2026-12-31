@@ -22,9 +22,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import signal
 import sys
+import threading
 from pathlib import Path
-from typing import Final
+from types import FrameType
+from typing import Any, Final
 
 from eplus_benchmark import (
     MODES,
@@ -84,6 +87,44 @@ __all__ = [
 ]
 
 DEFAULT_MANIFEST: Final[Path] = REPO_ROOT / "benchmarks" / "eplus" / "fixtures.toml"
+_CANCELLATION_SIGNALS: Final[tuple[int, ...]] = tuple(
+    int(signum)
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
+    if signum is not None
+)
+
+
+def _install_cancellation_handlers(saved: dict[int, Any] | None = None) -> dict[int, Any]:
+    if saved is None:
+        saved = {}
+    if threading.current_thread() is not threading.main_thread():
+        return saved
+    cancelling = False
+
+    def cancel(signum: int, _frame: FrameType | None) -> None:
+        nonlocal cancelling
+        if cancelling:
+            return
+        cancelling = True
+        raise SystemExit(128 + signum)
+
+    for signum in _CANCELLATION_SIGNALS:
+        try:
+            previous = signal.getsignal(signum)
+            signal.signal(signum, cancel)
+        except (ValueError, OSError):
+            continue
+        saved[signum] = previous
+    return saved
+
+
+def _restore_cancellation_handlers(saved: dict[int, Any]) -> None:
+    for signum, previous in list(saved.items()):
+        try:
+            signal.signal(signum, previous)
+        except (ValueError, OSError):
+            pass
+    saved.clear()
 
 
 def _render_fixtures(manifest: BenchmarkManifest, *, check: bool) -> tuple[str, bool]:
@@ -239,8 +280,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = _parse_args(sys.argv[1:] if argv is None else argv)
+def _run_command(args: argparse.Namespace) -> int:
     try:
         if args.command == "fixtures":
             manifest = load_manifest(args.manifest)
@@ -333,6 +373,16 @@ def main(argv: list[str] | None = None) -> int:
     ) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parse_args(sys.argv[1:] if argv is None else argv)
+    saved_handlers: dict[int, Any] = {}
+    try:
+        _install_cancellation_handlers(saved_handlers)
+        return _run_command(args)
+    finally:
+        _restore_cancellation_handlers(saved_handlers)
 
 
 if __name__ == "__main__":

@@ -9,12 +9,17 @@ EnergyPlus/OpenStudio binary and no network are required.
 
 from __future__ import annotations
 
+import csv
 import dataclasses
 import hashlib
 import json
 import math
 import os
+import shutil
+import signal
+import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 from collections.abc import Sequence
 from datetime import datetime, timedelta
@@ -51,6 +56,19 @@ _MINIMAL_IDF = (
 _SCHEDULE_IDF = (
     _MINIMAL_IDF + "\nSchedule:File,\n  lighting_interior,\n  Fractional,\n  in.schedules.csv,\n"
     "  5,\n  1,\n  8760,\n  Comma,\n  Yes,\n  15,\n  Yes;\n"
+)
+_SYNTHETIC_SCHEDULE_HEADER = (
+    "occupants",
+    "lighting_interior",
+    "cooking_range",
+    "dishwasher",
+    "clothes_washer",
+)
+_SYNTHETIC_SCHEDULE_TEXT = (
+    ",".join(_SYNTHETIC_SCHEDULE_HEADER)
+    + "\n"
+    + ",".join(["0.5"] * len(_SYNTHETIC_SCHEDULE_HEADER))
+    + "\n"
 )
 _VALID_EIO = (
     "Environment:WarmupDays, 1\n"
@@ -113,7 +131,7 @@ def _fixture_files(root: Path) -> dict[str, Path]:
         "published_truth": directory / "truth.parquet",
     }
     _write_hpxml(files["hpxml"])
-    files["schedule"].write_text("schedule\n", encoding="utf-8")
+    files["schedule"].write_text(_SYNTHETIC_SCHEDULE_TEXT, encoding="utf-8")
     _write_weather_csv(files["weather"])
     files["idf"].write_text(_SCHEDULE_IDF, encoding="utf-8")
     files["published_truth"].write_bytes(b"truth")
@@ -285,7 +303,7 @@ def _write_fake_openstudio(tmp_path: Path) -> tuple[Path, Path]:
     idf_path_literal = repr(str(_SCHEDULE_IDF))
     script.write_text(
         "#!/usr/bin/env python3\n"
-        "import sys\n"
+        "import shutil, sys\n"
         "from pathlib import Path\n"
         "args = sys.argv[1:]\n"
         "if args == ['--version']:\n"
@@ -305,6 +323,8 @@ def _write_fake_openstudio(tmp_path: Path) -> tuple[Path, Path]:
         "    run_dir.mkdir(parents=True, exist_ok=True)\n"
         f"    idf = Path({idf_path_literal}).read_text(encoding='utf-8')\n"
         "    (run_dir / 'in.idf').write_text(idf, encoding='utf-8')\n"
+        "    staged_schedule = Path(args[2]).parent / 'in.schedules.csv'\n"
+        "    shutil.copyfile(staged_schedule, run_dir / 'in.schedules.csv')\n"
         "    raise SystemExit(0)\n"
         "print('unexpected invocation: ' + repr(args), file=sys.stderr)\n"
         "raise SystemExit(2)\n",
@@ -345,6 +365,8 @@ def _prepare_matched(
                 run_dir = Path(args[-1])
                 run_dir.mkdir(parents=True, exist_ok=True)
                 (run_dir / "in.idf").write_text(generated_idf, encoding="utf-8")
+                staged_schedule = Path(args[2]).parent / "in.schedules.csv"
+                shutil.copyfile(staged_schedule, run_dir / "in.schedules.csv")
                 stdout = ""
             return _proc.ProcessMeasurement(
                 wall_s=0.01,
@@ -651,12 +673,18 @@ def test_failed_samples_are_recorded_but_excluded_from_success_statistics() -> N
 
 def test_execute_sample_measures_a_successful_python_child(tmp_path: Path) -> None:
     env = _proc.thread_environment()
+    busy = (
+        "import time\n"
+        "deadline = time.process_time() + 0.2\n"
+        "while time.process_time() < deadline:\n"
+        "    pass\n"
+    )
     sample = _bench.execute_sample(
         engine="hares",
         fixture_id="f",
         repeat=1,
         order=0,
-        command=[sys.executable, "-c", "print('hello')"],
+        command=[sys.executable, "-c", busy],
         cwd=tmp_path,
         env={**env, "SECRET_TOKEN": "must-not-be-recorded"},
         timeout_s=10.0,
@@ -664,8 +692,12 @@ def test_execute_sample_measures_a_successful_python_child(tmp_path: Path) -> No
     assert sample.status == "ok"
     assert sample.exit_code == 0
     assert sample.wall_s > 0.0
-    assert sample.cpu_total_s >= 0.0
+    assert sample.cpu_total_s > 0.0
+    assert sample.cpu_total_s == pytest.approx(sample.cpu_user_s + sample.cpu_sys_s)
     assert sample.peak_rss_mib > 0.0
+    assert sample.peak_rss_source == (
+        "wait4_ru_maxrss_bytes" if sys.platform == "darwin" else "wait4_ru_maxrss_kib"
+    )
     assert sample.thread_environment["OMP_NUM_THREADS"] == "1"
     assert "SECRET_TOKEN" not in sample.thread_environment
     assert sample.warmup_days is None
@@ -866,21 +898,60 @@ def test_timeout_kills_child_and_removes_work_directory(tmp_path: Path) -> None:
     work_dir = tmp_path / "work"
     work_dir.mkdir()
     (work_dir / "partial.txt").write_text("partial", encoding="utf-8")
-    sample = _bench.execute_sample(
-        engine="energyplus",
-        fixture_id="f",
-        repeat=1,
-        order=0,
-        command=[sys.executable, "-c", "import signal; signal.pause()"],
-        cwd=tmp_path,
-        env=_proc.thread_environment(),
-        timeout_s=0.3,
-        work_dir=work_dir,
-        cleanup_work_dir=True,
+    marker = tmp_path / "child_pids.json"
+    child_code = (
+        "import json, os, signal, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])\n"
+        f"marker = Path({str(marker)!r})\n"
+        "tmp = marker.with_suffix('.tmp')\n"
+        "tmp.write_text(json.dumps({'child': os.getpid(), 'grandchild': grandchild.pid}), "
+        "encoding='utf-8')\n"
+        "os.replace(tmp, marker)\n"
+        "signal.pause()\n"
     )
-    assert sample.status == "timeout"
-    assert sample.error is not None and "timed out" in sample.error
-    assert not work_dir.exists()
+    child_pid: int | None = None
+    grandchild_pid: int | None = None
+    try:
+        sample = _bench.execute_sample(
+            engine="energyplus",
+            fixture_id="f",
+            repeat=1,
+            order=0,
+            command=[sys.executable, "-c", child_code],
+            cwd=tmp_path,
+            env=_proc.thread_environment(),
+            timeout_s=1.0,
+            work_dir=work_dir,
+            cleanup_work_dir=True,
+        )
+        assert sample.status == "timeout"
+        assert sample.error is not None and "timed out" in sample.error
+        assert not work_dir.exists()
+        pids = json.loads(marker.read_text(encoding="utf-8"))
+        child_pid = int(pids["child"])
+        grandchild_pid = int(pids["grandchild"])
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and (
+            _pid_is_alive(child_pid) or _pid_is_alive(grandchild_pid)
+        ):
+            time.sleep(0.01)
+        assert not _pid_is_alive(child_pid)
+        assert not _pid_is_alive(grandchild_pid)
+    finally:
+        if marker.is_file() and child_pid is None:
+            try:
+                pids = json.loads(marker.read_text(encoding="utf-8"))
+                child_pid = int(pids["child"])
+                grandchild_pid = int(pids["grandchild"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        for pid in (grandchild_pid, child_pid):
+            if pid is not None:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
 
 
 # --- Output comparison -----------------------------------------------------
@@ -1054,8 +1125,20 @@ def test_record_validation_rejects_missing_or_invalid_provenance(
         lambda data: data["host"].__setitem__("wsl2", "false"),
         lambda data: data["engines"]["hares"].__setitem__("details", []),
         lambda data: data["run_samples"][0].__setitem__("phase_timings_s", []),
+        lambda data: data["fixture"].__setitem__("duration_days", True),
+        lambda data: data["run_samples"][0].__setitem__("repeat", True),
+        lambda data: data["run_samples"][0].__setitem__("wall_s", True),
+        lambda data: data["host"].__setitem__("memory_gib", True),
     ],
-    ids=["boolean-as-string", "engine-details-as-array", "phase-timings-as-array"],
+    ids=[
+        "boolean-as-string",
+        "engine-details-as-array",
+        "phase-timings-as-array",
+        "boolean-duration-days",
+        "boolean-repeat",
+        "boolean-wall-s",
+        "boolean-memory-gib",
+    ],
 )
 def test_load_record_rejects_invalid_nested_field_types(tmp_path: Path, mutate: Any) -> None:
     data = _record(tmp_path).to_dict()
@@ -1095,9 +1178,15 @@ def test_collect_host_and_hares_provenance_report_live_identity(tmp_path: Path) 
     assert host.os_release
     assert host.kernel
     assert host.machine
-    assert host.logical_cpus is not None and host.logical_cpus >= 1
-    assert host.load_avg_start is not None and len(host.load_avg_start) == 3
-    assert host.memory_gib is not None and math.isfinite(host.memory_gib)
+    if host.logical_cpus is not None:
+        assert host.logical_cpus >= 1
+    if host.load_avg_start is not None:
+        assert len(host.load_avg_start) == 3
+        assert all(math.isfinite(value) for value in host.load_avg_start)
+    if Path("/proc/meminfo").is_file():
+        assert host.memory_gib is not None
+    if host.memory_gib is not None:
+        assert math.isfinite(host.memory_gib) and host.memory_gib >= 0.0
 
     hares = _core.collect_hares_provenance()
     assert hares.name == "hares"
@@ -1158,12 +1247,10 @@ def test_hares_sample_reads_valid_telemetry_and_cleans_work_directory(
     _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
     prepared_dir, _, _ = _prepare_matched(tmp_path, fixture, monkeypatch)
     prepared = _run_module.load_prepared(prepared_dir)
+    seen_commands: list[list[str]] = []
 
     def succeed(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
-        assert command[command.index("--output-mode") + 1] == "annual_and_timestep"
-        assert command[command.index("--report-verbosity") + 1] == "4"
-        assert command[command.index("--weather") + 1] == str(prepared.weather_source)
-        assert command[command.index("--site-elevation-m") + 1] == str(fixture.site.elevation_m)
+        seen_commands.append([str(part) for part in command])
         output_json = Path(command[command.index("--output-json") + 1])
         output_json.write_text(
             json.dumps(
@@ -1236,6 +1323,39 @@ def test_hares_sample_reads_valid_telemetry_and_cleans_work_directory(
     assert sample.vm_hwm_source == "proc_self_status_vmhwm_kib"
     assert sample.output_bytes == 4096
     assert scratch_root.is_dir() and not any(scratch_root.iterdir())
+    assert len(seen_commands) == 1
+    command = seen_commands[0]
+    assert command[:2] == [str(sys.executable), str(_run_module.HARES_CHILD_SCRIPT)]
+    flags = command[2::2]
+    values = command[3::2]
+    assert len(flags) == len(values)
+    mapping = dict(zip(flags, values, strict=True))
+    output_json_value = mapping.pop("--output-json")
+    expected_mapping = {
+        "--hpxml": str(prepared.hpxml),
+        "--schedule": str(prepared.schedule),
+        "--weather": str(prepared.weather_source),
+        "--start-time": fixture.start_time,
+        "--duration-days": str(fixture.duration_days),
+        "--time-res-s": str(fixture.time_res_s),
+        "--weather-year": fixture.weather_year,
+        "--site-latitude-deg": str(fixture.site.latitude_deg),
+        "--site-longitude-deg": str(fixture.site.longitude_deg),
+        "--site-elevation-m": str(fixture.site.elevation_m),
+        "--site-utc-offset-h": str(fixture.site.utc_offset_h),
+        "--warmup-max-days": str(fixture.warmup.max_days),
+        "--warmup-min-days": str(fixture.warmup.min_days),
+        "--warmup-temperature-tolerance-c": str(fixture.warmup.temperature_tolerance_c),
+        "--warmup-loads-tolerance": str(fixture.warmup.loads_tolerance),
+        "--output-mode": fixture.output_mode,
+        "--report-verbosity": str(
+            _outputs.output_mode_spec(fixture.output_mode).hares_verbosity
+        ),
+    }
+    assert mapping == expected_mapping
+    telemetry_path = Path(output_json_value)
+    assert telemetry_path.name == "telemetry.json"
+    assert telemetry_path.parent.is_relative_to(scratch_root.resolve())
 
 
 def test_run_record_uses_provenance_from_selected_hares_python(
@@ -1747,11 +1867,15 @@ def test_hares_child_disables_hpxml_daylight_saving_for_epw_match(
             report = SimpleNamespace(table=lambda: FakeReportTable())
             return SimpleNamespace(reports=[report], health=SimpleNamespace(warmup=warmup))
 
+    class FakeReportSpec:
+        def __init__(self, *args: object) -> None:
+            self.args = args
+
     class FakeHaresModule(ModuleType):
-        Destination = SimpleNamespace(memory=lambda: object())
+        Destination = SimpleNamespace(memory=lambda: "memory-destination")
         Dwelling = FakeDwelling
-        ReportSpec = staticmethod(lambda *_args: object())
-        Selection = SimpleNamespace(verbosity=lambda _level: object())
+        ReportSpec = FakeReportSpec
+        Selection = SimpleNamespace(verbosity=lambda level: ("verbosity", level))
         SimulationConfig = FakeSimulationConfig
         SiteLocationOverride = staticmethod(lambda **kwargs: SimpleNamespace(**kwargs))
         WarmupConfig = staticmethod(lambda **kwargs: SimpleNamespace(**kwargs))
@@ -1824,6 +1948,11 @@ def test_hares_child_disables_hpxml_daylight_saving_for_epw_match(
         min_days=1,
         max_days=40,
     )
+    reports = config.kwargs["reports"]
+    assert isinstance(reports, list) and len(reports) == 1
+    report_spec = reports[0]
+    assert isinstance(report_spec, FakeReportSpec)
+    assert report_spec.args == ("frame", ("verbosity", 4), "memory-destination")
     forwarded = captured["from_hpxml"]
     assert isinstance(forwarded, dict)
     assert forwarded["hpxml"] == str(hpxml_path)
@@ -2294,79 +2423,6 @@ _IDF_WITH_CONTROLS_AND_DST = (
 )
 
 
-def test_matched_generation_uses_v191_contract_and_discovers_run_in_idf(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
-    work_dir = tmp_path / "prepared"
-    work_dir.mkdir()
-    (work_dir / "home.xml").write_text("<HPXML/>", encoding="utf-8")
-    openstudio = tmp_path / "fake-openstudio"
-    openstudio.write_text("#!/bin/sh\n", encoding="utf-8")
-    openstudio.chmod(0o755)
-    hpxml_dir = tmp_path / "os_hpxml"
-    workflow = hpxml_dir / "workflow" / "run_simulation.rb"
-    workflow.parent.mkdir(parents=True)
-    workflow.write_text("# fake workflow\n", encoding="utf-8")
-    meta_measure = hpxml_dir / "HPXMLtoOpenStudio" / "resources" / "meta_measure.rb"
-    meta_measure.parent.mkdir(parents=True)
-    meta_measure.write_text("# fake meta measure\n", encoding="utf-8")
-    workflow_simulation_calls: list[list[str]] = []
-
-    def fake_run(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
-        args = list(command[1:]) if command and command[0] == str(openstudio.resolve()) else []
-        if args == ["--version"]:
-            stdout = "3.9.0\n"
-        elif args and args[-1] == "--version":
-            stdout = "OpenStudio-HPXML v1.9.1\n"
-        elif args and Path(args[0]).resolve() == workflow.resolve():
-            workflow_simulation_calls.append(args)
-            if "--skip-simulation" in args:
-                stdout = ""
-            else:
-                raise AssertionError("prepare invoked workflow/run_simulation.rb for simulation")
-        else:
-            driver = Path(args[0])
-            driver_text = driver.read_text(encoding="utf-8")
-            assert "run_hpxml_workflow" in driver_text
-            assert "skip_simulation: true" in driver_text
-            if "-o" in args:
-                out_dir = Path(args[args.index("-o") + 1])
-            else:
-                out_dir = work_dir / "os_hpxml_generation"
-            run_dir = out_dir / "run"
-            run_dir.mkdir(parents=True, exist_ok=True)
-            (run_dir / "in.idf").write_text(_IDF_WITH_DST, encoding="utf-8")
-            stdout = ""
-        return _proc.ProcessMeasurement(
-            wall_s=0.01,
-            cpu_user_s=0.0,
-            cpu_sys_s=0.0,
-            cpu_total_s=0.0,
-            peak_rss_mib=1.0,
-            peak_rss_source="wait4_ru_maxrss_kib",
-            exit_code=0,
-            timed_out=False,
-            error=None,
-            stdout=stdout,
-            stderr="",
-        )
-
-    monkeypatch.setattr(_prepare_module, "run_measured_process", fake_run)
-
-    idf_path, _ = _prepare_module._prepare_matched_idf(
-        fixture,
-        work_dir,
-        openstudio=openstudio,
-        openstudio_hpxml=hpxml_dir,
-        timeout_s=10.0,
-    )
-
-    assert idf_path == work_dir / "in.idf"
-    assert idf_path.is_file()
-    assert workflow_simulation_calls == []
-
-
 def test_matched_controls_remove_daylight_saving_control_object(tmp_path: Path) -> None:
     _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
     updated = _prepare_module._idf_with_benchmark_controls(_IDF_WITH_DST, fixture)
@@ -2379,7 +2435,7 @@ def test_matched_validation_rejects_active_daylight_saving_control_object(
 ) -> None:
     _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
     schedule = tmp_path / "in.schedules.csv"
-    schedule.write_text("schedule\n", encoding="utf-8")
+    schedule.write_text(_SYNTHETIC_SCHEDULE_TEXT, encoding="utf-8")
     idf_path = tmp_path / "in.idf"
     idf_path.write_text(_IDF_WITH_CONTROLS_AND_DST, encoding="utf-8")
 
@@ -2413,6 +2469,25 @@ def test_energyplus_verifier_fails_non_converged_warmup(tmp_path: Path) -> None:
 
     assert error is not None
     assert "attic - vented" in error
+    assert "max_temperature" in error
+    assert "heating_load" in error
+    assert extras.warmup_converged is False
+
+
+def test_energyplus_verifier_reports_insufficient_warmup_cap(tmp_path: Path) -> None:
+    (tmp_path / "eplusout.end").write_text("EnergyPlus Completed Successfully\n", encoding="utf-8")
+    (tmp_path / "eplusout.eio").write_text(_VALID_EIO, encoding="utf-8")
+    (tmp_path / "eplusout.err").write_text(
+        "   ** Severe  ** CheckWarmupConvergence: User supplied maximum warmup days=30 "
+        "is insufficient.\n"
+        "   **   ~~~   ** Suggest setting maximum number of warmup days to at least 25.\n",
+        encoding="utf-8",
+    )
+
+    error, extras = _run_module.verify_energyplus_output(tmp_path)
+
+    assert error is not None
+    assert "maximum warm-up days cap 30 is insufficient" in error
     assert extras.warmup_converged is False
 
 
@@ -2484,6 +2559,7 @@ def test_hares_verifier_fails_non_converged_warmup(
     assert sample.status == "failed"
     assert sample.warmup_converged is False
     assert sample.error is not None and "warm" in sample.error.lower()
+    assert "max_days_reached" in sample.error
 
 
 def test_markdown_report_states_when_annual_output_comparison_not_computed(
@@ -2655,8 +2731,19 @@ def test_collect_host_provenance_returns_none_when_host_facts_unavailable(
     [
         lambda data: data.__setitem__("harness_dirty", "yes"),
         lambda data: data["run_samples"][0].__setitem__("wall_s", float("inf")),
+        lambda data: data["fixture"].__setitem__("duration_days", True),
+        lambda data: data["run_samples"][0].__setitem__("repeat", True),
+        lambda data: data["run_samples"][0].__setitem__("wall_s", True),
+        lambda data: data["host"].__setitem__("memory_gib", True),
     ],
-    ids=["harness-dirty-string", "non-finite-wall-s"],
+    ids=[
+        "harness-dirty-string",
+        "non-finite-wall-s",
+        "boolean-duration-days",
+        "boolean-repeat",
+        "boolean-wall-s",
+        "boolean-memory-gib",
+    ],
 )
 def test_validate_record_dict_rejects_invalid_types_and_non_finite_numbers(
     tmp_path: Path, mutate: Any
@@ -2671,12 +2758,12 @@ def test_validate_record_dict_rejects_invalid_types_and_non_finite_numbers(
 def test_load_record_converts_numeric_overflow_to_record_validation_error(
     tmp_path: Path,
 ) -> None:
-    data = _record(tmp_path).to_dict()
+    data: dict[str, Any] = _record(tmp_path).to_dict()
+    data["run_samples"][0]["wall_s"] = 10**400
     path = tmp_path / "overflow.json"
-    raw = json.dumps(data).replace('"duration_days": 365', '"duration_days": 1e400')
-    path.write_text(raw, encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8")
 
-    with pytest.raises(_core.RecordValidationError):
+    with pytest.raises(_core.RecordValidationError, match="wall_s"):
         _core.load_record(path)
 
 
@@ -2726,7 +2813,7 @@ def test_markdown_report_includes_ratios_normalized_metrics_harness_and_errors(
 def test_schedule_file_blank_minutes_rejected_for_subhourly_fixture(tmp_path: Path) -> None:
     _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
     schedule = tmp_path / "in.schedules.csv"
-    schedule.write_text("schedule\n", encoding="utf-8")
+    schedule.write_text(_SYNTHETIC_SCHEDULE_TEXT, encoding="utf-8")
     idf = (
         "Version,\n  24.2;\n\nTimestep,\n  4;\n\n"
         "Building,\n  Building 1,\n  0,\n  Suburbs,\n  ,\n  ,\n  FullExterior,\n  ,\n  ;\n\n"
@@ -3062,10 +3149,10 @@ def test_validate_record_dict_rejects_inconsistent_fields(
 def test_report_cli_rejects_overflow_record_with_validation_error(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    data = _record(tmp_path).to_dict()
+    data: dict[str, Any] = _record(tmp_path).to_dict()
+    data["run_samples"][0]["wall_s"] = 10**400
     path = tmp_path / "overflow.json"
-    raw = json.dumps(data).replace('"duration_days": 365', '"duration_days": 1e400')
-    path.write_text(raw, encoding="utf-8")
+    path.write_text(json.dumps(data), encoding="utf-8")
 
     exit_code = _bench.main(["report", "--record", str(path)])
 
@@ -3259,3 +3346,870 @@ def test_warmup_cli_renders_run_period_and_sizing_evidence(
     assert "converged: true" in output
     assert "sizing-period warm-up" in output
     assert "SizingPeriod: Winter Design Day" in output
+
+
+_RESSTOCK_HEADER: tuple[str, ...] = (
+    "occupants",
+    "plug_loads_other",
+    "plug_loads_tv",
+    "ceiling_fan",
+    "lighting_interior",
+    "lighting_garage",
+    "hot_water_dishwasher",
+    "dishwasher",
+    "hot_water_clothes_washer",
+    "clothes_washer",
+    "clothes_dryer",
+    "cooking_range",
+    "hot_water_fixtures",
+    "Vacancy",
+    "Power Outage",
+    "No Space Heating",
+    "No Space Cooling",
+)
+_NZERTF_HEADER: tuple[str, ...] = (
+    "occupants",
+    "lighting_interior",
+    "cooking_range",
+    "dishwasher",
+    "clothes_washer",
+    "clothes_dryer",
+    "plug_loads_other",
+    "plug_loads_tv",
+    "hot_water_dishwasher",
+    "hot_water_clothes_washer",
+    "hot_water_fixtures",
+    "Vacancy",
+    "Power Outage",
+)
+_UNSUPPORTED_V191_COLUMNS: frozenset[str] = frozenset(
+    {"Vacancy", "Power Outage", "No Space Heating", "No Space Cooling"}
+)
+
+
+def _write_annual_schedule_csv(
+    path: Path,
+    header: Sequence[str],
+    *,
+    active_ranges: dict[str, tuple[int, int]] | None = None,
+) -> None:
+    ranges = active_ranges or {}
+    base_row = ["0" if col in _UNSUPPORTED_V191_COLUMNS else "0.5" for col in header]
+    col_indices = {col: header.index(col) for col in ranges}
+    lines = [",".join(header)]
+    default_line = ",".join(base_row)
+    for row_index in range(35_040):
+        active = [
+            col for col, (start, end) in ranges.items() if start <= row_index < end
+        ]
+        if not active:
+            lines.append(default_line)
+            continue
+        row = list(base_row)
+        for col in active:
+            row[col_indices[col]] = "1"
+        lines.append(",".join(row))
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _write_hpxml_with_unavailable_periods(
+    path: Path,
+    periods: Sequence[tuple[str, int, int, int, int, int, int]],
+) -> None:
+    periods_xml = ""
+    if periods:
+        blocks = [
+            "<UnavailablePeriod>"
+            f"<ColumnName>{name}</ColumnName>"
+            f"<BeginMonth>{bm}</BeginMonth>"
+            f"<BeginDayOfMonth>{bd}</BeginDayOfMonth>"
+            f"<BeginHourOfDay>{bh}</BeginHourOfDay>"
+            f"<EndMonth>{em}</EndMonth>"
+            f"<EndDayOfMonth>{ed}</EndDayOfMonth>"
+            f"<EndHourOfDay>{eh}</EndHourOfDay>"
+            "<NaturalVentilation>regular schedule</NaturalVentilation>"
+            "</UnavailablePeriod>"
+            for name, bm, bd, bh, em, ed, eh in periods
+        ]
+        periods_xml = "<UnavailablePeriods>" + "".join(blocks) + "</UnavailablePeriods>"
+    path.write_text(
+        "<?xml version='1.0'?>"
+        "<HPXML xmlns='http://hpxmlonline.com/2019/10' schemaVersion='4.0'>"
+        "<SoftwareInfo><extension><SimulationControl>"
+        "<Timestep>60</Timestep><BeginMonth>1</BeginMonth><BeginDayOfMonth>1</BeginDayOfMonth>"
+        "<EndMonth>12</EndMonth><EndDayOfMonth>31</EndDayOfMonth>"
+        "<CalendarYear>2001</CalendarYear></SimulationControl>"
+        f"{periods_xml}"
+        "</extension></SoftwareInfo>"
+        "<Building><BuildingDetails><BuildingSummary><extension>"
+        "<DSTObserved>true</DSTObserved>"
+        "<SchedulesFilePath>/old/schedules.csv</SchedulesFilePath>"
+        "</extension></BuildingSummary></BuildingDetails></Building>"
+        "<ClimateandRiskZones><WeatherStation><extension>"
+        "<EPWFilePath>../../../weather/old.epw</EPWFilePath>"
+        "</extension></WeatherStation></ClimateandRiskZones>"
+        "</HPXML>",
+        encoding="utf-8",
+    )
+
+
+def _extract_hpxml_schedule_path(hpxml_path: Path) -> Path:
+    root = ET.parse(hpxml_path).getroot()
+    for element in root.iter():
+        if element.tag.rsplit("}", 1)[-1] == "SchedulesFilePath" and element.text:
+            candidate = Path(element.text.strip())
+            return candidate if candidate.is_absolute() else (hpxml_path.parent / candidate)
+    raise AssertionError(f"missing SchedulesFilePath in {hpxml_path}")
+
+
+@pytest.mark.parametrize(
+    ("header", "periods", "active_ranges"),
+    [
+        (
+            _RESSTOCK_HEADER,
+            [
+                ("No Space Heating", 6, 24, 0, 7, 7, 24),
+                ("No Space Cooling", 8, 30, 0, 9, 28, 24),
+            ],
+            {
+                "No Space Heating": (16_704, 18_048),
+                "No Space Cooling": (23_136, 26_016),
+            },
+        ),
+        (_NZERTF_HEADER, [], {}),
+    ],
+    ids=["resstock-active-unavailable-periods", "nzertf-unavailable-columns"],
+)
+def test_matched_prepare_stages_v191_compatible_schedule_and_preserves_processed_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    header: tuple[str, ...],
+    periods: list[tuple[str, int, int, int, int, int, int]],
+    active_ranges: dict[str, tuple[int, int]],
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_hpxml_with_unavailable_periods(files["hpxml"], periods)
+    _write_annual_schedule_csv(files["schedule"], header, active_ranges=active_ranges)
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    processed_content: list[str] = []
+
+    def fake_v191_generator(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
+        args = list(command[1:])
+        if args == ["--version"]:
+            stdout, stderr, exit_code, error = "3.9.0\n", "", 0, None
+        elif args and args[-1] == "--version":
+            stdout, stderr, exit_code, error = "OpenStudio-HPXML 1.9.1\n", "", 0, None
+        else:
+            driver = Path(args[0])
+            assert driver.resolve() != (
+                hpxml_dir / "workflow" / "run_simulation.rb"
+            ).resolve()
+            hpxml_path = Path(args[2])
+            run_dir = Path(args[3])
+            staged_schedule = _extract_hpxml_schedule_path(hpxml_path)
+            with staged_schedule.open(encoding="utf-8", newline="") as handle:
+                rows = list(csv.reader(handle))
+            staged_header = rows[0]
+            unsupported = [col for col in staged_header if col in _UNSUPPORTED_V191_COLUMNS]
+            if unsupported:
+                stdout = ""
+                stderr = (
+                    "SchedulesFile#import: undefined method 'type' for nil:NilClass "
+                    f"(unsupported columns: {', '.join(unsupported)})\n"
+                )
+                exit_code = 1
+                error = "process exited with status 1"
+            else:
+                run_dir.mkdir(parents=True, exist_ok=True)
+                processed_rows = [",".join(staged_header)]
+                processed_rows.extend(
+                    ",".join("0.5000" for _ in staged_header) for _ in range(len(rows) - 1)
+                )
+                processed_text = "\n".join(processed_rows) + "\n"
+                processed_content.append(processed_text)
+                (run_dir / "in.schedules.csv").write_text(processed_text, encoding="utf-8")
+                col_num = staged_header.index("lighting_interior") + 1
+                generated_idf = (
+                    _MINIMAL_IDF
+                    + "\nSchedule:File,\n"
+                    + "  lighting_interior,\n"
+                    + "  Fractional,\n"
+                    + "  in.schedules.csv,\n"
+                    + f"  {col_num},\n"
+                    + "  1,\n"
+                    + "  8760,\n"
+                    + "  Comma,\n"
+                    + "  Yes,\n"
+                    + "  15,\n"
+                    + "  Yes;\n"
+                )
+                (run_dir / "in.idf").write_text(generated_idf, encoding="utf-8")
+                stdout, stderr, exit_code, error = "", "", 0, None
+        return _proc.ProcessMeasurement(
+            wall_s=0.01,
+            cpu_user_s=0.0,
+            cpu_sys_s=0.0,
+            cpu_total_s=0.0,
+            peak_rss_mib=1.0,
+            peak_rss_source="wait4_ru_maxrss_kib",
+            exit_code=exit_code,
+            timed_out=False,
+            error=error,
+            stdout=stdout,
+            stderr=stderr,
+        )
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", fake_v191_generator)
+    work_dir = tmp_path / "prepared"
+    prepared = _bench.prepare_fixture(
+        fixture,
+        "matched_hpxml",
+        work_dir,
+        openstudio=openstudio,
+        openstudio_hpxml=hpxml_dir,
+        timeout_s=10.0,
+    )
+
+    assert len(processed_content) == 1
+    idf_text = (work_dir / "in.idf").read_text(encoding="utf-8")
+    schedule_refs = _prepare_module._idf_objects_of_type(idf_text, "Schedule:File")
+    assert schedule_refs
+    idf_schedule_path = (work_dir / schedule_refs[0][3]).resolve()
+    assert idf_schedule_path.read_text(encoding="utf-8") == processed_content[0]
+
+    loaded = _prepare_module.load_prepared(work_dir)
+    assert loaded.schedule.read_text(encoding="utf-8") == processed_content[0]
+    hashes = prepared["hashes"]
+    assert isinstance(hashes, dict)
+    assert hashes["schedule"] == _sha(loaded.schedule)
+
+
+def test_matched_prepare_rejects_active_unavailable_flags_without_hpxml_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_hpxml_with_unavailable_periods(files["hpxml"], [])
+    _write_annual_schedule_csv(
+        files["schedule"],
+        _RESSTOCK_HEADER,
+        active_ranges={"No Space Heating": (0, 96)},
+    )
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    translation_called = False
+
+    def permissive_generator(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
+        nonlocal translation_called
+        args = list(command[1:])
+        if args == ["--version"]:
+            stdout = "3.9.0\n"
+        elif args and args[-1] == "--version":
+            stdout = "OpenStudio-HPXML 1.9.1\n"
+        else:
+            translation_called = True
+            run_dir = Path(args[3])
+            run_dir.mkdir(parents=True, exist_ok=True)
+            (run_dir / "in.idf").write_text(_SCHEDULE_IDF, encoding="utf-8")
+            (run_dir / "in.schedules.csv").write_text("occupants\n0.5\n", encoding="utf-8")
+            stdout = ""
+        return _proc.ProcessMeasurement(
+            wall_s=0.01,
+            cpu_user_s=0.0,
+            cpu_sys_s=0.0,
+            cpu_total_s=0.0,
+            peak_rss_mib=1.0,
+            peak_rss_source="wait4_ru_maxrss_kib",
+            exit_code=0,
+            timed_out=False,
+            error=None,
+            stdout=stdout,
+            stderr="",
+        )
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", permissive_generator)
+
+    with pytest.raises(_prepare_module.HarnessError):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+    assert not translation_called
+
+
+def _pid_is_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def test_cli_sigterm_kills_measured_child_group_and_cleans_scratch(tmp_path: Path) -> None:
+    manifest_path, fixture = _make_fixture(tmp_path, modes=["published_idf_replay"])
+    prepared_dir = tmp_path / "prepared"
+    _bench.prepare_fixture(fixture, "published_idf_replay", prepared_dir)
+
+    pid_marker = tmp_path / "child_pids.json"
+    fake_ep = tmp_path / "python-fake-energyplus-hang"
+    fake_ep.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, signal, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "if sys.argv[1:] == ['-v']:\n"
+        "    print('EnergyPlus, Version 24.2.0-test')\n"
+        "    raise SystemExit(0)\n"
+        "grandchild = subprocess.Popen([sys.executable, '-c', 'import signal; signal.pause()'])\n"
+        f"marker = Path({str(pid_marker)!r})\n"
+        "tmp = marker.with_suffix('.tmp')\n"
+        "tmp.write_text(json.dumps({'child': os.getpid(), 'grandchild': grandchild.pid}), "
+        "encoding='utf-8')\n"
+        "os.replace(tmp, marker)\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_ep.chmod(0o755)
+    scratch_root = tmp_path / "scratch"
+    record_out = tmp_path / "record.json"
+
+    child_pid: int | None = None
+    grandchild_pid: int | None = None
+    with subprocess.Popen(
+        [
+            sys.executable,
+            str(_SCRIPTS_DIR / "bench_energyplus.py"),
+            "run",
+            "--manifest",
+            str(manifest_path),
+            "--fixture",
+            fixture.id,
+            "--mode",
+            "published_idf_replay",
+            "--prepared-dir",
+            str(prepared_dir),
+            "--engines",
+            "energyplus",
+            "--repeats",
+            "1",
+            "--timeout-s",
+            "30",
+            "--record-out",
+            str(record_out),
+            "--energyplus",
+            str(fake_ep),
+            "--scratch-root",
+            str(scratch_root),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as cli_proc:
+        try:
+            deadline = time.monotonic() + 10.0
+            while not pid_marker.is_file():
+                if cli_proc.poll() is not None:
+                    _, stderr_bytes = cli_proc.communicate()
+                    raise AssertionError(
+                        f"CLI exited early with {cli_proc.returncode}: "
+                        f"{stderr_bytes.decode('utf-8', errors='replace')}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise AssertionError("timed out waiting for fake EnergyPlus child to start")
+                time.sleep(0.01)
+            pids = json.loads(pid_marker.read_text(encoding="utf-8"))
+            child_pid = int(pids["child"])
+            grandchild_pid = int(pids["grandchild"])
+
+            cli_proc.send_signal(signal.SIGTERM)
+            exit_code = cli_proc.wait(timeout=5.0)
+
+            reap_deadline = time.monotonic() + 1.0
+            while time.monotonic() < reap_deadline and (
+                _pid_is_alive(child_pid) or _pid_is_alive(grandchild_pid)
+            ):
+                time.sleep(0.01)
+
+            assert exit_code == 128 + int(signal.SIGTERM)
+            assert not _pid_is_alive(child_pid)
+            assert not _pid_is_alive(grandchild_pid)
+            assert scratch_root.is_dir() and not any(scratch_root.iterdir())
+        finally:
+            if cli_proc.poll() is None:
+                cli_proc.kill()
+                cli_proc.wait(timeout=5.0)
+            if child_pid is None and pid_marker.is_file():
+                try:
+                    late_pids = json.loads(pid_marker.read_text(encoding="utf-8"))
+                    child_pid = int(late_pids["child"])
+                    grandchild_pid = int(late_pids["grandchild"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    pass
+            for pid in (grandchild_pid, child_pid):
+                if pid is not None:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+
+def test_matched_prepare_accepts_relative_work_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_annual_schedule_csv(files["schedule"], ("occupants", "lighting_interior"))
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+
+    hpxml_dir = tmp_path / "os_hpxml"
+    workflow = hpxml_dir / "workflow" / "run_simulation.rb"
+    workflow.parent.mkdir(parents=True)
+    workflow.write_text("# fake workflow\n", encoding="utf-8")
+    meta_measure = hpxml_dir / "HPXMLtoOpenStudio" / "resources" / "meta_measure.rb"
+    meta_measure.parent.mkdir(parents=True)
+    meta_measure.write_text("# fake meta measure\n", encoding="utf-8")
+
+    generated_idf = (
+        _MINIMAL_IDF
+        + "\nSchedule:File,\n"
+        + "  lighting_interior,\n"
+        + "  Fractional,\n"
+        + "  in.schedules.csv,\n"
+        + "  2,\n"
+        + "  1,\n"
+        + "  8760,\n"
+        + "  Comma,\n"
+        + "  Yes,\n"
+        + "  15,\n"
+        + "  Yes;\n"
+    )
+    openstudio = tmp_path / "python-fake-openstudio-real"
+    openstudio.write_text(
+        "#!/usr/bin/env python3\n"
+        "import shutil, sys\n"
+        "from pathlib import Path\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--version']:\n"
+        "    print('3.9.0')\n"
+        "    raise SystemExit(0)\n"
+        "if len(args) >= 2 and args[-1] == '--version':\n"
+        "    print('OpenStudio-HPXML 1.9.1')\n"
+        "    raise SystemExit(0)\n"
+        "driver = Path(args[0])\n"
+        "hpxml_path = Path(args[2])\n"
+        "run_dir = Path(args[3])\n"
+        "if not driver.is_file():\n"
+        "    print(f'driver not found: {driver}', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "if not hpxml_path.is_file():\n"
+        "    print(f'hpxml not found: {hpxml_path}', file=sys.stderr)\n"
+        "    raise SystemExit(1)\n"
+        "sched_src = hpxml_path.parent / 'in.schedules.csv'\n"
+        "run_dir.mkdir(parents=True, exist_ok=True)\n"
+        f"(run_dir / 'in.idf').write_text({generated_idf!r}, encoding='utf-8')\n"
+        "shutil.copyfile(sched_src, run_dir / 'in.schedules.csv')\n",
+        encoding="utf-8",
+    )
+    openstudio.chmod(0o755)
+
+    monkeypatch.chdir(tmp_path)
+    prepared = _bench.prepare_fixture(
+        fixture,
+        "matched_hpxml",
+        Path("relwork"),
+        openstudio=openstudio,
+        openstudio_hpxml=hpxml_dir,
+        timeout_s=10.0,
+    )
+
+    assert prepared["mode"] == "matched_hpxml"
+    assert (tmp_path / "relwork" / "in.idf").is_file()
+
+
+def test_timeout_sample_appends_captured_stderr_tail(tmp_path: Path) -> None:
+    sample = _bench.execute_sample(
+        engine="hares",
+        fixture_id="f",
+        repeat=1,
+        order=0,
+        command=[
+            sys.executable,
+            "-c",
+            "import signal, sys; sys.stderr.write('hang diagnostic\\n'); "
+            "sys.stderr.flush(); signal.pause()",
+        ],
+        cwd=tmp_path,
+        env=_proc.thread_environment(),
+        timeout_s=0.3,
+    )
+
+    assert sample.status == "timeout"
+    assert sample.error is not None
+    assert "timed out" in sample.error
+    assert "hang diagnostic" in sample.error
+
+
+def test_version_probe_timeouts_append_captured_stderr_tail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    measurement = _proc.ProcessMeasurement(
+        wall_s=1.0,
+        cpu_user_s=0.0,
+        cpu_sys_s=0.0,
+        cpu_total_s=0.0,
+        peak_rss_mib=0.0,
+        peak_rss_source="unavailable",
+        exit_code=None,
+        timed_out=True,
+        error="timed out after 0.001 s",
+        stdout="",
+        stderr="probe diagnostic\n",
+    )
+    monkeypatch.setattr(
+        _run_module, "run_measured_process", lambda *_args, **_kwargs: measurement
+    )
+    with pytest.raises(_bench.HarnessError, match="probe diagnostic"):
+        _run_module.read_tool_version(Path("tool"), ["--version"], 1.0)
+    with pytest.raises(_bench.HarnessError, match="probe diagnostic"):
+        _run_module._selected_hares_provenance(Path(sys.executable))
+
+    monkeypatch.setattr(
+        _prepare_module, "run_measured_process", lambda *_args, **_kwargs: measurement
+    )
+    with pytest.raises(_bench.HarnessError, match="probe diagnostic"):
+        _prepare_module._read_version_command(["tool", "--version"])
+
+
+def test_main_restores_cancellation_signal_handlers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    original_term = signal.getsignal(signal.SIGTERM)
+    original_hup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+
+    exit_code = _bench.main(["report", "--record", str(tmp_path / "missing.json")])
+
+    assert exit_code == 1
+    assert "error" in capsys.readouterr().err
+    assert signal.getsignal(signal.SIGTERM) is original_term
+    if hasattr(signal, "SIGHUP"):
+        assert signal.getsignal(signal.SIGHUP) is original_hup
+
+
+def test_repeated_cancellation_signal_does_not_interrupt_cleanup() -> None:
+    saved = _bench._install_cancellation_handlers()
+    try:
+        cancel = signal.getsignal(signal.SIGTERM)
+        assert callable(cancel)
+        with pytest.raises(SystemExit) as exc_info:
+            cancel(signal.SIGTERM, None)
+        assert exc_info.value.code == 128 + int(signal.SIGTERM)
+
+        # The first signal starts cleanup; later ones must not replace that
+        # exception or restore the default disposition mid-teardown.
+        assert signal.getsignal(signal.SIGTERM) is cancel
+        cancel(signal.SIGTERM, None)
+    finally:
+        _bench._restore_cancellation_handlers(saved)
+
+
+def test_generation_diagnostics_ignores_run_log_outside_generation_dir(
+    tmp_path: Path,
+) -> None:
+    outside = tmp_path / "outside.log"
+    outside.write_text("outside diagnostic log\n", encoding="utf-8")
+    generation_dir = tmp_path / "os_hpxml_generation"
+    run_dir = generation_dir / "run"
+    run_dir.mkdir(parents=True)
+    (run_dir / "run.log").symlink_to(outside)
+
+    assert _prepare_module._generation_diagnostics(generation_dir, "") == ""
+
+    (run_dir / "run.log").unlink()
+    (run_dir / "run.log").write_text("inside generation log\n", encoding="utf-8")
+    diagnostics = _prepare_module._generation_diagnostics(generation_dir, "")
+    assert "inside generation log" in diagnostics
+
+
+def test_validate_record_dict_rejects_huge_integer_overflow(tmp_path: Path) -> None:
+    data: dict[str, Any] = _record(tmp_path).to_dict()
+    data["run_samples"][0]["wall_s"] = 10**400
+
+    with pytest.raises(_core.RecordValidationError):
+        _core.validate_record_dict(data)
+
+
+def _matched_measurement(
+    *, stdout: str = "", exit_code: int = 0, error: str | None = None
+) -> _proc.ProcessMeasurement:
+    return _proc.ProcessMeasurement(
+        wall_s=0.01,
+        cpu_user_s=0.0,
+        cpu_sys_s=0.0,
+        cpu_total_s=0.0,
+        peak_rss_mib=1.0,
+        peak_rss_source="wait4_ru_maxrss_kib",
+        exit_code=exit_code,
+        timed_out=False,
+        error=error,
+        stdout=stdout,
+        stderr="",
+    )
+
+
+def _forbid_generator_calls(monkeypatch: pytest.MonkeyPatch) -> None:
+    def forbidden(*_args: Any, **_kwargs: Any) -> _proc.ProcessMeasurement:
+        raise AssertionError("schedule validation must fail before invoking the generator")
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", forbidden)
+
+
+def _write_schedule_columns(path: Path, header: Sequence[str]) -> None:
+    path.write_text(
+        ",".join(header) + "\n" + ",".join(["0.5"] * len(header)) + "\n",
+        encoding="utf-8",
+    )
+
+
+def test_matched_prepare_rejects_unknown_schedule_column(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    header = (*_SYNTHETIC_SCHEDULE_HEADER, "not_a_v191_column")
+    _write_schedule_columns(files["schedule"], header)
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    _forbid_generator_calls(monkeypatch)
+
+    with pytest.raises(_bench.HarnessError, match="not_a_v191_column"):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+        )
+
+
+@pytest.mark.parametrize(
+    "column",
+    ["heating_setpoint", "cooling_setpoint", "water_heater_setpoint"],
+)
+def test_matched_prepare_rejects_detailed_setpoint_schedule_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, column: str
+) -> None:
+    files = _fixture_files(tmp_path)
+    header = (*_SYNTHETIC_SCHEDULE_HEADER, column)
+    _write_schedule_columns(files["schedule"], header)
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    _forbid_generator_calls(monkeypatch)
+
+    with pytest.raises(_bench.HarnessError, match=f"setpoint column '{column}'"):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+        )
+
+
+def test_matched_prepare_rejects_non_binary_unavailable_period_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_hpxml_with_unavailable_periods(files["hpxml"], [])
+    _write_annual_schedule_csv(
+        files["schedule"],
+        _RESSTOCK_HEADER,
+        active_ranges={"No Space Heating": (0, 96)},
+    )
+    lines = files["schedule"].read_text(encoding="utf-8").splitlines()
+    fields = lines[1].split(",")
+    fields[_RESSTOCK_HEADER.index("No Space Heating")] = "0.5"
+    lines[1] = ",".join(fields)
+    files["schedule"].write_text("\n".join(lines) + "\n", encoding="utf-8")
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    _forbid_generator_calls(monkeypatch)
+
+    with pytest.raises(_bench.HarnessError, match="must be 0 or 1"):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+        )
+
+
+def test_matched_prepare_rejects_unmarked_hpxml_unavailable_period(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_hpxml_with_unavailable_periods(
+        files["hpxml"], [("No Space Heating", 1, 1, 0, 1, 1, 1)]
+    )
+    _write_annual_schedule_csv(files["schedule"], _RESSTOCK_HEADER)
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    _forbid_generator_calls(monkeypatch)
+
+    with pytest.raises(_bench.HarnessError, match="No Space Heating.*flag is 0"):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+        )
+
+
+def test_matched_prepare_rejects_generator_modified_load_columns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    files = _fixture_files(tmp_path)
+    _write_hpxml_with_unavailable_periods(files["hpxml"], [("Vacancy", 1, 1, 0, 1, 1, 24)])
+    _write_annual_schedule_csv(
+        files["schedule"],
+        _RESSTOCK_HEADER,
+        active_ranges={"Vacancy": (0, 96)},
+    )
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files, modes=["matched_hpxml"]))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+
+    def zeroing_generator(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
+        args = list(command[1:])
+        if args == ["--version"]:
+            return _matched_measurement(stdout="3.9.0\n")
+        if args and args[-1] == "--version":
+            return _matched_measurement(stdout="OpenStudio-HPXML 1.9.1\n")
+        hpxml_path = Path(args[2])
+        run_dir = Path(args[3])
+        staged_path = hpxml_path.parent / "in.schedules.csv"
+        with staged_path.open(encoding="utf-8", newline="") as handle:
+            rows = list(csv.reader(handle))
+        header = rows[0]
+        processed_rows = [",".join(header)]
+        for row_index, row in enumerate(rows[1:]):
+            processed_rows.append(
+                ",".join(["0.0"] * len(header) if row_index < 96 else row)
+            )
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "in.schedules.csv").write_text(
+            "\n".join(processed_rows) + "\n", encoding="utf-8"
+        )
+        column_number = header.index("lighting_interior") + 1
+        generated_idf = (
+            _MINIMAL_IDF
+            + "\nSchedule:File,\n"
+            + "  lighting_interior,\n"
+            + "  Fractional,\n"
+            + "  in.schedules.csv,\n"
+            + f"  {column_number},\n"
+            + "  1,\n"
+            + "  8760,\n"
+            + "  Comma,\n"
+            + "  Yes,\n"
+            + "  15,\n"
+            + "  Yes;\n"
+        )
+        (run_dir / "in.idf").write_text(generated_idf, encoding="utf-8")
+        return _matched_measurement()
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", zeroing_generator)
+
+    with pytest.raises(
+        _bench.HarnessError, match="column 'occupants' row 0.*single-schedule"
+    ):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+
+
+@pytest.mark.parametrize("generated", ["missing", "symlink-escape"])
+def test_matched_prepare_rejects_missing_or_escaping_generated_schedule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, generated: str
+) -> None:
+    _, fixture = _make_fixture(tmp_path, modes=["matched_hpxml"])
+    openstudio, hpxml_dir = _write_fake_openstudio(tmp_path)
+    outside = tmp_path / "outside.csv"
+    outside.write_text(_SYNTHETIC_SCHEDULE_TEXT, encoding="utf-8")
+
+    def generator(command: Sequence[str], **_kwargs: Any) -> _proc.ProcessMeasurement:
+        args = list(command[1:])
+        if args == ["--version"]:
+            return _matched_measurement(stdout="3.9.0\n")
+        if args and args[-1] == "--version":
+            return _matched_measurement(stdout="OpenStudio-HPXML 1.9.1\n")
+        run_dir = Path(args[3])
+        run_dir.mkdir(parents=True, exist_ok=True)
+        (run_dir / "in.idf").write_text(_SCHEDULE_IDF, encoding="utf-8")
+        if generated == "symlink-escape":
+            (run_dir / "in.schedules.csv").symlink_to(outside)
+        return _matched_measurement()
+
+    monkeypatch.setattr(_prepare_module, "run_measured_process", generator)
+    pattern = (
+        "did not produce.*in.schedules.csv"
+        if generated == "missing"
+        else "resolving outside run directory"
+    )
+    with pytest.raises(_bench.HarnessError, match=pattern):
+        _bench.prepare_fixture(
+            fixture,
+            "matched_hpxml",
+            tmp_path / "prepared",
+            openstudio=openstudio,
+            openstudio_hpxml=hpxml_dir,
+            timeout_s=10.0,
+        )
+
+
+def test_prepare_rejects_out_of_range_schedule_file_column(tmp_path: Path) -> None:
+    files = _fixture_files(tmp_path)
+    files["idf"].write_text(
+        _SCHEDULE_IDF.replace("  5,\n  1,\n", "  6,\n  1,\n"),
+        encoding="utf-8",
+    )
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+
+    with pytest.raises(_bench.HarnessError, match="column number 6"):
+        _bench.prepare_fixture(fixture, "published_idf_replay", tmp_path / "prepared")
+
+
+def test_prepare_replay_validates_schedule_shape_after_skipped_metadata(tmp_path: Path) -> None:
+    files = _fixture_files(tmp_path)
+    data_row = ",".join(["0.5"] * len(_SYNTHETIC_SCHEDULE_HEADER)) + "\n"
+    files["schedule"].write_text(
+        "generation metadata\nignored,metadata,with,another,width\n" + data_row * 35_040,
+        encoding="utf-8",
+    )
+    files["idf"].write_text(
+        _SCHEDULE_IDF.replace("  5,\n  1,\n", "  5,\n  2,\n"),
+        encoding="utf-8",
+    )
+    manifest_path = _write_manifest(tmp_path, _manifest_data(files))
+    fixture = _core.load_manifest(manifest_path).fixture("synthetic_fixture")
+    work_dir = tmp_path / "prepared"
+
+    _bench.prepare_fixture(fixture, "published_idf_replay", work_dir)
+
+    assert (work_dir / "in.schedules.csv").read_bytes() == files["schedule"].read_bytes()

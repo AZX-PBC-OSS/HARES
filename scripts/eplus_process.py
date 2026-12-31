@@ -30,6 +30,7 @@ __all__ = [
     "ToolLookup",
     "discover_tool",
     "run_measured_process",
+    "stderr_tail",
     "thread_environment",
 ]
 
@@ -42,6 +43,8 @@ THREAD_ENV_KEYS: Final[tuple[str, ...]] = (
 
 _POLL_INTERVAL_S: Final[float] = 0.005
 _MAX_CAPTURE_CHARS: Final[int] = 32_000
+_STDERR_TAIL_LINES: Final[int] = 8
+_STDERR_TAIL_CHARS: Final[int] = 1_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +89,14 @@ def _rss_mib(raw_ru_maxrss: float) -> tuple[float, str]:
     return raw_ru_maxrss / 1024.0, "wait4_ru_maxrss_kib"
 
 
+def stderr_tail(measurement: ProcessMeasurement) -> str:
+    """Return a bounded stderr excerpt from one measured process."""
+    lines = [line.strip() for line in measurement.stderr.splitlines() if line.strip()]
+    if not lines:
+        return ""
+    return "\n".join(lines[-_STDERR_TAIL_LINES:])[-_STDERR_TAIL_CHARS:]
+
+
 def _decode_capture(path: Path) -> str:
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
@@ -122,16 +133,17 @@ def run_measured_process(
         deadline = started + timeout_s
         try:
             with out_path.open("wb") as stdout_handle, err_path.open("wb") as stderr_handle:
-                process = subprocess.Popen(
-                    list(command),
-                    cwd=None if cwd is None else str(cwd),
-                    env=child_env,
-                    stdout=stdout_handle,
-                    stderr=stderr_handle,
-                    start_new_session=True,
-                )
-                timed_out = False
+                process: subprocess.Popen[bytes] | None = None
                 try:
+                    process = subprocess.Popen(
+                        list(command),
+                        cwd=None if cwd is None else str(cwd),
+                        env=child_env,
+                        stdout=stdout_handle,
+                        stderr=stderr_handle,
+                        start_new_session=True,
+                    )
+                    timed_out = False
                     while True:
                         pid, status, usage = os.wait4(process.pid, os.WNOHANG)
                         if pid == process.pid:
@@ -145,18 +157,19 @@ def run_measured_process(
                             _, status, usage = os.wait4(process.pid, 0)
                             break
                         time.sleep(_POLL_INTERVAL_S)
+                    exit_code = os.waitstatus_to_exitcode(status)
+                    process.returncode = exit_code
                 except BaseException:
-                    try:
-                        os.killpg(process.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                    try:
-                        os.wait4(process.pid, 0)
-                    except ChildProcessError:
-                        pass
+                    if process is not None:
+                        try:
+                            os.killpg(process.pid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                        try:
+                            os.wait4(process.pid, 0)
+                        except ChildProcessError:
+                            pass
                     raise
-                exit_code = os.waitstatus_to_exitcode(status)
-                process.returncode = exit_code
         except OSError as spawn_error:
             wall_s = (time.perf_counter_ns() - start_ns) / 1_000_000_000.0
             measurement = ProcessMeasurement(
