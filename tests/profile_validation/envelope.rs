@@ -195,6 +195,88 @@ pub struct NzertfChannelDiagnostics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct EnvelopeDiagnostics {
+    pub corpus_a_bestest: Vec<BestestBandDistance>,
+    pub corpus_a_a3: A3FastDistanceSummary,
+    pub corpus_c: CorpusCDistributionSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BestestBandDistance {
+    pub case_id: String,
+    pub metric: String,
+    pub accurate_value: f64,
+    pub fast_value: f64,
+    pub band_min: f64,
+    pub band_max: f64,
+    pub accurate_distance: f64,
+    pub fast_distance: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A3FastDistanceSummary {
+    pub single_value_within: usize,
+    pub single_value_evaluated: usize,
+    pub time_series_within: usize,
+    pub time_series_evaluated: usize,
+    pub range_cases: Vec<A3RangeDistance>,
+    pub time_series: Vec<A3TimeSeriesDistance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A3RangeDistance {
+    pub range_case: String,
+    pub metric: String,
+    pub value_kwh: f64,
+    pub min_kwh: f64,
+    pub max_kwh: f64,
+    pub distance_kwh: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct A3TimeSeriesDistance {
+    pub case_id: String,
+    pub date: String,
+    pub pearson: f64,
+    pub min_pearson: f64,
+    pub rmse_kwh: f64,
+    pub max_rmse_kwh: f64,
+    pub inside: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusCDistributionSummary {
+    pub home_count: usize,
+    pub delivered_median: f64,
+    pub delivered_p95: f64,
+    pub site_median: f64,
+    pub pooled_temp_rmse_c: f64,
+    pub per_home_rmse_p95_c: f64,
+    pub per_home: Vec<CorpusCHomeDiagnosticSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CorpusCHomeDiagnosticSummary {
+    pub bldg_id: i64,
+    pub pooled_rmse_c: f64,
+    pub delivered_ratio: f64,
+    pub site_ratio: f64,
+    pub site_energy_accurate_kwh: f64,
+    pub site_energy_fast_kwh: f64,
+    pub delivered_energy_accurate_kwh: f64,
+    pub delivered_energy_fast_kwh: f64,
+    pub hourly_load_mbe: [f64; 2],
+    pub hourly_load_rmse_kwh: [f64; 2],
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Envelope {
     pub schema_version: u32,
     pub profile_contract_version: String,
@@ -206,6 +288,8 @@ pub struct Envelope {
     pub observed_max_abs_error: ObservedMaxAbsError,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nzertf_measured_baseline: Option<NzertfMeasuredBaseline>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<EnvelopeDiagnostics>,
 }
 
 fn invalid(field: &str, reason: impl Into<String>) -> EnvelopeError {
@@ -481,6 +565,147 @@ fn validate_nzertf_baseline(
     Ok(())
 }
 
+fn check_finite_any(field: &str, value: f64) -> Result<(), EnvelopeError> {
+    if !value.is_finite() {
+        return Err(EnvelopeError::NonFinite {
+            field: field.to_string(),
+            value,
+        });
+    }
+    Ok(())
+}
+
+fn check_finite_nonnegative(field: &str, value: f64) -> Result<(), EnvelopeError> {
+    check_finite_any(field, value)?;
+    if value < 0.0 {
+        return Err(EnvelopeError::Negative {
+            field: field.to_string(),
+            value,
+        });
+    }
+    Ok(())
+}
+
+fn validate_diagnostics(diagnostics: &EnvelopeDiagnostics) -> Result<(), EnvelopeError> {
+    if diagnostics.corpus_a_bestest.is_empty() {
+        return Err(invalid(
+            "diagnostics.corpus_a_bestest",
+            "must carry at least one BESTEST band distance",
+        ));
+    }
+    for (index, record) in diagnostics.corpus_a_bestest.iter().enumerate() {
+        let base = format!("diagnostics.corpus_a_bestest[{index}]");
+        if record.case_id.trim().is_empty() || record.metric.trim().is_empty() {
+            return Err(invalid(&base, "case_id and metric must be nonempty"));
+        }
+        for (key, value) in [
+            ("accurate_value", record.accurate_value),
+            ("fast_value", record.fast_value),
+            ("band_min", record.band_min),
+            ("band_max", record.band_max),
+            ("accurate_distance", record.accurate_distance),
+            ("fast_distance", record.fast_distance),
+        ] {
+            check_finite_any(&format!("{base}.{key}"), value)?;
+        }
+        if record.band_min > record.band_max {
+            return Err(invalid(&base, "band_min must not exceed band_max"));
+        }
+    }
+
+    let a3 = &diagnostics.corpus_a_a3;
+    if a3.single_value_within > a3.single_value_evaluated
+        || a3.time_series_within > a3.time_series_evaluated
+    {
+        return Err(invalid(
+            "diagnostics.corpus_a_a3",
+            "within counts cannot exceed evaluated counts",
+        ));
+    }
+    if a3.range_cases.len() != a3.single_value_evaluated {
+        return Err(invalid(
+            "diagnostics.corpus_a_a3.range_cases",
+            "must carry one record per evaluated single-value case",
+        ));
+    }
+    if a3.time_series.len() != a3.time_series_evaluated {
+        return Err(invalid(
+            "diagnostics.corpus_a_a3.time_series",
+            "must carry one record per evaluated time-series case",
+        ));
+    }
+    for (index, record) in a3.range_cases.iter().enumerate() {
+        let base = format!("diagnostics.corpus_a_a3.range_cases[{index}]");
+        if record.range_case.trim().is_empty() || record.metric.trim().is_empty() {
+            return Err(invalid(&base, "range_case and metric must be nonempty"));
+        }
+        for (key, value) in [
+            ("value_kwh", record.value_kwh),
+            ("min_kwh", record.min_kwh),
+            ("max_kwh", record.max_kwh),
+            ("distance_kwh", record.distance_kwh),
+        ] {
+            check_finite_any(&format!("{base}.{key}"), value)?;
+        }
+    }
+    for (index, record) in a3.time_series.iter().enumerate() {
+        let base = format!("diagnostics.corpus_a_a3.time_series[{index}]");
+        if record.case_id.trim().is_empty() || record.date.trim().is_empty() {
+            return Err(invalid(&base, "case_id and date must be nonempty"));
+        }
+        for (key, value) in [
+            ("pearson", record.pearson),
+            ("min_pearson", record.min_pearson),
+            ("rmse_kwh", record.rmse_kwh),
+            ("max_rmse_kwh", record.max_rmse_kwh),
+        ] {
+            check_finite_any(&format!("{base}.{key}"), value)?;
+        }
+    }
+
+    let corpus_c = &diagnostics.corpus_c;
+    let base = "diagnostics.corpus_c";
+    if corpus_c.home_count == 0 || corpus_c.per_home.len() != corpus_c.home_count {
+        return Err(invalid(
+            base,
+            "home_count must be positive and equal per_home length",
+        ));
+    }
+    for (key, value) in [
+        ("delivered_median", corpus_c.delivered_median),
+        ("delivered_p95", corpus_c.delivered_p95),
+        ("site_median", corpus_c.site_median),
+        ("pooled_temp_rmse_c", corpus_c.pooled_temp_rmse_c),
+        ("per_home_rmse_p95_c", corpus_c.per_home_rmse_p95_c),
+    ] {
+        check_finite_nonnegative(&format!("{base}.{key}"), value)?;
+    }
+    for (index, home) in corpus_c.per_home.iter().enumerate() {
+        let base = format!("{base}.per_home[{index}]");
+        for (key, value) in [
+            ("pooled_rmse_c", home.pooled_rmse_c),
+            ("delivered_ratio", home.delivered_ratio),
+            ("site_ratio", home.site_ratio),
+            ("site_energy_accurate_kwh", home.site_energy_accurate_kwh),
+            ("site_energy_fast_kwh", home.site_energy_fast_kwh),
+            (
+                "delivered_energy_accurate_kwh",
+                home.delivered_energy_accurate_kwh,
+            ),
+            ("delivered_energy_fast_kwh", home.delivered_energy_fast_kwh),
+        ] {
+            check_finite_nonnegative(&format!("{base}.{key}"), value)?;
+        }
+        for (index, value) in home.hourly_load_mbe.iter().enumerate() {
+            check_finite_any(&format!("{base}.hourly_load_mbe[{index}]"), *value)?;
+        }
+        for (index, value) in home.hourly_load_rmse_kwh.iter().enumerate() {
+            check_finite_nonnegative(&format!("{base}.hourly_load_rmse_kwh[{index}]"), *value)?;
+        }
+    }
+    Ok(())
+}
+
 impl Envelope {
     /// Parses envelope JSON, failing closed on unknown fields or invalid
     /// syntax.
@@ -640,6 +865,9 @@ impl Envelope {
         if let Some(baseline) = &self.nzertf_measured_baseline {
             validate_nzertf_baseline(baseline, &self.corpus_fingerprints.nist_measured)?;
         }
+        if let Some(diagnostics) = &self.diagnostics {
+            validate_diagnostics(diagnostics)?;
+        }
         Ok(())
     }
 
@@ -651,6 +879,12 @@ impl Envelope {
             return Err(invalid(
                 "nzertf_measured_baseline",
                 "the committed envelope must carry the NZERTF measured baseline",
+            ));
+        }
+        if self.diagnostics.is_none() {
+            return Err(invalid(
+                "diagnostics",
+                "the committed envelope must carry the per-corpus diagnostics summary",
             ));
         }
         Ok(())
@@ -758,6 +992,7 @@ impl Envelope {
         observed_max_abs_error: ObservedMaxAbsError,
         mut failures: Vec<String>,
         nzertf_measured_baseline: Option<NzertfMeasuredBaseline>,
+        diagnostics: Option<EnvelopeDiagnostics>,
     ) -> Result<Self, EnvelopeError> {
         for (metric, value, ceiling) in observed_ceilings(&observed_max_abs_error) {
             if value > ceiling {
@@ -780,6 +1015,7 @@ impl Envelope {
             },
             observed_max_abs_error,
             nzertf_measured_baseline,
+            diagnostics,
         };
         envelope.validate()?;
         Ok(envelope)
@@ -864,6 +1100,64 @@ mod tests {
         }
     }
 
+    fn diagnostics() -> EnvelopeDiagnostics {
+        EnvelopeDiagnostics {
+            corpus_a_bestest: vec![BestestBandDistance {
+                case_id: "600".to_string(),
+                metric: "annual_heating_energy_kwh".to_string(),
+                accurate_value: 4434.0,
+                fast_value: 4400.0,
+                band_min: 3993.0,
+                band_max: 4504.0,
+                accurate_distance: 0.0,
+                fast_distance: 0.0,
+            }],
+            corpus_a_a3: A3FastDistanceSummary {
+                single_value_within: 1,
+                single_value_evaluated: 1,
+                time_series_within: 1,
+                time_series_evaluated: 1,
+                range_cases: vec![A3RangeDistance {
+                    range_case: "Case 600".to_string(),
+                    metric: "annual_heating_kwh".to_string(),
+                    value_kwh: 4434.0,
+                    min_kwh: 3750.0,
+                    max_kwh: 4980.0,
+                    distance_kwh: 0.0,
+                }],
+                time_series: vec![A3TimeSeriesDistance {
+                    case_id: "600".to_string(),
+                    date: "February1".to_string(),
+                    pearson: 0.99,
+                    min_pearson: 0.879,
+                    rmse_kwh: 0.14,
+                    max_rmse_kwh: 0.4194,
+                    inside: true,
+                }],
+            },
+            corpus_c: CorpusCDistributionSummary {
+                home_count: 1,
+                delivered_median: 0.04,
+                delivered_p95: 0.04,
+                site_median: 0.02,
+                pooled_temp_rmse_c: 0.4,
+                per_home_rmse_p95_c: 0.4,
+                per_home: vec![CorpusCHomeDiagnosticSummary {
+                    bldg_id: 49,
+                    pooled_rmse_c: 0.4,
+                    delivered_ratio: 0.04,
+                    site_ratio: 0.02,
+                    site_energy_accurate_kwh: 10000.0,
+                    site_energy_fast_kwh: 10200.0,
+                    delivered_energy_accurate_kwh: 4000.0,
+                    delivered_energy_fast_kwh: 4200.0,
+                    hourly_load_mbe: [0.01, -0.02],
+                    hourly_load_rmse_kwh: [0.03, 0.04],
+                }],
+            },
+        }
+    }
+
     fn envelope() -> Envelope {
         Envelope {
             schema_version: ENVELOPE_SCHEMA_VERSION,
@@ -905,6 +1199,7 @@ mod tests {
                 corpus_c_pooled_temp_rmse_c: 0.4,
             },
             nzertf_measured_baseline: Some(baseline()),
+            diagnostics: Some(diagnostics()),
         }
     }
 
@@ -1010,6 +1305,48 @@ mod tests {
         honest_failure
             .validate()
             .expect("an honest failing verdict is structurally valid");
+    }
+
+    #[test]
+    fn committed_validation_requires_the_diagnostics_summary() {
+        let mut missing = envelope();
+        missing.diagnostics = None;
+
+        assert!(missing.validate_committed().is_err());
+    }
+
+    #[test]
+    fn validation_rejects_non_finite_or_inconsistent_diagnostics() {
+        let mut non_finite = envelope();
+        non_finite
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_c
+            .per_home[0]
+            .pooled_rmse_c = f64::NAN;
+        assert!(matches!(
+            non_finite.validate(),
+            Err(EnvelopeError::NonFinite { .. })
+        ));
+
+        let mut wrong_count = envelope();
+        wrong_count
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_c
+            .home_count = 2;
+        assert!(wrong_count.validate().is_err());
+
+        let mut wrong_a3_count = envelope();
+        wrong_a3_count
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_a_a3
+            .single_value_evaluated = 2;
+        assert!(wrong_a3_count.validate().is_err());
     }
 
     #[test]
@@ -1126,6 +1463,7 @@ mod tests {
             observed,
             Vec::new(),
             None,
+            Some(diagnostics()),
         )
         .expect("passing envelope builds");
         assert!(built.pre_registered_ceilings_verdict.passed);
@@ -1148,6 +1486,7 @@ mod tests {
             failing_observed,
             Vec::new(),
             None,
+            Some(diagnostics()),
         )
         .expect("honest failing envelope builds");
         assert!(!failing.pre_registered_ceilings_verdict.passed);

@@ -46,7 +46,9 @@ use hares_physics::GAS_THERMS_PER_HOUR_TO_W;
 
 use crate::corpus::{CorpusCHome, CorpusRoots};
 use crate::envelope::{
-    CorpusFingerprints, Envelope, NzertfMeasuredBaseline, parse_nzertf_measured_baseline,
+    A3FastDistanceSummary, A3RangeDistance, A3TimeSeriesDistance, BestestBandDistance,
+    CorpusCDistributionSummary, CorpusCHomeDiagnosticSummary, CorpusFingerprints, Envelope,
+    EnvelopeDiagnostics, NzertfMeasuredBaseline, parse_nzertf_measured_baseline,
 };
 use crate::metrics::{
     CorpusCHomePair, FixtureKind, FixtureMetrics, Metering, ObservedMaxAbsError, ProfileRun,
@@ -90,7 +92,12 @@ fn resolved_profile_label(profile: PhysicsProfile) -> ResolvedPhysicsProfile {
     }
 }
 
-fn assert_resolved_physics(profile: PhysicsProfile, physics: &ResolvedPhysics, context: &str) {
+fn assert_resolved_physics_with_window_eligibility(
+    profile: PhysicsProfile,
+    physics: &ResolvedPhysics,
+    has_eligible_windows: bool,
+    context: &str,
+) {
     use hares_core::{
         InteriorConvectionModel, InteriorLongwaveModel, WindowInteriorConvectionModel,
     };
@@ -111,10 +118,14 @@ fn assert_resolved_physics(profile: PhysicsProfile, physics: &ResolvedPhysics, c
                 InteriorConvectionModel::TarpPerStep,
                 "{context}: Accurate must read back per-step TARP interior convection"
             );
+            let expected_window_model = if has_eligible_windows {
+                WindowInteriorConvectionModel::Iso15099
+            } else {
+                WindowInteriorConvectionModel::StaticUFactorFilm
+            };
             assert_eq!(
-                physics.window_interior_convection,
-                WindowInteriorConvectionModel::Iso15099,
-                "{context}: Accurate must read back dynamic ISO 15099 window convection"
+                physics.window_interior_convection, expected_window_model,
+                "{context}: Accurate must read back ISO 15099 where windows are eligible and the static fallback where none are"
             );
         }
         PhysicsProfile::Fast => {
@@ -135,6 +146,10 @@ fn assert_resolved_physics(profile: PhysicsProfile, physics: &ResolvedPhysics, c
             );
         }
     }
+}
+
+fn assert_resolved_physics(profile: PhysicsProfile, physics: &ResolvedPhysics, context: &str) {
+    assert_resolved_physics_with_window_eligibility(profile, physics, true, context);
 }
 
 fn reported_diagnostics(result: &RunResult) -> Option<ReportedDiagnostics> {
@@ -389,7 +404,13 @@ fn build_bestest_dwelling(
                     fixture_path.display()
                 )
             });
-    assert_resolved_physics(profile, &dwelling.resolved_model().physics, "BESTEST build");
+    let resolved = dwelling.resolved_model();
+    assert_resolved_physics_with_window_eligibility(
+        profile,
+        &resolved.physics,
+        !resolved.windows.is_empty(),
+        "BESTEST build",
+    );
     dwelling
 }
 
@@ -499,9 +520,11 @@ fn build_hpxml_dwelling(request: &HpxmlRunRequest<'_>) -> Dwelling {
     };
     let dwelling = Dwelling::from_config(config)
         .unwrap_or_else(|err| panic!("{}: build dwelling: {err}", request.label));
-    assert_resolved_physics(
+    let resolved = dwelling.resolved_model();
+    assert_resolved_physics_with_window_eligibility(
         request.profile,
-        &dwelling.resolved_model().physics,
+        &resolved.physics,
+        !resolved.windows.is_empty(),
         request.label,
     );
     dwelling
@@ -1027,7 +1050,12 @@ fn b8_metric_value(summary: &metrics::RunSummary, metric: reference_bands::Beste
     }
 }
 
-fn print_b8_diagnostics(case_id: &str, accurate: &metrics::RunSummary, fast: &metrics::RunSummary) {
+fn b8_diagnostics(
+    case_id: &str,
+    accurate: &metrics::RunSummary,
+    fast: &metrics::RunSummary,
+) -> Vec<BestestBandDistance> {
+    let mut records = Vec::new();
     for band in reference_bands::core_reference_bands(case_id) {
         let accurate_value = b8_metric_value(accurate, band.metric);
         let fast_value = b8_metric_value(fast, band.metric);
@@ -1040,15 +1068,24 @@ fn print_b8_diagnostics(case_id: &str, accurate: &metrics::RunSummary, fast: &me
                 value - band.max
             }
         };
+        let accurate_distance = distance(accurate_value);
+        let fast_distance = distance(fast_value);
         eprintln!(
-            "[B8] case={case_id} metric={} accurate={accurate_value:.6} fast={fast_value:.6} band=[{:.3}, {:.3}] accurate_distance={:+.6} fast_distance={:+.6}",
-            band.metric,
-            band.min,
-            band.max,
-            distance(accurate_value),
-            distance(fast_value)
+            "[B8] case={case_id} metric={} accurate={accurate_value:.6} fast={fast_value:.6} band=[{:.3}, {:.3}] accurate_distance={accurate_distance:+.6} fast_distance={fast_distance:+.6}",
+            band.metric, band.min, band.max,
         );
+        records.push(BestestBandDistance {
+            case_id: case_id.to_string(),
+            metric: band.metric.to_string(),
+            accurate_value,
+            fast_value,
+            band_min: band.min,
+            band_max: band.max,
+            accurate_distance,
+            fast_distance,
+        });
     }
+    records
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1103,19 +1140,24 @@ fn compute_a3_run(run: &ProfileRun) -> A3RunComputation {
     }
 }
 
-fn print_a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) {
+fn a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) -> A3FastDistanceSummary {
     let single_values = a3_data::LOW_MASS_SINGLE_VALUE_RANGES
         .iter()
         .chain(a3_data::HIGH_MASS_SINGLE_VALUE_RANGES);
     let mut evaluated = 0usize;
     let mut within = 0usize;
+    let mut range_cases = Vec::new();
     for range in single_values {
         let (Some(minuend), Some(subtrahend)) =
             (runs.get(range.minuend), runs.get(range.subtrahend))
         else {
             continue;
         };
-        let value = minuend.load(range.metric) - subtrahend.load(range.metric);
+        let value = if range.minuend == range.subtrahend {
+            minuend.load(range.metric)
+        } else {
+            minuend.load(range.metric) - subtrahend.load(range.metric)
+        };
         let inside = value >= range.min_kwh && value <= range.max_kwh;
         evaluated += 1;
         within += usize::from(inside);
@@ -1128,6 +1170,20 @@ fn print_a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) {
                 range.max_kwh
             );
         }
+        range_cases.push(A3RangeDistance {
+            range_case: range.range_case.to_string(),
+            metric: range.metric.column_name().to_string(),
+            value_kwh: value,
+            min_kwh: range.min_kwh,
+            max_kwh: range.max_kwh,
+            distance_kwh: if inside {
+                0.0
+            } else if value < range.min_kwh {
+                value - range.min_kwh
+            } else {
+                value - range.max_kwh
+            },
+        });
     }
     eprintln!(
         "[A3] {label} single-value range cases: {within}/{evaluated} within (incomplete submission never conforms; counts are diagnostics only)"
@@ -1137,6 +1193,7 @@ fn print_a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) {
         .chain(a3_data::HIGH_MASS_TIME_SERIES_LIMITS);
     let mut ts_evaluated = 0usize;
     let mut ts_within = 0usize;
+    let mut time_series = Vec::new();
     for limit in limits {
         let Some(run) = runs.get(limit.case_id) else {
             continue;
@@ -1173,11 +1230,57 @@ fn print_a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) {
                     rmse_limit
                 );
             }
+            time_series.push(A3TimeSeriesDistance {
+                case_id: limit.case_id.to_string(),
+                date: date.name().to_string(),
+                pearson,
+                min_pearson: limit.min_pearson,
+                rmse_kwh: rmse,
+                max_rmse_kwh: rmse_limit,
+                inside,
+            });
         }
     }
     eprintln!(
         "[A3] {label} time-series range cases: {ts_within}/{ts_evaluated} within (diagnostic only)"
     );
+    A3FastDistanceSummary {
+        single_value_within: within,
+        single_value_evaluated: evaluated,
+        time_series_within: ts_within,
+        time_series_evaluated: ts_evaluated,
+        range_cases,
+        time_series,
+    }
+}
+
+#[test]
+fn a3_absolute_rows_use_the_case_load_instead_of_self_subtraction() {
+    let runs = BTreeMap::from([(
+        "600",
+        A3RunComputation {
+            heating_kwh: 4000.0,
+            cooling_kwh: 6000.0,
+            hourly: [None, None],
+        },
+    )]);
+
+    let summary = a3_diagnostics("fast", &runs);
+
+    assert_eq!(summary.single_value_evaluated, 2);
+    assert_eq!(summary.single_value_within, 2);
+    for (metric, expected) in [
+        ("annual_heating_kwh", 4000.0),
+        ("annual_cooling_kwh", 6000.0),
+    ] {
+        let record = summary
+            .range_cases
+            .iter()
+            .find(|record| record.range_case == "Case 600" && record.metric == metric)
+            .unwrap_or_else(|| panic!("missing Case 600 {metric} record"));
+        assert_eq!(record.value_kwh, expected);
+        assert_eq!(record.distance_kwh, 0.0);
+    }
 }
 
 fn merge_observed_errors(
@@ -1207,6 +1310,165 @@ fn optional_adapter_baseline() -> Option<NzertfMeasuredBaseline> {
         parse_nzertf_measured_baseline(&text)
             .unwrap_or_else(|err| panic!("parse NZERTF measured JSON {}: {err}", path.display())),
     )
+}
+
+#[test]
+fn committed_declared_envelope_validates_fingerprints_baseline_diagnostics_and_verdict() {
+    let path = repo_root().join("tests/fixtures/profile-validation/fast-envelope.json");
+    let envelope = Envelope::load(&path)
+        .unwrap_or_else(|err| panic!("load committed envelope {}: {err}", path.display()));
+    envelope
+        .validate_committed()
+        .unwrap_or_else(|err| panic!("committed envelope {}: {err}", path.display()));
+
+    assert_eq!(
+        envelope.profile_contract_version,
+        envelope::PROFILE_CONTRACT_VERSION
+    );
+    assert_eq!(
+        envelope.corpus_a_etna_disposition.status,
+        envelope::ETNA_PENDING_STATUS
+    );
+    assert_eq!(
+        envelope.corpus_fingerprints.nist_measured.len(),
+        envelope::REQUIRED_NIST_MEASURED_KEYS.len()
+    );
+    for key in envelope::REQUIRED_NIST_MEASURED_KEYS {
+        let hash = envelope
+            .corpus_fingerprints
+            .nist_measured
+            .get(key)
+            .unwrap_or_else(|| panic!("committed envelope lacks NIST hash {key}"));
+        assert_eq!(hash.len(), 64, "{key} must be a SHA-256 digest");
+    }
+
+    let baseline = envelope
+        .nzertf_measured_baseline
+        .as_ref()
+        .expect("committed envelope carries the NZERTF measured baseline");
+    assert_eq!(
+        baseline
+            .years
+            .iter()
+            .map(|year| year.study_year)
+            .collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    for year in &baseline.years {
+        for profile in ["accurate", "fast"] {
+            let record = year
+                .profiles
+                .get(profile)
+                .unwrap_or_else(|| panic!("year {} lacks profile {profile}", year.study_year));
+            for mask in [&record.sensor_clean, &record.anomaly_excluded] {
+                assert!(
+                    mask.indoor_air_temperature_20_probe_rmse_c.is_finite()
+                        && mask.indoor_air_temperature_20_probe_rmse_c >= 0.0
+                );
+                assert!(mask.whole_home.contains_key("net_elec"));
+                assert!(mask.whole_home.contains_key("gross_elec"));
+                for channel in ["hvac", "dhw", "base", "pv", "indoor_temp_c"] {
+                    assert!(
+                        mask.sub_meters.contains_key(channel),
+                        "year {} profile {profile} lacks sub-meter {channel}",
+                        year.study_year
+                    );
+                }
+            }
+        }
+    }
+
+    let diagnostics = envelope
+        .diagnostics
+        .as_ref()
+        .expect("committed envelope carries the per-corpus diagnostics summary");
+    assert_eq!(diagnostics.corpus_c.home_count, corpus::CORPUS_C_HOME_COUNT);
+    assert_eq!(
+        diagnostics.corpus_c.per_home.len(),
+        corpus::CORPUS_C_HOME_COUNT
+    );
+    assert!(
+        !diagnostics.corpus_a_bestest.is_empty(),
+        "Corpus A B8 diagnostics must be present"
+    );
+    assert!(
+        !diagnostics.corpus_a_a3.range_cases.is_empty()
+            && !diagnostics.corpus_a_a3.time_series.is_empty(),
+        "Corpus A A3 diagnostics must be present"
+    );
+
+    let observed = &envelope.observed_max_abs_error;
+    let exceeded: Vec<&str> = [
+        (
+            "hourly_load_mbe_abs",
+            observed.hourly_load_mbe_abs,
+            metrics::ceilings::HOURLY_LOAD_MBE,
+        ),
+        (
+            "hourly_zone_temp_rmse_k",
+            observed.hourly_zone_temp_rmse_k,
+            metrics::ceilings::HOURLY_ZONE_TEMP_RMSE_K,
+        ),
+        (
+            "free_float_peak_delta_k",
+            observed.free_float_peak_delta_k,
+            metrics::ceilings::FREE_FLOAT_PEAK_DELTA_K,
+        ),
+        (
+            "free_float_min_delta_k",
+            observed.free_float_min_delta_k,
+            metrics::ceilings::FREE_FLOAT_MIN_DELTA_K,
+        ),
+        (
+            "delivered_energy_ratio",
+            observed.delivered_energy_ratio,
+            metrics::ceilings::DELIVERED_ENERGY_RATIO,
+        ),
+        (
+            "delivered_energy_active_median",
+            observed.delivered_energy_active_median,
+            metrics::ceilings::DELIVERED_ENERGY_ACTIVE_MEDIAN,
+        ),
+        (
+            "corpus_c_delivered_median",
+            observed.corpus_c_delivered_median,
+            metrics::ceilings::CORPUS_C_DELIVERED_MEDIAN,
+        ),
+        (
+            "corpus_c_delivered_p95",
+            observed.corpus_c_delivered_p95,
+            metrics::ceilings::CORPUS_C_DELIVERED_P95,
+        ),
+        (
+            "corpus_c_site_median",
+            observed.corpus_c_site_median,
+            metrics::ceilings::CORPUS_C_SITE_MEDIAN,
+        ),
+        (
+            "corpus_c_pooled_temp_rmse_c",
+            observed.corpus_c_pooled_temp_rmse_c,
+            metrics::ceilings::CORPUS_C_POOLED_TEMP_RMSE_C,
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(metric, value, ceiling)| (value > ceiling).then_some(metric))
+    .collect();
+    let verdict = &envelope.pre_registered_ceilings_verdict;
+    assert_eq!(
+        verdict.passed,
+        exceeded.is_empty(),
+        "recorded verdict must match the observed errors against the pre-registered ceilings"
+    );
+    assert_eq!(verdict.failures.is_empty(), verdict.passed);
+    for metric in exceeded {
+        assert!(
+            verdict
+                .failures
+                .iter()
+                .any(|failure| failure.starts_with(metric)),
+            "failing verdict must name the exceeded metric {metric}"
+        );
+    }
 }
 
 #[test]
@@ -1255,6 +1517,7 @@ fn annual_paired_abc_validation_gate() {
     let mut a_fixtures: Vec<FixtureMetrics> = Vec::new();
     let mut accurate_a3 = BTreeMap::new();
     let mut fast_a3 = BTreeMap::new();
+    let mut bestest_diagnostics: Vec<BestestBandDistance> = Vec::new();
     for case in &discovered.a.cases {
         let registry_case = bestest_case(&case.id);
         let fixture_path = registry_case.fixture_path();
@@ -1279,7 +1542,11 @@ fn annual_paired_abc_validation_gate() {
         );
         let accurate_summary = metrics::summarize_run(&accurate.run).expect("accurate summary");
         let fast_summary = metrics::summarize_run(&fast.run).expect("fast summary");
-        print_b8_diagnostics(registry_case.id, &accurate_summary, &fast_summary);
+        bestest_diagnostics.extend(b8_diagnostics(
+            registry_case.id,
+            &accurate_summary,
+            &fast_summary,
+        ));
         accurate_a3.insert(registry_case.id, compute_a3_run(&accurate.run));
         fast_a3.insert(registry_case.id, compute_a3_run(&fast.run));
         let kind = if case.free_float {
@@ -1308,8 +1575,8 @@ fn annual_paired_abc_validation_gate() {
         );
         a_fixtures.push(fixture_metrics);
     }
-    print_a3_diagnostics("accurate", &accurate_a3);
-    print_a3_diagnostics("fast", &fast_a3);
+    let _accurate_a3_diagnostics = a3_diagnostics("accurate", &accurate_a3);
+    let fast_a3_diagnostics = a3_diagnostics("fast", &fast_a3);
 
     // Corpus B: NZERTF Year 1 and Year 2 paired runs with the pinned NIST measured inputs.
     let nzertf_start = DateTime::parse_from_rfc3339(NZERTF_START_TIME)
@@ -1479,12 +1746,46 @@ fn annual_paired_abc_validation_gate() {
     let observed =
         merge_observed_errors(&ab.observed_max_abs_error, &corpus_c.observed_max_abs_error);
     let baseline = optional_adapter_baseline();
+    let corpus_c_diagnostics = CorpusCDistributionSummary {
+        home_count: corpus_c.home_count,
+        delivered_median: corpus_c.delivered_median,
+        delivered_p95: corpus_c.delivered_p95,
+        site_median: corpus_c.site_median,
+        pooled_temp_rmse_c: corpus_c.pooled_temp_rmse_c,
+        per_home_rmse_p95_c: corpus_c.per_home_rmse_p95_c,
+        per_home: corpus_c
+            .diagnostics
+            .iter()
+            .zip(&corpus_c.delivered_ratios)
+            .zip(&corpus_c.site_ratios)
+            .map(
+                |((home, delivered_ratio), site_ratio)| CorpusCHomeDiagnosticSummary {
+                    bldg_id: home.home_id,
+                    pooled_rmse_c: home.pooled_rmse_c,
+                    delivered_ratio: *delivered_ratio,
+                    site_ratio: *site_ratio,
+                    site_energy_accurate_kwh: home.site_energy_kwh[0],
+                    site_energy_fast_kwh: home.site_energy_kwh[1],
+                    delivered_energy_accurate_kwh: home.delivered_energy_kwh[0],
+                    delivered_energy_fast_kwh: home.delivered_energy_kwh[1],
+                    hourly_load_mbe: home.hourly_load_mbe,
+                    hourly_load_rmse_kwh: home.hourly_load_rmse_kwh,
+                },
+            )
+            .collect(),
+    };
+    let diagnostics = EnvelopeDiagnostics {
+        corpus_a_bestest: bestest_diagnostics,
+        corpus_a_a3: fast_a3_diagnostics,
+        corpus_c: corpus_c_diagnostics,
+    };
     let candidate = Envelope::from_measured(
         fingerprints,
         discovered.a.etna_disposition.clone(),
         observed,
         failures.clone(),
         baseline,
+        Some(diagnostics),
     )
     .expect("measured envelope builds and validates");
     let out_path = std::env::var_os("HARES_PROFILE_ENVELOPE_OUT").map(PathBuf::from);

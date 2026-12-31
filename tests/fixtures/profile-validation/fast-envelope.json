@@ -1,0 +1,1851 @@
+{
+  "schema_version": 1,
+  "profile_contract_version": "hares-profile-contract-1",
+  "build_identity": {
+    "version": "0.1.0",
+    "commit": "dea058aca7b128faef07a59f4c2b26ea73662985",
+    "dirty": true,
+    "profile": "release",
+    "features": [],
+    "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
+  },
+  "date": "2026-12-31",
+  "corpus_fingerprints": {
+    "corpus_a": "ec20b3ac7c3b7ab031ffb29fef153bd7b3f0c653aaa7a845149cecdf20700ad0",
+    "corpus_b": "f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab",
+    "corpus_c": "c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd",
+    "nist_measured": {
+      "year1/All-Subsystems-hour.csv": "101a6ea26862254a30f2643d177fe2b346990f0f9d2514a7be0be30e19841b68",
+      "year1/Metadata-hour.csv": "9380ed87f1187813b405259beb267aa4abb23431d090b7f2b2baf75c3cb50aec",
+      "year2/All-Subsystems-hour.csv": "2551921c6aa8584ff111e7e0e3d11dff5ecb045c7e02def711da9cda58d6add7",
+      "year2/Metadata-hour.csv": "d960162aa5120397da4f33180066815406ffa8808fbef40bcac3bdd74f89b631"
+    }
+  },
+  "corpus_a_etna_disposition": {
+    "status": "pending_model_surface",
+    "reason": "The HARES ETNA case models are pending on the existing model-surface limitation: per-surface guard-zone boundary temperatures and per-surface constant combined film coefficients are not expressible through current input surfaces. The engine's exterior boundary carries one shared outdoor temperature, the films are engine-computed, and the synthetic fixture builder constructs a single conditioned zone; see tests/etna/mod.rs.",
+    "owner_path": "tests/etna/mod.rs"
+  },
+  "pre_registered_ceilings_verdict": {
+    "passed": false,
+    "failures": [
+      "195: cooling hourly load MBE 0.195886 exceeds |0.10|",
+      "195: cooling delivered energy ratio 0.195886 exceeds 0.10",
+      "950: cooling hourly load MBE 0.158894 exceeds |0.10|",
+      "950: cooling delivered energy ratio 0.158894 exceeds 0.10",
+      "Corpus A/B delivered-energy active median 0.059958 exceeds 0.05",
+      "hourly_load_mbe_abs 0.1958861507249166 exceeds pre-registered ceiling 0.1",
+      "delivered_energy_ratio 0.1958861507249175 exceeds pre-registered ceiling 0.1",
+      "delivered_energy_active_median 0.05995761035531988 exceeds pre-registered ceiling 0.05"
+    ]
+  },
+  "observed_max_abs_error": {
+    "hourly_load_mbe_abs": 0.1958861507249166,
+    "hourly_zone_temp_rmse_k": 0.3665349199992925,
+    "free_float_peak_delta_k": 0.5208563732618927,
+    "free_float_min_delta_k": 0.28500292286888573,
+    "delivered_energy_ratio": 0.1958861507249175,
+    "delivered_energy_active_median": 0.05995761035531988,
+    "corpus_c_delivered_median": 0.0715006291606017,
+    "corpus_c_delivered_p95": 0.1286659907427675,
+    "corpus_c_site_median": 0.037730326422628364,
+    "corpus_c_pooled_temp_rmse_c": 0.17514390308169273
+  },
+  "nzertf_measured_baseline": {
+    "years": [
+      {
+        "study_year": 1,
+        "nist_files": {
+          "All-Subsystems-hour.csv": "101a6ea26862254a30f2643d177fe2b346990f0f9d2514a7be0be30e19841b68",
+          "Metadata-hour.csv": "9380ed87f1187813b405259beb267aa4abb23431d090b7f2b2baf75c3cb50aec"
+        },
+        "profiles": {
+          "accurate": {
+            "sensor_clean": {
+              "indoor_air_temperature_20_probe_rmse_c": 0.9501803618343119,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 1.0104339126132083,
+                  "cvrmse_15min_pct": 66.98024767121417,
+                  "nmbe_15min_pct": 24.92110058269124,
+                  "cvrmse_hourly_pct": 66.98024767121417,
+                  "nmbe_hourly_pct": 24.92110058269124,
+                  "cvrmse_daily_energy_pct": 31.70195389523711,
+                  "nmbe_daily_energy_pct": 24.989729092437635,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "net_elec": {
+                  "rmse": 1.3808694905182248,
+                  "cvrmse_15min_pct": 2370.4103476200517,
+                  "nmbe_15min_pct": 635.5909095345941,
+                  "cvrmse_hourly_pct": 2370.4103476200517,
+                  "nmbe_hourly_pct": 635.5909095345941,
+                  "cvrmse_daily_energy_pct": 1177.14337643019,
+                  "nmbe_daily_energy_pct": 637.3412197500267,
+                  "n_steps": 8376,
+                  "n_days": 349
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.2168998159730786,
+                  "cvrmse_15min_pct": 38.15941540541287,
+                  "nmbe_15min_pct": 7.275412671456305,
+                  "cvrmse_hourly_pct": 38.15941540541287,
+                  "nmbe_hourly_pct": 7.275412671456305,
+                  "cvrmse_daily_energy_pct": 11.906133660733545,
+                  "nmbe_daily_energy_pct": 7.295447931447142,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "dhw": {
+                  "rmse": 0.4929417478701142,
+                  "cvrmse_15min_pct": 297.3051111329527,
+                  "nmbe_15min_pct": -10.466747182638297,
+                  "cvrmse_hourly_pct": 297.3051111329527,
+                  "nmbe_hourly_pct": -10.466747182638297,
+                  "cvrmse_daily_energy_pct": 51.67260999862975,
+                  "nmbe_daily_energy_pct": -10.495570839870178,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "hvac": {
+                  "rmse": 0.8235254145354047,
+                  "cvrmse_15min_pct": 115.30850909626139,
+                  "nmbe_15min_pct": 49.218833750962645,
+                  "cvrmse_hourly_pct": 115.30850909626139,
+                  "nmbe_hourly_pct": 49.218833750962645,
+                  "cvrmse_daily_energy_pct": 63.4688514277971,
+                  "nmbe_daily_energy_pct": 49.354374121684884,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "indoor_temp_c": {
+                  "rmse": 0.9501803618343119,
+                  "cvrmse_15min_pct": 4.358187147132243,
+                  "nmbe_15min_pct": -3.6907426262138436,
+                  "cvrmse_hourly_pct": 4.358187147132243,
+                  "nmbe_hourly_pct": -3.6907426262138436,
+                  "cvrmse_daily_energy_pct": 4.105096267574168,
+                  "nmbe_daily_energy_pct": -3.7009063092122765,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "pv": {
+                  "rmse": 0.9300980504966121,
+                  "cvrmse_15min_pct": 59.36254838743378,
+                  "nmbe_15min_pct": -0.3630651717258036,
+                  "cvrmse_hourly_pct": 59.36254838743378,
+                  "nmbe_hourly_pct": -0.3630651717258036,
+                  "cvrmse_daily_energy_pct": 26.984858351294207,
+                  "nmbe_daily_energy_pct": -0.36406499200234754,
+                  "n_steps": 8376,
+                  "n_days": 349
+                }
+              }
+            },
+            "anomaly_excluded": {
+              "indoor_air_temperature_20_probe_rmse_c": 0.9607755004256717,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 1.0088699771767322,
+                  "cvrmse_15min_pct": 67.4405444521651,
+                  "nmbe_15min_pct": 24.528507508697405,
+                  "cvrmse_hourly_pct": 67.4405444521651,
+                  "nmbe_hourly_pct": 24.528507508697405,
+                  "cvrmse_daily_energy_pct": 31.630281712465482,
+                  "nmbe_daily_energy_pct": 24.60061329508545,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "net_elec": {
+                  "rmse": 1.3932961387342029,
+                  "cvrmse_15min_pct": 1789.931053584154,
+                  "nmbe_15min_pct": 466.95405992224113,
+                  "cvrmse_hourly_pct": 1789.931053584154,
+                  "nmbe_hourly_pct": 466.95405992224113,
+                  "cvrmse_daily_energy_pct": 891.008071098564,
+                  "nmbe_daily_energy_pct": 468.326752071808,
+                  "n_steps": 7848,
+                  "n_days": 327
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.21788052744877845,
+                  "cvrmse_15min_pct": 38.26394658830859,
+                  "nmbe_15min_pct": 7.376248784801069,
+                  "cvrmse_hourly_pct": 38.26394658830859,
+                  "nmbe_hourly_pct": 7.376248784801069,
+                  "cvrmse_daily_energy_pct": 12.11243043328935,
+                  "nmbe_daily_energy_pct": 7.39793254273185,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "dhw": {
+                  "rmse": 0.4852251348904756,
+                  "cvrmse_15min_pct": 306.97794419105725,
+                  "nmbe_15min_pct": -16.639839296628782,
+                  "cvrmse_hourly_pct": 306.97794419105725,
+                  "nmbe_hourly_pct": -16.639839296628782,
+                  "cvrmse_daily_energy_pct": 51.70551488817458,
+                  "nmbe_daily_energy_pct": -16.688754979632677,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "hvac": {
+                  "rmse": 0.829776746044373,
+                  "cvrmse_15min_pct": 117.15260363720976,
+                  "nmbe_15min_pct": 49.52303856736746,
+                  "cvrmse_hourly_pct": 117.15260363720976,
+                  "nmbe_hourly_pct": 49.52303856736746,
+                  "cvrmse_daily_energy_pct": 64.31328007714302,
+                  "nmbe_daily_energy_pct": 49.66862009689832,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "indoor_temp_c": {
+                  "rmse": 0.9607755004256717,
+                  "cvrmse_15min_pct": 4.409244573843254,
+                  "nmbe_15min_pct": -3.7477880282752984,
+                  "cvrmse_hourly_pct": 4.409244573843254,
+                  "nmbe_hourly_pct": -3.7477880282752984,
+                  "cvrmse_daily_energy_pct": 4.1722434105166,
+                  "nmbe_daily_energy_pct": -3.758805298808316,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "pv": {
+                  "rmse": 0.9462488803891501,
+                  "cvrmse_15min_pct": 60.12584407502115,
+                  "nmbe_15min_pct": -0.21928567750870273,
+                  "cvrmse_hourly_pct": 60.12584407502115,
+                  "nmbe_hourly_pct": -0.21928567750870273,
+                  "cvrmse_daily_energy_pct": 27.389906038226204,
+                  "nmbe_daily_energy_pct": -0.2199303056506634,
+                  "n_steps": 7848,
+                  "n_days": 327
+                }
+              }
+            }
+          },
+          "fast": {
+            "sensor_clean": {
+              "indoor_air_temperature_20_probe_rmse_c": 0.9304646987182017,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 1.005211242944321,
+                  "cvrmse_15min_pct": 66.63404421984515,
+                  "nmbe_15min_pct": 23.32342815477522,
+                  "cvrmse_hourly_pct": 66.63404421984515,
+                  "nmbe_hourly_pct": 23.32342815477522,
+                  "cvrmse_daily_energy_pct": 29.94241651801373,
+                  "nmbe_daily_energy_pct": 23.387656943994546,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "net_elec": {
+                  "rmse": 1.3788471978714922,
+                  "cvrmse_15min_pct": 2366.9388657395075,
+                  "nmbe_15min_pct": 594.217643562422,
+                  "cvrmse_hourly_pct": 2366.9388657395075,
+                  "nmbe_hourly_pct": 594.217643562422,
+                  "cvrmse_daily_energy_pct": 1143.0075373693335,
+                  "nmbe_daily_energy_pct": 595.8540187781709,
+                  "n_steps": 8376,
+                  "n_days": 349
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.2168998159730786,
+                  "cvrmse_15min_pct": 38.15941540541287,
+                  "nmbe_15min_pct": 7.275412671456302,
+                  "cvrmse_hourly_pct": 38.15941540541287,
+                  "nmbe_hourly_pct": 7.275412671456302,
+                  "cvrmse_daily_energy_pct": 11.906133660733545,
+                  "nmbe_daily_energy_pct": 7.29544793144714,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "dhw": {
+                  "rmse": 0.4996028467343119,
+                  "cvrmse_15min_pct": 301.32258124305116,
+                  "nmbe_15min_pct": -11.397494171983462,
+                  "cvrmse_hourly_pct": 301.32258124305116,
+                  "nmbe_hourly_pct": -11.397494171983462,
+                  "cvrmse_daily_energy_pct": 51.79113635665161,
+                  "nmbe_daily_energy_pct": -11.42888094951646,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "hvac": {
+                  "rmse": 0.8138956463033621,
+                  "cvrmse_15min_pct": 113.96016671583126,
+                  "nmbe_15min_pct": 46.06022597408265,
+                  "cvrmse_hourly_pct": 113.96016671583126,
+                  "nmbe_hourly_pct": 46.06022597408265,
+                  "cvrmse_daily_energy_pct": 59.90855179413901,
+                  "nmbe_daily_energy_pct": 46.18706807147296,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "indoor_temp_c": {
+                  "rmse": 0.9304646987182017,
+                  "cvrmse_15min_pct": 4.267757421323193,
+                  "nmbe_15min_pct": -3.6363540011081477,
+                  "cvrmse_hourly_pct": 4.267757421323193,
+                  "nmbe_hourly_pct": -3.6363540011081477,
+                  "cvrmse_daily_energy_pct": 4.0238643809124675,
+                  "nmbe_daily_energy_pct": -3.646367907002004,
+                  "n_steps": 8376,
+                  "n_days": 349
+                },
+                "pv": {
+                  "rmse": 0.9300980504966121,
+                  "cvrmse_15min_pct": 59.36254838743378,
+                  "nmbe_15min_pct": -0.3630651717258036,
+                  "cvrmse_hourly_pct": 59.36254838743378,
+                  "nmbe_hourly_pct": -0.3630651717258036,
+                  "cvrmse_daily_energy_pct": 26.984858351294207,
+                  "nmbe_daily_energy_pct": -0.36406499200234754,
+                  "n_steps": 8376,
+                  "n_days": 349
+                }
+              }
+            },
+            "anomaly_excluded": {
+              "indoor_air_temperature_20_probe_rmse_c": 0.9399334621896851,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 1.0038545785512845,
+                  "cvrmse_15min_pct": 67.10527705240425,
+                  "nmbe_15min_pct": 22.936942485663316,
+                  "cvrmse_hourly_pct": 67.10527705240425,
+                  "nmbe_hourly_pct": 22.936942485663316,
+                  "cvrmse_daily_energy_pct": 29.857329133741576,
+                  "nmbe_daily_energy_pct": 23.004369591641108,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "net_elec": {
+                  "rmse": 1.3911124741443721,
+                  "cvrmse_15min_pct": 1787.1257568842711,
+                  "nmbe_15min_pct": 436.36744708396344,
+                  "cvrmse_hourly_pct": 1787.1257568842711,
+                  "nmbe_hourly_pct": 436.36744708396344,
+                  "cvrmse_daily_energy_pct": 865.7068081992697,
+                  "nmbe_daily_energy_pct": 437.6502245996755,
+                  "n_steps": 7848,
+                  "n_days": 327
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.21788052744877842,
+                  "cvrmse_15min_pct": 38.263946588308585,
+                  "nmbe_15min_pct": 7.376248784801069,
+                  "cvrmse_hourly_pct": 38.263946588308585,
+                  "nmbe_hourly_pct": 7.376248784801069,
+                  "cvrmse_daily_energy_pct": 12.112430433289349,
+                  "nmbe_daily_energy_pct": 7.39793254273185,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "dhw": {
+                  "rmse": 0.4925481649791681,
+                  "cvrmse_15min_pct": 311.61086313987363,
+                  "nmbe_15min_pct": -17.646589556313497,
+                  "cvrmse_hourly_pct": 311.61086313987363,
+                  "nmbe_hourly_pct": -17.646589556313497,
+                  "cvrmse_daily_energy_pct": 51.85056348448895,
+                  "nmbe_daily_energy_pct": -17.69846475567382,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "hvac": {
+                  "rmse": 0.8197098001930898,
+                  "cvrmse_15min_pct": 115.73129492643329,
+                  "nmbe_15min_pct": 46.38624065352242,
+                  "cvrmse_hourly_pct": 115.73129492643329,
+                  "nmbe_hourly_pct": 46.38624065352242,
+                  "cvrmse_daily_energy_pct": 60.72175790413399,
+                  "nmbe_daily_energy_pct": 46.522601023541725,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "indoor_temp_c": {
+                  "rmse": 0.9399334621896851,
+                  "cvrmse_15min_pct": 4.31359512820362,
+                  "nmbe_15min_pct": -3.6872886103062985,
+                  "cvrmse_hourly_pct": 4.31359512820362,
+                  "nmbe_hourly_pct": -3.6872886103062985,
+                  "cvrmse_daily_energy_pct": 4.08503517686991,
+                  "nmbe_daily_energy_pct": -3.698128032345799,
+                  "n_steps": 7848,
+                  "n_days": 327
+                },
+                "pv": {
+                  "rmse": 0.9462488803891501,
+                  "cvrmse_15min_pct": 60.12584407502115,
+                  "nmbe_15min_pct": -0.21928567750870273,
+                  "cvrmse_hourly_pct": 60.12584407502115,
+                  "nmbe_hourly_pct": -0.21928567750870273,
+                  "cvrmse_daily_energy_pct": 27.389906038226204,
+                  "nmbe_daily_energy_pct": -0.2199303056506634,
+                  "n_steps": 7848,
+                  "n_days": 327
+                }
+              }
+            }
+          }
+        }
+      },
+      {
+        "study_year": 2,
+        "nist_files": {
+          "All-Subsystems-hour.csv": "2551921c6aa8584ff111e7e0e3d11dff5ecb045c7e02def711da9cda58d6add7",
+          "Metadata-hour.csv": "d960162aa5120397da4f33180066815406ffa8808fbef40bcac3bdd74f89b631"
+        },
+        "profiles": {
+          "accurate": {
+            "sensor_clean": {
+              "indoor_air_temperature_20_probe_rmse_c": 1.139976775883801,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 0.7024731833643867,
+                  "cvrmse_15min_pct": 50.53521699788529,
+                  "nmbe_15min_pct": 17.470531640796803,
+                  "cvrmse_hourly_pct": 50.53521699788529,
+                  "nmbe_hourly_pct": 17.470531640796803,
+                  "cvrmse_daily_energy_pct": 22.71108962689232,
+                  "nmbe_daily_energy_pct": 17.519630153472555,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "net_elec": {
+                  "rmse": 1.187913854032328,
+                  "cvrmse_15min_pct": 682.477551923001,
+                  "nmbe_15min_pct": 111.49659927906653,
+                  "cvrmse_hourly_pct": 682.477551923001,
+                  "nmbe_hourly_pct": 111.49659927906653,
+                  "cvrmse_daily_energy_pct": 314.19464086615244,
+                  "nmbe_daily_energy_pct": 111.80994504927895,
+                  "n_steps": 8208,
+                  "n_days": 342
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.21745017614440523,
+                  "cvrmse_15min_pct": 36.85371206871095,
+                  "nmbe_15min_pct": 12.193603873242646,
+                  "cvrmse_hourly_pct": 36.85371206871095,
+                  "nmbe_hourly_pct": 12.193603873242646,
+                  "cvrmse_daily_energy_pct": 15.257271192350688,
+                  "nmbe_daily_energy_pct": 12.227872310325314,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "dhw": {
+                  "rmse": 0.4567839411878722,
+                  "cvrmse_15min_pct": 277.5340971415547,
+                  "nmbe_15min_pct": -3.295690872043763,
+                  "cvrmse_hourly_pct": 277.5340971415547,
+                  "nmbe_hourly_pct": -3.295690872043763,
+                  "cvrmse_daily_energy_pct": 45.863056547605375,
+                  "nmbe_daily_energy_pct": -3.3049529553840578,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "hvac": {
+                  "rmse": 0.42206505542707135,
+                  "cvrmse_15min_pct": 71.7470550928228,
+                  "nmbe_15min_pct": 29.226245550613722,
+                  "cvrmse_hourly_pct": 71.7470550928228,
+                  "nmbe_hourly_pct": 29.226245550613722,
+                  "cvrmse_daily_energy_pct": 44.078563661234504,
+                  "nmbe_daily_energy_pct": 29.308381871198286,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "indoor_temp_c": {
+                  "rmse": 1.139976775883801,
+                  "cvrmse_15min_pct": 5.228110105308432,
+                  "nmbe_15min_pct": -4.614494282683597,
+                  "cvrmse_hourly_pct": 5.228110105308432,
+                  "nmbe_hourly_pct": -4.614494282683597,
+                  "cvrmse_daily_energy_pct": 5.042034645617199,
+                  "nmbe_daily_energy_pct": -4.627462680594368,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "pv": {
+                  "rmse": 0.9464056915959812,
+                  "cvrmse_15min_pct": 60.507011490746265,
+                  "nmbe_15min_pct": -3.1188109288796064,
+                  "cvrmse_hourly_pct": 60.507011490746265,
+                  "nmbe_hourly_pct": -3.1188109288796064,
+                  "cvrmse_daily_energy_pct": 28.53129502072434,
+                  "nmbe_daily_energy_pct": -3.1275759156054392,
+                  "n_steps": 8208,
+                  "n_days": 342
+                }
+              }
+            },
+            "anomaly_excluded": {
+              "indoor_air_temperature_20_probe_rmse_c": 1.1504203187655802,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 0.677222524710834,
+                  "cvrmse_15min_pct": 50.46116433055011,
+                  "nmbe_15min_pct": 17.140908746268632,
+                  "cvrmse_hourly_pct": 50.46116433055011,
+                  "nmbe_hourly_pct": 17.140908746268632,
+                  "cvrmse_daily_energy_pct": 22.4945950646493,
+                  "nmbe_daily_energy_pct": 17.193390229384214,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "net_elec": {
+                  "rmse": 1.0621568464533535,
+                  "cvrmse_15min_pct": 425.7948895671085,
+                  "nmbe_15min_pct": 55.97580504870769,
+                  "cvrmse_hourly_pct": 425.7948895671085,
+                  "nmbe_hourly_pct": 55.97580504870769,
+                  "cvrmse_daily_energy_pct": 179.6463245396209,
+                  "nmbe_daily_energy_pct": 56.147189968319005,
+                  "n_steps": 7536,
+                  "n_days": 314
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.2127537105182956,
+                  "cvrmse_15min_pct": 36.132078267399216,
+                  "nmbe_15min_pct": 12.298180222160259,
+                  "cvrmse_hourly_pct": 36.132078267399216,
+                  "nmbe_hourly_pct": 12.298180222160259,
+                  "cvrmse_daily_energy_pct": 15.504050012701336,
+                  "nmbe_daily_energy_pct": 12.335834394831938,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "dhw": {
+                  "rmse": 0.4474934310550867,
+                  "cvrmse_15min_pct": 285.8784214385526,
+                  "nmbe_15min_pct": -4.850374604559497,
+                  "cvrmse_hourly_pct": 285.8784214385526,
+                  "nmbe_hourly_pct": -4.850374604559497,
+                  "cvrmse_daily_energy_pct": 48.75816180735983,
+                  "nmbe_daily_energy_pct": -4.865225325526592,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "hvac": {
+                  "rmse": 0.4057404965489382,
+                  "cvrmse_15min_pct": 73.7989139638622,
+                  "nmbe_15min_pct": 29.311923184047345,
+                  "cvrmse_hourly_pct": 73.7989139638622,
+                  "nmbe_hourly_pct": 29.311923184047345,
+                  "cvrmse_daily_energy_pct": 45.15696433715264,
+                  "nmbe_daily_energy_pct": 29.401669487725872,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "indoor_temp_c": {
+                  "rmse": 1.1504203187655802,
+                  "cvrmse_15min_pct": 5.252839442123094,
+                  "nmbe_15min_pct": -4.6674102587286805,
+                  "cvrmse_hourly_pct": 5.252839442123094,
+                  "nmbe_hourly_pct": -4.6674102587286805,
+                  "cvrmse_daily_energy_pct": 5.090830752289138,
+                  "nmbe_daily_energy_pct": -4.681700785346195,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "pv": {
+                  "rmse": 0.848707561386093,
+                  "cvrmse_15min_pct": 53.32687226236949,
+                  "nmbe_15min_pct": -5.680689855719643,
+                  "cvrmse_hourly_pct": 53.32687226236949,
+                  "nmbe_hourly_pct": -5.680689855719643,
+                  "cvrmse_daily_energy_pct": 23.479511309971606,
+                  "nmbe_daily_energy_pct": -5.698082809218251,
+                  "n_steps": 7536,
+                  "n_days": 314
+                }
+              }
+            }
+          },
+          "fast": {
+            "sensor_clean": {
+              "indoor_air_temperature_20_probe_rmse_c": 1.1097504511375518,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 0.6987763333950877,
+                  "cvrmse_15min_pct": 50.26926931499668,
+                  "nmbe_15min_pct": 16.384580988450594,
+                  "cvrmse_hourly_pct": 50.26926931499668,
+                  "nmbe_hourly_pct": 16.384580988450594,
+                  "cvrmse_daily_energy_pct": 21.623428297161546,
+                  "nmbe_daily_energy_pct": 16.430627587025167,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "net_elec": {
+                  "rmse": 1.1893744020364792,
+                  "cvrmse_15min_pct": 683.3166626236258,
+                  "nmbe_15min_pct": 102.82400301115737,
+                  "cvrmse_hourly_pct": 683.3166626236258,
+                  "nmbe_hourly_pct": 102.82400301115737,
+                  "cvrmse_daily_energy_pct": 305.6945755496567,
+                  "nmbe_daily_energy_pct": 103.11297564914084,
+                  "n_steps": 8208,
+                  "n_days": 342
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.21745017614440523,
+                  "cvrmse_15min_pct": 36.85371206871095,
+                  "nmbe_15min_pct": 12.193603873242646,
+                  "cvrmse_hourly_pct": 36.85371206871095,
+                  "nmbe_hourly_pct": 12.193603873242646,
+                  "cvrmse_daily_energy_pct": 15.257271192350691,
+                  "nmbe_daily_energy_pct": 12.227872310325315,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "dhw": {
+                  "rmse": 0.45329011916197,
+                  "cvrmse_15min_pct": 275.41131073402374,
+                  "nmbe_15min_pct": -2.8375865226383614,
+                  "cvrmse_hourly_pct": 275.41131073402374,
+                  "nmbe_hourly_pct": -2.8375865226383614,
+                  "cvrmse_daily_energy_pct": 45.69111455039504,
+                  "nmbe_daily_energy_pct": -2.8455611670690364,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "hvac": {
+                  "rmse": 0.4247398632619248,
+                  "cvrmse_15min_pct": 72.20174704758736,
+                  "nmbe_15min_pct": 26.531995214427813,
+                  "cvrmse_hourly_pct": 72.20174704758736,
+                  "nmbe_hourly_pct": 26.531995214427813,
+                  "cvrmse_daily_energy_pct": 41.93721463216692,
+                  "nmbe_daily_energy_pct": 26.606559717107658,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "indoor_temp_c": {
+                  "rmse": 1.1097504511375518,
+                  "cvrmse_15min_pct": 5.089487497203381,
+                  "nmbe_15min_pct": -4.4970151353530134,
+                  "cvrmse_hourly_pct": 5.089487497203381,
+                  "nmbe_hourly_pct": -4.4970151353530134,
+                  "cvrmse_daily_energy_pct": 4.906281161910627,
+                  "nmbe_daily_energy_pct": -4.50965337436977,
+                  "n_steps": 8208,
+                  "n_days": 342
+                },
+                "pv": {
+                  "rmse": 0.9464056915959812,
+                  "cvrmse_15min_pct": 60.507011490746265,
+                  "nmbe_15min_pct": -3.1188109288796064,
+                  "cvrmse_hourly_pct": 60.507011490746265,
+                  "nmbe_hourly_pct": -3.1188109288796064,
+                  "cvrmse_daily_energy_pct": 28.53129502072434,
+                  "nmbe_daily_energy_pct": -3.1275759156054392,
+                  "n_steps": 8208,
+                  "n_days": 342
+                }
+              }
+            },
+            "anomaly_excluded": {
+              "indoor_air_temperature_20_probe_rmse_c": 1.1177958949753821,
+              "whole_home": {
+                "gross_elec": {
+                  "rmse": 0.6737509929162052,
+                  "cvrmse_15min_pct": 50.202493760721836,
+                  "nmbe_15min_pct": 16.147009264647608,
+                  "cvrmse_hourly_pct": 50.202493760721836,
+                  "nmbe_hourly_pct": 16.147009264647608,
+                  "cvrmse_daily_energy_pct": 21.480539457936327,
+                  "nmbe_daily_energy_pct": 16.196447658296023,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "net_elec": {
+                  "rmse": 1.0646102885448625,
+                  "cvrmse_15min_pct": 426.77841954942846,
+                  "nmbe_15min_pct": 50.62858097652031,
+                  "cvrmse_hourly_pct": 426.77841954942846,
+                  "nmbe_hourly_pct": 50.62858097652031,
+                  "cvrmse_daily_energy_pct": 174.78244810267074,
+                  "nmbe_daily_energy_pct": 50.78359393744417,
+                  "n_steps": 7536,
+                  "n_days": 314
+                }
+              },
+              "sub_meters": {
+                "base": {
+                  "rmse": 0.2127537105182956,
+                  "cvrmse_15min_pct": 36.132078267399216,
+                  "nmbe_15min_pct": 12.298180222160259,
+                  "cvrmse_hourly_pct": 36.132078267399216,
+                  "nmbe_hourly_pct": 12.298180222160259,
+                  "cvrmse_daily_energy_pct": 15.504050012701336,
+                  "nmbe_daily_energy_pct": 12.335834394831942,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "dhw": {
+                  "rmse": 0.44359766816832136,
+                  "cvrmse_15min_pct": 283.38963731999803,
+                  "nmbe_15min_pct": -4.325900360919106,
+                  "cvrmse_hourly_pct": 283.38963731999803,
+                  "nmbe_hourly_pct": -4.325900360919106,
+                  "cvrmse_daily_energy_pct": 48.57415527913868,
+                  "nmbe_daily_energy_pct": -4.339145263515098,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "hvac": {
+                  "rmse": 0.4082654578607689,
+                  "cvrmse_15min_pct": 74.25817155387061,
+                  "nmbe_15min_pct": 26.736445569019605,
+                  "cvrmse_hourly_pct": 74.25817155387061,
+                  "nmbe_hourly_pct": 26.736445569019605,
+                  "cvrmse_daily_energy_pct": 43.11484758192298,
+                  "nmbe_daily_energy_pct": 26.818306358168638,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "indoor_temp_c": {
+                  "rmse": 1.1177958949753821,
+                  "cvrmse_15min_pct": 5.103875748361517,
+                  "nmbe_15min_pct": -4.538265210650396,
+                  "cvrmse_hourly_pct": 5.103875748361517,
+                  "nmbe_hourly_pct": -4.538265210650396,
+                  "cvrmse_daily_energy_pct": 4.943331288634805,
+                  "nmbe_daily_energy_pct": -4.552160325113251,
+                  "n_steps": 7536,
+                  "n_days": 314
+                },
+                "pv": {
+                  "rmse": 0.848707561386093,
+                  "cvrmse_15min_pct": 53.32687226236949,
+                  "nmbe_15min_pct": -5.680689855719643,
+                  "cvrmse_hourly_pct": 53.32687226236949,
+                  "nmbe_hourly_pct": -5.680689855719643,
+                  "cvrmse_daily_energy_pct": 23.479511309971606,
+                  "nmbe_daily_energy_pct": -5.698082809218251,
+                  "n_steps": 7536,
+                  "n_days": 314
+                }
+              }
+            }
+          }
+        }
+      }
+    ]
+  },
+  "diagnostics": {
+    "corpus_a_bestest": [
+      {
+        "case_id": "195",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 4069.2129944582302,
+        "fast_value": 4406.889813643371,
+        "band_min": 3951.0,
+        "band_max": 4217.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 189.88981364337087
+      },
+      {
+        "case_id": "195",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 600.0813646901964,
+        "fast_value": 717.6289933411144,
+        "band_min": 592.0,
+        "band_max": 712.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 5.6289933411144375
+      },
+      {
+        "case_id": "395",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 4637.335136088522,
+        "fast_value": 4960.194300569273,
+        "band_min": 4565.0,
+        "band_max": 5145.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "395",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 10.729808208185677,
+        "fast_value": 14.60545686552801,
+        "band_min": 4.0,
+        "band_max": 21.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "600",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 4434.271976905289,
+        "fast_value": 4690.368336004547,
+        "band_min": 3993.0,
+        "band_max": 4504.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 186.36833600454702
+      },
+      {
+        "case_id": "600",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 5940.353075064406,
+        "fast_value": 5997.492377780113,
+        "band_min": 5432.0,
+        "band_max": 6162.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "600FF",
+        "metric": "peak_zone_temp_c",
+        "accurate_value": 67.01878384375463,
+        "fast_value": 66.49792747049274,
+        "band_min": 62.4,
+        "band_max": 68.4,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "600FF",
+        "metric": "min_zone_temp_c",
+        "accurate_value": -13.085125734643476,
+        "fast_value": -13.370128657512362,
+        "band_min": -13.8,
+        "band_max": -9.9,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "640",
+        "metric": "annual_heating_energy_kwh",
+        "accurate_value": 2747.2737246047573,
+        "fast_value": 2918.0479751781227,
+        "band_min": 2403.0,
+        "band_max": 2682.0,
+        "accurate_distance": 65.27372460475726,
+        "fast_distance": 236.04797517812267
+      },
+      {
+        "case_id": "650",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 0.0,
+        "fast_value": 0.0,
+        "band_min": 0.0,
+        "band_max": 0.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "650",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 4858.870398173789,
+        "fast_value": 4872.32269197811,
+        "band_min": 4186.0,
+        "band_max": 4945.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "900",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 1768.0771226119632,
+        "fast_value": 1922.952299004539,
+        "band_min": 1379.0,
+        "band_max": 1814.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 108.9522990045391
+      },
+      {
+        "case_id": "900",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 2439.5315590788814,
+        "fast_value": 2566.476387151463,
+        "band_min": 2267.0,
+        "band_max": 2714.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "900FF",
+        "metric": "peak_zone_temp_c",
+        "accurate_value": 44.82354956354248,
+        "fast_value": 44.61871038451664,
+        "band_min": 43.3,
+        "band_max": 46.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "900FF",
+        "metric": "min_zone_temp_c",
+        "accurate_value": 0.7731083542295981,
+        "fast_value": 0.5132719999120268,
+        "band_min": 0.6,
+        "band_max": 2.2,
+        "accurate_distance": 0.0,
+        "fast_distance": -0.08672800008797321
+      },
+      {
+        "case_id": "920",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 3411.8014280508132,
+        "fast_value": 3680.5117239116403,
+        "band_min": 2956.0,
+        "band_max": 3607.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 73.51172391164027
+      },
+      {
+        "case_id": "920",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 2793.3163442613,
+        "fast_value": 2947.999574110403,
+        "band_min": 2549.0,
+        "band_max": 3128.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "950",
+        "metric": "annual_heating_load_kwh",
+        "accurate_value": 0.0,
+        "fast_value": 0.0,
+        "band_min": 0.0,
+        "band_max": 0.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 0.0
+      },
+      {
+        "case_id": "950",
+        "metric": "annual_cooling_load_kwh",
+        "accurate_value": 696.6162370888121,
+        "fast_value": 807.3046910768427,
+        "band_min": 586.0,
+        "band_max": 707.0,
+        "accurate_distance": 0.0,
+        "fast_distance": 100.30469107684269
+      }
+    ],
+    "corpus_a_a3": {
+      "single_value_within": 10,
+      "single_value_evaluated": 10,
+      "time_series_within": 4,
+      "time_series_evaluated": 5,
+      "range_cases": [
+        {
+          "range_case": "Case 600",
+          "metric": "annual_heating_kwh",
+          "value_kwh": 4690.368336004547,
+          "min_kwh": 3750.0,
+          "max_kwh": 4980.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 600",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": 5997.492377780113,
+          "min_kwh": 5000.0,
+          "max_kwh": 6830.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 640 - Case 600",
+          "metric": "annual_heating_kwh",
+          "value_kwh": -1772.3203608264243,
+          "min_kwh": -2170.0,
+          "max_kwh": -1220.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 640 - Case 600",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": -250.18958329099496,
+          "min_kwh": -560.0,
+          "max_kwh": 30.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 650 - Case 600",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": -1125.1696858020032,
+          "min_kwh": -1540.0,
+          "max_kwh": -950.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 900",
+          "metric": "annual_heating_kwh",
+          "value_kwh": 1922.952299004539,
+          "min_kwh": 1040.0,
+          "max_kwh": 2280.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 900",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": 2566.476387151463,
+          "min_kwh": 2350.0,
+          "max_kwh": 2600.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 920 - Case 900",
+          "metric": "annual_heating_kwh",
+          "value_kwh": 1757.5594249071012,
+          "min_kwh": 1510.0,
+          "max_kwh": 1920.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 920 - Case 900",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": 381.5231869589402,
+          "min_kwh": 80.0,
+          "max_kwh": 480.0,
+          "distance_kwh": 0.0
+        },
+        {
+          "range_case": "Case 950 - Case 900",
+          "metric": "annual_cooling_kwh",
+          "value_kwh": -1759.1716960746203,
+          "min_kwh": -2000.0,
+          "max_kwh": -1560.0,
+          "distance_kwh": 0.0
+        }
+      ],
+      "time_series": [
+        {
+          "case_id": "600",
+          "date": "February 1",
+          "pearson": 0.9955692203311165,
+          "min_pearson": 0.879,
+          "rmse_kwh": 0.2304001199201099,
+          "max_rmse_kwh": 0.4194,
+          "inside": true
+        },
+        {
+          "case_id": "600",
+          "date": "July 14",
+          "pearson": 0.9906407230589757,
+          "min_pearson": 0.879,
+          "rmse_kwh": 0.15223710426784107,
+          "max_rmse_kwh": 0.1921,
+          "inside": true
+        },
+        {
+          "case_id": "640",
+          "date": "February 1",
+          "pearson": 0.9915725510518747,
+          "min_pearson": 0.879,
+          "rmse_kwh": 0.2781960181733833,
+          "max_rmse_kwh": 0.6559,
+          "inside": true
+        },
+        {
+          "case_id": "900",
+          "date": "February 1",
+          "pearson": 0.9901440514649378,
+          "min_pearson": 0.879,
+          "rmse_kwh": 0.16183962554811615,
+          "max_rmse_kwh": 0.3716,
+          "inside": true
+        },
+        {
+          "case_id": "900",
+          "date": "July 14",
+          "pearson": 0.9780579672163053,
+          "min_pearson": 0.879,
+          "rmse_kwh": 0.142528757667641,
+          "max_rmse_kwh": 0.0967,
+          "inside": false
+        }
+      ]
+    },
+    "corpus_c": {
+      "home_count": 42,
+      "delivered_median": 0.0715006291606017,
+      "delivered_p95": 0.1286659907427675,
+      "site_median": 0.037730326422628364,
+      "pooled_temp_rmse_c": 0.17514390308169273,
+      "per_home_rmse_p95_c": 0.27347155699912684,
+      "per_home": [
+        {
+          "bldg_id": 49,
+          "pooled_rmse_c": 0.21651416191076087,
+          "delivered_ratio": 0.05294898638180812,
+          "site_ratio": 0.009240616199590294,
+          "site_energy_accurate_kwh": 21073.503265884894,
+          "site_energy_fast_kwh": 21268.23542154575,
+          "delivered_energy_accurate_kwh": 4442.651508122923,
+          "delivered_energy_fast_kwh": 4677.885402325643,
+          "hourly_load_mbe": [
+            0.25265677604716585,
+            0.017374703408464007
+          ],
+          "hourly_load_rmse_kwh": [
+            0.0561469880837909,
+            0.1467177225440846
+          ]
+        },
+        {
+          "bldg_id": 79,
+          "pooled_rmse_c": 0.2364528350645219,
+          "delivered_ratio": 0.06692843094385775,
+          "site_ratio": 0.03434004404926859,
+          "site_energy_accurate_kwh": 12089.621305422754,
+          "site_energy_fast_kwh": 12504.779433589947,
+          "delivered_energy_accurate_kwh": 16237.024460695715,
+          "delivered_energy_fast_kwh": 17323.743031047117,
+          "hourly_load_mbe": [
+            0.30247885302878685,
+            0.052115772161644106
+          ],
+          "hourly_load_rmse_kwh": [
+            0.09721281532111883,
+            0.21752456379013338
+          ]
+        },
+        {
+          "bldg_id": 447,
+          "pooled_rmse_c": 0.21950789298435214,
+          "delivered_ratio": 0.05191996063179526,
+          "site_ratio": 0.04717173849490004,
+          "site_energy_accurate_kwh": 25246.4644134206,
+          "site_energy_fast_kwh": 26437.384030651276,
+          "delivered_energy_accurate_kwh": 28727.774417161054,
+          "delivered_energy_fast_kwh": 30219.31933393915,
+          "hourly_load_mbe": [
+            0.38487729434621676,
+            0.03994112693836661
+          ],
+          "hourly_load_rmse_kwh": [
+            0.16512243634099805,
+            0.33485950093438716
+          ]
+        },
+        {
+          "bldg_id": 519,
+          "pooled_rmse_c": 0.1667968058651115,
+          "delivered_ratio": 0.05084100896360564,
+          "site_ratio": 0.03589633248965578,
+          "site_energy_accurate_kwh": 30598.6829723775,
+          "site_energy_fast_kwh": 31697.063470099532,
+          "delivered_energy_accurate_kwh": 33188.83587097326,
+          "delivered_energy_fast_kwh": 34876.189772981044,
+          "hourly_load_mbe": [
+            0.19700418088148647,
+            0.04160306720729255
+          ],
+          "hourly_load_rmse_kwh": [
+            0.15885339887366168,
+            0.3416629067741761
+          ]
+        },
+        {
+          "bldg_id": 644,
+          "pooled_rmse_c": 0.09332251415065637,
+          "delivered_ratio": 0.13153555776256604,
+          "site_ratio": 0.07783370154210338,
+          "site_energy_accurate_kwh": 18564.36287168476,
+          "site_energy_fast_kwh": 20009.295950758777,
+          "delivered_energy_accurate_kwh": 10940.113932260458,
+          "delivered_energy_fast_kwh": 12379.127920326357,
+          "hourly_load_mbe": [
+            0.1209668714303302,
+            0.17414794102016828
+          ],
+          "hourly_load_rmse_kwh": [
+            0.18806719555216872,
+            0.18969703812861785
+          ]
+        },
+        {
+          "bldg_id": 682,
+          "pooled_rmse_c": 0.2687450406803285,
+          "delivered_ratio": 0.03469803903345049,
+          "site_ratio": 0.007523023393630108,
+          "site_energy_accurate_kwh": 17466.744334973107,
+          "site_energy_fast_kwh": 17598.147061215666,
+          "delivered_energy_accurate_kwh": 10519.503191754005,
+          "delivered_energy_fast_kwh": 10884.509324113993,
+          "hourly_load_mbe": [
+            0.1821976203116026,
+            0.031719188199370855
+          ],
+          "hourly_load_rmse_kwh": [
+            0.03964690833451841,
+            0.2336106661076708
+          ]
+        },
+        {
+          "bldg_id": 709,
+          "pooled_rmse_c": 0.11012937438093737,
+          "delivered_ratio": 0.089111220816462,
+          "site_ratio": 0.05477893960787522,
+          "site_energy_accurate_kwh": 28607.623903359305,
+          "site_energy_fast_kwh": 30174.71920548623,
+          "delivered_energy_accurate_kwh": 12716.89266698736,
+          "delivered_energy_fast_kwh": 13850.110497534517,
+          "hourly_load_mbe": [
+            0.08924921711915151,
+            0.08876793904456012
+          ],
+          "hourly_load_rmse_kwh": [
+            0.20323887359254586,
+            0.07898990353577301
+          ]
+        },
+        {
+          "bldg_id": 945,
+          "pooled_rmse_c": 0.09146332285260708,
+          "delivered_ratio": 0.11426786909297942,
+          "site_ratio": 0.07336823936604155,
+          "site_energy_accurate_kwh": 36681.16992754095,
+          "site_energy_fast_kwh": 39372.40278301122,
+          "delivered_energy_accurate_kwh": 25623.975248782503,
+          "delivered_energy_fast_kwh": 28551.972298152126,
+          "hourly_load_mbe": [
+            0.1049182912482776,
+            0.13689967522538385
+          ],
+          "hourly_load_rmse_kwh": [
+            0.32792611659840404,
+            0.2427436010261961
+          ]
+        },
+        {
+          "bldg_id": 1228,
+          "pooled_rmse_c": 0.17034218401287066,
+          "delivered_ratio": 0.07899514443299653,
+          "site_ratio": 0.051585763889643255,
+          "site_energy_accurate_kwh": 23300.628592235786,
+          "site_energy_fast_kwh": 24502.60931727513,
+          "delivered_energy_accurate_kwh": 22346.837275063685,
+          "delivered_energy_fast_kwh": 24112.12891322801,
+          "hourly_load_mbe": [
+            0.11600119884283264,
+            0.0730381983159399
+          ],
+          "hourly_load_rmse_kwh": [
+            0.12060054782835974,
+            0.27882612144184227
+          ]
+        },
+        {
+          "bldg_id": 1238,
+          "pooled_rmse_c": 0.1128639498251171,
+          "delivered_ratio": 0.04091258437549762,
+          "site_ratio": 0.020315819566248488,
+          "site_energy_accurate_kwh": 23497.08598680083,
+          "site_energy_fast_kwh": 23974.4485460413,
+          "delivered_energy_accurate_kwh": 18141.369064845374,
+          "delivered_energy_fast_kwh": 18883.579357397903,
+          "hourly_load_mbe": [
+            0.25495578948837994,
+            0.03286101980527613
+          ],
+          "hourly_load_rmse_kwh": [
+            0.06832086640239847,
+            0.23310219113133596
+          ]
+        },
+        {
+          "bldg_id": 1276,
+          "pooled_rmse_c": 0.19615612445303213,
+          "delivered_ratio": 0.10697531910728471,
+          "site_ratio": 0.05431255015951838,
+          "site_energy_accurate_kwh": 16239.973236411079,
+          "site_energy_fast_kwh": 17122.00759740289,
+          "delivered_energy_accurate_kwh": 6362.994249161146,
+          "delivered_energy_fast_kwh": 7043.6775894429775,
+          "hourly_load_mbe": [
+            0.11830859675563855,
+            0.08703213691530932
+          ],
+          "hourly_load_rmse_kwh": [
+            0.10541690068902947,
+            0.16717424224488545
+          ]
+        },
+        {
+          "bldg_id": 1349,
+          "pooled_rmse_c": 0.14070659609966704,
+          "delivered_ratio": 0.1363197484074981,
+          "site_ratio": 0.03778209367986831,
+          "site_energy_accurate_kwh": 10784.97004268042,
+          "site_energy_fast_kwh": 11192.448791167544,
+          "delivered_energy_accurate_kwh": 8754.711356076656,
+          "delivered_energy_fast_kwh": 9948.151405517292,
+          "hourly_load_mbe": [
+            0.2527811988598404,
+            0.09160201021985666
+          ],
+          "hourly_load_rmse_kwh": [
+            0.13271994966834927,
+            0.21938071389681899
+          ]
+        },
+        {
+          "bldg_id": 1597,
+          "pooled_rmse_c": 0.11908841155788062,
+          "delivered_ratio": 0.0784764567346403,
+          "site_ratio": 0.055569913271842214,
+          "site_energy_accurate_kwh": 20929.521788427137,
+          "site_energy_fast_kwh": 22092.573499031165,
+          "delivered_energy_accurate_kwh": 12796.141374303297,
+          "delivered_energy_fast_kwh": 13800.33720923415,
+          "hourly_load_mbe": [
+            0.07223636094131033,
+            0.09642267311861313
+          ],
+          "hourly_load_rmse_kwh": [
+            0.10926039666973592,
+            0.09054001547630068
+          ]
+        },
+        {
+          "bldg_id": 1998,
+          "pooled_rmse_c": 0.23042379556583653,
+          "delivered_ratio": 0.03733417522549856,
+          "site_ratio": 0.027108291887479204,
+          "site_energy_accurate_kwh": 65771.08564709766,
+          "site_energy_fast_kwh": 67554.02743457558,
+          "delivered_energy_accurate_kwh": 44183.69926708525,
+          "delivered_energy_fast_kwh": 45833.26123763334,
+          "hourly_load_mbe": [
+            0.03310175612156533,
+            0.06953137352349618
+          ],
+          "hourly_load_rmse_kwh": [
+            0.20595528285124035,
+            0.26937467054197095
+          ]
+        },
+        {
+          "bldg_id": 2344,
+          "pooled_rmse_c": 0.18412692131762176,
+          "delivered_ratio": 0.07209075583506291,
+          "site_ratio": 0.04060321479119211,
+          "site_energy_accurate_kwh": 22227.50702763063,
+          "site_energy_fast_kwh": 23130.015269746247,
+          "delivered_energy_accurate_kwh": 13371.961991915116,
+          "delivered_energy_fast_kwh": 14335.95683891001,
+          "hourly_load_mbe": [
+            0.10902834009277437,
+            0.06075429814874275
+          ],
+          "hourly_load_rmse_kwh": [
+            0.09314915720600363,
+            0.16771460082411163
+          ]
+        },
+        {
+          "bldg_id": 2869,
+          "pooled_rmse_c": 0.14196274390926128,
+          "delivered_ratio": 0.045047620009833034,
+          "site_ratio": 0.018548570631936753,
+          "site_energy_accurate_kwh": 11706.751871125303,
+          "site_energy_fast_kwh": 11923.895385077429,
+          "delivered_energy_accurate_kwh": 10307.269603763434,
+          "delivered_energy_fast_kwh": 10771.587568212672,
+          "hourly_load_mbe": [
+            0.08207856600373079,
+            0.03770954571385338
+          ],
+          "hourly_load_rmse_kwh": [
+            0.0446242224129239,
+            0.12982659290894252
+          ]
+        },
+        {
+          "bldg_id": 3040,
+          "pooled_rmse_c": 0.09000685933600201,
+          "delivered_ratio": 0.056034338903045544,
+          "site_ratio": 0.02230873773639856,
+          "site_energy_accurate_kwh": 13684.8901618442,
+          "site_energy_fast_kwh": 13990.182787416203,
+          "delivered_energy_accurate_kwh": 14042.128699076004,
+          "delivered_energy_fast_kwh": 14828.97009752021,
+          "hourly_load_mbe": [
+            0.13079136913091424,
+            0.04800611139265666
+          ],
+          "hourly_load_rmse_kwh": [
+            0.06970041366729372,
+            0.16171047390604204
+          ]
+        },
+        {
+          "bldg_id": 3243,
+          "pooled_rmse_c": 0.3103123064422557,
+          "delivered_ratio": 0.09317337422140731,
+          "site_ratio": 0.04168145393485546,
+          "site_energy_accurate_kwh": 20930.194638802444,
+          "site_energy_fast_kwh": 21802.595582487247,
+          "delivered_energy_accurate_kwh": 17403.15659965108,
+          "delivered_energy_fast_kwh": 19024.667422144124,
+          "hourly_load_mbe": [
+            0.22259031997156967,
+            0.06965257455390439
+          ],
+          "hourly_load_rmse_kwh": [
+            0.1531681239641729,
+            0.245397059325632
+          ]
+        },
+        {
+          "bldg_id": 3418,
+          "pooled_rmse_c": 0.10064462820414513,
+          "delivered_ratio": 0.021641190652940474,
+          "site_ratio": 0.016558097637796067,
+          "site_energy_accurate_kwh": 72742.34497544065,
+          "site_energy_fast_kwh": 73946.81982594624,
+          "delivered_energy_accurate_kwh": 47389.41023288822,
+          "delivered_energy_fast_kwh": 48414.973494668564,
+          "hourly_load_mbe": [
+            0.018760887965702387,
+            0.06071984176848727
+          ],
+          "hourly_load_rmse_kwh": [
+            0.1616726994381309,
+            0.09640771191689658
+          ]
+        },
+        {
+          "bldg_id": 4204,
+          "pooled_rmse_c": 0.22726957559965252,
+          "delivered_ratio": 0.1244214105910425,
+          "site_ratio": 0.08396999399909162,
+          "site_energy_accurate_kwh": 26987.85392876289,
+          "site_energy_fast_kwh": 29254.02386120947,
+          "delivered_energy_accurate_kwh": 16983.49550203868,
+          "delivered_energy_fast_kwh": 19096.60596916896,
+          "hourly_load_mbe": [
+            0.18223135935127294,
+            0.09999566553277865
+          ],
+          "hourly_load_rmse_kwh": [
+            0.23585625936844395,
+            0.3829124696964017
+          ]
+        },
+        {
+          "bldg_id": 4624,
+          "pooled_rmse_c": 0.10236366988449466,
+          "delivered_ratio": 0.037388804927348904,
+          "site_ratio": 0.016879708350519957,
+          "site_energy_accurate_kwh": 27597.828884793395,
+          "site_energy_fast_kwh": 28063.672187476262,
+          "delivered_energy_accurate_kwh": 25585.68759883642,
+          "delivered_energy_fast_kwh": 26542.305881401404,
+          "hourly_load_mbe": [
+            0.05464935603802966,
+            0.0328082399824661
+          ],
+          "hourly_load_rmse_kwh": [
+            0.10976420850297919,
+            0.18359751970951044
+          ]
+        },
+        {
+          "bldg_id": 4770,
+          "pooled_rmse_c": 0.1431418775944522,
+          "delivered_ratio": 0.07498472503070303,
+          "site_ratio": 0.052670670915584014,
+          "site_energy_accurate_kwh": 51850.164908511484,
+          "site_energy_fast_kwh": 54581.147881326455,
+          "delivered_energy_accurate_kwh": 27109.66195680754,
+          "delivered_energy_fast_kwh": 29142.472504314064,
+          "hourly_load_mbe": [
+            0.06761894097351936,
+            0.08927577290061199
+          ],
+          "hourly_load_rmse_kwh": [
+            0.20491447706596155,
+            0.2826902383730421
+          ]
+        },
+        {
+          "bldg_id": 5659,
+          "pooled_rmse_c": 0.19159822044208433,
+          "delivered_ratio": 0.06328024908957611,
+          "site_ratio": 0.03389743922082449,
+          "site_energy_accurate_kwh": 14065.388949282486,
+          "site_energy_fast_kwh": 14542.169616308045,
+          "delivered_energy_accurate_kwh": 12309.12460704023,
+          "delivered_energy_fast_kwh": 13088.049078248367,
+          "hourly_load_mbe": [
+            0.8045225792272451,
+            0.051347012878978665
+          ],
+          "hourly_load_rmse_kwh": [
+            0.07253902618036007,
+            0.22660295543703268
+          ]
+        },
+        {
+          "bldg_id": 7014,
+          "pooled_rmse_c": 0.12377606437427668,
+          "delivered_ratio": 0.07916290178099902,
+          "site_ratio": 0.04618836658607417,
+          "site_energy_accurate_kwh": 51754.762581108334,
+          "site_energy_fast_kwh": 54145.2305277798,
+          "delivered_energy_accurate_kwh": 32670.842528981404,
+          "delivered_energy_fast_kwh": 35257.161227205645,
+          "hourly_load_mbe": [
+            0.07609818162752623,
+            0.08576529606877874
+          ],
+          "hourly_load_rmse_kwh": [
+            0.30105266917689644,
+            0.27477178322213675
+          ]
+        },
+        {
+          "bldg_id": 8423,
+          "pooled_rmse_c": 0.21241728612051403,
+          "delivered_ratio": 0.05100576487256354,
+          "site_ratio": 0.020819580008789515,
+          "site_energy_accurate_kwh": 31928.39688975915,
+          "site_energy_fast_kwh": 32593.13270335788,
+          "delivered_energy_accurate_kwh": 30000.11976143963,
+          "delivered_energy_fast_kwh": 31530.298816140366,
+          "hourly_load_mbe": [
+            0.6730045317598738,
+            0.044299363018956886
+          ],
+          "hourly_load_rmse_kwh": [
+            0.10597478348037238,
+            0.3474685884629608
+          ]
+        },
+        {
+          "bldg_id": 11620,
+          "pooled_rmse_c": 0.22100747447812427,
+          "delivered_ratio": 0.060615510220820366,
+          "site_ratio": 0.04671354260401112,
+          "site_energy_accurate_kwh": 63808.641370001365,
+          "site_energy_fast_kwh": 66789.36905714299,
+          "delivered_energy_accurate_kwh": 35524.30458481908,
+          "delivered_energy_fast_kwh": 37677.62843246772,
+          "hourly_load_mbe": [
+            0.059103501663622465,
+            0.06690768359184196
+          ],
+          "hourly_load_rmse_kwh": [
+            0.29698120826011043,
+            0.11787667817072278
+          ]
+        },
+        {
+          "bldg_id": 12564,
+          "pooled_rmse_c": 0.1987078130253034,
+          "delivered_ratio": 0.08919168475919123,
+          "site_ratio": 0.05643820218513222,
+          "site_energy_accurate_kwh": 25044.592858512915,
+          "site_energy_fast_kwh": 26458.064653905985,
+          "delivered_energy_accurate_kwh": 9479.494524401212,
+          "delivered_energy_fast_kwh": 10324.986611698085,
+          "hourly_load_mbe": [
+            0.09043281961620361,
+            0.08258171394520834
+          ],
+          "hourly_load_rmse_kwh": [
+            0.15444993723480882,
+            0.06894269359657659
+          ]
+        },
+        {
+          "bldg_id": 13289,
+          "pooled_rmse_c": 0.1628780651992128,
+          "delivered_ratio": 0.07091050248614048,
+          "site_ratio": 0.03110938109317376,
+          "site_energy_accurate_kwh": 11076.103530389333,
+          "site_energy_fast_kwh": 11420.674256143662,
+          "delivered_energy_accurate_kwh": 7075.391224075949,
+          "delivered_energy_fast_kwh": 7577.110771061203,
+          "hourly_load_mbe": [
+            0.09847184804301759,
+            0.05089276011457423
+          ],
+          "hourly_load_rmse_kwh": [
+            0.06447044932046171,
+            0.08318703231789806
+          ]
+        },
+        {
+          "bldg_id": 13486,
+          "pooled_rmse_c": 0.15261385448309553,
+          "delivered_ratio": 0.049832994486066325,
+          "site_ratio": 0.014466940620099546,
+          "site_energy_accurate_kwh": 19309.12337762851,
+          "site_energy_fast_kwh": 19588.46731895884,
+          "delivered_energy_accurate_kwh": 12085.017546943644,
+          "delivered_energy_fast_kwh": 12687.250159724501,
+          "hourly_load_mbe": [
+            0.13381176668514527,
+            0.048049932503151385
+          ],
+          "hourly_load_rmse_kwh": [
+            0.02659396931469122,
+            0.300840510313511
+          ]
+        },
+        {
+          "bldg_id": 13532,
+          "pooled_rmse_c": 0.14294804559709123,
+          "delivered_ratio": 0.09999525896452365,
+          "site_ratio": 0.05234733049151161,
+          "site_energy_accurate_kwh": 21536.58425765235,
+          "site_energy_fast_kwh": 22663.966951445964,
+          "delivered_energy_accurate_kwh": 7038.894130206179,
+          "delivered_energy_fast_kwh": 7742.750171580012,
+          "hourly_load_mbe": [
+            0.10839105423681589,
+            0.05238993223353659
+          ],
+          "hourly_load_rmse_kwh": [
+            0.12237896469801908,
+            0.04044496836678454
+          ]
+        },
+        {
+          "bldg_id": 18913,
+          "pooled_rmse_c": 0.22718316027130286,
+          "delivered_ratio": 0.044419923520266094,
+          "site_ratio": 0.009616789245394837,
+          "site_energy_accurate_kwh": 14182.82689898198,
+          "site_energy_fast_kwh": 14319.220156173407,
+          "delivered_energy_accurate_kwh": 8678.882754127742,
+          "delivered_energy_fast_kwh": 9064.398062307453,
+          "hourly_load_mbe": [
+            0.21420291916565395,
+            0.041176317969890845
+          ],
+          "hourly_load_rmse_kwh": [
+            0.03268876208664407,
+            0.1989365228790361
+          ]
+        },
+        {
+          "bldg_id": 30808,
+          "pooled_rmse_c": 0.10836554060543614,
+          "delivered_ratio": 0.05382440276805693,
+          "site_ratio": 0.02114276967975009,
+          "site_energy_accurate_kwh": 18186.582606860018,
+          "site_energy_fast_kwh": 18571.09733417861,
+          "delivered_energy_accurate_kwh": 16175.088737281932,
+          "delivered_energy_fast_kwh": 17045.703228286457,
+          "hourly_load_mbe": [
+            0.38196406302304825,
+            0.042301130813729146
+          ],
+          "hourly_load_rmse_kwh": [
+            0.08582382860858771,
+            0.24831553671254036
+          ]
+        },
+        {
+          "bldg_id": 32163,
+          "pooled_rmse_c": 0.3567246023628463,
+          "delivered_ratio": 0.1286659907427675,
+          "site_ratio": 0.06809864907775132,
+          "site_energy_accurate_kwh": 13655.213845491668,
+          "site_energy_fast_kwh": 14585.115461237456,
+          "delivered_energy_accurate_kwh": 13894.071287918247,
+          "delivered_energy_fast_kwh": 15681.765735628887,
+          "hourly_load_mbe": [
+            0.1045068194035317,
+            0.22066656922924696
+          ],
+          "hourly_load_rmse_kwh": [
+            0.2558203599540976,
+            0.3267241403701
+          ]
+        },
+        {
+          "bldg_id": 38003,
+          "pooled_rmse_c": 0.11049254405263775,
+          "delivered_ratio": 0.08902009986927618,
+          "site_ratio": 0.038569723655318695,
+          "site_energy_accurate_kwh": 16467.292101455354,
+          "site_energy_fast_kwh": 17102.4310071599,
+          "delivered_energy_accurate_kwh": 13408.16589760275,
+          "delivered_energy_fast_kwh": 14601.76216487117,
+          "hourly_load_mbe": [
+            0.09864886139857308,
+            0.07713860379889086
+          ],
+          "hourly_load_rmse_kwh": [
+            0.13522659528459735,
+            0.15766013007567745
+          ]
+        },
+        {
+          "bldg_id": 47659,
+          "pooled_rmse_c": 0.08150943325629648,
+          "delivered_ratio": 0.08651327468832665,
+          "site_ratio": 0.02410428381924132,
+          "site_energy_accurate_kwh": 19403.512236856062,
+          "site_energy_fast_kwh": 19871.220002903363,
+          "delivered_energy_accurate_kwh": 7266.488672372374,
+          "delivered_energy_fast_kwh": 7895.136402904939,
+          "hourly_load_mbe": [
+            0.12727173907442046,
+            0.05636815219993875
+          ],
+          "hourly_load_rmse_kwh": [
+            0.08417524190233511,
+            0.1193234137363621
+          ]
+        },
+        {
+          "bldg_id": 48767,
+          "pooled_rmse_c": 0.18374197219398605,
+          "delivered_ratio": 0.09306072959065559,
+          "site_ratio": 0.03281257975316981,
+          "site_energy_accurate_kwh": 10076.880768737183,
+          "site_energy_fast_kwh": 10407.529222624555,
+          "delivered_energy_accurate_kwh": 3145.7887285286133,
+          "delivered_energy_fast_kwh": 3438.538122743547,
+          "hourly_load_mbe": [
+            0.4009788433388187,
+            0.07650140945772393
+          ],
+          "hourly_load_rmse_kwh": [
+            0.08333793715072436,
+            0.39827400102114774
+          ]
+        },
+        {
+          "bldg_id": 49018,
+          "pooled_rmse_c": 0.1537534256980772,
+          "delivered_ratio": 0.0699350709673689,
+          "site_ratio": 0.05248267773621782,
+          "site_energy_accurate_kwh": 38902.53881212274,
+          "site_energy_fast_kwh": 40944.24821972008,
+          "delivered_energy_accurate_kwh": 52886.55167101949,
+          "delivered_energy_fast_kwh": 56585.17641535166,
+          "hourly_load_mbe": [
+            0.06397172683949401,
+            0.09122944496099403
+          ],
+          "hourly_load_rmse_kwh": [
+            0.40828909854411766,
+            0.4541648920650938
+          ]
+        },
+        {
+          "bldg_id": 54372,
+          "pooled_rmse_c": 0.27347155699912684,
+          "delivered_ratio": 0.09272985294041679,
+          "site_ratio": 0.07741867031572822,
+          "site_energy_accurate_kwh": 20418.195526999007,
+          "site_energy_fast_kwh": 21998.94507494582,
+          "delivered_energy_accurate_kwh": 17560.24008269464,
+          "delivered_energy_fast_kwh": 19188.598563161326,
+          "hourly_load_mbe": [
+            0.21632482790666285,
+            0.0684679096287303
+          ],
+          "hourly_load_rmse_kwh": [
+            0.1623857800736732,
+            0.2502858428387256
+          ]
+        },
+        {
+          "bldg_id": 58417,
+          "pooled_rmse_c": 0.06588272234554916,
+          "delivered_ratio": 0.08434809210270239,
+          "site_ratio": 0.03767855916538842,
+          "site_energy_accurate_kwh": 22899.325579270557,
+          "site_energy_fast_kwh": 23762.139172956595,
+          "delivered_energy_accurate_kwh": 17303.637712255455,
+          "delivered_energy_fast_kwh": 18763.166539720572,
+          "hourly_load_mbe": [
+            0.10834907686764324,
+            0.07837682628835434
+          ],
+          "hourly_load_rmse_kwh": [
+            0.11008306629869853,
+            0.22305430802509024
+          ]
+        },
+        {
+          "bldg_id": 142523,
+          "pooled_rmse_c": 0.1492157052285815,
+          "delivered_ratio": 0.07456381823459791,
+          "site_ratio": 0.0391036798296462,
+          "site_energy_accurate_kwh": 23337.336855062207,
+          "site_energy_fast_kwh": 24249.912603519162,
+          "delivered_energy_accurate_kwh": 13444.160092042064,
+          "delivered_energy_fast_kwh": 14446.608001461924,
+          "hourly_load_mbe": [
+            0.15463607475408928,
+            0.06328612887327893
+          ],
+          "hourly_load_rmse_kwh": [
+            0.07942537399817212,
+            0.1854129370069317
+          ]
+        },
+        {
+          "bldg_id": 213651,
+          "pooled_rmse_c": 0.13788407322329888,
+          "delivered_ratio": 0.06725136884957064,
+          "site_ratio": 0.03483358558414116,
+          "site_energy_accurate_kwh": 29074.40686549607,
+          "site_energy_fast_kwh": 30087.172705353467,
+          "delivered_energy_accurate_kwh": 20961.360873487607,
+          "delivered_energy_fast_kwh": 22371.04108517948,
+          "hourly_load_mbe": [
+            0.058076640797537576,
+            0.11090848356450589
+          ],
+          "hourly_load_rmse_kwh": [
+            0.1727901733447594,
+            0.18016268488661583
+          ]
+        },
+        {
+          "bldg_id": 462437,
+          "pooled_rmse_c": 0.0950941639957438,
+          "delivered_ratio": 0.04269972926745551,
+          "site_ratio": 0.0220273314219381,
+          "site_energy_accurate_kwh": 14466.280839429295,
+          "site_energy_fast_kwh": 14784.934401922237,
+          "delivered_energy_accurate_kwh": 17209.31464595903,
+          "delivered_energy_fast_kwh": 17944.14772221994,
+          "hourly_load_mbe": [
+            0.17668207458519802,
+            0.04134882098323669
+          ],
+          "hourly_load_rmse_kwh": [
+            0.028326882394942406,
+            0.19009161375535763
+          ]
+        }
+      ]
+    }
+  }
+}
