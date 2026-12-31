@@ -284,9 +284,12 @@ A latched call with no current solver request runs the full-duty fallback
 (variable speed at its top stage, the discrete modes at full duty through
 their staging lockouts). Cooling counts these dispatch-starved steps in
 `ideal_capacity_unsolved_steps`, so starvation is counted, never silent.
-An arrived zero or wrong-sign request is an authoritative off step. Heating
-engages from inside the thermostat deadband when a request arrives, and
-cooling keeps its latch gate; both are intentional.
+For non-forced ideal control, an arrived zero or wrong-sign request is an
+authoritative off step; during an active forced heating call only a strictly
+positive request is authoritative, and a zero or wrong-sign request takes the
+forced heat-pump full-duty fallback. Heating engages from inside the thermostat
+deadband when a request arrives, and cooling keeps its latch gate; both are
+intentional.
 
 OCHRE's own control law differs by resolution, and an earlier revision of
 this section cited it wrongly: OCHRE defaults `use_ideal_capacity` to true

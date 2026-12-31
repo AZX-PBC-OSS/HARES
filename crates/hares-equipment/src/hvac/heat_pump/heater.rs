@@ -4895,8 +4895,11 @@ impl HeatPumpHeaterCore {
         } else {
             self.hvac.pre_dse_capacity_w(requested_w)
         };
+        // Mirror the step's compressor gate: a zero external capacity ceiling
+        // turns the compressor off while the backup path and blower remain.
+        let effective_hp_on = control.hp_on && self.hvac.control.max_capacity_fraction > 0.0;
         let stage_capacity_w = self.stage_nominal_capacity_w(control.speed_index, 0.0);
-        let compressor_operating_point = if control.hp_on {
+        let compressor_operating_point = if effective_hp_on {
             let Ok(zone_id) = self.hvac.config.served_zone() else {
                 return false;
             };
@@ -4931,11 +4934,11 @@ impl HeatPumpHeaterCore {
                 .is_some_and(|step| step.discrete_defrosting);
         let forced_coil_delivers = compressor_ceiling_w.is_some_and(|capacity_w| capacity_w > 0.0)
             && !reverse_cycle_defrost;
-        let forced_fan_delivers = control.hp_on && self.full_indoor_fan_power_w() > 0.0;
+        let forced_fan_delivers = effective_hp_on && self.full_indoor_fan_power_w() > 0.0;
         if (forced_coil_delivers || forced_fan_delivers) && self.compressor_delivers() {
             return true;
         }
-        let defrost = if control.hp_on {
+        let defrost = if effective_hp_on {
             compressor_operating_point
                 .as_ref()
                 .map_or_else(StepDefrostDelivery::default, |point| {
@@ -4949,50 +4952,63 @@ impl HeatPumpHeaterCore {
                 .and_then(|point| point.defrost)
                 .is_some_and(|step| step.discrete_defrosting)
                 || self.compressor_load_fraction() > 0.0);
-        if control.hp_on && defrost_zone_heat_delivers && self.ctrl_power_limit_w > 0.0 {
+        if effective_hp_on && defrost_zone_heat_delivers && self.ctrl_power_limit_w > 0.0 {
             return true;
         }
         if !control.er_on {
             return false;
         }
-        let compressor_fan_heat_w = if control.hp_on {
-            self.staged_indoor_fan_power_w(stage_capacity_w)
-                * compressor_operating_point.map_or(0.0, |point| point.part_load_ratio)
-        } else {
-            0.0
-        };
         let mut backup_request_w = if has_ideal_request {
             gross_requested_w
         } else {
             self.backup_capacity_w
         };
-        if has_ideal_request && control.hp_on && control.er_on {
-            // With the compressor fully curtailed, only the residual above
-            // its available capacity reaches the unscaled backup element.
-            let Some(compressor_ceiling_w) = compressor_ceiling_w else {
-                return false;
-            };
-            if gross_requested_w <= compressor_ceiling_w {
-                return false;
+        let fan_heat_w = if effective_hp_on {
+            let compressor_fan_heat_w = self.staged_indoor_fan_power_w(stage_capacity_w)
+                * compressor_operating_point.map_or(0.0, |point| point.part_load_ratio);
+            if has_ideal_request {
+                // With the compressor fully curtailed, only the residual above
+                // its available capacity reaches the unscaled backup element.
+                let Some(compressor_ceiling_w) = compressor_ceiling_w else {
+                    return false;
+                };
+                if gross_requested_w <= compressor_ceiling_w {
+                    return false;
+                }
+                // ER residual is composed before load scaling, so the operating
+                // point's fan heat reduces backup demand even when the compressor
+                // is curtailed.
+                backup_request_w = (gross_requested_w
+                    - compressor_ceiling_w
+                    - compressor_fan_heat_w
+                    - defrost.zone_heat_w)
+                    .max(0.0);
             }
-            // ER residual is composed before load scaling, so the operating
-            // point's fan heat reduces backup demand even when the compressor
-            // is curtailed.
-            backup_request_w = (gross_requested_w
-                - compressor_ceiling_w
-                - compressor_fan_heat_w
-                - defrost.zone_heat_w)
-                .max(0.0);
-        }
-        let er_fan_plr = if has_ideal_request {
-            self.ideal_er_fan_plr(backup_request_w)
-        } else {
-            control.duty_cycle
-        };
-        let fan_heat_w = if control.hp_on {
             compressor_fan_heat_w
         } else {
-            self.er_only_fan_draw_w(er_fan_plr, stage_capacity_w)
+            // The step leaves the compressor off, derives the blower PLR
+            // against the backup capacity, and keeps the effective fan stage.
+            let er_fan_plr = if has_ideal_request {
+                self.ideal_part_load_ratio(
+                    gross_requested_w,
+                    self.backup_capacity_w,
+                    0.0,
+                    stage_capacity_w,
+                    control.speed_index,
+                )
+            } else {
+                control.duty_cycle
+            };
+            let fan_stage_capacity_w = if control.hp_on {
+                stage_capacity_w
+            } else {
+                self.er_only_fan_capacity_w(stage_capacity_w)
+            };
+            let fan_heat_w = self.staged_indoor_fan_power_w(fan_stage_capacity_w) * er_fan_plr;
+            if has_ideal_request {
+                backup_request_w = (gross_requested_w - fan_heat_w - defrost.zone_heat_w).max(0.0);
+            }
+            fan_heat_w
         };
         backup_request_w > 0.0
             && self.backup_or_fan_heat_survives_power_limit(

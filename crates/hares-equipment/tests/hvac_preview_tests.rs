@@ -1254,6 +1254,52 @@ fn heat_pump_generic_heating_override_engages_backup_as_capacity_allows() {
     }
 }
 
+/// A forced heating call with configured backup, a zero external capacity
+/// ceiling, and a power limit that sheds backup retains only the blower heat.
+/// Preview and the solved-request predicate must agree with the stepped
+/// delivery and fan telemetry.
+#[test]
+fn heat_pump_forced_heating_zero_capacity_ceiling_retains_fan_heat() {
+    let cfg =
+        ashp_heater_lockout_config("ashp_forced_zero_capacity_ceiling", 5_000.0, -100.0, 300.0);
+    let mut env = env_with_timestep(18.0, 300);
+    env.weather.outdoor_temp_c = 0.0;
+    let mut eq = initialized_ashp_heater(&cfg, &env);
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Heating,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 12_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .unwrap();
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 4_000.0,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 12_000.0);
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    let delivered_w = ports.thermal[0].sensible_gain_w;
+    let fan_heat_w = eq.telemetry().get(tk::FAN_KW).expect("fan telemetry");
+    assert!(
+        fan_heat_w > 1.0 && (delivered_w - fan_heat_w).abs() < 1e-6,
+        "the fixture must deliver the shed step's blower heat; got {delivered_w:.3} W with fan telemetry {fan_heat_w:.3} W"
+    );
+    assert_eq!(
+        (preview, has_delivery),
+        (true, true),
+        "preview and delivery predicate must agree with the committed {delivered_w:.3} W fan heat"
+    );
+}
+
 /// A forced heating call without a solver request uses the full-duty fallback
 /// for both the compressor and configured backup heat, across every forcing
 /// mode and a compressor-locked-out thermostat call.
