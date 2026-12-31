@@ -15,7 +15,7 @@ Portions of this repository are derived from NREL's OCHRE:
 - `crates/hares-physics/data/ASHRAE152_climate_data.csv`,
 - the example inputs and weather under `data/examples/`,
 - the HPXML sample documents in `tests/fixtures/hpxml/ochre_samples/`, and
-- the reference outputs and weather in `tests/fixtures/parity/`.
+- the reference outputs in `tests/fixtures/parity/`.
 
 ```text
 BSD 3-Clause License

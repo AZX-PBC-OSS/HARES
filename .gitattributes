@@ -1,0 +1,2 @@
+# cargo-about preserves upstream license text, including trailing whitespace.
+THIRD_PARTY_RUST_NOTICES.txt -whitespace

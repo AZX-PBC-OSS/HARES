@@ -726,7 +726,7 @@ def test_strict_envelope_lut_accepts_the_iso_foundation_wall_and_rejects_a_lut_m
 # ---------------------------------------------------------------------------
 
 
-def _build_fixture(hpxml: Path, schedule: Path, weather: Path) -> Dwelling:
+def _build_fixture(hpxml: Path | str, schedule: Path | str, weather: Path | str) -> Dwelling:
     """Build a dwelling from a fixture's own HPXML, schedule and weather."""
     return Dwelling.from_hpxml(
         str(hpxml),

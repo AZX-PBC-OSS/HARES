@@ -102,17 +102,17 @@ Rust's everyday build profiles are **debug** and **release**. Criterion
 benchmarks use the separate **bench** profile described below.
 
 **Debug** is the default when you run `cargo build` or `cargo nextest run`. It
-compiles quickly and enables extra runtime validation (energy balance checks,
-temperature bounds) so that physics bugs surface immediately during
-development. The root `Cargo.toml`'s `[profile.dev]` trades a little compile
-time for a lot of test run time: workspace crates build at `opt-level = 1`
-while their dependencies, which change rarely, build at `opt-level = 2`, with
-debug assertions and overflow checks left explicitly enabled.
+compiles quickly and enables debug assertions and overflow checks alongside
+the engine's unconditional runtime invariants (energy balance, temperature
+bounds), so physics bugs surface immediately during development. The root
+`Cargo.toml`'s `[profile.dev]` trades a little compile time for a lot of test
+run time: workspace crates build at `opt-level = 1` while their dependencies,
+which change rarely, build at `opt-level = 2`.
 
 **Release** is enabled with the `--release` flag. It takes longer to
-compile but produces optimised binaries. Runtime validation is disabled
-unless you explicitly re-enable it (see [Feature Flags](#feature-flags)
-below).
+compile but produces optimised binaries. The same physics, conservation,
+non-finite and wiring checks run in release; only debug-only assertions and
+overflow checks are profile-specific.
 
 The root `Cargo.toml`'s `[profile.release]` adds `strip = "symbols"`,
 `lto = "thin"` and `codegen-units = 1`. Two consequences for the local
@@ -128,8 +128,8 @@ build witnesses that setting with
 which aborts the step if a release build cannot catch a panic.
 
 ```bash
-cargo build              # debug: fast compile, lightly optimised, validation enabled
-cargo build --release    # release: slower compile, fully optimised, validation disabled
+cargo build              # debug: fast compile, lightly optimised, debug assertions on
+cargo build --release    # release: slower compile, fully optimised, runtime invariants on
 ```
 
 The same applies to Python builds via Maturin:
