@@ -505,6 +505,16 @@ without the feature across the whole `hares-core` package and fails unless the
 feature adds at least one non-ignored test and every feature-added test is
 selected by those four targets.
 
+The residual-attribution study's heavy annual arm pairs are excluded from the
+standing lane by a second explicit feature, `residual-study`. Select them with
+both features and the ignored-test override:
+
+```bash
+cargo nextest run -p hares-core --test bestest_strict_b8 \
+  --features experimental-scriptf,residual-study --run-ignored only \
+  -E 'test(arms_) | test(arm_registry_is_exactly_the_study_cases)'
+```
+
 ### nextest vs cargo test
 
 | Feature | `cargo test` | `cargo nextest run` |

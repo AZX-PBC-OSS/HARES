@@ -1,5 +1,7 @@
 //! The residual-attribution study's arms: one changed factor per run,
-//! the annual delta recorded, no production number moved.
+//! the annual delta recorded, no production number moved. This module is
+//! compiled only with both `experimental-scriptf` and `residual-study`, and
+//! its heavy annual arms run only under `--run-ignored only`.
 //!
 //! Arm structure (the study's own contract):
 //!

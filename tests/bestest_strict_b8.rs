@@ -11,6 +11,10 @@
 //! every unrelated gate run. The residual rows and passing witnesses share
 //! that explicit selection so the whole strict surface runs together:
 //! `cargo nextest -p hares-core --test bestest_strict_b8 --run-ignored only`.
+//! The residual-attribution study's annual arm pairs additionally require
+//! the explicit `residual-study` feature, keeping them out of the standing
+//! `experimental-scriptf` lane:
+//! `cargo nextest -p hares-core --test bestest_strict_b8 --features experimental-scriptf,residual-study --run-ignored only -E 'test(arms_) | test(arm_registry_is_exactly_the_study_cases)'`.
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
@@ -39,7 +43,7 @@ mod cases;
 #[path = "bestest/reference_bands.rs"]
 mod reference_bands;
 
-#[cfg(feature = "experimental-scriptf")]
+#[cfg(all(feature = "experimental-scriptf", feature = "residual-study"))]
 #[path = "bestest_strict_b8/residual_arms.rs"]
 mod residual_arms;
 use cases::{BestestCase, extended_cases, in_depth_cases};
