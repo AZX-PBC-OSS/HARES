@@ -1250,9 +1250,14 @@ the references' differing scopes.
   resistance. Outdoor fenestration then replaces the static boundary
   exterior film with the site-average combined film (DOE-2 convection at
   the terrain- and height-corrected annual local wind plus linearised
-  glass radiation at the site mean ambient) for the RC baseline, while the
-  runtime solver tracks the live film (D-026); the rated Step-1 film stays
-  the rating decomposition and the inter-zone exterior face film. Design-day
+  radiation at the programmatically supplied Boundary emittance, defaulting
+  to the 0.84 glass value; HPXML and synthetic windows currently always use
+  that default) for the RC baseline, while the runtime solver tracks the
+  live film (D-026); the rated Step-1 film stays the rating decomposition
+  and the inter-zone exterior face film. The experimental ScriptF window
+  interior-LWR split divides the interior film into that same assembled
+  series (glass, interior film, and baseline exterior film) rather than
+  the rated 1/U. Design-day
   sizing therefore uses the site-average baseline `u_base` instead of the
   NFRC 5.5 m/s rated `U` because the sizing API takes no design-day wind
   speed; DC-gain autosizing skips windows as before.
@@ -1274,10 +1279,17 @@ the references' differing scopes.
   `crates/hares-core/src/dwelling/conversions.rs`
   (`window_boundary_input_carries_eplus_r_glass_and_film_resistances`),
   `crates/hares-core/src/dwelling/envelope_lut.rs`
-  (`site_type_and_storey_height_move_outdoor_film_baselines`), and
+  (`site_type_and_storey_height_move_outdoor_film_baselines`,
+  `outdoor_window_site_baseline_film_uses_programmatic_boundary_emittance`),
+  `crates/hares-core/src/dwelling/solver_builder.rs`
+  (`high_u_window_lwr_split_matches_assembled_resistance`), and
   `tests/structural_envelope_oracle.rs` (site-baseline window UA).
-  Each fails if the exterior film is absorbed into the glass or frozen at
-  the NFRC rating value in the RC baseline.
+  `outdoor_window_site_baseline_film_uses_programmatic_boundary_emittance`
+  pins the programmatic Boundary contract by setting `Boundary.emittance`
+  directly. Together they fail if the exterior film is absorbed into the
+  glass or frozen at the NFRC rating value, if the baseline ignores a
+  programmatically supplied Boundary emittance, or if the ScriptF split falls
+  back to the rated 1/U.
 
 ## D-024: A leap-year EPW keeps its February 29
 
@@ -1341,7 +1353,9 @@ the references' differing scopes.
 - **HARES behavior:** outdoor window and skylight boundaries solve the
   exterior glass skin against the zone-side resistance (interior film plus
   glass) and the live combined exterior film (DOE-2 convection at the live
-  wind plus exact linearised glass longwave) with the shared allocation-free
+  wind plus exact linearised longwave at the programmatically supplied
+  Boundary emittance, defaulting to the 0.84 glass value; HPXML and synthetic
+  windows currently always use the default) with the shared allocation-free
   bracketed safeguarded-Newton solve in `hares_physics::scalar_solver` in the
   signed cube-root coordinate `y = cbrt(T_s - T_ext)`, using separate
   residual-only bracket-endpoint and derivative-carrying interior hooks with
@@ -3698,7 +3712,8 @@ the references' differing scopes.
   Woodbury conductance residual (D-023, D-026); design-day sizing uses that
   site-average baseline `u_base` instead of the NFRC 5.5 m/s rated `U`
   because the sizing API takes no design-day wind speed. The `T_sky`
-  estimation, exterior LWR emissivity 0.9, and the checkpoint, snapshot, and
+  estimation, the opaque-surface default exterior LWR emissivity 0.9, and the
+  checkpoint, snapshot, and
   fleet envelope versions (`40`, `9`, `3`) are unchanged. The ground models
   (`D-018`, `D-043`, `D-048`) and the declared assembly-R film convention
   (`D-059`) are unchanged.

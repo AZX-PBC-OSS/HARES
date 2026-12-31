@@ -903,7 +903,7 @@ mod tests {
             );
             let expected_r_ext = if is_fenestration {
                 let h_rad = hares_physics::constants::linearised_h_rad(
-                    hares_envelope::EMISSIVITY_WINDOW,
+                    bd.emittance.unwrap_or(hares_envelope::EMISSIVITY_WINDOW),
                     10.0 + hares_physics::constants::CELSIUS_TO_KELVIN,
                 );
                 1.0 / (1.0 / expected_r_ext + h_rad)
