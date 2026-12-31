@@ -25,6 +25,9 @@
 #[path = "support/denver_offset.rs"]
 mod denver_offset;
 
+#[path = "support/ochre_hold.rs"]
+mod ochre_hold;
+
 #[cfg(test)]
 mod tests {
     use super::denver_offset::denver_offset;
@@ -104,20 +107,23 @@ mod tests {
             // directory removed once the columns are parsed.
             let output_dir = tempfile::tempdir().expect("temp dir");
             let csv_path = output_dir.path().join("hares_opaque_loads_summer_24h.csv");
+            // The OCHRE reference's zero-order hold of the weather, generated
+            // on demand by the shared helper and kept alive for the run: this
+            // test compares against OCHRE output, so it reads the held file
+            // instead of asking the engine for an override.
+            let mut held_weather =
+                super::ochre_hold::HeldWeatherFiles::new().expect("held-weather temp dir");
+            let weather_path = held_weather
+                .path(&super::ochre_hold::denver_hourly_epw(), 60)
+                .expect("the 60 s OCHRE hold of the Denver weather generates")
+                .to_path_buf();
             let denver = denver_offset();
             let config = DwellingConfig {
                 hpxml: InputSource::Path(examples_dir().join("BEopt_example.xml")),
                 schedule: Some(InputSource::Path(
                     examples_dir().join("BEopt_example_schedule.csv"),
                 )),
-                weather: WeatherInput::Path(
-                    // The OCHRE reference's zero-order hold of the weather,
-                    // prepared by the Python adapter's hold_weather and
-                    // committed: this test compares against OCHRE output, so it
-                    // reads the held file instead of asking the engine for an
-                    // override.
-                    project_root().join("tests/fixtures/ochre_hold/USA_CO_Denver_60s.epw"),
-                ),
+                weather: WeatherInput::Path(weather_path),
                 defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
                 settings: DwellingSettings::new(
                     SimulationConfig {

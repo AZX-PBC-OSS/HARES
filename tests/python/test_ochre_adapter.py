@@ -2,39 +2,29 @@
 
 The engine carries no per-field resampling overrides; OCHRE comparisons read
 weather this adapter has already held. These tests pin the hold's shape and
-keep the committed held-weather fixtures byte-identical to what the adapter
-generates, so the committed data cannot drift from the adapter.
+its exact bytes against the pinned SHA-256 digests, so the adapter and the
+Rust held-weather helper cannot drift apart.
 """
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
+
+import pytest
 
 from hares.adapters.ochre import hold_weather
 
 ROOT = Path(__file__).resolve().parents[2]
-PARITY_ROOT = ROOT / "tests" / "fixtures" / "parity"
-HOLD_ROOT = ROOT / "tests" / "fixtures" / "ochre_hold"
 DENVER_EPW = ROOT / "data" / "examples" / "USA_CO_Denver.epw"
 
-# Every committed held file: the file, the hourly source it is held from,
-# and the held step. Discovery, not a list, so a file committed without the
-# adapter generating it fails the byte-equality check.
-def _committed_held_files() -> list[tuple[Path, Path, int]]:
-    files: list[tuple[Path, Path, int]] = []
-    for case in sorted(PARITY_ROOT.iterdir()):
-        source = case / "weather.epw"
-        held = case / "weather_ochre_hold_60s.epw"
-        if source.is_file() and held.is_file():
-            files.append((held, source, 60))
-    for held in sorted(HOLD_ROOT.glob("USA_CO_Denver_*s.epw")):
-        time_res_s = int(held.stem.rsplit("_", 1)[1].removesuffix("s"))
-        files.append((held, DENVER_EPW, time_res_s))
-    return files
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def test_hold_weather_holds_each_hour(tmp_path: Path) -> None:
-    """cz4a's weather held at 900 s: header lines 1 to 7 byte-equal to the
+def test_hold_weather_holds_each_hour() -> None:
+    """Denver's weather held at 900 s: header lines 1 to 7 byte-equal to the
     source, four records per hour, and minutes 15, 30, 45, 60. The hour's
     value occupies the records stamped from coverage start plus 30 minutes
     to the next hour's coverage start plus 30 minutes: the block's second
@@ -42,12 +32,10 @@ def test_hold_weather_holds_each_hour(tmp_path: Path) -> None:
     the block's first half carries the previous hour's record (the file's
     first half hour carries the first record's value, OCHRE's own
     backfill of the first row)."""
-    source = PARITY_ROOT / "cz4a_ashp_hpwh" / "weather.epw"
+    source = DENVER_EPW
     source_lines = source.read_text(encoding="utf-8").splitlines()
 
-    held_path = tmp_path / "weather_ochre_hold_900s.epw"
-    held_path.write_text(hold_weather(source, 900), encoding="utf-8")
-    held_lines = held_path.read_text(encoding="utf-8").splitlines()
+    held_lines = hold_weather(source, 900).splitlines()
 
     # Header lines 1 to 7 byte-equal.
     assert held_lines[:7] == source_lines[:7]
@@ -64,10 +52,10 @@ def test_hold_weather_holds_each_hour(tmp_path: Path) -> None:
     # 8760 hourly records held four times.
     assert len(held_lines) == 8 + len(source_lines[8:]) * 4
 
-    # The block's second half (minutes 30 and 45) carries the hour's own
-    # record in every field but the minute; the first half (minutes 15
-    # and 30... the block's earlier halves) carries the previous hour's
-    # record, the file's first half hour the first record's value.
+    # The block's second half (minutes 45 and 60) carries the hour's own
+    # record in every field but the minute; the first half (minutes 15 and
+    # 30) carries the previous hour's record, the file's first half hour
+    # the first record's value.
     for hour, source_line in enumerate(source_lines[8:]):
         source_fields = source_line.split(",")
         previous_fields = (
@@ -82,27 +70,28 @@ def test_hold_weather_holds_each_hour(tmp_path: Path) -> None:
             assert held_fields[5:] == value_source[5:]
 
 
+def test_hold_weather_60s_matches_the_pinned_digest() -> None:
+    assert (
+        _sha256(hold_weather(DENVER_EPW, 60))
+        == "fc3e0812268fef232aa77c765ccc3041755ec39472f1c22c88036750a680caaf"
+    )
+
+
+def test_hold_weather_900s_matches_the_pinned_digest() -> None:
+    assert (
+        _sha256(hold_weather(DENVER_EPW, 900))
+        == "bd3bf42c5a2cfd7b97fe3738bb6e90d5b84f3a45793f1437d5271862a40f410c"
+    )
+
+
+def test_hold_weather_is_deterministic() -> None:
+    assert hold_weather(DENVER_EPW, 900) == hold_weather(DENVER_EPW, 900)
+
+
 def test_hold_weather_rejects_a_non_hourly_source(tmp_path: Path) -> None:
     """A source that is not hourly (here: one already held at 900 s) is an
     error, not a second hold compounding the first."""
-    source = PARITY_ROOT / "cz4a_ashp_hpwh" / "weather.epw"
     once = tmp_path / "once.epw"
-    once.write_text(hold_weather(source, 900), encoding="utf-8")
-    try:
+    once.write_text(hold_weather(DENVER_EPW, 900), encoding="utf-8")
+    with pytest.raises(ValueError, match="must be hourly"):
         hold_weather(once, 900)
-    except ValueError as err:
-        assert "must be hourly" in str(err)
-    else:
-        msg = "holding an already-held file must fail"
-        raise AssertionError(msg)
-
-
-def test_committed_held_weather_matches_the_adapter() -> None:
-    """Every committed held file is byte-identical to what the adapter
-    generates from its hourly source, so the committed data cannot drift."""
-    missing = [str(held) for held, _, _ in _committed_held_files() if not held.exists()]
-    assert not missing, f"committed held files absent: {missing}"
-    for held, source, time_res_s in _committed_held_files():
-        expected = hold_weather(source, time_res_s)
-        actual = held.read_text(encoding="utf-8")
-        assert actual == expected, f"{held} does not match hold_weather({source}, {time_res_s})"

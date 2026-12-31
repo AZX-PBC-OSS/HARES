@@ -27,6 +27,10 @@ use crate::weather::{
     WeatherError, WeatherMeta, WeatherTimeSeries,
 };
 
+#[cfg(test)]
+#[path = "../../../tests/support/ochre_hold.rs"]
+mod ochre_hold;
+
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
 const EXPECTED_RECORDS_LEAP: usize = 8784;
 
@@ -1695,37 +1699,6 @@ mod tests {
         lines.join("\n")
     }
 
-    /// Repeats every data record `per_hour` times with the minute field at
-    /// each sub-interval's end, and rewrites the DATA PERIODS header to the
-    /// sub-hourly record count: test input in the shape the Python adapter's
-    /// OCHRE hold produces.
-    fn hold_epw_records(epw: &str, per_hour: u32) -> String {
-        let mut out = Vec::new();
-        for line in epw.lines() {
-            if line.starts_with("DATA PERIODS") {
-                let fields: Vec<&str> = line.split(',').collect();
-                let rewritten = format!(
-                    "DATA PERIODS,{},{},{}",
-                    fields[1],
-                    per_hour,
-                    fields[3..].join(",")
-                );
-                out.push(rewritten);
-            } else if line.contains(',') && !line.is_empty() && out.len() >= 8 {
-                let fields: Vec<&str> = line.split(',').collect();
-                for sub in 1..=per_hour {
-                    let mut held = fields.to_vec();
-                    let minute = (sub * (60 / per_hour)).to_string();
-                    held[4] = minute.as_str();
-                    out.push(held.join(","));
-                }
-            } else {
-                out.push(line.to_string());
-            }
-        }
-        out.join("\n")
-    }
-
     #[test]
     fn parses_real_tmy3_fixture() {
         let mut fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1843,7 +1816,7 @@ mod tests {
                 fields[6] = "14.5".to_string();
             }
         });
-        let held = hold_epw_records(&epw, 4);
+        let held = super::ochre_hold::hold_weather_text(&epw, 900).expect("the 900 s hold");
         let parsed = parse_epw_str(&held).expect("the held file parses");
         assert_eq!(parsed.meta.source_step_secs, 900);
         assert_eq!(
@@ -1851,25 +1824,41 @@ mod tests {
             crate::weather::RecordLabel::IntervalEnd
         );
         assert_eq!(parsed.len(), 8760 * 4);
-        // Each hour's four records carry the hour's value, in source order.
+        // The OCHRE phase keeps each hour's value in the block's second half
+        // (minutes 45 and 60), while the first half (minutes 15 and 30)
+        // carries the previous hour's value, backfilled from hour 0.
         for hour in 0..12 {
-            let value = if hour % 2 == 0 { 12.5 } else { 14.5 };
+            let own = if hour % 2 == 0 { 12.5 } else { 14.5 };
+            let previous = if hour == 0 {
+                own
+            } else if hour % 2 == 0 {
+                14.5
+            } else {
+                12.5
+            };
             for sub in 0..4 {
+                let expected = if sub < 2 { previous } else { own };
                 let got = parsed.dry_bulb_c[hour * 4 + sub];
-                assert!((got - value).abs() < 1e-12, "hour {hour} sub {sub}: {got}");
+                assert!(
+                    (got - expected).abs() < 1e-12,
+                    "hour {hour} sub {sub}: got {got}, expected {expected}"
+                );
             }
         }
     }
 
     #[test]
     fn subhourly_epw_header_fields_equal_hourly() {
-        // The committed held 900 s Denver file (the Python adapter's OCHRE
-        // hold of the oracles' shared weather) and its hourly source parse
-        // to equal header fields, and the held file's records are the
-        // source's, each repeated four times.
-        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let source_path = manifest.join("data/examples/USA_CO_Denver.epw");
-        let held_path = manifest.join("tests/fixtures/ochre_hold/USA_CO_Denver_900s.epw");
+        // The 900 s hold of the shared Denver weather, generated on demand by
+        // the shared helper, and its hourly source parse to equal header
+        // fields, and the held file's records follow the source's values with
+        // OCHRE's 30-minute phase.
+        let source_path = super::ochre_hold::denver_hourly_epw();
+        let mut held_files = super::ochre_hold::HeldWeatherFiles::new().expect("temp dir");
+        let held_path = held_files
+            .path(&source_path, 900)
+            .expect("the 900 s hold")
+            .to_path_buf();
         let source = parse_epw(&source_path).expect("the hourly source parses");
         let held = parse_epw(&held_path).expect("the held file parses");
 
@@ -1963,13 +1952,143 @@ mod tests {
         }
     }
 
+    fn held_weather_sha256(source: &str, time_res_s: u32) -> String {
+        use sha2::{Digest, Sha256};
+
+        let held = super::ochre_hold::hold_weather_text(source, time_res_s)
+            .unwrap_or_else(|err| panic!("the {time_res_s} s hold generates: {err}"));
+        Sha256::digest(held.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    }
+
+    #[test]
+    fn subhourly_held_weather_60s_matches_python_sha256() {
+        let source_path = super::ochre_hold::denver_hourly_epw();
+        let source = fs::read_to_string(&source_path).expect("the Denver EPW reads");
+        assert_eq!(
+            held_weather_sha256(&source, 60),
+            "fc3e0812268fef232aa77c765ccc3041755ec39472f1c22c88036750a680caaf"
+        );
+    }
+
+    #[test]
+    fn subhourly_held_weather_900s_matches_python_sha256() {
+        let source_path = super::ochre_hold::denver_hourly_epw();
+        let source = fs::read_to_string(&source_path).expect("the Denver EPW reads");
+        assert_eq!(
+            held_weather_sha256(&source, 900),
+            "bd3bf42c5a2cfd7b97fe3738bb6e90d5b84f3a45793f1437d5271862a40f410c"
+        );
+    }
+
+    #[test]
+    fn subhourly_held_weather_is_deterministic() {
+        let source = build_synthetic_epw(4, |row, fields| {
+            fields[6] = format!("{}.0", 10 + row);
+        });
+        let first = super::ochre_hold::hold_weather_text(&source, 900).expect("first hold");
+        let second = super::ochre_hold::hold_weather_text(&source, 900).expect("second hold");
+        assert_eq!(first, second);
+        assert!(!first.is_empty(), "the held file must carry data records");
+    }
+
+    #[test]
+    fn subhourly_held_weather_applies_ochre_phase_on_synthetic_epw() {
+        let source = build_synthetic_epw(3, |row, fields| {
+            fields[5] = format!("flag{row}");
+            fields[6] = format!("{}.0", 11 + row);
+        });
+        let held = super::ochre_hold::hold_weather_text(&source, 900).expect("the 900 s hold");
+        let source_lines: Vec<&str> = source.lines().collect();
+        let held_lines: Vec<&str> = held.lines().collect();
+
+        assert_eq!(held_lines[..7], source_lines[..7]);
+        assert_eq!(held_lines[7], "DATA PERIODS,1,4,Data,Sunday, 1/ 1,12/31");
+        assert_eq!(held_lines.len(), 8 + 3 * 4);
+        for block in 0..3 {
+            let own_fields: Vec<&str> = source_lines[8 + block].split(',').collect();
+            let previous_fields: Vec<&str> = source_lines[8 + block.saturating_sub(1)]
+                .split(',')
+                .collect();
+            for sub in 0..4 {
+                let fields: Vec<&str> = held_lines[8 + block * 4 + sub].split(',').collect();
+                let minute = (sub + 1) * 15;
+                let value_source = if minute > 30 {
+                    &own_fields
+                } else {
+                    &previous_fields
+                };
+                assert_eq!(fields[..4], own_fields[..4]);
+                assert_eq!(fields[4], minute.to_string());
+                assert_eq!(fields[5..], value_source[5..]);
+            }
+        }
+    }
+
+    #[test]
+    fn subhourly_held_weather_rejects_non_hourly_source() {
+        let source = build_synthetic_epw(2, |_, _| {});
+        let once = super::ochre_hold::hold_weather_text(&source, 900).expect("the first hold");
+        let err = super::ochre_hold::hold_weather_text(&once, 900)
+            .expect_err("holding an already-held file must fail");
+        assert!(
+            err.to_string().contains("must be hourly"),
+            "the error names the hourly requirement: {err}"
+        );
+    }
+
+    #[test]
+    fn subhourly_held_weather_rejects_non_dividing_steps() {
+        let source = build_synthetic_epw(1, |_, _| {});
+        for time_res_s in [0, 7, 50, 420, 7200] {
+            let err = super::ochre_hold::hold_weather_text(&source, time_res_s)
+                .expect_err("a step that does not divide the hour in whole minutes must fail");
+            assert!(
+                err.to_string().contains("time_res_s"),
+                "the error names the step: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn subhourly_held_weather_temp_file_is_removed_on_drop() {
+        let source = build_synthetic_epw(2, |_, _| {});
+        let (_source_dir, source_path) = write_temp_epw(&source);
+        let mut held_files =
+            super::ochre_hold::HeldWeatherFiles::new().expect("the held-weather temp dir");
+        let held_path = held_files
+            .path(&source_path, 900)
+            .expect("the 900 s hold")
+            .to_path_buf();
+        assert!(held_path.is_file(), "the held weather file is written");
+        let held_dir = held_path
+            .parent()
+            .expect("the held file lives in its temporary directory")
+            .to_path_buf();
+        assert!(held_dir.is_dir());
+
+        drop(held_files);
+
+        assert!(
+            !held_path.exists(),
+            "dropping the guard removes the held weather file"
+        );
+        assert!(
+            !held_dir.exists(),
+            "dropping the guard removes its temporary directory"
+        );
+    }
+
     /// Sub-hourly 900-second EPW records tag `StampConvention::EpwClosingMinute`
     /// at parse time so `record_stamp_datetime`, `record_interval_start`,
     /// `find_stamp`, `file_year`, and `WeatherYear::Actual` addressing resolve
     /// closing minutes 15/30/45 inside `hour - 1` and minute 60 at `hour`.
     #[test]
     fn subhourly_900s_epw_resolves_closing_minutes_through_public_api() {
-        let epw = hold_epw_records(&build_synthetic_epw(8760, |_, _| {}), 4);
+        let epw = super::ochre_hold::hold_weather_text(&build_synthetic_epw(8760, |_, _| {}), 900)
+            .expect("the 900 s hold");
         let series = parse_epw_str(&epw).expect("900 s EPW parses");
         assert_eq!(series.meta.source_step_secs, 900);
         assert_eq!(

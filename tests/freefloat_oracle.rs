@@ -12,9 +12,14 @@
 mod denver_offset;
 
 #[cfg(feature = "observe")]
+#[path = "support/ochre_hold.rs"]
+mod ochre_hold;
+
+#[cfg(feature = "observe")]
 #[cfg(test)]
 mod tests {
     use super::denver_offset::denver_offset;
+    use super::ochre_hold::{HeldWeatherFiles, denver_hourly_epw};
     use chrono::{Duration, TimeZone};
     use hares_core::DwellingSettings;
     use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
@@ -40,6 +45,7 @@ mod tests {
         scenario: &str,
         csv_path: PathBuf,
         hpxml_path: PathBuf,
+        weather_path: PathBuf,
     ) -> DwellingConfig {
         // Both HARES and OCHRE treat timestamps as local time internally --
         // .hour() is used directly for schedule evaluation regardless of offset.
@@ -67,13 +73,7 @@ mod tests {
             schedule: Some(InputSource::Path(
                 examples_dir().join("BEopt_example_schedule.csv"),
             )),
-            weather: WeatherInput::Path(
-                // The OCHRE reference's zero-order hold of the weather, prepared
-                // by the Python adapter's hold_weather and committed: this test
-                // compares against OCHRE output, so it reads the held file
-                // instead of asking the engine for an override.
-                project_root().join("tests/fixtures/ochre_hold/USA_CO_Denver_60s.epw"),
-            ),
+            weather: WeatherInput::Path(weather_path),
             defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(
                 SimulationConfig {
@@ -127,6 +127,7 @@ mod tests {
         dwelling: Dwelling,
         n_steps: usize,
         _files: tempfile::TempDir,
+        _held_weather: HeldWeatherFiles,
     }
 
     /// Builds the equipment-free BEopt dwelling for `scenario`. Its windows
@@ -150,7 +151,21 @@ mod tests {
         )
         .expect("write fixed-window HPXML");
 
-        let config = beopt_freefloat_config(scenario, files.path().join("output.csv"), hpxml_path);
+        // The OCHRE reference's zero-order hold of the weather, generated on
+        // demand by the shared helper and kept alive with the run: this test
+        // compares against OCHRE output, so it reads the held file instead of
+        // asking the engine for an override.
+        let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+        let weather_path = held_weather
+            .path(&denver_hourly_epw(), 60)
+            .expect("the 60 s OCHRE hold of the Denver weather generates")
+            .to_path_buf();
+        let config = beopt_freefloat_config(
+            scenario,
+            files.path().join("output.csv"),
+            hpxml_path,
+            weather_path,
+        );
         let n_steps = (config.settings.sim_config.duration.num_seconds()
             / config.settings.sim_config.time_res.num_seconds()) as usize;
         let mut dwelling = Dwelling::from_config(config).expect("Dwelling::from_config");
@@ -181,6 +196,7 @@ mod tests {
             dwelling,
             n_steps,
             _files: files,
+            _held_weather: held_weather,
         }
     }
 
@@ -275,6 +291,7 @@ mod tests {
             mut dwelling,
             n_steps,
             _files,
+            _held_weather,
         } = build_freefloat_dwelling(scenario);
 
         dwelling.enable_observer(n_steps);

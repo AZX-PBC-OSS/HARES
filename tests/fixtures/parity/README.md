@@ -21,11 +21,15 @@ Each fixture directory is identified by climate/equipment mix and holds:
 - `building.xml`
 - `schedule.csv`
 - `weather.epw`
-- `weather_ochre_hold_<time_res>s.epw`: the Python adapter's zero-order hold
-  of `weather.epw` onto the fixture's step; HARES reads this held file to
-  match the stepped weather in OCHRE's reference
 - `reference_output.parquet`: OCHRE output (ballpark reference only)
 - `config.toml`
+
+The test harness generates the zero-order-held weather on demand from the
+shared hourly Denver weather file at the fixture's step (`[simulation]
+time_res`), through the shared Rust helper matching the Python adapter's
+`hold_weather` bytes and OCHRE's 30-minute phase. No held EPW is committed:
+HARES reads the generated held file to match the stepped weather in OCHRE's
+reference.
 
 The 13 complete fixtures are:
 

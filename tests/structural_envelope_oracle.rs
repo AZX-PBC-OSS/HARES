@@ -1620,7 +1620,8 @@ mod tests {
         use hares_physics::infiltration::{TerrainClass, terrain_wind_speed_for_class};
 
         let unused_csv = std::env::temp_dir().join("beopt_roof_wiring_unused.csv");
-        let config = super::beopt_config::beopt_config(unused_csv);
+        let (_held_weather, weather_path) = super::beopt_config::beopt_held_weather();
+        let config = super::beopt_config::beopt_config(unused_csv, weather_path.clone());
         let dwelling = Dwelling::from_config(config).expect("the BEopt dwelling builds");
         let solver_config = dwelling.thermal_solver().config();
 
@@ -1638,8 +1639,8 @@ mod tests {
         assert_eq!(roofs[0].azimuth_deg, 0.0, "Roof1 North azimuth");
         assert_eq!(roofs[1].azimuth_deg, 180.0, "Roof2 South azimuth");
 
-        let weather = hares_input::parse_weather(super::beopt_config::beopt_weather_path())
-            .expect("the shared BEopt weather parses");
+        let weather =
+            hares_input::parse_weather(&weather_path).expect("the shared BEopt weather parses");
         let n = weather.len().max(1) as f64;
         let avg_wind_m_s = weather.wind_speed_m_s.iter().sum::<f64>() / n;
         let avg_ambient_c = weather.dry_bulb_c.iter().sum::<f64>() / n;

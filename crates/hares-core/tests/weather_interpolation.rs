@@ -12,6 +12,9 @@ use chrono::{DateTime, Duration};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, SimulationConfig, resample_weather};
 use hares_input::FirstHour;
 
+#[path = "../../../tests/support/ochre_hold.rs"]
+mod ochre_hold;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -87,7 +90,11 @@ fn dry_bulb_bits(batch: &RecordBatch) -> Vec<u64> {
 /// step on. No record wraps to the file's end and no record lags.
 #[test]
 fn subhourly_epw_record_covers_the_step() {
-    let weather = cz4a_dir().join("weather_ochre_hold_60s.epw");
+    let mut held_weather = ochre_hold::HeldWeatherFiles::new().expect("held-weather temp dir");
+    let weather = held_weather
+        .path(&ochre_hold::denver_hourly_epw(), 60)
+        .expect("the 60 s OCHRE hold of the Denver weather generates")
+        .to_path_buf();
     let site = resolved_site(&cz4a_dir().join("building.xml"), &weather);
     let cfg = config(60, 86_400, "1995-01-01T00:00:00-07:00");
     let batch = resample_weather(

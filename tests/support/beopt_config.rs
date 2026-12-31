@@ -13,8 +13,11 @@ use hares_input::{DefaultsSource, InputSource, WeatherInput};
 
 #[path = "denver_offset.rs"]
 mod denver_offset;
+#[path = "ochre_hold.rs"]
+mod ochre_hold;
 
 use denver_offset::denver_offset;
+use ochre_hold::{HeldWeatherFiles, denver_hourly_epw};
 
 pub fn examples_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples")
@@ -24,19 +27,25 @@ pub fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-/// The zero-order-held Denver weather file the BEopt config reads, so a test
-/// that recomputes construction-time weather averages parses the same file.
-pub fn beopt_weather_path() -> PathBuf {
-    project_root().join("tests/fixtures/ochre_hold/USA_CO_Denver_60s.epw")
+/// Generates the OCHRE-held Denver weather the BEopt config reads at the
+/// 1-minute step, returning the guard that removes its temporary file when
+/// dropped and the file's path.
+pub fn beopt_held_weather() -> (HeldWeatherFiles, PathBuf) {
+    let mut held = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let path = held
+        .path(&denver_hourly_epw(), 60)
+        .expect("the 60 s OCHRE hold of the Denver weather generates")
+        .to_path_buf();
+    (held, path)
 }
 
-pub fn beopt_config(csv_path: PathBuf) -> DwellingConfig {
+pub fn beopt_config(csv_path: PathBuf, weather_path: PathBuf) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Path(examples_dir().join("BEopt_example.xml")),
         schedule: Some(InputSource::Path(
             examples_dir().join("BEopt_example_schedule.csv"),
         )),
-        weather: WeatherInput::Path(beopt_weather_path()),
+        weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig {
