@@ -163,7 +163,10 @@ types → physics → envelope
 HARES is BSD-3-Clause; see [LICENSE](LICENSE).
 
 Third-party data and code HARES redistributes keep their own licenses,
-collected once in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The
+collected in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), with the
+generated Rust crate notices in
+[THIRD_PARTY_RUST_NOTICES.txt](THIRD_PARTY_RUST_NOTICES.txt). Both files
+ship in the wheel under `dist-info/licenses/` alongside `LICENSE`. The
 optional Python extras (such as `pybamm`, `resstock`, `helics`, and
 `notebook`) are not bundled with HARES; if installed, they are separate
 works under their own licenses.

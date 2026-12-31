@@ -5,10 +5,11 @@ one whose file name, ``dist-info/WHEEL`` metadata, or archive contents
 disagree with the abi3 packaging contract. ``verify-interpreters`` installs
 and smokes the identical wheel in isolated locked environments per Python
 version. These tests pin the accepted shapes and each rejection: a file
-name or metadata tag that differs, a missing extension, stub, type marker
-or packaged defaults file, an unexpected defaults entry, an
-interpreter-specific extension, a top-level ``defaults/`` entry, a mutated
-wheel between runs, and missing or ambiguous wheel artifacts.
+name or metadata tag that differs, a missing extension, stub, type marker,
+packaged defaults file, notice file or required attribution, an unexpected
+defaults entry, an interpreter-specific extension, a top-level ``defaults/``
+entry, a ``vendors/`` leak, a mutated wheel between runs, and missing or
+ambiguous wheel artifacts.
 """
 
 from __future__ import annotations
@@ -31,11 +32,42 @@ smoke_wheel: ModuleType = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(smoke_wheel)
 
 _TAG = "cp312-abi3-manylinux_2_28_x86_64"
+_DIST_INFO = "hares_py-0.1.0.dist-info"
+_LICENSES_PREFIX = f"{_DIST_INFO}/licenses/"
+_NOTICE_TEXT = {
+    "LICENSE": (
+        "BSD 3-Clause License\n\n"
+        "Redistribution and use in source and binary forms, with or without modification.\n"
+    ),
+    "THIRD_PARTY_NOTICES.md": (
+        "# Third-party notices\n\n"
+        "HARES is BSD-3-Clause; see LICENSE.\n"
+        "OCHRE: Copyright (c) 2020 Alliance for Sustainable Energy, LLC\n"
+        "OpenStudio-HPXML: Alliance for Energy Innovation, LLC\n"
+        "PyBaMM and battery parameter sets\n"
+        "NREL Data License for the EVI-Pro-derived vehicle mapping\n"
+        "tzf-dist ODbL-1.0 timezone-boundary-builder polygons\n"
+    ),
+    "THIRD_PARTY_RUST_NOTICES.txt": (
+        "Third-party Rust license notices\n\n"
+        "MIT License\n"
+        "Apache License 2.0\n"
+        "BSD 3-Clause: Redistribution and use in source and binary forms\n"
+        "Open Database License (ODbL)\n"
+        "tzf-rs\n"
+        "tzf-dist\n"
+    ),
+}
+_NOTICE_MEMBERS = {
+    f"{_LICENSES_PREFIX}{name}": text.encode("utf-8")
+    for name, text in _NOTICE_TEXT.items()
+}
 _MEMBERS = {
     smoke_wheel.EXTENSION_MEMBER: b"",
     smoke_wheel.STUB_MEMBER: b"",
     smoke_wheel.TYPE_MARKER_MEMBER: b"",
     f"{smoke_wheel.DEFAULTS_PREFIX}envelope.csv": b"",
+    **_NOTICE_MEMBERS,
 }
 
 
@@ -105,6 +137,61 @@ def test_audit_rejects_a_missing_member(tmp_path, member):
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 
     with pytest.raises(smoke_wheel.WheelCheckError, match="wheel is missing"):
+        smoke_wheel.audit(wheel, _TAG)
+
+
+@pytest.mark.parametrize("filename", smoke_wheel.NOTICE_FILES)
+def test_audit_rejects_a_missing_notice_file(tmp_path, filename):
+    member = f"{_LICENSES_PREFIX}{filename}"
+    members = {name: content for name, content in _MEMBERS.items() if name != member}
+    wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
+
+    with pytest.raises(smoke_wheel.WheelCheckError, match="wheel is missing notice file"):
+        smoke_wheel.audit(wheel, _TAG)
+
+
+@pytest.mark.parametrize(
+    ("filename", "attribution"),
+    [
+        ("LICENSE", "BSD 3-Clause License"),
+        ("LICENSE", "Redistribution and use in source and binary forms"),
+        ("THIRD_PARTY_NOTICES.md", "HARES is BSD-3-Clause"),
+        ("THIRD_PARTY_NOTICES.md", "Alliance for Sustainable Energy"),
+        ("THIRD_PARTY_NOTICES.md", "Alliance for Energy Innovation"),
+        ("THIRD_PARTY_NOTICES.md", "PyBaMM"),
+        ("THIRD_PARTY_NOTICES.md", "NREL Data License"),
+        ("THIRD_PARTY_NOTICES.md", "EVI-Pro"),
+        ("THIRD_PARTY_NOTICES.md", "ODbL-1.0"),
+        ("THIRD_PARTY_NOTICES.md", "timezone-boundary-builder"),
+        ("THIRD_PARTY_RUST_NOTICES.txt", "MIT License"),
+        ("THIRD_PARTY_RUST_NOTICES.txt", "Apache License"),
+        (
+            "THIRD_PARTY_RUST_NOTICES.txt",
+            "BSD 3-Clause: Redistribution and use in source and binary forms",
+        ),
+        ("THIRD_PARTY_RUST_NOTICES.txt", "Open Database License (ODbL)"),
+        ("THIRD_PARTY_RUST_NOTICES.txt", "tzf-rs"),
+        ("THIRD_PARTY_RUST_NOTICES.txt", "tzf-dist"),
+    ],
+)
+def test_audit_rejects_a_missing_required_attribution(tmp_path, filename, attribution):
+    original = _NOTICE_TEXT[filename]
+    missing = original.replace(attribution, "")
+    assert missing != original, "the fixture notice must carry the attribution under test"
+    members = dict(_MEMBERS)
+    members[f"{_LICENSES_PREFIX}{filename}"] = missing.encode("utf-8")
+    wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
+
+    with pytest.raises(smoke_wheel.WheelCheckError, match="missing required attribution"):
+        smoke_wheel.audit(wheel, _TAG)
+
+
+def test_audit_rejects_a_vendors_directory(tmp_path):
+    members = dict(_MEMBERS)
+    members["vendors/OCHRE/ochre/__init__.py"] = b""
+    wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
+
+    with pytest.raises(smoke_wheel.WheelCheckError, match="vendored entries"):
         smoke_wheel.audit(wheel, _TAG)
 
 
@@ -215,6 +302,7 @@ def test_audit_accepts_exact_defaults_tree_match(tmp_path):
         smoke_wheel.TYPE_MARKER_MEMBER: b"",
         f"{smoke_wheel.DEFAULTS_PREFIX}ev/": b"",
         **{f"{smoke_wheel.DEFAULTS_PREFIX}{rel}": b"data" for rel in defaults_files},
+        **_NOTICE_MEMBERS,
     }
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 
@@ -234,6 +322,7 @@ def test_audit_rejects_a_missing_defaults_file(tmp_path):
         smoke_wheel.TYPE_MARKER_MEMBER: b"",
         f"{smoke_wheel.DEFAULTS_PREFIX}envelope/Envelope Materials.csv": b"data",
         f"{smoke_wheel.DEFAULTS_PREFIX}pv/standard_440.toml": b"data",
+        **_NOTICE_MEMBERS,
     }
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 
@@ -253,6 +342,7 @@ def test_audit_rejects_an_unexpected_defaults_file(tmp_path):
         smoke_wheel.TYPE_MARKER_MEMBER: b"",
         f"{smoke_wheel.DEFAULTS_PREFIX}ev/vehicle_mapping.csv": b"data",
         f"{smoke_wheel.DEFAULTS_PREFIX}stale/leftover.csv": b"data",
+        **_NOTICE_MEMBERS,
     }
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 
@@ -270,6 +360,7 @@ def test_main_audit_forwards_defaults_dir(tmp_path, capsys):
         smoke_wheel.STUB_MEMBER: b"",
         smoke_wheel.TYPE_MARKER_MEMBER: b"",
         f"{smoke_wheel.DEFAULTS_PREFIX}pv/standard_440.toml": b"data",
+        **_NOTICE_MEMBERS,
     }
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 

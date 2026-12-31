@@ -220,9 +220,9 @@ incremental state on: run the build through `make` (which pins
 | Target | What it runs |
 |--------|--------------|
 | `make check` | `lint` + `test` — the full pre-PR gate |
-| `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension, installs every gate's deps) |
+| `make install` | `uv sync --locked --all-extras --all-groups` (builds the extension and installs every Python gate dependency; install the Rust tools below separately) |
 | `make dev` | `uv sync --locked --all-extras --all-groups --reinstall-package hares-py` (rebuild after Rust edits) |
-| `make lint` | version sync, workspace lint policy, domain guards, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, ruff, pyright, `PYTHONPATH=python uv run --no-sync pyright --verifytypes hares --ignoreexternal` |
+| `make lint` | version sync, workspace lint policy, domain guards including `check-rust-notices`, docs guards, `cargo fmt --check`, clippy, warning-free rustdoc, ruff, pyright, `PYTHONPATH=python uv run --no-sync pyright --verifytypes hares --ignoreexternal` |
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
 | `make test-scriptf` | the `experimental-scriptf`-gated tests in the four `hares-core` targets (fails if the feature adds no executable tests, adds one outside those targets, or ignores one) |
@@ -231,6 +231,7 @@ incremental state on: run the build through `make` (which pins
 | `make check-version` | `python3 scripts/check_version_sync.py` |
 | `make check-numeric-changes` | `python3 scripts/check_numeric_changes.py` (the numeric-change ledger and the golden manifests agree in both directions: every ledger name has a manifest, and every manifest there is recognized and named by the ledger) |
 | `make check-workspace-lints` | `python3 scripts/check_workspace_lints.py` (every member inherits the root `unsafe_code` policy) |
+| `make check-rust-notices` | regenerates the Rust notice bundle with `cargo-about` and diffs it against `THIRD_PARTY_RUST_NOTICES.txt` |
 | `make deny` | `cargo deny` across licenses, advisories, bans and sources (root `--all-features`, `tools/panic_hook_gate` and `fuzz`) |
 | `make bench` | `cargo bench --workspace --locked` |
 | `make fuzz-quick` | locked preflight, the deterministic checkpoint reachability tests, then a 30 s libFuzzer run per target |
@@ -248,6 +249,15 @@ all four checks — licenses, advisories, bans and sources — against the root
 workspace (`--all-features`), the separate `tools/panic_hook_gate` workspace,
 and the standalone `fuzz` workspace, all governed by the shared `deny.toml`.
 It is the same command CI runs, so a local run reproduces the gate exactly.
+
+`make check-rust-notices` regenerates the Rust crate notice bundle with
+[cargo-about](https://embarkstudios.github.io/cargo-about/) and diffs it
+against the committed `THIRD_PARTY_RUST_NOTICES.txt`; the bundle ships in the
+wheel under `dist-info/licenses/` alongside `LICENSE` and
+`THIRD_PARTY_NOTICES.md`. Install the pinned generator locally with
+`cargo install cargo-about --version 0.9.3 --locked --features cli`. The
+`about.toml` accepted license list mirrors `deny.toml`, and a dependency
+change that stales the bundle fails the check instead of shipping.
 
 `deny.toml` allows a permissive licence set (MIT, NCSA, Apache-2.0, the LLVM
 exception, BSD-2/3-Clause, ISC, Zlib, CC0-1.0, Unicode-3.0) with a single

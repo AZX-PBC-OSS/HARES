@@ -1,0 +1,25 @@
+Third-party Rust license notices
+================================
+
+This file lists the Rust crates compiled into the HARES Python extension
+and the license text that applies to each license family. It is generated
+by cargo-about; do not edit it by hand.
+
+License overview
+----------------
+{{#each overview}}
+{{{name}}} ({{{id}}}): {{{count}}} crate(s)
+{{/each}}
+
+License texts
+-------------
+{{#each licenses}}
+
+{{{name}}} ({{{id}}})
+{{#each used_by}}
+- {{{crate.name}}} {{{crate.version}}}
+{{/each}}
+
+{{{text}}}
+========================================================================
+{{/each}}

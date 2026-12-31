@@ -2,7 +2,7 @@
   "kind": "dwelling",
   "features": [],
   "defaults_dir": "python/hares/defaults",
-  "defaults_digest": "b61a4e66db9b7c9f562f05b0c2544cfe360e3524b8c075bf141993bd2a93df81",
+  "defaults_digest": "7bcfb27bd188d972393e56e4fb81d6725d3de24eaea57e31d715ed608beca5dc",
   "git_head": "447ce4713c2b601fddbe54edc2f93a94af701a5e",
   "git_dirty": false,
   "metrics": [

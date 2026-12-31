@@ -58,6 +58,9 @@ uv run maturin build --release
 ```
 
 The wheel lands in `target/wheels/` and can be installed with `uv pip install`.
+It declares `license = "BSD-3-Clause"` under PEP 639 and ships `LICENSE`,
+`THIRD_PARTY_NOTICES.md`, and `THIRD_PARTY_RUST_NOTICES.txt` under
+`dist-info/licenses/`.
 
 ## How it works
 
@@ -2721,6 +2724,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-31: Refreshed the golden `defaults_digest` values after removing
+  the unused EV CSVs from `python/hares/defaults/ev/` and adding
+  `python/hares/defaults/README.md`. No frame digest, metric value, health
+  record, or resolved model changed; the digest tracks the defaults tree
+  bytes, not numeric output.
 
 - 2026-12-30: Warm-up diagnostics name every failing zone and check, and the
   daily peak HVAC load counts total sensible delivery (convective plus

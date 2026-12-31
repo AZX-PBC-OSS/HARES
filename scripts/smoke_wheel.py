@@ -2,10 +2,11 @@
 """Audit and smoke a built abi3 wheel from outside the source tree.
 
 ``audit`` inspects the wheel archive alone: the platform tag in its file
-name and ``dist-info/WHEEL``, the packed extension, stub, type marker and
-defaults tree, and the SHA-256 of the artifact. It needs only the standard
-library, so CI can run it with the system interpreter before any virtual
-environment exists.
+name and ``dist-info/WHEEL``, the packed extension, stub, type marker,
+defaults tree, license notices under ``dist-info/licenses/`` with their
+required attributions, and the SHA-256 of the artifact. It needs only the
+standard library, so CI can run it with the system interpreter before any
+virtual environment exists.
 
 ``smoke`` imports the wheel from an isolated virtual environment and runs
 the shipped Python surface end to end: the interpreter version, the
@@ -48,6 +49,39 @@ DEFAULTS_PREFIX: Final[str] = "hares/defaults/"
 TOP_LEVEL_DEFAULTS_PREFIX: Final[str] = "defaults/"
 SUPPORTED_PYTHONS: Final[tuple[str, ...]] = ("3.12", "3.13")
 
+# PEP 639 license notices shipped in the wheel's dist-info/licenses/ and the
+# attributions each file must carry. The entries keep the audit independent
+# of the source tree: the wheel archive alone proves the notices shipped.
+NOTICE_FILES: Final[tuple[str, ...]] = (
+    "LICENSE",
+    "THIRD_PARTY_NOTICES.md",
+    "THIRD_PARTY_RUST_NOTICES.txt",
+)
+REQUIRED_NOTICE_CONTENT: Final[dict[str, tuple[str, ...]]] = {
+    "LICENSE": (
+        "BSD 3-Clause License",
+        "Redistribution and use in source and binary forms",
+    ),
+    "THIRD_PARTY_NOTICES.md": (
+        "HARES is BSD-3-Clause",
+        "Alliance for Sustainable Energy",
+        "Alliance for Energy Innovation",
+        "PyBaMM",
+        "NREL Data License",
+        "EVI-Pro",
+        "ODbL-1.0",
+        "timezone-boundary-builder",
+    ),
+    "THIRD_PARTY_RUST_NOTICES.txt": (
+        "MIT License",
+        "Apache License",
+        "Redistribution and use in source and binary forms",
+        "Open Database License (ODbL)",
+        "tzf-rs",
+        "tzf-dist",
+    ),
+}
+
 # Committed fixtures the smoke run loads. They live in the repository, not
 # in the OCHRE submodule, so the wheel CI checkout needs no submodule.
 SMOKE_HPXML = Path("tests/fixtures/hpxml/ochre_samples/base.xml")
@@ -77,13 +111,17 @@ def _sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _wheel_metadata_text(wheel: zipfile.ZipFile) -> str:
+def _wheel_metadata_member(wheel: zipfile.ZipFile) -> str:
     members = [name for name in wheel.namelist() if name.endswith(".dist-info/WHEEL")]
     _require(
         len(members) == 1,
         f"expected exactly one .dist-info/WHEEL, found {members}",
     )
-    return wheel.read(members[0]).decode("utf-8")
+    return members[0]
+
+
+def _wheel_metadata_text(wheel: zipfile.ZipFile) -> str:
+    return wheel.read(_wheel_metadata_member(wheel)).decode("utf-8")
 
 
 def _wheel_tags(metadata: str) -> list[str]:
@@ -118,6 +156,7 @@ def audit(
     )
     with zipfile.ZipFile(wheel_path) as wheel:
         members = wheel.namelist()
+        metadata_member = _wheel_metadata_member(wheel)
         tags = _wheel_tags(_wheel_metadata_text(wheel))
         _require(
             tags == [expected_tag],
@@ -125,6 +164,25 @@ def audit(
         )
         for member in (EXTENSION_MEMBER, STUB_MEMBER, TYPE_MARKER_MEMBER):
             _require(member in members, f"wheel is missing {member}")
+        licenses_prefix = f"{metadata_member[:-len('WHEEL')]}licenses/"
+        for filename in NOTICE_FILES:
+            notice_member = f"{licenses_prefix}{filename}"
+            _require(notice_member in members, f"wheel is missing notice file {notice_member}")
+            notice_text = wheel.read(notice_member).decode("utf-8")
+            for attribution in REQUIRED_NOTICE_CONTENT[filename]:
+                _require(
+                    attribution in notice_text,
+                    f"{notice_member} is missing required attribution {attribution!r}",
+                )
+        vendors_entries = [
+            name
+            for name in members
+            if name == "vendors" or name.startswith("vendors/")
+        ]
+        _require(
+            not vendors_entries,
+            f"wheel carries vendored entries: {vendors_entries[:10]}",
+        )
         default_files = {
             name[len(DEFAULTS_PREFIX) :]
             for name in members
