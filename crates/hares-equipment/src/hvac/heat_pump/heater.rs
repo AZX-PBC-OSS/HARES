@@ -212,7 +212,8 @@ struct HeatPumpHeaterCore {
     /// deliver), so a zero reading cannot distinguish "the solve requested
     /// no heat" from "no signal arrived"; this flag carries the
     /// distinction, and an arrived zero (or wrong-sign) request is
-    /// authoritative. Per-step bookkeeping, not checkpoint state: it clears
+    /// authoritative outside an active forced heating call. Per-step
+    /// bookkeeping, not checkpoint state: it clears
     /// at every step's end, so a restore always finds it false.
     ideal_capacity_signal_arrived: bool,
 
@@ -2089,10 +2090,11 @@ impl HeatPumpHeaterCore {
         }
         // An arrived zero, wrong-sign, or zero-after-DSE request is an
         // authoritative off step even while the thermostat's heating call
-        // remains latched. Rest the staging before defrost and cycle
-        // bookkeeping so a request that authorizes no heat cannot accumulate
-        // frost or advance compressor on-time, on-cycles, speed dwell, or the
-        // defrost event clock.
+        // remains latched, except that an arrived zero/wrong-sign request
+        // never suppresses an active forced heating call. Rest the staging
+        // before defrost and cycle bookkeeping so a request that authorizes
+        // no heat cannot accumulate frost or advance compressor on-time,
+        // on-cycles, speed dwell, or the defrost event clock.
         if self.ideal_request_holds_off()
             && matches!(
                 self.operating_mode,
@@ -2198,14 +2200,13 @@ impl HeatPumpHeaterCore {
         let dynamic_held_off = dynamic_delivery
             .as_ref()
             .is_some_and(|delivery| delivery.held_off);
-        // A positive arrived request with no feasible coil, fan, backup,
-        // defrost, or loop-pump work is an off step on the static path too. Standby
-        // crankcase and pan-heater draw does not make the compressor call
-        // active. Restore the speculative defrost/startup advances just as
-        // for a dynamic-duct hold-off.
-        let ideal_request_has_no_solution = self.use_ideal
-            && self.ideal_capacity_signal_arrived
-            && self.ideal_capacity_w > f64::EPSILON
+        // An arrived request or active forced ideal call with no feasible
+        // coil, fan, backup, defrost, or loop-pump work is an off step on the
+        // static path too. Standby crankcase and pan-heater draw does not make
+        // the compressor call active. Restore the speculative defrost/startup
+        // advances just as for a dynamic-duct hold-off.
+        let ideal_heating_has_no_solution = self.use_ideal
+            && (self.ideal_capacity_signal_arrived || self.forced_heating_call_active())
             && matches!(
                 self.operating_mode,
                 OperatingMode::HeatingHP | OperatingMode::HeatingHPAndER | OperatingMode::HeatingER
@@ -2218,7 +2219,7 @@ impl HeatPumpHeaterCore {
             && step.fuel_w <= 0.0
             && step.pump_w <= 0.0;
         let heating_held_off =
-            self.ideal_request_holds_off() || dynamic_held_off || ideal_request_has_no_solution;
+            self.ideal_request_holds_off() || dynamic_held_off || ideal_heating_has_no_solution;
         if heating_held_off {
             self.defrost_cycle_tracker = pre_step_defrost_cycle_tracker;
             self.hvac.runtime.startup = pre_step_startup;
@@ -2919,9 +2920,10 @@ impl HeatPumpHeaterCore {
         // Derive PLR from the solver's ideal capacity request; a step with no
         // request keeps the committed thermostat duty.
         let steady_capacity_w = (stage_capacity_w * cap_ratio).max(0.0);
-        // An arrived zero or wrong-sign request suppresses every active
-        // heating component, not just the PLR-derived coil output. Direct
-        // equipment callers need not run the sequential staging refresh, so
+        // Outside a forced heating call, an arrived zero or wrong-sign request
+        // suppresses every active heating component, not just the PLR-derived
+        // coil output. Direct equipment callers need not run the sequential
+        // staging refresh, so
         // the loop pump and supplemental heat cannot key off the committed
         // thermostat mode alone.
         let ideal_request_holds_off = self.ideal_request_holds_off();
@@ -3058,13 +3060,15 @@ impl HeatPumpHeaterCore {
                 // Without a continuous element, preserve the bracket's duty.
                 self.hvac.runtime.duty_cycle.clamp(0.0, 1.0)
             }
-        } else if self.use_ideal && self.ideal_capacity_signal_arrived {
-            // An arrived ideal request is authoritative: derive PLR from
-            // biquadratic-corrected capacity at current conditions. A zero or
-            // wrong-sign request clamps to zero rather than falling through to
-            // the committed thermostat duty. When ER is also on, HP runs at
-            // full available capacity first; ER fills the residual. Do not
-            // inflate the denominator with ER rated capacity.
+        } else if self.has_authoritative_ideal_request() {
+            // An authoritative arrived ideal request derives PLR from
+            // biquadratic-corrected capacity at current conditions. Outside a
+            // forced heating call a zero or wrong-sign request clamps to zero
+            // rather than falling through to the committed thermostat duty; a
+            // forced heating call treats such a request as non-authoritative
+            // and reaches the full-duty fallback instead. When ER is also on,
+            // HP runs at full available capacity first; ER fills the residual.
+            // Do not inflate the denominator with ER rated capacity.
             let hp_denominator = if er_on && !hp_on_control {
                 self.backup_capacity_w
             } else {
@@ -3464,7 +3468,7 @@ impl HeatPumpHeaterCore {
         // uses continuous residual fill, which this branch matches.
         let mut er_capacity_w;
         let mut er_stages_on: u8 = 0;
-        if er_on && self.use_ideal {
+        if er_on && self.has_authoritative_ideal_request() {
             let residual_w = if let Some(dynamic_er_w) = dynamic_er_override {
                 dynamic_er_w.max(0.0)
             } else {
@@ -3486,8 +3490,8 @@ impl HeatPumpHeaterCore {
                     .clamp(1, self.er_stages.max(1))
             };
         } else if er_on {
-            // Direct-step fallback before any control pass selects ideal routing:
-            // all stages energize together at full rated capacity.
+            // Without an arrived solver request, forced and thermostat calls
+            // energize every backup stage at full rated capacity.
             er_capacity_w = self.backup_capacity_w;
             er_stages_on = self.er_stages;
         } else {
@@ -4819,9 +4823,9 @@ impl HeatPumpHeaterCore {
         requested_w: f64,
     ) -> bool {
         let control = self.forced_control(forced_mode);
-        // A zero request here means no solver request arrived: forced control
-        // uses the full-duty fallback. A positive solved request is the only
-        // case that should be inverted through the ideal operating point.
+        // A zero or wrong-sign request (arrived or not) does not size a forced
+        // call: forced control uses the full-duty fallback. A positive solved
+        // request is the only case inverted through the ideal operating point.
         let has_ideal_request = self.use_ideal && requested_w > f64::EPSILON;
         let mut static_fallback_fraction = None;
         if self.hvac.dynamic_ducts_active() {
@@ -4891,8 +4895,11 @@ impl HeatPumpHeaterCore {
         } else {
             self.hvac.pre_dse_capacity_w(requested_w)
         };
+        // Mirror the step's compressor gate: a zero external capacity ceiling
+        // turns the compressor off while the backup path and blower remain.
+        let effective_hp_on = control.hp_on && self.hvac.control.max_capacity_fraction > 0.0;
         let stage_capacity_w = self.stage_nominal_capacity_w(control.speed_index, 0.0);
-        let compressor_operating_point = if control.hp_on {
+        let compressor_operating_point = if effective_hp_on {
             let Ok(zone_id) = self.hvac.config.served_zone() else {
                 return false;
             };
@@ -4927,11 +4934,11 @@ impl HeatPumpHeaterCore {
                 .is_some_and(|step| step.discrete_defrosting);
         let forced_coil_delivers = compressor_ceiling_w.is_some_and(|capacity_w| capacity_w > 0.0)
             && !reverse_cycle_defrost;
-        let forced_fan_delivers = control.hp_on && self.full_indoor_fan_power_w() > 0.0;
+        let forced_fan_delivers = effective_hp_on && self.full_indoor_fan_power_w() > 0.0;
         if (forced_coil_delivers || forced_fan_delivers) && self.compressor_delivers() {
             return true;
         }
-        let defrost = if control.hp_on {
+        let defrost = if effective_hp_on {
             compressor_operating_point
                 .as_ref()
                 .map_or_else(StepDefrostDelivery::default, |point| {
@@ -4945,50 +4952,63 @@ impl HeatPumpHeaterCore {
                 .and_then(|point| point.defrost)
                 .is_some_and(|step| step.discrete_defrosting)
                 || self.compressor_load_fraction() > 0.0);
-        if control.hp_on && defrost_zone_heat_delivers && self.ctrl_power_limit_w > 0.0 {
+        if effective_hp_on && defrost_zone_heat_delivers && self.ctrl_power_limit_w > 0.0 {
             return true;
         }
         if !control.er_on {
             return false;
         }
-        let compressor_fan_heat_w = if control.hp_on {
-            self.staged_indoor_fan_power_w(stage_capacity_w)
-                * compressor_operating_point.map_or(0.0, |point| point.part_load_ratio)
-        } else {
-            0.0
-        };
         let mut backup_request_w = if has_ideal_request {
             gross_requested_w
         } else {
             self.backup_capacity_w
         };
-        if has_ideal_request && forced_mode == OperatingMode::HeatingHPAndER {
-            // With the compressor fully curtailed, only the residual above
-            // its available capacity reaches the unscaled backup element.
-            let Some(compressor_ceiling_w) = compressor_ceiling_w else {
-                return false;
-            };
-            if gross_requested_w <= compressor_ceiling_w {
-                return false;
+        let fan_heat_w = if effective_hp_on {
+            let compressor_fan_heat_w = self.staged_indoor_fan_power_w(stage_capacity_w)
+                * compressor_operating_point.map_or(0.0, |point| point.part_load_ratio);
+            if has_ideal_request {
+                // With the compressor fully curtailed, only the residual above
+                // its available capacity reaches the unscaled backup element.
+                let Some(compressor_ceiling_w) = compressor_ceiling_w else {
+                    return false;
+                };
+                if gross_requested_w <= compressor_ceiling_w {
+                    return false;
+                }
+                // ER residual is composed before load scaling, so the operating
+                // point's fan heat reduces backup demand even when the compressor
+                // is curtailed.
+                backup_request_w = (gross_requested_w
+                    - compressor_ceiling_w
+                    - compressor_fan_heat_w
+                    - defrost.zone_heat_w)
+                    .max(0.0);
             }
-            // ER residual is composed before load scaling, so the operating
-            // point's fan heat reduces backup demand even when the compressor
-            // is curtailed.
-            backup_request_w = (gross_requested_w
-                - compressor_ceiling_w
-                - compressor_fan_heat_w
-                - defrost.zone_heat_w)
-                .max(0.0);
-        }
-        let er_fan_plr = if has_ideal_request {
-            self.ideal_er_fan_plr(backup_request_w)
-        } else {
-            control.duty_cycle
-        };
-        let fan_heat_w = if control.hp_on {
             compressor_fan_heat_w
         } else {
-            self.er_only_fan_draw_w(er_fan_plr, stage_capacity_w)
+            // The step leaves the compressor off, derives the blower PLR
+            // against the backup capacity, and keeps the effective fan stage.
+            let er_fan_plr = if has_ideal_request {
+                self.ideal_part_load_ratio(
+                    gross_requested_w,
+                    self.backup_capacity_w,
+                    0.0,
+                    stage_capacity_w,
+                    control.speed_index,
+                )
+            } else {
+                control.duty_cycle
+            };
+            let fan_stage_capacity_w = if control.hp_on {
+                stage_capacity_w
+            } else {
+                self.er_only_fan_capacity_w(stage_capacity_w)
+            };
+            let fan_heat_w = self.staged_indoor_fan_power_w(fan_stage_capacity_w) * er_fan_plr;
+            if has_ideal_request {
+                backup_request_w = (gross_requested_w - fan_heat_w - defrost.zone_heat_w).max(0.0);
+            }
+            fan_heat_w
         };
         backup_request_w > 0.0
             && self.backup_or_fan_heat_survives_power_limit(
@@ -5000,8 +5020,10 @@ impl HeatPumpHeaterCore {
     }
 
     fn forced_control(&self, forced_mode: OperatingMode) -> HeaterControl {
+        if !self.hvac.has_served_zone_delivery() {
+            return HeaterControl::off();
+        }
         match forced_mode {
-            OperatingMode::Off => HeaterControl::off(),
             OperatingMode::HeatingHP => HeaterControl {
                 hp_on: true,
                 er_on: false,
@@ -5016,14 +5038,25 @@ impl HeatPumpHeaterCore {
                 speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
-            OperatingMode::HeatingHPAndER => HeaterControl {
+            // A generic heating call (including the safety monitor's freeze
+            // protection override) runs the compressor and engages backup
+            // whenever backup capacity is configured.
+            OperatingMode::Heating | OperatingMode::HeatingHPAndER => HeaterControl {
                 hp_on: true,
                 er_on: self.backup_capacity_w > 0.0,
                 speed_index: self.max_heating_speed_index(),
                 speed_frac: 0.0,
                 duty_cycle: 1.0,
             },
-            _ => HeaterControl::off(),
+            OperatingMode::Off
+            | OperatingMode::Cooling
+            | OperatingMode::Defrost
+            | OperatingMode::Standby
+            | OperatingMode::Charging
+            | OperatingMode::Discharging
+            | OperatingMode::HeatPumpWH
+            | OperatingMode::BackupElement
+            | OperatingMode::On => HeaterControl::off(),
         }
     }
 
@@ -5434,7 +5467,6 @@ impl HeatPumpHeaterCore {
     ) -> bool {
         if !self.use_ideal
             || self.hvac.has_control_error()
-            || solved_capacity_w <= 1.0
             || self.hvac.config.space_fraction <= 0.0
             || !self.hvac.has_served_zone_delivery()
             || self.hvac.control_forced_off
@@ -5442,7 +5474,17 @@ impl HeatPumpHeaterCore {
             return false;
         }
         if let Some(mode) = self.ctrl_mode_override {
+            // A positive request whose DSE inversion routes nothing to the
+            // served zone stays fail-closed, matching `ideal_request_holds_off`.
+            if solved_capacity_w > f64::EPSILON
+                && self.hvac.pre_dse_capacity_w(solved_capacity_w) <= f64::EPSILON
+            {
+                return false;
+            }
             return self.forced_mode_delivers(env, mode, solved_capacity_w);
+        }
+        if solved_capacity_w <= 1.0 {
+            return false;
         }
         let Ok(zone_id) = self.hvac.config.served_zone() else {
             return false;
@@ -5455,12 +5497,30 @@ impl HeatPumpHeaterCore {
         self.heating_delivers(env, zone.temperature_c, setpoint, solved_capacity_w)
     }
 
+    /// Whether an active mode override forces a heating call that bypasses
+    /// thermostat, lockout, and ER eligibility gates.
+    fn forced_heating_call_active(&self) -> bool {
+        self.ctrl_mode_override
+            .is_some_and(|mode| self.forced_mode_has_call(mode))
+    }
+
+    /// Whether an arrived ideal-capacity request is authoritative this step.
+    /// Non-forced operation honors any arrived request; an active forced
+    /// heating call treats only a strictly positive request as authoritative
+    /// and falls back to full-duty forced delivery for zero/wrong-sign ones.
+    fn has_authoritative_ideal_request(&self) -> bool {
+        self.use_ideal
+            && self.ideal_capacity_signal_arrived
+            && (!self.forced_heating_call_active() || self.ideal_capacity_w > f64::EPSILON)
+    }
+
     /// Whether the current solver request authoritatively suppresses all
-    /// heating work: an arrived zero/wrong-sign request, or a positive
-    /// request whose DSE inversion fails closed to zero.
+    /// heating work: an arrived zero/wrong-sign request outside a forced
+    /// heating call, or a positive request whose DSE inversion fails closed
+    /// to zero.
     fn ideal_request_holds_off(&self) -> bool {
         self.use_ideal
-            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w <= f64::EPSILON)
+            && ((self.has_authoritative_ideal_request() && self.ideal_capacity_w <= f64::EPSILON)
                 || (self.ideal_capacity_w > f64::EPSILON
                     && self.hvac.pre_dse_capacity_w(self.ideal_capacity_w) <= f64::EPSILON))
     }

@@ -142,6 +142,16 @@ fn ashp_heater_lockout_config(
     .unwrap()
 }
 
+/// Build and initialize an ASHP heater in a fresh registry for the given
+/// config and environment.
+fn initialized_ashp_heater(cfg: &EquipmentConfig, env: &EnvironmentState) -> Box<dyn Equipment> {
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(cfg, env).unwrap();
+    eq
+}
+
 /// Drive a unit to its first accumulating-to-defrosting transition through the
 /// real control and step entry points, leaving it at the start of that event.
 fn enter_discrete_defrost(eq: &mut dyn Equipment, env: &mut EnvironmentState, request_w: f64) {
@@ -1125,9 +1135,10 @@ fn ideal_hvac_forced_off_cannot_be_rearmed_by_a_late_ideal_capacity() {
     );
 }
 
-/// The heat-pump preview mirrors the committing pass's forced-mode branch,
-/// which maps only the HP/ER heating modes to a call: `Heating` and `On` land
-/// Off, and `HeatingER` delivers only with backup capacity configured.
+/// The heat-pump preview mirrors the committing pass's forced-mode branch:
+/// generic `Heating` engages the compressor and configured backup like
+/// `HeatingHPAndER`, `On` lands Off, and `HeatingER` delivers only with backup
+/// capacity configured.
 #[test]
 fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
     let cfg = ashp_heater_preview_config("ashp_forced");
@@ -1137,7 +1148,7 @@ fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
     for (override_mode, expected_call) in [
         (OperatingMode::HeatingHP, true),
         (OperatingMode::HeatingHPAndER, true),
-        (OperatingMode::Heating, false),
+        (OperatingMode::Heating, true),
         (OperatingMode::On, false),
         (OperatingMode::HeatingER, false),
     ] {
@@ -1167,6 +1178,612 @@ fn heat_pump_preview_matches_the_committing_pass_for_forced_modes() {
             eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0),
             expected_call,
             "ideal delivery must match the forced {override_mode:?} commit ({mode:?})"
+        );
+    }
+}
+
+/// A generic `Heating` override drives the compressor, and also engages the
+/// backup element when backup capacity is configured. A unit with no backup
+/// capacity runs compressor-only. This is the freeze-protection override path
+/// the safety monitor dispatches.
+#[test]
+fn heat_pump_generic_heating_override_engages_backup_as_capacity_allows() {
+    for (backup_capacity_w, expected_mode) in [
+        (0.0, OperatingMode::HeatingHP),
+        (5_000.0, OperatingMode::HeatingHPAndER),
+    ] {
+        let cfg = ashp_heater_lockout_config(
+            &format!("ashp_generic_heating_{backup_capacity_w}"),
+            backup_capacity_w,
+            -100.0,
+            0.0,
+        );
+        let mut env = env_with_timestep(23.0, 300);
+        env.weather.outdoor_temp_c = 5.0;
+        let mut eq = initialized_ashp_heater(&cfg, &env);
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 15_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            eq.preview_hvac_call(&env),
+            "generic Heating must preview a call with backup {backup_capacity_w} W"
+        );
+        assert!(
+            eq.ideal_capacity_has_delivery(&env, 21.0, 15_000.0),
+            "generic Heating must report ideal delivery with backup {backup_capacity_w} W"
+        );
+        assert_eq!(
+            eq.update_control(&env),
+            expected_mode,
+            "generic Heating must commit {expected_mode:?} with backup {backup_capacity_w} W"
+        );
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        let delivered_w = ports.thermal[0].sensible_gain_w;
+        let hp_capacity_w = eq
+            .telemetry()
+            .get(tk::HP_CAPACITY_W)
+            .expect("compressor capacity telemetry");
+        let backup_er_w = eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(-1.0);
+        let expected_backup_w = (15_000.0 - hp_capacity_w).clamp(0.0, backup_capacity_w);
+        assert!(
+            hp_capacity_w > 0.0,
+            "generic Heating must run the compressor with backup {backup_capacity_w} W"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_RATIO),
+            Some(1.0),
+            "uncurtailed forced Heating must run full compressor duty"
+        );
+        assert_eq!(
+            backup_er_w, expected_backup_w,
+            "generic Heating must size backup to the residual request"
+        );
+        assert_eq!(
+            delivered_w,
+            hp_capacity_w + backup_er_w,
+            "forced Heating must compose compressor and backup heat without double counting"
+        );
+    }
+}
+
+/// A forced heating call with configured backup, a zero external capacity
+/// ceiling, and a power limit that sheds backup retains only the blower heat.
+/// Preview and the solved-request predicate must agree with the stepped
+/// delivery and fan telemetry.
+#[test]
+fn heat_pump_forced_heating_zero_capacity_ceiling_retains_fan_heat() {
+    let cfg =
+        ashp_heater_lockout_config("ashp_forced_zero_capacity_ceiling", 5_000.0, -100.0, 300.0);
+    let mut env = env_with_timestep(18.0, 300);
+    env.weather.outdoor_temp_c = 0.0;
+    let mut eq = initialized_ashp_heater(&cfg, &env);
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Heating,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 12_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+        .unwrap();
+    eq.apply_control(&ControlSignal::PowerLimit {
+        max_power_w: 4_000.0,
+        ramp_rate_w_per_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+    let preview = eq.preview_hvac_call(&env);
+    let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, 12_000.0);
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    let delivered_w = ports.thermal[0].sensible_gain_w;
+    let fan_heat_w = eq.telemetry().get(tk::FAN_KW).expect("fan telemetry");
+    assert!(
+        fan_heat_w > 1.0 && (delivered_w - fan_heat_w).abs() < 1e-6,
+        "the fixture must deliver the shed step's blower heat; got {delivered_w:.3} W with fan telemetry {fan_heat_w:.3} W"
+    );
+    assert_eq!(
+        (preview, has_delivery),
+        (true, true),
+        "preview and delivery predicate must agree with the committed {delivered_w:.3} W fan heat"
+    );
+}
+
+/// A forced heating call without a solver request uses the full-duty fallback
+/// for both the compressor and configured backup heat, across every forcing
+/// mode and a compressor-locked-out thermostat call.
+#[test]
+fn heat_pump_heating_without_solver_request_engages_configured_backup() {
+    let backup_capacity_w = 5_000.0;
+    let mut env = env_with_timestep(23.0, 300);
+    env.weather.outdoor_temp_c = 5.0;
+
+    for (forced_mode, expected_mode) in [
+        (OperatingMode::Heating, OperatingMode::HeatingHPAndER),
+        (OperatingMode::HeatingHPAndER, OperatingMode::HeatingHPAndER),
+        (OperatingMode::HeatingER, OperatingMode::HeatingER),
+    ] {
+        let cfg = ashp_heater_lockout_config(
+            &format!("ashp_no_request_{forced_mode:?}"),
+            backup_capacity_w,
+            -100.0,
+            0.0,
+        );
+        let mut eq = initialized_ashp_heater(&cfg, &env);
+        eq.apply_control(&ControlSignal::ModeOverride { mode: forced_mode })
+            .unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            eq.preview_hvac_call(&env),
+            "forced {forced_mode:?} must preview without a solver request"
+        );
+        assert_eq!(
+            eq.update_control(&env),
+            expected_mode,
+            "forced {forced_mode:?} must commit {expected_mode:?}"
+        );
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        let hp_capacity_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(0.0);
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ER_KW),
+            Some(backup_capacity_w),
+            "forced {forced_mode:?} must run configured backup at full rating when no solver request arrives"
+        );
+        assert_eq!(
+            ports.thermal[0].sensible_gain_w,
+            hp_capacity_w + backup_capacity_w,
+            "forced {forced_mode:?} must compose compressor and backup heat"
+        );
+    }
+
+    let mut cold_env = env_with_timestep(15.0, 300);
+    cold_env.weather.outdoor_temp_c = 5.0;
+    let base =
+        ashp_heater_lockout_config("ashp_no_request_thermostat", backup_capacity_w, 10.0, 0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.setpoint.heating_setpoint_c = Some(21.0);
+    typed.er_lockout_temp_c = Some(100.0);
+    typed.er_setpoint_offset_c = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut eq = initialized_ashp_heater(&cfg, &cold_env);
+    eq.prepare_control(&cold_env);
+    assert!(
+        eq.preview_hvac_call(&cold_env),
+        "a thermostat heating call must preview without a solver request"
+    );
+    assert_eq!(
+        eq.update_control(&cold_env),
+        OperatingMode::HeatingER,
+        "a compressor-locked-out thermostat call must commit backup-only heating"
+    );
+    let mut ports = ports_for_zone1();
+    eq.step(&cold_env, Duration::from_secs(300), &mut ports)
+        .unwrap();
+    assert_eq!(
+        eq.telemetry().get(tk::BACKUP_ER_KW),
+        Some(backup_capacity_w),
+        "a thermostat heating call must run configured backup at full rating when no solver request arrives"
+    );
+}
+
+/// A generic `Heating` override (the safety monitor's freeze-protection signal)
+/// must not be suppressed by an arrived zero or wrong-sign solver request,
+/// for instance when a disabled heating setpoint (`-999` °C) causes solver
+/// feedback to dispatch zero required capacity. Preview, solved-request
+/// delivery, commit, stepped mode, thermal output, and backup telemetry must
+/// all agree on full-duty forced delivery.
+#[test]
+fn heat_pump_generic_heating_delivers_when_solver_request_is_zero_or_wrong_sign() {
+    let mut env = env_with_timestep(4.0, 300);
+    env.weather.outdoor_temp_c = 2.0;
+
+    for (backup_capacity_w, expected_mode) in [
+        (5_000.0, OperatingMode::HeatingHPAndER),
+        (0.0, OperatingMode::HeatingHP),
+    ] {
+        let base = ashp_heater_lockout_config(
+            &format!("ashp_generic_heating_non_positive_{backup_capacity_w}"),
+            backup_capacity_w,
+            -100.0,
+            0.0,
+        );
+        let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.setpoint.heating_setpoint_c = Some(-999.0);
+        let cfg = EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed)
+            .unwrap();
+
+        // Baseline: generic Heating override with no solver request delivers full duty.
+        let mut baseline = initialized_ashp_heater(&cfg, &env);
+        baseline.prepare_control(&env);
+        assert_eq!(
+            baseline.ideal_target().map(|(_, target_c)| target_c),
+            Some(-999.0),
+            "disabled heating setpoint must reach the solver as the -999 sentinel"
+        );
+        baseline
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Heating,
+            })
+            .unwrap();
+        baseline.prepare_control(&env);
+        assert!(baseline.preview_hvac_call(&env));
+        assert_eq!(baseline.update_control(&env), expected_mode);
+        let mut baseline_ports = ports_for_zone1();
+        baseline
+            .step(&env, Duration::from_secs(300), &mut baseline_ports)
+            .unwrap();
+        let baseline_thermal_w = baseline_ports.thermal[0].sensible_gain_w;
+        assert!(
+            baseline_thermal_w > backup_capacity_w,
+            "baseline forced heating must deliver compressor heat plus configured backup"
+        );
+        assert_eq!(
+            baseline.telemetry().get(tk::BACKUP_ER_KW),
+            Some(backup_capacity_w),
+            "baseline forced heating must run configured backup at full rating"
+        );
+
+        for (label, request_w) in [("zero", 0.0), ("wrong sign", -3_000.0)] {
+            let mut eq = initialized_ashp_heater(&cfg, &env);
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Heating,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.prepare_control(&env);
+
+            assert!(
+                eq.preview_hvac_call(&env),
+                "{label} request (backup {backup_capacity_w} W): generic Heating must preview delivery"
+            );
+            assert!(
+                eq.ideal_capacity_has_delivery(&env, -999.0, request_w),
+                "{label} request (backup {backup_capacity_w} W): prepared ideal delivery must agree"
+            );
+            assert_eq!(
+                eq.update_control(&env),
+                expected_mode,
+                "{label} request (backup {backup_capacity_w} W): commit must select {expected_mode:?}"
+            );
+            assert!(
+                eq.ideal_capacity_has_delivery(&env, -999.0, request_w),
+                "{label} request (backup {backup_capacity_w} W): post-commit ideal delivery must agree"
+            );
+
+            let mut ports = ports_for_zone1();
+            eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+
+            assert_eq!(
+                eq.telemetry().get(tk::OPERATING_MODE),
+                Some(expected_mode.as_code()),
+                "{label} request (backup {backup_capacity_w} W): step must keep {expected_mode:?}"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::PART_LOAD_RATIO),
+                Some(1.0),
+                "{label} request (backup {backup_capacity_w} W): step must run compressor at full duty"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::BACKUP_ER_KW),
+                Some(backup_capacity_w),
+                "{label} request (backup {backup_capacity_w} W): step must run configured backup at full rating"
+            );
+            assert!(
+                (ports.thermal[0].sensible_gain_w - baseline_thermal_w).abs() < 1e-9,
+                "{label} request (backup {backup_capacity_w} W): stepped thermal output {:.3} W must match full-duty baseline {:.3} W",
+                ports.thermal[0].sensible_gain_w,
+                baseline_thermal_w
+            );
+        }
+    }
+}
+
+#[test]
+fn heat_pump_forced_heating_zero_request_fails_closed_without_conditioned_zone_routing() {
+    let base = ashp_heater_lockout_config("ashp_forced_zero_dse", 5_000.0, -100.0, 0.0);
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.duct.dse_heat = Some(0.0);
+    typed.common.duct.duct_zone_id = Some(2);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(4.0, 300);
+    env.weather.outdoor_temp_c = 2.0;
+    let mut eq = initialized_ashp_heater(&cfg, &env);
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::Heating,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+
+    assert!(
+        !eq.preview_hvac_call(&env),
+        "zero conditioned-zone routing must suppress the forced full-duty preview"
+    );
+    assert!(
+        !eq.ideal_capacity_has_delivery(&env, -999.0, 0.0),
+        "zero conditioned-zone routing must not claim delivery"
+    );
+    assert_eq!(
+        eq.update_control(&env),
+        OperatingMode::Off,
+        "a forced call without conditioned-zone routing must commit off"
+    );
+    let mut ports = PortSlots {
+        thermal: vec![
+            ThermalAccumulator::new(ZoneId(1)),
+            ThermalAccumulator::new(ZoneId(2)),
+        ],
+        ..PortSlots::default()
+    };
+    eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+    assert_eq!(
+        (
+            ports.thermal[0].sensible_gain_w,
+            ports.thermal[1].sensible_gain_w
+        ),
+        (0.0, 0.0),
+        "a fail-closed zero-DSE unit must generate no heat in either zone"
+    );
+    assert_eq!(
+        eq.telemetry().get(tk::OPERATING_MODE),
+        Some(OperatingMode::Off.as_code()),
+        "a unit that cannot route heat must finish off"
+    );
+}
+
+/// Explicit forced heating modes share the same precedence over arrived
+/// zero/wrong-sign solver requests, while an ER-only override with no backup
+/// capacity still has no call.
+#[test]
+fn heat_pump_forced_heating_modes_deliver_full_duty_for_non_positive_solver_requests() {
+    let mut env = env_with_timestep(4.0, 300);
+    env.weather.outdoor_temp_c = 2.0;
+    for (backup_capacity_w, mode, expected_mode, expected_er_w) in [
+        (
+            5_000.0,
+            OperatingMode::HeatingHP,
+            OperatingMode::HeatingHP,
+            0.0,
+        ),
+        (
+            5_000.0,
+            OperatingMode::HeatingHPAndER,
+            OperatingMode::HeatingHPAndER,
+            5_000.0,
+        ),
+        (
+            5_000.0,
+            OperatingMode::HeatingER,
+            OperatingMode::HeatingER,
+            5_000.0,
+        ),
+        (0.0, OperatingMode::HeatingER, OperatingMode::Off, 0.0),
+    ] {
+        let cfg = ashp_heater_lockout_config(
+            &format!("ashp_forced_mode_{mode:?}_{backup_capacity_w}"),
+            backup_capacity_w,
+            -100.0,
+            0.0,
+        );
+        for request_w in [0.0, -3_000.0] {
+            let mut eq = initialized_ashp_heater(&cfg, &env);
+            eq.apply_control(&ControlSignal::ModeOverride { mode })
+                .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.prepare_control(&env);
+            let expects_call = expected_mode != OperatingMode::Off;
+            assert_eq!(
+                eq.preview_hvac_call(&env),
+                expects_call,
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) preview"
+            );
+            assert_eq!(
+                eq.ideal_capacity_has_delivery(&env, 21.0, request_w),
+                expects_call,
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) delivery"
+            );
+            assert_eq!(
+                eq.update_control(&env),
+                expected_mode,
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) commit"
+            );
+            let mut ports = ports_for_zone1();
+            eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+            assert_eq!(
+                ports.thermal[0].sensible_gain_w > 1.0,
+                expects_call,
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) must deliver"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::PART_LOAD_RATIO),
+                Some(if expects_call { 1.0 } else { 0.0 }),
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) duty"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::BACKUP_ER_KW),
+                Some(expected_er_w),
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) backup"
+            );
+            assert_eq!(
+                eq.telemetry().get(tk::OPERATING_MODE),
+                Some(expected_mode.as_code()),
+                "{mode:?} with {request_w} W (backup {backup_capacity_w} W) stepped mode"
+            );
+        }
+    }
+}
+
+/// A forced call with neither compressor capacity nor backup hardware must
+/// finish off, with or without a non-positive solver request.
+#[test]
+fn heat_pump_forced_heating_without_compressor_or_backup_finishes_off() {
+    let cfg = ashp_heater_lockout_config("ashp_forced_no_delivery", 0.0, -100.0, 0.0);
+    let mut env = env_with_timestep(4.0, 300);
+    env.weather.outdoor_temp_c = 2.0;
+
+    for request_w in [None, Some(0.0), Some(-3_000.0)] {
+        let mut eq = initialized_ashp_heater(&cfg, &env);
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::MaxCapacityFraction { fraction: 0.0 })
+            .unwrap();
+        if let Some(capacity_w) = request_w {
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded: false,
+            })
+            .unwrap();
+        }
+        eq.prepare_control(&env);
+        assert!(!eq.preview_hvac_call(&env));
+        assert!(!eq.ideal_capacity_has_delivery(&env, 21.0, request_w.unwrap_or(0.0)));
+        eq.update_control(&env);
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        assert_eq!(eq.telemetry().get(tk::BACKUP_ER_KW), Some(0.0));
+        assert_eq!(
+            eq.telemetry().get(tk::OPERATING_MODE),
+            Some(OperatingMode::Off.as_code()),
+            "a forced call with no deliverable component must finish off for {request_w:?}"
+        );
+    }
+}
+
+/// Higher-priority suppression keeps a forced heating call off even with an
+/// arrived non-positive solver request: DR emergency, de-energized bus,
+/// unavailable space heating, zero space fraction, and a forced Off override.
+#[test]
+fn heat_pump_forced_heating_respects_higher_priority_suppression() {
+    let base_cfg = ashp_heater_lockout_config("ashp_forced_suppression", 5_000.0, -100.0, 0.0);
+    let zero_space_cfg = {
+        let mut typed = base_cfg.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+        typed.common.fraction_heating_load_served = Some(0.0);
+        EquipmentConfig::from_typed(base_cfg.name.clone(), "ASHP Heater".to_string(), typed)
+            .unwrap()
+    };
+
+    for case in [
+        "dr_grid_emergency",
+        "de_energized_bus",
+        "unavailable_space_heating",
+        "zero_space_fraction",
+        "forced_off_override",
+    ] {
+        let mut env = env_with_timestep(4.0, 300);
+        env.weather.outdoor_temp_c = 2.0;
+        let cfg = if case == "zero_space_fraction" {
+            &zero_space_cfg
+        } else {
+            &base_cfg
+        };
+        let mut eq = initialized_ashp_heater(cfg, &env);
+        match case {
+            "dr_grid_emergency" => {
+                eq.apply_control(&ControlSignal::DemandResponse {
+                    level: DRLevel::GridEmergency,
+                    duration_s: None,
+                })
+                .unwrap();
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Heating,
+                })
+                .unwrap();
+            }
+            "de_energized_bus" => {
+                env.grid.main_energized_fraction = 0.0;
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Heating,
+                })
+                .unwrap();
+            }
+            "unavailable_space_heating" => {
+                env.unavailable_periods.no_space_heating = true;
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Heating,
+                })
+                .unwrap();
+            }
+            "zero_space_fraction" => {
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Heating,
+                })
+                .unwrap();
+            }
+            "forced_off_override" => {
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Heating,
+                })
+                .unwrap();
+                eq.apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                })
+                .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.prepare_control(&env);
+        assert!(
+            !eq.preview_hvac_call(&env),
+            "{case}: suppression must block the forced heating preview"
+        );
+        assert!(
+            !eq.ideal_capacity_has_delivery(&env, 21.0, 0.0),
+            "{case}: suppression must block ideal delivery"
+        );
+        let expected_commit = if case == "zero_space_fraction" {
+            OperatingMode::Standby
+        } else {
+            OperatingMode::Off
+        };
+        assert_eq!(
+            eq.update_control(&env),
+            expected_commit,
+            "{case}: suppression must win in the commit"
+        );
+        let mut ports = ports_for_zone1();
+        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+        assert_eq!(
+            ports.thermal[0].sensible_gain_w, 0.0,
+            "{case}: suppression must block stepped heat delivery"
+        );
+        assert_eq!(
+            eq.telemetry().get(tk::BACKUP_ER_KW),
+            Some(0.0),
+            "{case}: suppression must leave backup off"
         );
     }
 }
@@ -2287,68 +2904,149 @@ fn heat_pump_forced_backup_delivery_uses_the_ideal_request_under_a_power_limit()
 /// A request the compressor could have met must not report ER delivery.
 #[test]
 fn heat_pump_forced_backup_requires_residual_demand_when_the_compressor_is_curtailed() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum BackupOutcome {
+        Shed,
+        Full,
+        Residual,
+    }
+
     let mut env = env_with_timestep(18.0, 300);
     env.weather.outdoor_temp_c = 0.0;
-    for (requested_w, power_limit_w, max_capacity_fraction, fan_power_w, expected) in [
-        (5_000.0, 1_000_000.0, 1.0, 0.0, false),
-        (20_000.0, 1_000_000.0, 1.0, 0.0, true),
-        (12_000.0, 7_000.0, 1.0, 0.0, true),
-        (7_500.0, 1_000_000.0, 0.5, 0.0, true),
-        // The request exceeds the defrost-reduced compressor capacity, so the
-        // backup fires to fill the residual after fan heat.
-        (8_200.0, 1_000_000.0, 1.0, 300.0, true),
-        // The defrost-reduced compressor capacity leaves a residual above the
-        // 3.7 kW cap, so the backup is shed and the curtailed compressor
-        // delivers nothing.
-        (12_000.0, 3_700.0, 1.0, 300.0, false),
-    ] {
-        let cfg = ashp_heater_lockout_config("ashp_forced_er_residual", 8_000.0, 10.0, fan_power_w);
-        let mut eq = EquipmentRegistry::new()
-            .create("ASHP Heater", cfg.clone())
-            .unwrap();
-        eq.init(&cfg, &env).unwrap();
-        eq.apply_control(&ControlSignal::ModeOverride {
-            mode: OperatingMode::HeatingHPAndER,
-        })
-        .unwrap();
-        eq.apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: requested_w,
-            degraded: false,
-        })
-        .unwrap();
-        eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
-            .unwrap();
-        eq.apply_control(&ControlSignal::PowerLimit {
-            max_power_w: power_limit_w,
-            ramp_rate_w_per_s: None,
-        })
-        .unwrap();
-        eq.apply_control(&ControlSignal::MaxCapacityFraction {
-            fraction: max_capacity_fraction,
-        })
-        .unwrap();
+    let backup_capacity_w = 8_000.0;
+    for mode in [OperatingMode::HeatingHPAndER, OperatingMode::Heating] {
+        for (requested_w, power_limit_w, max_capacity_fraction, fan_power_w, outcome) in [
+            (5_000.0, 1_000_000.0, 1.0, 0.0, BackupOutcome::Shed),
+            (20_000.0, 1_000_000.0, 1.0, 0.0, BackupOutcome::Full),
+            (12_000.0, 7_000.0, 1.0, 0.0, BackupOutcome::Residual),
+            (7_500.0, 1_000_000.0, 0.5, 0.0, BackupOutcome::Residual),
+            // The request exceeds the defrost-reduced compressor capacity, so the
+            // backup fires to fill the residual after fan heat.
+            (8_200.0, 1_000_000.0, 1.0, 300.0, BackupOutcome::Residual),
+            // The defrost-reduced compressor capacity leaves a residual above the
+            // 3.7 kW cap, so the backup is shed and the curtailed compressor
+            // delivers nothing.
+            (12_000.0, 3_700.0, 1.0, 300.0, BackupOutcome::Shed),
+        ] {
+            let cfg = ashp_heater_lockout_config(
+                "ashp_forced_er_residual",
+                backup_capacity_w,
+                10.0,
+                fan_power_w,
+            );
+            // Measure the available compressor and fan heat at the same
+            // operating point without transient load or power curtailment.
+            // The curtailed step must price backup from exactly this residual.
+            let mut reference = initialized_ashp_heater(&cfg, &env);
+            reference
+                .apply_control(&ControlSignal::ModeOverride { mode })
+                .unwrap();
+            reference
+                .apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: requested_w,
+                    degraded: false,
+                })
+                .unwrap();
+            reference
+                .apply_control(&ControlSignal::MaxCapacityFraction {
+                    fraction: max_capacity_fraction,
+                })
+                .unwrap();
+            reference.prepare_control(&env);
+            assert_eq!(
+                reference.update_control(&env),
+                OperatingMode::HeatingHPAndER
+            );
+            let mut reference_ports = ports_for_zone1();
+            reference
+                .step(&env, Duration::from_secs(300), &mut reference_ports)
+                .unwrap();
+            let available_hp_w = reference.telemetry().get(tk::HP_CAPACITY_W).unwrap();
+            let available_fan_w = reference.telemetry().get(tk::FAN_KW).unwrap();
+            let residual_backup_w =
+                (requested_w - available_hp_w - available_fan_w).clamp(0.0, backup_capacity_w);
 
-        eq.prepare_control(&env);
-        let preview = eq.preview_hvac_call(&env);
-        let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, requested_w);
-        assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+            let mut eq = initialized_ashp_heater(&cfg, &env);
+            eq.apply_control(&ControlSignal::ModeOverride { mode })
+                .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: requested_w,
+                degraded: false,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::LoadFraction { fraction: 0.0 })
+                .unwrap();
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w: power_limit_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::MaxCapacityFraction {
+                fraction: max_capacity_fraction,
+            })
+            .unwrap();
 
-        let mut ports = ports_for_zone1();
-        eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
-        let delivered_w = ports.thermal[0].sensible_gain_w;
-        assert_eq!(
-            preview, expected,
-            "preview must follow residual ER demand for a {requested_w} W request; step delivered {delivered_w:.3} W"
-        );
-        assert_eq!(
-            has_delivery, expected,
-            "delivery must follow residual ER demand for a {requested_w} W request; step delivered {delivered_w:.3} W"
-        );
-        assert_eq!(
-            delivered_w.abs() > 1.0,
-            expected,
-            "step delivery must match residual ER demand for {requested_w} W; got {delivered_w:.3} W"
-        );
+            eq.prepare_control(&env);
+            let expected = outcome != BackupOutcome::Shed;
+            let preview = eq.preview_hvac_call(&env);
+            let has_delivery = eq.ideal_capacity_has_delivery(&env, 21.0, requested_w);
+            assert_eq!(eq.update_control(&env), OperatingMode::HeatingHPAndER);
+
+            let mut ports = ports_for_zone1();
+            eq.step(&env, Duration::from_secs(300), &mut ports).unwrap();
+            let delivered_w = ports.thermal[0].sensible_gain_w;
+            let backup_er_w = eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(-1.0);
+            let hp_capacity_w = eq.telemetry().get(tk::HP_CAPACITY_W).unwrap_or(-1.0);
+            assert_eq!(
+                preview, expected,
+                "{mode:?} preview must follow residual ER demand for a {requested_w} W request; step delivered {delivered_w:.3} W"
+            );
+            assert_eq!(
+                has_delivery, expected,
+                "{mode:?} delivery must follow residual ER demand for a {requested_w} W request; step delivered {delivered_w:.3} W"
+            );
+            let expected_backup_w = if outcome == BackupOutcome::Shed {
+                0.0
+            } else {
+                residual_backup_w
+            };
+            assert_eq!(
+                backup_er_w, expected_backup_w,
+                "{mode:?} backup for a {requested_w} W request must equal the exact residual \
+                 {requested_w} - {available_hp_w} HP - {available_fan_w} fan W, clamped to \
+                 {backup_capacity_w} W and then shed as required"
+            );
+            assert_eq!(
+                delivered_w,
+                hp_capacity_w + backup_er_w,
+                "{mode:?} must compose compressor and backup heat without double counting"
+            );
+            match outcome {
+                BackupOutcome::Shed => {
+                    assert_eq!(
+                        delivered_w, 0.0,
+                        "{mode:?} must deliver nothing for a shed {requested_w} W request"
+                    );
+                }
+                BackupOutcome::Full => {
+                    assert_eq!(
+                        residual_backup_w, backup_capacity_w,
+                        "{mode:?} full-backup fixture must saturate the residual"
+                    );
+                }
+                BackupOutcome::Residual => {
+                    assert!(
+                        residual_backup_w > 0.0 && residual_backup_w < backup_capacity_w,
+                        "{mode:?} residual fixture must leave a strict backup residual"
+                    );
+                    assert!(
+                        (available_hp_w + available_fan_w + residual_backup_w - requested_w).abs()
+                            < 1e-9,
+                        "{mode:?} compressor + fan + backup must close the {requested_w} W request"
+                    );
+                }
+            }
+        }
     }
 }
 
