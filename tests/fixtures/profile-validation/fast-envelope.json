@@ -1670,7 +1670,7 @@
           "monthly_gl14": {
             "months": 12,
             "monthly_nmbe_pct": -2.1095018902898457,
-            "monthly_cv_rmse_pct": 2.256208796572475
+            "monthly_cv_rmse_pct": 2.356533231923774
           },
           "peak_electric_power_kw": [
             8.054425227521302,
@@ -1728,7 +1728,7 @@
           "monthly_gl14": {
             "months": 12,
             "monthly_nmbe_pct": -1.553433857950973,
-            "monthly_cv_rmse_pct": 1.7502242142008393
+            "monthly_cv_rmse_pct": 1.8280495716299117
           },
           "peak_electric_power_kw": [
             8.065293441527627,

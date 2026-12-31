@@ -354,6 +354,21 @@ fn parse_profile(raw: &str) -> Result<PhysicsProfile, String> {
         .map_err(|err| format!("unknown physics profile {raw:?}: {err}"))
 }
 
+fn assert_resolved_profile(
+    dwelling: &Dwelling,
+    requested: PhysicsProfile,
+    context: &str,
+) -> Result<&'static str, String> {
+    let actual = dwelling.resolved_model().physics.profile.as_str();
+    if actual != requested.as_str() {
+        return Err(format!(
+            "resolved physics profile mismatch for {context}: requested {:?}, got {actual:?}",
+            requested.as_str()
+        ));
+    }
+    Ok(actual)
+}
+
 #[derive(Debug, Deserialize)]
 struct FleetSpec {
     homes: Vec<FleetHomeSpec>,
@@ -408,6 +423,7 @@ fn run_measure(cli: &Cli) -> Result<Value, String> {
     let built_started = Instant::now();
     let mut dwelling = Dwelling::from_config(config)
         .map_err(|err| format!("dwelling construction failed: {err}"))?;
+    let resolved_profile = assert_resolved_profile(&dwelling, options.profile, "measure")?;
     let construction_s = built_started.elapsed().as_secs_f64();
     let steps = dwelling.clock.total_steps();
 
@@ -419,7 +435,7 @@ fn run_measure(cli: &Cli) -> Result<Value, String> {
 
     Ok(json!({
         "mode": "measure",
-        "profile": options.profile.as_str(),
+        "profile": resolved_profile,
         "homes": 1,
         "steps": steps,
         "duration_s": options.duration_s,
@@ -500,6 +516,16 @@ fn run_fleet(cli: &Cli) -> Result<Value, String> {
         }
     };
 
+    let probe = Dwelling::from_config(
+        configs
+            .first()
+            .ok_or_else(|| "fleet spec must name at least one home".to_string())?
+            .clone(),
+    )
+    .map_err(|err| format!("fleet probe dwelling construction failed: {err}"))?;
+    let resolved_profile = assert_resolved_profile(&probe, profile, "fleet probe")?;
+    drop(probe);
+
     let build_started = Instant::now();
     let fleet =
         Fleet::from_buildings(configs).map_err(|err| format!("fleet build failed: {err}"))?;
@@ -528,7 +554,7 @@ fn run_fleet(cli: &Cli) -> Result<Value, String> {
 
     Ok(json!({
         "mode": "fleet",
-        "profile": profile.as_str(),
+        "profile": resolved_profile,
         "homes": homes,
         "folded_homes": folded_homes,
         "threads": threads,
@@ -548,13 +574,22 @@ fn run_retained(cli: &Cli) -> Result<Value, String> {
     let baseline_rss_kb = current_rss_kb();
     let started = Instant::now();
     let mut dwellings = Vec::with_capacity(homes);
+    let mut resolved_profile: Option<&'static str> = None;
     for index in 0..homes {
         let config = options.with_bldg_id(index as i64 + 1).build_config()?;
-        dwellings.push(
-            Dwelling::from_config(config)
-                .map_err(|err| format!("retained dwelling {index} construction failed: {err}"))?,
-        );
+        let dwelling = Dwelling::from_config(config)
+            .map_err(|err| format!("retained dwelling {index} construction failed: {err}"))?;
+        let resolved = assert_resolved_profile(
+            &dwelling,
+            options.profile,
+            &format!("retained dwelling {index}"),
+        )?;
+        if resolved_profile.is_none() {
+            resolved_profile = Some(resolved);
+        }
+        dwellings.push(dwelling);
     }
+    let resolved_profile = resolved_profile.ok_or_else(|| "no retained dwellings".to_string())?;
     let build_s = started.elapsed().as_secs_f64();
     let rss_kb = current_rss_kb();
     let peak_kb = peak_rss_kb();
@@ -571,7 +606,7 @@ fn run_retained(cli: &Cli) -> Result<Value, String> {
 
     Ok(json!({
         "mode": "retained",
-        "profile": options.profile.as_str(),
+        "profile": resolved_profile,
         "homes": retained_homes,
         "build_s": build_s,
         "baseline_rss_kb": baseline_rss_kb,
@@ -597,6 +632,7 @@ fn run_allocations(cli: &Cli) -> Result<Value, String> {
     let config = options.build_config()?;
     let mut dwelling = Dwelling::from_config(config)
         .map_err(|err| format!("allocations dwelling construction failed: {err}"))?;
+    let resolved_profile = assert_resolved_profile(&dwelling, options.profile, "allocations")?;
     let mut out = StepResult::default();
     for _ in 0..settle_steps {
         dwelling
@@ -622,7 +658,7 @@ fn run_allocations(cli: &Cli) -> Result<Value, String> {
 
     Ok(json!({
         "mode": "allocations",
-        "profile": options.profile.as_str(),
+        "profile": resolved_profile,
         "steps": steps,
         "settle_steps": settle_steps,
         "allocation_calls": alloc_calls,
@@ -646,6 +682,7 @@ fn run_checkpoint(cli: &Cli) -> Result<Value, String> {
     let config = options.build_config()?;
     let mut source = Dwelling::from_config(config.clone())
         .map_err(|err| format!("checkpoint source construction failed: {err}"))?;
+    let resolved_profile = assert_resolved_profile(&source, options.profile, "checkpoint source")?;
     let mut out = hares_core::StepResult::default();
     for _ in 0..prefix_steps {
         source
@@ -670,6 +707,7 @@ fn run_checkpoint(cli: &Cli) -> Result<Value, String> {
     let deserialize_s = deserialize_started.elapsed().as_secs_f64();
     let mut target = Dwelling::from_config(config)
         .map_err(|err| format!("checkpoint target construction failed: {err}"))?;
+    assert_resolved_profile(&target, options.profile, "checkpoint target")?;
     target
         .load_checkpoint(parsed)
         .map_err(|err| format!("checkpoint target restore failed: {err}"))?;
@@ -686,7 +724,7 @@ fn run_checkpoint(cli: &Cli) -> Result<Value, String> {
 
     Ok(json!({
         "mode": "checkpoint",
-        "profile": options.profile.as_str(),
+        "profile": resolved_profile,
         "prefix_steps": prefix_steps,
         "checkpoint_json_bytes": bytes.len(),
         "checkpoint_postcard_bytes": postcard_bytes,
@@ -729,6 +767,7 @@ fn run_profile(cli: &Cli) -> Result<Value, String> {
     };
 
     let mut warm = Dwelling::from_config(make()?).map_err(|err| err.to_string())?;
+    let resolved_profile = assert_resolved_profile(&warm, profile, "profile warm-up")?;
     warm.simulate().map_err(|err| err.to_string())?;
     let mut acc = DwellingProfilingSummary::default();
     let started = Instant::now();
@@ -752,7 +791,7 @@ fn run_profile(cli: &Cli) -> Result<Value, String> {
     let wall = started.elapsed().as_secs_f64();
     Ok(json!({
         "mode": "profile",
-        "profile": profile.as_str(),
+        "profile": resolved_profile,
         "days": days,
         "time_res_s": time_res,
         "reps": reps,

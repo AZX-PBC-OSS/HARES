@@ -1497,6 +1497,10 @@ fn committed_declared_envelope_validates_fingerprints_baseline_diagnostics_and_v
     }
 }
 
+fn committed_envelope_path() -> PathBuf {
+    repo_root().join("tests/fixtures/profile-validation/fast-envelope.json")
+}
+
 #[test]
 #[ignore = "host frozen-corpus discovery check; requires the external HARES_CALIBRATION_SYSTEM and HARES_CACHE_DIR corpora"]
 fn frozen_host_corpora_discover_and_fingerprint() {
@@ -1512,6 +1516,17 @@ fn frozen_host_corpora_discover_and_fingerprint() {
     assert_eq!(fingerprints.corpus_a.len(), 64);
     assert_eq!(fingerprints.corpus_b.len(), 64);
     assert_eq!(fingerprints.corpus_c.len(), 64);
+    let envelope_path = committed_envelope_path();
+    let envelope = Envelope::load(&envelope_path)
+        .unwrap_or_else(|err| panic!("load committed envelope {}: {err}", envelope_path.display()));
+    envelope
+        .validate_against_corpus(&fingerprints)
+        .unwrap_or_else(|err| {
+            panic!(
+                "host corpus fingerprints do not match committed envelope {}: {err}",
+                envelope_path.display()
+            )
+        });
     eprintln!(
         "[corpus] discovered Corpus A cases={} Corpus B years={} Corpus C homes={} nist_files={} fingerprints a={} b={} c={}",
         discovered.a.cases.len(),
@@ -1836,19 +1851,19 @@ fn annual_paired_abc_validation_gate() {
     )
     .expect("measured envelope builds and validates");
     let out_path = std::env::var_os("HARES_PROFILE_ENVELOPE_OUT").map(PathBuf::from);
-    let pinned_path = std::env::var_os("HARES_PROFILE_ENVELOPE_PINNED").map(PathBuf::from);
+    let pinned_path = std::env::var_os("HARES_PROFILE_ENVELOPE_PINNED")
+        .map(PathBuf::from)
+        .unwrap_or_else(committed_envelope_path);
     candidate
-        .save_and_verify(out_path.as_deref(), pinned_path.as_deref())
+        .save_and_verify(out_path.as_deref(), Some(pinned_path.as_path()))
         .unwrap_or_else(|err| panic!("save or verify the measured envelope: {err}"));
     if let Some(out_path) = out_path {
         eprintln!("[envelope] wrote {}", out_path.display());
     }
-    if let Some(pinned_path) = pinned_path {
-        eprintln!(
-            "[envelope] candidate within pinned {}",
-            pinned_path.display()
-        );
-    }
+    eprintln!(
+        "[envelope] candidate within pinned {}",
+        pinned_path.display()
+    );
 
     assert!(
         failures.is_empty(),

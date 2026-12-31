@@ -749,7 +749,7 @@ fn monthly_gl14(accurate: &RunSummary, fast: &RunSummary) -> Option<Gl14Diagnost
     Some(Gl14Diagnostics {
         months: observations.len(),
         monthly_nmbe_pct: Some(100.0 * residual_sum / ((n - 1.0) * mean.abs())),
-        monthly_cv_rmse_pct: Some(100.0 * (squared_sum / n).sqrt() / mean.abs()),
+        monthly_cv_rmse_pct: Some(100.0 * (squared_sum / (n - 1.0)).sqrt() / mean.abs()),
     })
 }
 
@@ -1824,6 +1824,75 @@ mod tests {
     }
 
     #[test]
+    fn monthly_gl14_uses_the_common_n_minus_one_denominator() {
+        let month_starts: Vec<i64> = (1..=12)
+            .map(|month| {
+                chrono::NaiveDate::from_ymd_opt(2023, month, 1)
+                    .expect("valid month")
+                    .and_hms_opt(0, 0, 0)
+                    .expect("valid midnight")
+                    .and_utc()
+                    .timestamp()
+            })
+            .collect();
+        let observations: [f64; 12] = [
+            10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0,
+        ];
+        let simulations: [f64; 12] = [
+            11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0, 25.0, 27.0, 29.0, 31.0, 33.0,
+        ];
+        let make_run = |values: &[f64; 12]| {
+            let samples = month_starts
+                .iter()
+                .zip(values)
+                .map(|(timestamp, value)| {
+                    let mut sample = metered_sample(*timestamp, 3_600.0, 20.0, *value, 0.0, 0.0);
+                    sample.hvac_heating_power_w = 0.0;
+                    sample
+                })
+                .collect();
+            one_zone(
+                &["Indoor"],
+                samples,
+                Metering {
+                    electric: true,
+                    gas: false,
+                },
+            )
+        };
+        let accurate = summarize_run(&make_run(&observations)).expect("accurate summary");
+        let fast = summarize_run(&make_run(&simulations)).expect("fast summary");
+        let diagnostics =
+            monthly_gl14(&accurate, &fast).expect("monthly GL14 diagnostics are present");
+
+        let n = observations.len() as f64;
+        let mean: f64 = observations.iter().sum::<f64>() / n;
+        let residual_sum: f64 = observations
+            .iter()
+            .zip(simulations)
+            .map(|(observation, simulation)| observation - simulation)
+            .sum();
+        let squared_sum: f64 = observations
+            .iter()
+            .zip(simulations)
+            .map(|(observation, simulation)| (observation - simulation).powi(2))
+            .sum();
+        let expected_nmbe = 100.0 * residual_sum / ((n - 1.0) * mean);
+        let expected_cv_rmse = 100.0 * (squared_sum / (n - 1.0)).sqrt() / mean;
+        assert_eq!(diagnostics.months, 12);
+        assert!((diagnostics.monthly_nmbe_pct.expect("NMBE") - expected_nmbe).abs() < 1e-12);
+        assert!(
+            (diagnostics.monthly_cv_rmse_pct.expect("CV(RMSE)") - expected_cv_rmse).abs() < 1e-12
+        );
+        let wrong_unit_denominator = 100.0 * (squared_sum / n).sqrt() / mean;
+        assert!(
+            (diagnostics.monthly_cv_rmse_pct.expect("CV(RMSE)") - wrong_unit_denominator).abs()
+                > 1e-3,
+            "CV(RMSE) must not use the n denominator"
+        );
+    }
+
+    #[test]
     fn ab_corpus_reports_max_abs_mbe_never_signed_maximum() {
         let mut accurate = one_zone(
             &["Indoor"],
@@ -1843,12 +1912,49 @@ mod tests {
             },
         );
         fast.samples[0].total_electric_power_kw = 100.0;
-        let fixture = evaluate_fixture("600", FixtureKind::Conditioned, &accurate, &fast)
-            .expect("fixture evaluates");
-        let ab = evaluate_ab_corpus(&[fixture]).expect("corpus evaluates");
+        let positive_fixture = evaluate_fixture("600", FixtureKind::Conditioned, &accurate, &fast)
+            .expect("positive fixture evaluates");
+
+        let mut negative_fast = one_zone(
+            &["Indoor"],
+            vec![sample(0, 3_600.0, 20.0, 9_400.0, 0.0)],
+            Metering {
+                electric: true,
+                gas: false,
+            },
+        );
+        negative_fast.samples[0].total_electric_power_kw = 100.0;
+        let negative_fixture =
+            evaluate_fixture("650", FixtureKind::Conditioned, &accurate, &negative_fast)
+                .expect("negative fixture evaluates");
+        let positive_mbe = positive_fixture
+            .load_mbe
+            .as_ref()
+            .expect("load MBE")
+            .iter()
+            .find(|check| check.channel == Channel::Heating)
+            .expect("heating MBE")
+            .ratio;
+        assert!(positive_mbe > 0.0, "positive comparator is {positive_mbe}");
+        let negative_mbe = negative_fixture
+            .load_mbe
+            .as_ref()
+            .expect("load MBE")
+            .iter()
+            .find(|check| check.channel == Channel::Heating)
+            .expect("heating MBE")
+            .ratio;
+        assert!(negative_mbe < 0.0, "negative MBE case is {negative_mbe}");
+        assert!(
+            negative_mbe.abs() > positive_mbe.abs(),
+            "negative magnitude must dominate the positive comparator"
+        );
+
+        let ab =
+            evaluate_ab_corpus(&[positive_fixture, negative_fixture]).expect("corpus evaluates");
         let heating = &ab.observed_max_abs_error;
-        assert!(heating.hourly_load_mbe_abs >= 0.0);
-        assert!(ab.observed_max_abs_error.delivered_energy_ratio >= 0.0);
+        assert_eq!(heating.hourly_load_mbe_abs, negative_mbe.abs());
+        assert_eq!(heating.delivered_energy_ratio, negative_mbe.abs());
         assert!(ab.passed, "failures: {:?}", ab.failures);
     }
 }

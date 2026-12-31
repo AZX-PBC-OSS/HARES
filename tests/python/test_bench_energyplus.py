@@ -4177,7 +4177,7 @@ def test_profile_campaign_metadata_only_writes_record(
     monkeypatch.setattr(
         _profile,
         "collect_host_metadata",
-        lambda: {
+        lambda **_kwargs: {
             "git_sha": "test",
             "host_load_before": [0.0, 0.0, 0.0],
             "host_load_after": [0.0, 0.0, 0.0],

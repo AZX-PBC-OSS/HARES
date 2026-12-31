@@ -13,7 +13,9 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -121,10 +123,15 @@ def _fake_owner(
                 digest = "0" * 64
             manifest[(year, name)] = SimpleNamespace(sha256=digest)
 
+    clean_mask = [True, False]
+    anomaly_mask = [False, True]
     state: dict[str, Any] = {
         "resolved_profile": resolved_profile,
         "runs": [],
         "studies": [],
+        "channel_scores": [],
+        "clean_mask": clean_mask,
+        "anomaly_mask": anomaly_mask,
     }
 
     class FakeConfig:
@@ -164,9 +171,7 @@ def _fake_owner(
                 else kw["config"].physics_profile
             )
 
-        def run(
-            self, spec: Any, selection: Any, *, metadata: bool = True
-        ) -> Any:
+        def run(self, spec: Any, selection: Any, *, metadata: bool = True) -> Any:
             kw = self.build_kwargs(spec, selection, None, metadata=metadata)
             dwelling = self._initialize(spec, None, kw)
             state["runs"].append(
@@ -179,13 +184,18 @@ def _fake_owner(
                     "grid": self.grid,
                 }
             )
+            profile_name = kw["config"].physics_profile
+            base = 10.0 if profile_name == "accurate" else 20.0
+            sub_meters = {
+                name: [base + index] for index, name in enumerate(_sut.SUB_METER_CHANNELS)
+            }
             return SimpleNamespace(
                 config=kw["config"],
                 channels=SimpleNamespace(
-                    profile=kw["config"].physics_profile,
-                    total_kw=np.zeros(1),
-                    pv_kw=np.zeros(1),
-                    sub_meters=lambda: {},
+                    profile=profile_name,
+                    total_kw=np.array([base]),
+                    pv_kw=np.array([base / 2.0]),
+                    sub_meters=lambda mapping=sub_meters: dict(mapping),
                 ),
             )
 
@@ -218,6 +228,15 @@ def _fake_owner(
                 label=label,
             )
 
+    def _array_payload(value: Any) -> Any:
+        if isinstance(value, Mapping):
+            return {str(key): _array_payload(item) for key, item in value.items()}
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (list, tuple)):
+            return [item.item() if isinstance(item, np.generic) else item for item in value]
+        return value
+
     def fake_channel_scores(
         series: Any,
         truth: dict[str, Any],
@@ -227,6 +246,19 @@ def _fake_owner(
         clean: Any,
         anomaly: Any,
     ) -> dict[str, Any]:
+        state["channel_scores"].append(
+            {
+                "series_year": series.year,
+                "truth_keys": list(truth),
+                "truth": _array_payload(truth),
+                "simulated_keys": (list(simulated) if isinstance(simulated, Mapping) else None),
+                "simulated": _array_payload(simulated),
+                "grid": grid,
+                "n_days": n_days,
+                "clean": _array_payload(clean),
+                "anomaly": _array_payload(anomaly),
+            }
+        )
         offset = 0.0 if series.year == 1 else 10.0
         return {
             name: {
@@ -280,7 +312,10 @@ def _fake_owner(
             fixture_home=lambda year, weather_path: SimpleNamespace(
                 weather=weather_path, tag=f"nzertf-y{year}"
             ),
-            sensitivity_masks=lambda series, weather: ([True], [True]),
+            sensitivity_masks=lambda series, weather: (
+                list(clean_mask),
+                list(anomaly_mask),
+            ),
             _nist_channels=lambda series: {
                 "hvac": [1.0],
                 "dhw": [2.0],
@@ -311,6 +346,122 @@ def test_resolve_paths_honors_environment_and_workspace() -> None:
     assert paths.calibration_root == Path("/tmp/custom-calibration").resolve()
     assert paths.cache_root == Path("/tmp/custom-cache").resolve()
     assert paths.hares_repo == _REPO_ROOT
+
+
+def test_resolve_paths_requires_calibration_environment() -> None:
+    with pytest.raises(_sut.AdapterError, match="HARES_CALIBRATION_SYSTEM"):
+        _sut.resolve_paths({"HARES_CACHE_DIR": "/tmp/custom-cache"})
+
+
+def _fake_hares_module(
+    paths: _sut.AdapterPaths,
+    *,
+    package_path: Path | None = None,
+    extension_path: Path | None = None,
+) -> SimpleNamespace:
+    package = package_path or paths.hares_repo / "python/hares/__init__.py"
+    extension = extension_path or paths.hares_repo / "python/hares/_hares.abi3.so"
+    for path in (package, extension):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if not path.exists():
+            path.write_text("fake extension\n", encoding="utf-8")
+    build = SimpleNamespace(
+        version="0.1.0",
+        commit="abc123",
+        dirty=True,
+        profile="release",
+        features=["profiling"],
+        rustc="rustc fake",
+    )
+    return SimpleNamespace(
+        __file__=str(package),
+        _hares=SimpleNamespace(__file__=str(extension)),
+        build_info=lambda: build,
+    )
+
+
+def test_validate_engine_confinement_rejects_package_and_extension_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    paths = _sut.AdapterPaths(
+        calibration_root=tmp_path / "calibration",
+        cache_root=tmp_path / "cache",
+        hares_repo=tmp_path / "workspace",
+    )
+    outside = tmp_path / "elsewhere"
+    package_outside = _fake_hares_module(
+        paths,
+        package_path=outside / "hares/__init__.py",
+    )
+    with pytest.raises(_sut.AdapterError) as excinfo:
+        _sut.validate_engine_confinement(paths, hares_module=package_outside)
+    message = str(excinfo.value)
+    assert "expected beneath" in message
+    assert str((tmp_path / "workspace").resolve()) in message
+    assert str((outside / "hares/__init__.py").resolve()) in message
+
+    extension_outside = _fake_hares_module(
+        paths,
+        extension_path=outside / "hares/_hares.abi3.so",
+    )
+    with pytest.raises(_sut.AdapterError) as excinfo:
+        _sut.validate_engine_confinement(paths, hares_module=extension_outside)
+    message = str(excinfo.value)
+    assert "hares extension" in message
+    assert str((tmp_path / "workspace").resolve()) in message
+    assert str((outside / "hares/_hares.abi3.so").resolve()) in message
+
+    inside = _fake_hares_module(paths)
+    identity = _sut.validate_engine_confinement(paths, hares_module=inside)
+    assert identity["commit"] == "abc123"
+    assert identity["profile"] == "release"
+    assert (
+        identity["extension_sha256"]
+        == hashlib.sha256(
+            (paths.hares_repo / "python/hares/_hares.abi3.so").read_bytes()
+        ).hexdigest()
+    )
+
+
+def test_load_owner_rejects_cached_calibration_module_outside_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _sut.AdapterPaths(
+        calibration_root=tmp_path / "calibration",
+        cache_root=tmp_path / "cache",
+        hares_repo=tmp_path / "workspace",
+    )
+    for relative in (
+        "__init__.py",
+        "nzertf.py",
+        "real_homes.py",
+        "inject.py",
+        "engine.py",
+    ):
+        target = paths.calibration_root / "calibration" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("", encoding="utf-8")
+    outside = tmp_path / "cached/engine.py"
+    outside.parent.mkdir(parents=True, exist_ok=True)
+    outside.write_text("", encoding="utf-8")
+    modules = {
+        name: SimpleNamespace(
+            __file__=str(paths.calibration_root / "calibration" / (name.rsplit(".", 1)[1] + ".py"))
+        )
+        for name in _sut.CALIBRATION_MODULES
+    }
+    modules["calibration.engine"] = SimpleNamespace(__file__=str(outside))
+    monkeypatch.setattr(_sut, "configure_environment", lambda _paths: None)
+    monkeypatch.setattr(_sut.importlib, "import_module", lambda name: modules[name])
+
+    with pytest.raises(_sut.AdapterError) as excinfo:
+        _sut.load_owner(paths)
+
+    message = str(excinfo.value)
+    assert "calibration module calibration.engine" in message
+    assert "expected beneath" in message
+    assert str(paths.calibration_root.resolve()) in message
+    assert str(outside.resolve()) in message
 
 
 def test_missing_calibration_checkout_fails_closed_naming_paths(tmp_path: Path) -> None:
@@ -367,9 +518,7 @@ def test_simulate_study_profile_selects_each_profile_explicitly(
     tmp_path: Path, profile: _sut.ProfileName
 ) -> None:
     owner, paths, _, state = _fake_owner(tmp_path)
-    study = owner.real_homes.load_study_year(
-        1, cache_dir=paths.real_homes_cache_dir, offline=True
-    )
+    study = owner.real_homes.load_study_year(1, cache_dir=paths.real_homes_cache_dir, offline=True)
 
     channels = _sut.simulate_study_profile(owner, study, profile)
 
@@ -474,13 +623,26 @@ def test_mask_diagnostics_emits_complete_schema_and_rejects_missing_channel() ->
 
 def test_evaluate_baseline_emits_full_envelope_schema_for_both_years_and_profiles(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     owner, paths, nist_paths, state = _fake_owner(tmp_path)
+    monkeypatch.setattr(_sut, "_load_hares_module", lambda: _fake_hares_module(paths))
 
     payload = _sut.evaluate_baseline(owner, paths)
+    first_calls = list(state["channel_scores"])
+    first_runs = list(state["runs"])
+    first_studies = list(state["studies"])
+    identity_log = capsys.readouterr().err
+    state["channel_scores"].clear()
+    state["runs"].clear()
+    state["studies"].clear()
     text = _sut.render_json(payload)
     decoded = json.loads(text)
 
+    assert "nzertf measured baseline extension build:" in identity_log
+    assert '"commit": "abc123"' in identity_log
+    assert '"profile": "release"' in identity_log
     assert text == _sut.render_json(_sut.evaluate_baseline(owner, paths))
     assert set(decoded) == _TOP_KEYS
     assert [year["study_year"] for year in decoded["years"]] == [1, 2]
@@ -502,16 +664,72 @@ def test_evaluate_baseline_emits_full_envelope_schema_for_both_years_and_profile
                 for channel in [*mask["whole_home"].values(), *mask["sub_meters"].values()]:
                     assert set(channel) == _CHANNEL_KEYS
                     assert channel["rmse"] >= 0.0
-    studies = state["studies"][:2]
+    studies = first_studies[:2]
     assert [study["year"] for study in studies] == [1, 2]
     assert all(study["offline"] is True for study in studies)
     assert all(study["cache_dir"] == paths.real_homes_cache_dir for study in studies)
-    assert [run["physics_profile"] for run in state["runs"][:4]] == [
+    assert [run["physics_profile"] for run in first_runs[:4]] == [
         "accurate",
         "fast",
         "accurate",
         "fast",
     ]
+
+    assert len(first_calls) == 8
+    expected_calls = [(year, profile) for year in _sut.STUDY_YEARS for profile in _sut.PROFILES]
+    for index, (year, profile) in enumerate(expected_calls):
+        scale = 10.0 if profile == "accurate" else 20.0
+        whole_call = first_calls[2 * index]
+        sub_call = first_calls[2 * index + 1]
+        assert whole_call["series_year"] == year
+        assert whole_call["truth_keys"] == ["net_elec", "gross_elec"]
+        assert whole_call["truth"] == {
+            "net_elec": [1.0],
+            "gross_elec": [2.0],
+        }
+        assert whole_call["simulated_keys"] == ["net_elec", "gross_elec"]
+        assert whole_call["simulated"] == {
+            "net_elec": [scale],
+            "gross_elec": [scale / 2.0],
+        }
+        assert whole_call["grid"] == "grid"
+        assert whole_call["n_days"] == 1
+        assert whole_call["clean"] == state["clean_mask"]
+        assert whole_call["anomaly"] == state["anomaly_mask"]
+
+        assert sub_call["series_year"] == year
+        assert sub_call["truth_keys"] == [
+            "hvac",
+            "dhw",
+            "base",
+            "pv",
+            "indoor_temp_c",
+        ]
+        assert sub_call["truth"] == {
+            "hvac": [1.0],
+            "dhw": [2.0],
+            "base": [3.0],
+            "pv": [4.0],
+            "indoor_temp_c": [5.0],
+        }
+        assert sub_call["simulated_keys"] == [
+            "hvac",
+            "dhw",
+            "base",
+            "pv",
+            "indoor_temp_c",
+        ]
+        assert sub_call["simulated"] == {
+            "hvac": [scale],
+            "dhw": [scale + 1.0],
+            "base": [scale + 2.0],
+            "pv": [scale + 3.0],
+            "indoor_temp_c": [scale + 4.0],
+        }
+        assert sub_call["grid"] == "grid"
+        assert sub_call["n_days"] == 1
+        assert sub_call["clean"] == state["clean_mask"]
+        assert sub_call["anomaly"] == state["anomaly_mask"]
 
 
 def test_verified_nist_hashes_rejects_tampered_file(tmp_path: Path) -> None:
@@ -550,3 +768,32 @@ def test_main_writes_output_file_and_reports_missing_checkout(
     monkeypatch.setattr(_sut, "validate_checkout", original_validate_checkout)
     assert _sut.main([]) == 1
     assert "absent" in capsys.readouterr().err
+
+
+def test_main_preserves_existing_output_when_atomic_replace_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    output = tmp_path / "baseline.json"
+    output.write_text("previous good baseline\n", encoding="utf-8")
+    payload = {"years": [{"study_year": 1}, {"study_year": 2}]}
+    paths = _sut.AdapterPaths(
+        calibration_root=tmp_path / "calibration",
+        cache_root=tmp_path / "cache",
+        hares_repo=_REPO_ROOT,
+    )
+    monkeypatch.setattr(_sut, "resolve_paths", lambda: paths)
+    monkeypatch.setattr(_sut, "validate_checkout", lambda _paths: None)
+    monkeypatch.setattr(_sut, "validate_cache", lambda _paths: None)
+    monkeypatch.setattr(_sut, "load_owner", lambda _paths: object())
+    monkeypatch.setattr(_sut, "evaluate_baseline", lambda _owner, _paths: payload)
+
+    def fail_replace(_source: object, _destination: object) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(OSError, match="simulated replace failure"):
+        _sut.main(["--output", str(output)])
+
+    assert output.read_text(encoding="utf-8") == "previous good baseline\n"
+    assert list(tmp_path.glob(".baseline.json.*.tmp")) == []

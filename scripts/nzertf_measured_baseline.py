@@ -28,6 +28,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal
 
+from eplus_record import write_text_atomic
+
 ProfileName = Literal["accurate", "fast"]
 PROFILES: Final[tuple[ProfileName, ProfileName]] = ("accurate", "fast")
 STUDY_YEARS: Final[tuple[int, int]] = (1, 2)
@@ -43,7 +45,6 @@ SUB_METER_CHANNELS: Final[tuple[str, ...]] = (
     "pv",
     "indoor_temp_c",
 )
-DEFAULT_CALIBRATION_ROOT: Final[Path] = Path("/home/rich/src/HARES_CALIBRATION_SYSTEM")
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 CALIBRATION_MODULES: Final[tuple[str, ...]] = (
     "calibration.nzertf",
@@ -83,14 +84,16 @@ class CalibrationOwner:
 def resolve_paths(env: Mapping[str, str] | None = None) -> AdapterPaths:
     """Resolve the sibling calibration checkout and cache from the environment."""
     source = os.environ if env is None else env
-    calibration_root = Path(
-        source.get("HARES_CALIBRATION_SYSTEM", str(DEFAULT_CALIBRATION_ROOT))
-    ).expanduser()
+    calibration = source.get("HARES_CALIBRATION_SYSTEM")
+    if not calibration:
+        raise AdapterError(
+            "HARES_CALIBRATION_SYSTEM is required: set it to the sibling "
+            "HARES_CALIBRATION_SYSTEM checkout"
+        )
+    calibration_root = Path(calibration).expanduser()
     cache_override = source.get("HARES_CACHE_DIR")
     cache_root = (
-        Path(cache_override).expanduser()
-        if cache_override
-        else Path.home() / ".cache" / "hares"
+        Path(cache_override).expanduser() if cache_override else Path.home() / ".cache" / "hares"
     )
     return AdapterPaths(
         calibration_root=calibration_root.resolve(),
@@ -107,8 +110,7 @@ def _missing_error(label: str, missing: list[Path], hint: str) -> AdapterError:
 def validate_checkout(paths: AdapterPaths) -> None:
     """Fail closed when the calibration checkout or its required modules are absent."""
     required = [
-        paths.calibration_root / (name.replace(".", "/") + ".py")
-        for name in CALIBRATION_MODULES
+        paths.calibration_root / (name.replace(".", "/") + ".py") for name in CALIBRATION_MODULES
     ]
     required.append(paths.calibration_root / "calibration" / "__init__.py")
     missing = [path for path in required if not path.is_file()]
@@ -147,6 +149,93 @@ def configure_environment(paths: AdapterPaths, env: dict[str, str] | None = None
     target["HARES_REPO"] = str(paths.hares_repo)
 
 
+def _module_file(module: object, label: str) -> Path:
+    raw = getattr(module, "__file__", None)
+    if not isinstance(raw, str) or not raw:
+        raise AdapterError(f"{label} has no resolvable file path beneath its declared root")
+    return Path(raw).resolve()
+
+
+def _require_beneath(path: Path, root: Path, label: str) -> Path:
+    resolved_root = root.resolve()
+    resolved = path.resolve()
+    if not resolved.is_relative_to(resolved_root):
+        raise AdapterError(
+            f"{label} resolves outside its declared root: "
+            f"expected beneath {resolved_root}, got {resolved}"
+        )
+    return resolved
+
+
+def _validate_calibration_module(module: object, name: str, paths: AdapterPaths) -> Path:
+    path = _module_file(module, f"calibration module {name}")
+    _require_beneath(path, paths.calibration_root, f"calibration module {name}")
+    if not path.is_file():
+        raise AdapterError(f"calibration module {name} file is missing: {path}")
+    return path
+
+
+def _load_hares_module() -> Any:
+    try:
+        return importlib.import_module("hares")
+    except ImportError as err:
+        raise AdapterError(f"cannot import the HARES Python package: {err}") from err
+
+
+def validate_engine_confinement(
+    paths: AdapterPaths, *, hares_module: Any = None
+) -> dict[str, object]:
+    """Fail closed unless the engine package and extension resolve beneath this workspace."""
+    hares = _load_hares_module() if hares_module is None else hares_module
+    package_path = _module_file(hares, "hares package")
+    _require_beneath(package_path, paths.hares_repo, "hares package")
+    if not package_path.is_file():
+        raise AdapterError(f"hares package file is missing: {package_path}")
+    extension = getattr(hares, "_hares", None)
+    if extension is None:
+        raise AdapterError("hares package does not expose its _hares extension module")
+    extension_path = _module_file(extension, "hares extension")
+    _require_beneath(extension_path, paths.hares_repo, "hares extension")
+    if not extension_path.is_file():
+        raise AdapterError(f"hares extension file is missing: {extension_path}")
+    build_info = getattr(hares, "build_info", None)
+    if not callable(build_info):
+        raise AdapterError("hares package does not expose build_info()")
+    info = build_info()
+    identity: dict[str, object] = {}
+    for field in ("version", "profile", "rustc"):
+        value = getattr(info, field, None)
+        if not isinstance(value, str) or not value.strip():
+            raise AdapterError(
+                f"hares build_info().{field} must be a nonempty string, got {value!r}"
+            )
+        identity[field] = value
+    commit = getattr(info, "commit", None)
+    if commit is not None and not isinstance(commit, str):
+        raise AdapterError(f"hares build_info().commit must be a string or null, got {commit!r}")
+    dirty = getattr(info, "dirty", None)
+    if dirty is not None and not isinstance(dirty, bool):
+        raise AdapterError(f"hares build_info().dirty must be a boolean or null, got {dirty!r}")
+    features = getattr(info, "features", None)
+    if not isinstance(features, (list, tuple)) or any(
+        not isinstance(feature, str) for feature in features
+    ):
+        raise AdapterError(
+            f"hares build_info().features must be a list of strings, got {features!r}"
+        )
+    identity.update(
+        {
+            "commit": commit,
+            "dirty": dirty,
+            "features": list(features),
+            "package_path": str(package_path),
+            "extension_path": str(extension_path),
+            "extension_sha256": _sha256_file(extension_path),
+        }
+    )
+    return identity
+
+
 def load_owner(paths: AdapterPaths) -> CalibrationOwner:
     """Validate, configure, and import the established calibration owner modules."""
     validate_checkout(paths)
@@ -154,7 +243,14 @@ def load_owner(paths: AdapterPaths) -> CalibrationOwner:
     calibration_root = str(paths.calibration_root)
     if calibration_root not in sys.path:
         sys.path.insert(0, calibration_root)
-    modules = {name: importlib.import_module(name) for name in CALIBRATION_MODULES}
+    modules: dict[str, Any] = {}
+    for name in CALIBRATION_MODULES:
+        try:
+            module = importlib.import_module(name)
+        except ImportError as err:
+            raise AdapterError(f"cannot import calibration module {name}: {err}") from err
+        _validate_calibration_module(module, name, paths)
+        modules[name] = module
     return CalibrationOwner(
         nzertf=modules["calibration.nzertf"],
         real_homes=modules["calibration.real_homes"],
@@ -163,9 +259,7 @@ def load_owner(paths: AdapterPaths) -> CalibrationOwner:
     )
 
 
-def _make_profile_runner(
-    owner: CalibrationOwner, profile: ProfileName, grid: object
-) -> Any:
+def _make_profile_runner(owner: CalibrationOwner, profile: ProfileName, grid: object) -> Any:
     """A calibration Runner that selects ``profile`` and asserts it resolved."""
 
     class ProfileRunner(owner.engine.Runner):
@@ -181,9 +275,7 @@ def _make_profile_runner(
             *,
             metadata: bool = True,
         ) -> dict[str, Any]:
-            kwargs = super().build_kwargs(
-                spec, selection, inputs, metadata=metadata
-            )
+            kwargs = super().build_kwargs(spec, selection, inputs, metadata=metadata)
             kwargs["config"].physics_profile = self._profile
             return kwargs
 
@@ -217,9 +309,7 @@ def simulate_study_profile(
     start = str(real_homes.start_time_of(series))
     home = real_homes.fixture_home(study.year, study.weather_path)
     equipment, setpoint_sources = owner.inject.inspect_home(home)
-    injector = owner.inject.Injector(
-        home, equipment=equipment, setpoint_sources=setpoint_sources
-    )
+    injector = owner.inject.Injector(home, equipment=equipment, setpoint_sources=setpoint_sources)
     spec = injector.build(
         {},
         weather=home.weather,
@@ -304,12 +394,8 @@ def channel_diagnostics(score: Mapping[str, Any], context: str) -> dict[str, Any
             f"{context}.nmbe_daily_energy_pct",
             _score_field(score, "nmbe_daily_energy_pct", context),
         ),
-        "n_steps": _optional_count(
-            f"{context}.n_steps", _score_field(score, "n_steps", context)
-        ),
-        "n_days": _optional_count(
-            f"{context}.n_days", _score_field(score, "n_days", context)
-        ),
+        "n_steps": _optional_count(f"{context}.n_steps", _score_field(score, "n_steps", context)),
+        "n_days": _optional_count(f"{context}.n_days", _score_field(score, "n_days", context)),
     }
 
 
@@ -326,9 +412,7 @@ def mask_diagnostics(
     ):
         missing = [name for name in required if name not in group]
         if missing:
-            raise AdapterError(
-                f"{context}.{mask_name}.{label} is missing channel(s): {missing}"
-            )
+            raise AdapterError(f"{context}.{mask_name}.{label} is missing channel(s): {missing}")
     whole = {
         name: channel_diagnostics(
             whole_home[name][mask_name], f"{context}.{mask_name}.whole_home.{name}"
@@ -353,9 +437,7 @@ def mask_diagnostics(
     }
 
 
-def profile_baseline(
-    owner: CalibrationOwner, study: Any, profile: ProfileName
-) -> dict[str, Any]:
+def profile_baseline(owner: CalibrationOwner, study: Any, profile: ProfileName) -> dict[str, Any]:
     """Score one study year under one profile on both declared masks."""
     real_homes = owner.real_homes
     series = study.series
@@ -386,12 +468,8 @@ def profile_baseline(
     )
     context = f"year{study.year}.{profile}"
     return {
-        "sensor_clean": mask_diagnostics(
-            whole_home, sub_meters, "sensor_clean", context
-        ),
-        "anomaly_excluded": mask_diagnostics(
-            whole_home, sub_meters, "anomaly_excluded", context
-        ),
+        "sensor_clean": mask_diagnostics(whole_home, sub_meters, "sensor_clean", context),
+        "anomaly_excluded": mask_diagnostics(whole_home, sub_meters, "anomaly_excluded", context),
     }
 
 
@@ -403,9 +481,7 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verified_nist_hashes(
-    owner: CalibrationOwner, paths: AdapterPaths, year: int
-) -> dict[str, str]:
+def verified_nist_hashes(owner: CalibrationOwner, paths: AdapterPaths, year: int) -> dict[str, str]:
     """Verify and hash the two pinned NIST measured CSVs for one study year."""
     nist_paths = owner.nzertf.fetch_nzertf_year(
         year, cache_dir=paths.real_homes_cache_dir, offline=True
@@ -435,9 +511,7 @@ def verified_nist_hashes(
     return hashes
 
 
-def evaluate_year(
-    owner: CalibrationOwner, paths: AdapterPaths, year: int
-) -> dict[str, Any]:
+def evaluate_year(owner: CalibrationOwner, paths: AdapterPaths, year: int) -> dict[str, Any]:
     """Evaluate both public profiles on one frozen NZERTF study year."""
     nist_files = verified_nist_hashes(owner, paths, year)
     study = owner.real_homes.load_study_year(
@@ -446,9 +520,7 @@ def evaluate_year(
         mode="hybrid",
         offline=True,
     )
-    profiles = {
-        profile: profile_baseline(owner, study, profile) for profile in PROFILES
-    }
+    profiles = {profile: profile_baseline(owner, study, profile) for profile in PROFILES}
     return {
         "study_year": year,
         "nist_files": nist_files,
@@ -456,10 +528,13 @@ def evaluate_year(
     }
 
 
-def evaluate_baseline(
-    owner: CalibrationOwner, paths: AdapterPaths
-) -> dict[str, Any]:
+def evaluate_baseline(owner: CalibrationOwner, paths: AdapterPaths) -> dict[str, Any]:
     """Evaluate Year 1 and Year 2 for both profiles in the envelope schema."""
+    identity = validate_engine_confinement(paths)
+    print(
+        "nzertf measured baseline extension build: " + json.dumps(identity, sort_keys=True),
+        file=sys.stderr,
+    )
     return {"years": [evaluate_year(owner, paths, year) for year in STUDY_YEARS]}
 
 
@@ -496,8 +571,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"nzertf measured baseline failed: {err}", file=sys.stderr)
         return 1
     if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(text, encoding="utf-8")
+        write_text_atomic(args.output, text)
     else:
         sys.stdout.write(text)
     return 0

@@ -58,8 +58,6 @@ PROFILES: Final[tuple[ProfileName, ProfileName]] = ("accurate", "fast")
 REPO_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 CORPUS_MANIFEST: Final[Path] = REPO_ROOT / "tests/fixtures/profile-validation/corpus-manifest.json"
 DEFAULT_BENCH_DIR: Final[Path] = REPO_ROOT / "target/profile-bench"
-DEFAULT_CALIBRATION_ROOT: Final[Path] = Path("/home/rich/src/HARES_CALIBRATION_SYSTEM")
-DEFAULT_CACHE_ROOT: Final[Path] = Path.home() / ".cache" / "hares"
 DEFAULT_TIMEOUT_S: Final[float] = 1800.0
 DEFAULT_ROUNDS: Final[int] = 3
 ENERGYPLUS_PENDING_REASON: Final[str] = (
@@ -101,13 +99,14 @@ def round_profile_order(round_index: int) -> tuple[ProfileName, ProfileName]:
     return ("fast", "accurate") if round_index % 2 == 0 else ("accurate", "fast")
 
 
-def require_physics_profile(actual: object, requested: str, context: str) -> None:
+def require_physics_profile(actual: object, requested: str, context: str) -> str:
     """Fail closed when a child read-back profile differs from the requested one."""
     if actual != requested:
         raise SystemExit(
-            f"physics profile mismatch in {context}: "
-            f"requested {requested!r}, got {actual!r}"
+            f"physics profile mismatch in {context}: requested {requested!r}, got {actual!r}"
         )
+    assert isinstance(actual, str)
+    return actual
 
 
 def _require_finite_values(values: Sequence[float], context: str) -> list[float]:
@@ -339,10 +338,53 @@ def _format_load_average(load: Sequence[float]) -> str:
     return " ".join(f"{value:.2f}" for value in numbers)
 
 
+def parse_build_features(raw: str) -> list[str]:
+    """Parse a comma-separated build feature list, rejecting empty entries."""
+    if not raw.strip():
+        return []
+    features = [part.strip() for part in raw.split(",")]
+    if any(not feature for feature in features):
+        raise MeasurementError(f"build feature list has an empty entry: {raw!r}")
+    return features
+
+
+def _require_environment_root(explicit: str | None, env_name: str, flag: str, label: str) -> Path:
+    value = explicit or os.environ.get(env_name)
+    if not value:
+        raise MeasurementError(f"{label} is required: pass {flag} or set {env_name}")
+    return Path(value).expanduser()
+
+
+def resolve_calibration_root(explicit: str | None = None) -> Path:
+    """Resolve the calibration checkout from an explicit flag or HARES_CALIBRATION_SYSTEM."""
+    return _require_environment_root(
+        explicit,
+        "HARES_CALIBRATION_SYSTEM",
+        "--calibration-root",
+        "calibration root",
+    )
+
+
+def resolve_cache_root(explicit: str | None = None) -> Path:
+    """Resolve the cache root from a flag, HARES_CACHE_DIR, or HOME."""
+    if explicit:
+        return Path(explicit).expanduser()
+    configured = os.environ.get("HARES_CACHE_DIR")
+    if configured:
+        return Path(configured).expanduser()
+    home = os.environ.get("HOME")
+    if home:
+        return Path(home) / ".cache" / "hares"
+    raise MeasurementError(
+        "cache root is required: pass --cache-root, set HARES_CACHE_DIR, or set HOME"
+    )
+
+
 def host_metadata_lines(metadata: dict[str, Any]) -> list[str]:
     """Deterministic key/value lines for the public host and build metadata."""
     required = (
         "git_sha",
+        "git_dirty",
         "rustc",
         "build_profile",
         "build_features",
@@ -357,12 +399,16 @@ def host_metadata_lines(metadata: dict[str, Any]) -> list[str]:
     missing = [key for key in required if key not in metadata]
     if missing:
         raise MeasurementError(f"host metadata missing: {', '.join(missing)}")
+    dirty = metadata["git_dirty"]
+    if not isinstance(dirty, bool):
+        raise MeasurementError(f"host metadata git_dirty must be boolean, got {dirty!r}")
     load_before = metadata["host_load_before"]
     load_after = metadata["host_load_after"]
     features = metadata["build_features"]
     feature_text = ", ".join(str(item) for item in features) if features else "none"
     return [
         f"git_sha: {metadata['git_sha']}",
+        f"git_dirty: {str(dirty).lower()}",
         f"rustc: {metadata['rustc']}",
         f"build_profile: {metadata['build_profile']}",
         f"build_features: {feature_text}",
@@ -392,7 +438,79 @@ def parse_criterion_estimates_doc(document: object, context: str = "criterion es
     return number
 
 
-def parse_profile_sim_output(stdout: str, expected_mode: str) -> dict[str, Any]:
+_PROFILE_SIM_REQUIRED_FIELDS: Final[dict[str, tuple[str, ...]]] = {
+    "measure": ("mode", "profile", "homes", "construction_s", "runtime_s", "total_s"),
+    "fleet": (
+        "mode",
+        "profile",
+        "homes",
+        "folded_homes",
+        "construction_s",
+        "runtime_s",
+        "total_s",
+    ),
+    "retained": (
+        "mode",
+        "profile",
+        "homes",
+        "build_s",
+        "per_dwelling_retained_kb",
+        "per_1000_live_homes_retained_gib",
+    ),
+    "allocations": (
+        "mode",
+        "profile",
+        "allocation_calls",
+        "allocation_calls_per_step",
+        "allocation_bytes_delta",
+        "allocation_bytes_per_step",
+    ),
+    "checkpoint": (
+        "mode",
+        "profile",
+        "checkpoint_json_bytes",
+        "checkpoint_postcard_bytes",
+        "save_s",
+        "deserialize_s",
+        "restore_samples_s",
+    ),
+    "dwelling": ("mode", "profile", "construction_s", "runtime_s", "total_s"),
+}
+_PROFILE_SIM_NUMERIC_FIELDS: Final[dict[str, tuple[str, ...]]] = {
+    "measure": ("construction_s", "runtime_s", "total_s"),
+    "fleet": ("construction_s", "runtime_s", "total_s"),
+    "retained": (
+        "build_s",
+        "per_dwelling_retained_kb",
+        "per_1000_live_homes_retained_gib",
+    ),
+    "allocations": (
+        "allocation_calls",
+        "allocation_calls_per_step",
+        "allocation_bytes_delta",
+        "allocation_bytes_per_step",
+    ),
+    "checkpoint": (
+        "checkpoint_json_bytes",
+        "checkpoint_postcard_bytes",
+        "save_s",
+        "deserialize_s",
+    ),
+    "dwelling": ("construction_s", "runtime_s", "total_s"),
+}
+
+
+def _require_protocol_number(payload: dict[str, Any], key: str, context: str) -> None:
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise MeasurementError(f"{context} field {key!r} must be finite numeric, got {value!r}")
+    if not math.isfinite(float(value)):
+        raise MeasurementError(f"{context} field {key!r} is non-finite: {value!r}")
+
+
+def parse_profile_sim_output(
+    stdout: str, expected_mode: str, expected_profile: str
+) -> dict[str, Any]:
     """Parse and validate the single JSON line a profile_sim child prints."""
     lines = [line.strip() for line in stdout.splitlines() if line.strip()]
     if not lines:
@@ -407,6 +525,22 @@ def parse_profile_sim_output(stdout: str, expected_mode: str) -> dict[str, Any]:
         raise MeasurementError(
             f"profile_sim child mode {payload.get('mode')!r} does not match {expected_mode!r}"
         )
+    required = _PROFILE_SIM_REQUIRED_FIELDS.get(expected_mode)
+    if required is None:
+        raise MeasurementError(f"unknown profile_sim mode {expected_mode!r}")
+    missing = [key for key in required if key not in payload]
+    if missing:
+        raise MeasurementError(
+            f"profile_sim {expected_mode} output is missing field(s): {', '.join(missing)}"
+        )
+    if payload.get("profile") != expected_profile:
+        raise MeasurementError(
+            f"profile_sim child profile {payload.get('profile')!r} "
+            f"does not match {expected_profile!r}"
+        )
+    context = f"profile_sim {expected_mode} output"
+    for key in _PROFILE_SIM_NUMERIC_FIELDS[expected_mode]:
+        _require_protocol_number(payload, key, context)
     if expected_mode == "fleet":
         homes = payload.get("homes")
         folded_homes = payload.get("folded_homes")
@@ -421,6 +555,22 @@ def parse_profile_sim_output(stdout: str, expected_mode: str) -> dict[str, Any]:
             raise MeasurementError("profile_sim fleet output has invalid home counts")
         if folded_homes != homes:
             raise MeasurementError(f"fleet completed {folded_homes} of {homes} homes")
+    if expected_mode == "checkpoint":
+        samples = payload.get("restore_samples_s")
+        if not isinstance(samples, list) or not samples:
+            raise MeasurementError(
+                "profile_sim checkpoint output restore_samples_s must be a nonempty list"
+            )
+        for index, sample in enumerate(samples):
+            if (
+                isinstance(sample, bool)
+                or not isinstance(sample, (int, float))
+                or not math.isfinite(float(sample))
+            ):
+                raise MeasurementError(
+                    f"{context} field 'restore_samples_s[{index}]' must be finite numeric, "
+                    f"got {sample!r}"
+                )
     for key, value in payload.items():
         if isinstance(value, float) and not math.isfinite(value):
             raise MeasurementError(f"profile_sim child field {key!r} is non-finite")
@@ -705,11 +855,12 @@ def _run_profile_sim_child(
     *,
     binary: Path,
     mode: str,
+    profile: ProfileName,
     args: Sequence[str],
     timeout_s: float,
 ) -> tuple[ProcessMeasurement, dict[str, Any]]:
     measurement = _run_command([str(binary), mode, *args], cwd=REPO_ROOT, timeout_s=timeout_s)
-    payload = parse_profile_sim_output(measurement.stdout, mode)
+    payload = parse_profile_sim_output(measurement.stdout, mode, profile)
     return measurement, payload
 
 
@@ -1033,6 +1184,7 @@ def _run_fleet_workload(
             measurement, payload = _run_profile_sim_child(
                 binary=profile_sim,
                 mode="fleet",
+                profile=profile_name,
                 args=fleet_args,
                 timeout_s=timeout_s,
             )
@@ -1097,7 +1249,7 @@ def _python_child(args: argparse.Namespace) -> int:
         dwelling.initialize()
         construction_s = time.perf_counter() - started
         resolved = dwelling.resolved_model().get("physics")
-        require_physics_profile(
+        resolved_profile = require_physics_profile(
             resolved.get("profile") if isinstance(resolved, dict) else None,
             profile,
             "Python dwelling child",
@@ -1109,7 +1261,7 @@ def _python_child(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "mode": "dwelling",
-                    "profile": profile,
+                    "profile": resolved_profile,
                     "construction_s": construction_s,
                     "runtime_s": runtime_s,
                     "total_s": construction_s + runtime_s,
@@ -1119,7 +1271,11 @@ def _python_child(args: argparse.Namespace) -> int:
         )
         return 0
     if mode == "fleet":
+        if not spec["homes"]:
+            raise SystemExit("Python fleet child needs at least one home")
         configs = []
+        first_home: dict[str, Any] | None = None
+        first_toml: str | None = None
         for home in spec["homes"]:
             toml = (
                 f'start_time = "{home["start_time"]}"\n'
@@ -1139,10 +1295,28 @@ def _python_child(args: argparse.Namespace) -> int:
                 bldg_id=int(home["bldg_id"]),
                 defaults=home["defaults"],
             )
-            require_physics_profile(
-                config.config.physics_profile, profile, "Python fleet child"
-            )
+            require_physics_profile(config.config.physics_profile, profile, "Python fleet child")
+            if first_home is None:
+                first_home = home
+                first_toml = toml
             configs.append(config)
+        assert first_home is not None and first_toml is not None
+        probe = Dwelling.from_hpxml(
+            first_home["hpxml"],
+            first_home.get("schedule"),
+            first_home["weather"],
+            SimulationConfig.from_toml(first_toml),
+            bldg_id=int(first_home["bldg_id"]),
+            defaults=first_home["defaults"],
+        )
+        probe.initialize()
+        resolved = probe.resolved_model().get("physics")
+        resolved_profile = require_physics_profile(
+            resolved.get("profile") if isinstance(resolved, dict) else None,
+            profile,
+            "Python fleet child",
+        )
+        del probe
         started = time.perf_counter()
         alignment = Alignment.local_clock() if spec.get("alignment") == "local_clock" else None
         fleet = (
@@ -1166,7 +1340,7 @@ def _python_child(args: argparse.Namespace) -> int:
             json.dumps(
                 {
                     "mode": "fleet",
-                    "profile": profile,
+                    "profile": resolved_profile,
                     "homes": len(configs),
                     "folded_homes": result.n_succeeded,
                     "construction_s": construction_s,
@@ -1180,8 +1354,11 @@ def _python_child(args: argparse.Namespace) -> int:
     raise SystemExit(f"unknown python child mode {mode!r}")
 
 
-def collect_host_metadata(*, build_features: Sequence[str] | None = None) -> dict[str, Any]:
+def collect_host_metadata(*, build_features: Sequence[str]) -> dict[str, Any]:
     """Gather the host and build metadata the protocol requires."""
+    for feature in build_features:
+        if not isinstance(feature, str) or not feature.strip():
+            raise MeasurementError(f"build feature must be a nonempty string, got {feature!r}")
     git_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"],
         cwd=REPO_ROOT,
@@ -1189,6 +1366,13 @@ def collect_host_metadata(*, build_features: Sequence[str] | None = None) -> dic
         capture_output=True,
         text=True,
     ).stdout.strip()
+    git_status = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout
     rustc = subprocess.run(
         ["rustc", "--version"],
         cwd=REPO_ROOT,
@@ -1216,9 +1400,10 @@ def collect_host_metadata(*, build_features: Sequence[str] | None = None) -> dic
         physical_cores = os.cpu_count() or 0
     return {
         "git_sha": git_sha,
+        "git_dirty": bool(git_status.strip()),
         "rustc": rustc,
         "build_profile": "release (bench profile for Criterion binaries)",
-        "build_features": list(build_features or []),
+        "build_features": list(build_features),
         "cpu_model": cpu_model,
         "logical_cores": os.cpu_count() or 0,
         "physical_cores": physical_cores,
@@ -1288,9 +1473,7 @@ def analyze_campaign(document: dict[str, Any]) -> dict[str, Any]:
                     )
                 raw_ratios = summary.get("per_round_ratios")
                 if not isinstance(raw_ratios, list):
-                    raise MeasurementError(
-                        f"{workload} {channel}: per_round_ratios must be a list"
-                    )
+                    raise MeasurementError(f"{workload} {channel}: per_round_ratios must be a list")
                 ratios = _require_finite_values(
                     raw_ratios, f"{workload} {channel} per_round_ratios"
                 )
@@ -1427,7 +1610,8 @@ def run_campaign(args: argparse.Namespace) -> int:
     if phases != {"metadata"}:
         for key in DERIVED_ANALYSIS_KEYS:
             document.pop(key, None)
-    metadata = document.get("metadata") or collect_host_metadata()
+    build_features = parse_build_features(args.build_features)
+    metadata = document.get("metadata") or collect_host_metadata(build_features=build_features)
     metadata["host_load_before"] = list(os.getloadavg())
     document["metadata"] = metadata
     _write_json(output, document)
@@ -1475,6 +1659,7 @@ def run_campaign(args: argparse.Namespace) -> int:
         measurement, payload = _run_profile_sim_child(
             binary=profile_sim,
             mode="measure",
+            profile=profile,
             args=base_args,
             timeout_s=float(args.timeout_s),
         )
@@ -1548,6 +1733,7 @@ def run_campaign(args: argparse.Namespace) -> int:
             measurement, payload = _run_profile_sim_child(
                 binary=profile_sim,
                 mode="retained",
+                profile=profile,
                 args=_home_args(
                     profile=profile,
                     hpxml=fixture_dir / "home.xml",
@@ -1602,6 +1788,7 @@ def run_campaign(args: argparse.Namespace) -> int:
                 measurement, payload = _run_profile_sim_child(
                     binary=alloc_binary,
                     mode="allocations",
+                    profile=profile,
                     args=_home_args(
                         profile=profile,
                         hpxml=fixture_dir / "home.xml",
@@ -1628,6 +1815,7 @@ def run_campaign(args: argparse.Namespace) -> int:
             measurement, payload = _run_profile_sim_child(
                 binary=profile_sim,
                 mode="checkpoint",
+                profile=profile,
                 args=_home_args(
                     profile=profile,
                     hpxml=fixture_dir / "home.xml",
@@ -1668,8 +1856,8 @@ def run_campaign(args: argparse.Namespace) -> int:
         manifest = _corpus_manifest()
         specs = build_corpus_specs(
             manifest=manifest,
-            calibration_root=Path(args.calibration_root),
-            cache_root=Path(args.cache_root),
+            calibration_root=resolve_calibration_root(args.calibration_root),
+            cache_root=resolve_cache_root(args.cache_root),
             defaults=defaults,
         )
         corpus_rows: dict[str, dict[str, Any]] = {}
@@ -1716,6 +1904,7 @@ def run_campaign(args: argparse.Namespace) -> int:
                 measurement, payload = _run_profile_sim_child(
                     binary=profile_sim,
                     mode="measure",
+                    profile=profile,
                     args=_home_args(
                         profile=profile,
                         hpxml=home["hpxml"],
@@ -1797,8 +1986,8 @@ def run_campaign(args: argparse.Namespace) -> int:
         manifest = _corpus_manifest()
         specs = build_corpus_specs(
             manifest=manifest,
-            calibration_root=Path(args.calibration_root),
-            cache_root=Path(args.cache_root),
+            calibration_root=resolve_calibration_root(args.calibration_root),
+            cache_root=resolve_cache_root(args.cache_root),
             defaults=defaults,
         )
         fleet_homes = [
@@ -1913,7 +2102,7 @@ def _paired_python_child(
                 timeout_s=float(args.timeout_s),
                 env=env,
             )
-            payload = parse_profile_sim_output(measurement.stdout, mode)
+            payload = parse_profile_sim_output(measurement.stdout, mode, profile)
         return {
             "wall_s": float(payload["runtime_s"]),
             "construction_s": float(payload["construction_s"]),
@@ -1949,13 +2138,31 @@ def build_parser() -> argparse.ArgumentParser:
         "--profile-sim-alloc",
         default=str(REPO_ROOT / "target/release/examples/profile_sim-alloc"),
     )
-    campaign.add_argument("--calibration-root", default=str(DEFAULT_CALIBRATION_ROOT))
-    campaign.add_argument("--cache-root", default=str(DEFAULT_CACHE_ROOT))
+    campaign.add_argument(
+        "--calibration-root",
+        default=None,
+        help="calibration checkout root (defaults to HARES_CALIBRATION_SYSTEM)",
+    )
+    campaign.add_argument(
+        "--cache-root",
+        default=None,
+        help="cache root (defaults to HARES_CACHE_DIR, then HOME/.cache/hares)",
+    )
+    campaign.add_argument(
+        "--build-features",
+        default="",
+        help="comma-separated extra Cargo features of the measured engine build",
+    )
     campaign.add_argument("--retained-homes", type=int, default=100)
     campaign.add_argument("--timeout-s", type=float, default=DEFAULT_TIMEOUT_S)
 
     metadata = subparsers.add_parser("metadata", help="print host and build metadata JSON")
     metadata.add_argument("--output", default="")
+    metadata.add_argument(
+        "--build-features",
+        default="",
+        help="comma-separated extra Cargo features of the measured engine build",
+    )
 
     analyze = subparsers.add_parser("analyze", help="print derived campaign analysis JSON")
     analyze.add_argument("input")
@@ -1976,11 +2183,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         install_cancellation_handlers(saved_handlers)
         if args.command == "metadata":
-            metadata = collect_host_metadata()
+            metadata = collect_host_metadata(
+                build_features=parse_build_features(args.build_features)
+            )
             if args.output:
                 _write_json(Path(args.output), metadata)
             else:
                 print(json.dumps(metadata, indent=2, sort_keys=True))
+            for line in host_metadata_lines(metadata):
+                print(line, file=sys.stderr)
             return 0
         if args.command == "analyze":
             document = _load_campaign(Path(args.input))

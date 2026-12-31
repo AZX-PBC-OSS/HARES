@@ -251,12 +251,26 @@ and example-software cross-checks without HARES case runs.
 #### Corpus B: NZERTF measured baseline
 
 `scripts/nzertf_measured_baseline.py` is the thin host-only adapter that
-selects both profiles explicitly through the rebuilt extension, asserts that
-each run's resolved-model readback matches the requested profile, and
-delegates NIST probe mapping, fixed-EST alignment, masks, channel reduction,
-and scoring to the established calibration evaluator offline; Accurate is not
-re-baselined. The committed envelope records the profile-keyed results, NIST
-file hashes, and both masks for Year 1 and Year 2.
+selects both profiles explicitly through the rebuilt extension, fails closed
+unless the Python package, extension, and calibration modules resolve beneath
+their declared workspace and calibration roots, logs the extension's
+`build_info()` identity, asserts that each run's resolved-model readback
+matches the requested profile, and delegates NIST probe mapping, fixed-EST
+alignment, masks, channel reduction, and scoring to the established
+calibration evaluator offline; Accurate is not re-baselined. The committed
+envelope records the profile-keyed results, NIST file hashes, and both masks
+for Year 1 and Year 2.
+
+The adapter requires `HARES_CALIBRATION_SYSTEM` and resolves its cache from
+`HARES_CACHE_DIR` or `$HOME/.cache/hares`; it writes `--output` atomically so a
+failed run preserves an existing baseline. The manual invocation is:
+
+```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
+uv run --no-sync python scripts/nzertf_measured_baseline.py \
+    --output /tmp/nzertf-measured-baseline.json
+```
 
 20-probe indoor air temperature RMSE (C):
 
@@ -308,10 +322,11 @@ diagnostics remain non-blocking.
 #### Non-blocking Corpus A/B diagnostics
 
 The declared envelope carries per-fixture non-blocking diagnostics for all
-12 Corpus A/B fixtures. Monthly NMBE/CV(RMSE) are at GL14 monthly scale;
-peak power comes from each report's meter columns, while comfort/unmet hours
-and component loads come from each run's recorded metrics. Values below are
-rounded to three decimal places; the envelope holds the exact recorded values.
+12 Corpus A/B fixtures. Monthly NMBE/CV(RMSE) are at GL14 monthly scale and
+use the common `n - 1` denominator; peak power comes from each report's meter
+columns, while comfort/unmet hours and component loads come from each run's
+recorded metrics. Values below are rounded to three decimal places; the
+envelope holds the exact recorded values.
 
 | Fixture | Months | Monthly NMBE (%) | Monthly CV(RMSE) (%) |
 |---------|--------|------------------|----------------------|
@@ -325,8 +340,8 @@ rounded to three decimal places; the envelope holds the exact recorded values.
 | `900ff` | 12 | 0.000 | 0.000 |
 | `920` | 12 | 0.000 | 0.000 |
 | `950` | 12 | 0.000 | 0.000 |
-| `nzertf_year1` | 12 | -2.110 | 2.256 |
-| `nzertf_year2` | 12 | -1.553 | 1.750 |
+| `nzertf_year1` | 12 | -2.110 | 2.357 |
+| `nzertf_year2` | 12 | -1.553 | 1.828 |
 
 Peak electric power and comfort/unmet hours:
 
@@ -410,6 +425,44 @@ release/manual gate. The ordinary golden job compares all fifteen committed
 manifests bitwise identical under `frame_golden compare-all`: fourteen in the
 default lane and `full_year_900s_dst` in the `-F dst` lane.
 
+The release/manual gate compares the measured candidate against the committed
+pinned envelope `tests/fixtures/profile-validation/fast-envelope.json` by
+default, so a regression fails even when no output path is requested. The
+environment contract is:
+
+- `HARES_CALIBRATION_SYSTEM`: required sibling calibration checkout root;
+  `HARES_CACHE_DIR` or `$HOME/.cache/hares` supplies the frozen cache root.
+- `HARES_NZERTF_MEASURED_JSON`: JSON written by the NZERTF adapter and
+  attached to the measured candidate. The default committed pinned envelope
+  carries the measured baseline, so a full gate run requires this variable;
+  a candidate without it fails pinned verification.
+- `HARES_PROFILE_ENVELOPE_PINNED`: pinned envelope to compare against
+  (defaults to `tests/fixtures/profile-validation/fast-envelope.json`).
+- `HARES_PROFILE_ENVELOPE_OUT`: optional path to write the candidate envelope
+  only after the pinned comparison passes.
+
+The pinned comparison and the pre-registered ceiling verdict stay separate:
+the candidate must not exceed the pinned observed maxima or move a corpus
+fingerprint, and its own `pre_registered_ceilings_verdict` still records any
+ceiling failures honestly. Host frozen-corpus discovery compares the
+discovered corpus fingerprints with the committed envelope as well. Run:
+
+```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
+export HARES_NZERTF_MEASURED_JSON=/tmp/nzertf-measured-baseline.json
+cargo test --release -p hares-core --test profile_validation \
+    annual_paired_abc_validation_gate -- --exact --ignored --nocapture
+```
+
+The ignored Fast annual BESTEST convergence sweep is run separately with:
+
+```bash
+cargo test --release -p hares-core --test bestest \
+    timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep \
+    -- --exact --ignored --nocapture
+```
+
 All routine Fast timestep convergence suites passed with the unchanged bounds:
 the free-float `600FF`/`900FF` `3600 -> 900 -> 300 -> 60 s` checks, the
 conditioned `3600 -> 900 -> 300 s` checks, and the ResStock 72-hour winter and
@@ -446,8 +499,9 @@ the child also recording `/proc/self/status` `VmHWM`. Ratios are Fast divided
 by Accurate, so a value below 1.00 is better for Fast. Spread is MAD and IQR
 over the three per-round ratios. No wall-clock performance assertions exist
 in unit or integration tests; `tests/python/test_bench_physics_profiles.py`
-covers only pure math, parsing, and profile-guard helpers, while the shared
-benchmark process tests cover cancellation and cleanup.
+covers pure math, parsing, profile-guard helpers, paired campaign composition
+with injected command execution, and cross-process child protocol contracts,
+while the shared benchmark process tests cover cancellation and cleanup.
 
 Host and build metadata:
 
@@ -463,6 +517,15 @@ Host and build metadata:
 | Kernel | 6.18.58.1-microsoft-standard-WSL2 x86_64 |
 | RSS method | fresh child `wait4` `ru_maxrss` (Linux KiB reported as MiB) plus child `/proc/self/status` `VmHWM` |
 | Measurement date | 2026-12-31 |
+
+The runner's `metadata` command and campaign record now include `git_dirty`
+alongside `git_sha`, and the campaign and `metadata` commands accept
+`--build-features` (default empty) to record the measured build's extra Cargo
+features; the `metadata` command also renders the deterministic key/value
+summary to stderr, and the campaign resolves its corpus roots from
+`--calibration-root`/`--cache-root` or the established
+`HARES_CALIBRATION_SYSTEM`/`HARES_CACHE_DIR` environment variables (with
+`$HOME/.cache/hares` as the cache fallback) rather than a personal path.
 
 Existing profile-explicit Criterion benchmarks (three paired rounds):
 
@@ -547,8 +610,9 @@ alignment; NZERTF years run one dwelling each with typical weather year and
 Engine versus Python and fleet wrapper overhead, on the same engine build. The
 single-dwelling Python child asserts the resolved physics profile through the
 extension's `resolved_model()` readback. The fleet Python child asserts every
-home's configured profile and builds the fleet through `Fleet.from_buildings`,
-which rejects mixed-profile fleets:
+home's configured profile, builds a resolved dwelling probe read back through
+`resolved_model()`, and builds the fleet through `Fleet.from_buildings`, which
+rejects mixed-profile fleets:
 
 | Workload | Python wall median (s) | Rust child wall median (s) | Wrapper overhead (s) | Wrapper overhead (%) | Python / Rust RSS (MiB) |
 |---|---:|---:|---:|---:|---|
@@ -626,6 +690,8 @@ allocator, so the timing copy is built without extra features). The campaign
 then ran once with three paired alternating rounds:
 
 ```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
 bash .github/scripts/bench-gate.sh build-binaries target/profile-bench
 cargo build --release -p hares-core --example profile_sim --locked
 cp target/release/examples/profile_sim target/release/examples/profile_sim-measure
@@ -634,8 +700,16 @@ mv target/release/examples/profile_sim target/release/examples/profile_sim-alloc
 mv target/release/examples/profile_sim-measure target/release/examples/profile_sim
 uv run --no-sync maturin develop --release --locked
 uv run --no-sync python scripts/bench_physics_profiles.py campaign \
-    --output /tmp/profile-campaign.json --rounds 3
+    --output /tmp/profile-campaign.json --rounds 3 \
+    --calibration-root "$HARES_CALIBRATION_SYSTEM" \
+    --cache-root "$HARES_CACHE_DIR" \
+    --build-features ""
 ```
+
+Root flags override the environment; when a flag is omitted the campaign uses
+`HARES_CALIBRATION_SYSTEM` (required for corpus phases) and `HARES_CACHE_DIR`
+(falling back to `$HOME/.cache/hares`). The NZERTF adapter requires the same
+calibration/cache contract and writes its `--output` atomically.
 
 ---
 

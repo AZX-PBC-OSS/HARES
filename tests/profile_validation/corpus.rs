@@ -10,6 +10,7 @@
 //! valid corpus.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -401,13 +402,26 @@ pub struct CorpusRoots {
 
 impl CorpusRoots {
     pub fn from_env() -> Result<Self, CorpusError> {
-        let repo_root = repo_root();
-        let calibration_root = std::env::var_os("HARES_CALIBRATION_SYSTEM")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/home/rich/src/HARES_CALIBRATION_SYSTEM"));
-        let cache_root = if let Some(explicit) = std::env::var_os("HARES_CACHE_DIR") {
+        Self::resolve(
+            std::env::var_os("HARES_CALIBRATION_SYSTEM"),
+            std::env::var_os("HARES_CACHE_DIR"),
+            std::env::var_os("HOME"),
+        )
+    }
+
+    fn resolve(
+        calibration: Option<OsString>,
+        cache: Option<OsString>,
+        home: Option<OsString>,
+    ) -> Result<Self, CorpusError> {
+        let calibration_root = calibration.map(PathBuf::from).ok_or_else(|| {
+            CorpusError::new(
+                "cannot resolve the calibration root: set HARES_CALIBRATION_SYSTEM to the sibling HARES_CALIBRATION_SYSTEM checkout",
+            )
+        })?;
+        let cache_root = if let Some(explicit) = cache {
             PathBuf::from(explicit)
-        } else if let Some(home) = std::env::var_os("HOME") {
+        } else if let Some(home) = home {
             PathBuf::from(home).join(".cache/hares")
         } else {
             return Err(CorpusError::new(
@@ -415,7 +429,7 @@ impl CorpusRoots {
             ));
         };
         Ok(Self {
-            repo_root,
+            repo_root: repo_root(),
             calibration_root,
             cache_root,
         })
@@ -1042,5 +1056,41 @@ mod tests {
         ]);
         assert_ne!(first, changed);
         assert_eq!(first.len(), 64);
+    }
+
+    #[test]
+    fn from_env_requires_declared_roots_without_a_personal_fallback() {
+        let missing = CorpusRoots::resolve(None, None, Some(OsString::from("/tmp/home")))
+            .expect_err("missing HARES_CALIBRATION_SYSTEM must fail closed");
+        assert!(
+            missing.to_string().contains("HARES_CALIBRATION_SYSTEM"),
+            "{missing}"
+        );
+
+        let missing_cache =
+            CorpusRoots::resolve(Some(OsString::from("/tmp/calibration")), None, None)
+                .expect_err("missing HARES_CACHE_DIR and HOME must fail closed");
+        assert!(missing_cache.to_string().contains("HARES_CACHE_DIR"));
+        assert!(missing_cache.to_string().contains("HOME"));
+
+        let resolved = CorpusRoots::resolve(
+            Some(OsString::from("/tmp/calibration")),
+            Some(OsString::from("/tmp/cache")),
+            Some(OsString::from("/tmp/home")),
+        )
+        .expect("declared roots resolve");
+        assert_eq!(resolved.calibration_root, PathBuf::from("/tmp/calibration"));
+        assert_eq!(resolved.cache_root, PathBuf::from("/tmp/cache"));
+
+        let home_default = CorpusRoots::resolve(
+            Some(OsString::from("/tmp/calibration")),
+            None,
+            Some(OsString::from("/tmp/home")),
+        )
+        .expect("HOME cache default resolves");
+        assert_eq!(
+            home_default.cache_root,
+            PathBuf::from("/tmp/home/.cache/hares")
+        );
     }
 }
