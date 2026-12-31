@@ -325,11 +325,19 @@ fn weather_history_initialization_rejects_non_annual_and_invalid_inputs_atomical
         let error = domain
             .initialize_from_weather_history(&history, options)
             .expect_err("invalid options must fail closed");
-        let message = error.to_string();
-        assert!(
-            message.contains(expected_field),
-            "error {message} should name {expected_field}"
-        );
+        if let Kiva2DError::NonFinite { field, value } = &error {
+            assert_eq!(*field, expected_field);
+            assert!(
+                value.is_nan(),
+                "non-finite {expected_field} must be reported with its NaN value"
+            );
+        } else {
+            let message = error.to_string();
+            assert!(
+                message.contains(expected_field),
+                "error {message} should name {expected_field}"
+            );
+        }
         assert_eq!(domain.export_state(), initial_state);
     }
 
@@ -355,11 +363,57 @@ fn weather_history_initialization_rejects_non_annual_and_invalid_inputs_atomical
     let error = domain
         .initialize_from_weather_history(&invalid_history, initialization_options(200.0))
         .expect_err("non-finite weather sample must fail closed");
-    assert!(matches!(
-        error,
-        Kiva2DError::NonFiniteWeatherSample { index: 17, .. }
-    ));
+    match error {
+        Kiva2DError::NonFiniteWeatherSample {
+            index,
+            field,
+            value,
+        } => {
+            assert_eq!(index, 17);
+            assert_eq!(field, "outdoor_air_temp_c");
+            assert!(value.is_nan());
+        }
+        other => panic!("expected NonFiniteWeatherSample, got {other}"),
+    }
     assert_eq!(domain.export_state(), initial_state);
+}
+
+#[test]
+fn steady_state_solve_rejects_non_finite_forcing_atomically() {
+    let config = slab_config(140.0, 50.0);
+    let mut domain = slab_with_boundaries(&config, 22.0, 0.17);
+    let before: Vec<u64> = domain
+        .export_state()
+        .cell_temperatures_c
+        .iter()
+        .map(|temperature| temperature.to_bits())
+        .collect();
+    let forcing = hares_physics::kiva_2d::GradeForcing {
+        outdoor_air_temp_c: f64::NAN,
+        sky_temp_c: 5.0,
+        global_horizontal_solar_w_m2: 0.0,
+        local_wind_speed_m_s: 1.0,
+    };
+    let error = domain
+        .solve_steady_state(&forcing)
+        .expect_err("non-finite forcing must fail closed");
+    match error {
+        Kiva2DError::NonFinite { field, value } => {
+            assert_eq!(field, "forcing.outdoor_air_temp_c");
+            assert!(value.is_nan());
+        }
+        other => panic!("expected NonFinite, got {other}"),
+    }
+    let after: Vec<u64> = domain
+        .export_state()
+        .cell_temperatures_c
+        .iter()
+        .map(|temperature| temperature.to_bits())
+        .collect();
+    assert_eq!(
+        after, before,
+        "rejected non-finite forcing must leave temperatures bitwise unchanged"
+    );
 }
 
 #[test]
@@ -567,4 +621,498 @@ fn weather_history_initialization_keeps_deep_soil_annual_and_seasonal_upper_laye
             );
         }
     }
+}
+
+fn perimeter_grade_x_index(domain: &hares_physics::kiva_2d::GroundDomain2D) -> usize {
+    let mut x_acc = 0.0;
+    for (ix, &dx) in domain.x_cell_widths_m().iter().enumerate() {
+        if x_acc + 1.0e-9 >= domain.characteristic_length_m() {
+            return ix;
+        }
+        x_acc += dx;
+    }
+    panic!("domain mesh must contain an exterior grade column at x >= L_p");
+}
+
+fn initialize_slab_at(
+    history: &WeatherHistory<'_>,
+    indoor_c: f64,
+) -> (
+    hares_physics::kiva_2d::GroundDomain2D,
+    hares_physics::kiva_2d::InitializationReport,
+) {
+    let config = slab_config(140.0, 50.0);
+    let mut domain = hares_physics::kiva_2d::GroundDomain2D::new(&config).expect("valid slab");
+    let report = domain
+        .initialize_from_weather_history(
+            history,
+            WeatherHistoryInitialization {
+                start_day_of_year: 1.0,
+                indoor_temperature_c: indoor_c,
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+            },
+        )
+        .unwrap_or_else(|err| {
+            panic!("weather-history initialization at indoor={indoor_c} C must converge: {err}")
+        });
+    (domain, report)
+}
+
+fn final_block_air_temperature_c(history_days: &[DailyWeather]) -> f64 {
+    history_days[335..365]
+        .iter()
+        .map(|day| day.outdoor_air_temp_c)
+        .sum::<f64>()
+        / 30.0
+}
+
+#[test]
+fn weather_history_initialization_converges_across_tarp_branch_switch_bottleneck() {
+    // Radiative sky cooling (`sky < outdoor`) under light wind over rough
+    // grade creates a non-monotonic TARP/DOE-2 cusp right below `T_air`. As
+    // the indoor setpoint sweeps across the branch-switch threshold, the cool
+    // neighbor sits on the reduced-convection branch (`T_grade < T_air`), the
+    // warm neighbor sits on the enhanced-convection branch (`T_grade > T_air`),
+    // and the interior pinch setpoint has a unique physical root on the
+    // enhanced-convection branch just past the saddle-node fold.
+    let history_days = radiative_cooling_annual_history();
+    let history = WeatherHistory {
+        days: &history_days,
+    };
+    // Start day 1 runs four 30-day lead-in blocks covering days 246..=365; the
+    // final block averages days 336..=365 (indices 335..365).
+    let final_block_air_c = final_block_air_temperature_c(&history_days);
+
+    let (cool_domain, _) = initialize_slab_at(&history, 21.528);
+    let (warm_domain, _) = initialize_slab_at(&history, 21.531);
+    let ix_p = perimeter_grade_x_index(&cool_domain);
+    let cool_grade_c = cool_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    let warm_grade_c = warm_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    assert!(
+        cool_grade_c < final_block_air_c && warm_grade_c > final_block_air_c,
+        "bracket must straddle the TARP air-temperature crossing ({final_block_air_c} C): \
+         cool={cool_grade_c} C, warm={warm_grade_c} C"
+    );
+
+    let (pinch_domain, pinch_report) = initialize_slab_at(&history, 21.52929);
+    assert_eq!(pinch_report.mode, InitializationMode::WeatherHistory);
+    assert_eq!(pinch_report.accelerated_steps, 4);
+
+    let pinch_state = pinch_domain.export_state();
+    assert!(
+        pinch_state
+            .cell_temperatures_c
+            .iter()
+            .all(|t| t.is_finite()),
+        "initialized cell temperatures must all be finite"
+    );
+    let pinch_grade_c = pinch_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    assert!(
+        pinch_grade_c > final_block_air_c && pinch_grade_c < warm_grade_c,
+        "pinch setpoint must cross onto the physical enhanced-convection branch \
+         between T_air ({final_block_air_c} C) and warm neighbor ({warm_grade_c} C), \
+         got {pinch_grade_c} C"
+    );
+
+    let cool_floor_c = cool_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("cool floor temperature");
+    let pinch_floor_c = pinch_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("pinch floor temperature");
+    let warm_floor_c = warm_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("warm floor temperature");
+    assert!(
+        cool_floor_c < pinch_floor_c && pinch_floor_c < warm_floor_c,
+        "initialized floor temperature must stay strictly bracketed by neighbors: \
+         cool={cool_floor_c}, pinch={pinch_floor_c}, warm={warm_floor_c}"
+    );
+
+    let (repeat_domain, _) = initialize_slab_at(&history, 21.52929);
+    assert_eq!(
+        repeat_domain.export_state(),
+        pinch_state,
+        "initialization across the TARP branch switch must be deterministic"
+    );
+}
+
+#[test]
+fn steady_state_solve_converges_to_physical_equilibrium_across_tarp_branch_switch() {
+    let config = slab_config(140.0, 50.0);
+    let forcing = hares_physics::kiva_2d::GradeForcing {
+        outdoor_air_temp_c: 13.0,
+        sky_temp_c: 3.0,
+        global_horizontal_solar_w_m2: 0.0,
+        local_wind_speed_m_s: 0.7,
+    };
+
+    let solve_at = |indoor_c: f64| {
+        let mut domain = slab_with_boundaries(&config, indoor_c, 0.17);
+        domain.solve_steady_state(&forcing).unwrap_or_else(|err| {
+            panic!("steady-state solve at indoor={indoor_c} C failed: {err}")
+        });
+        domain
+    };
+
+    let assert_equilibrium = |label: &str, domain: &mut hares_physics::kiva_2d::GroundDomain2D| {
+        let before = domain.export_state().cell_temperatures_c;
+        let dt_s = 3600.0;
+        let outcome = domain
+            .advance(dt_s, &forcing)
+            .expect("advance from converged steady state");
+        let after = domain.export_state().cell_temperatures_c;
+        let max_drift_k = before
+            .iter()
+            .zip(after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_drift_k < 1.0e-7,
+            "{label}: converged steady state drifted by {max_drift_k:.3e} K over one hour"
+        );
+        assert!(
+            (outcome.net_boundary_energy_j / dt_s).abs() < 1.0e-5,
+            "{label}: converged steady state must have near-zero net boundary heat rate, got {:.3e} W",
+            outcome.net_boundary_energy_j / dt_s
+        );
+    };
+
+    let cool = solve_at(25.5615);
+    let mut warm = solve_at(25.5620);
+    let ix_p = perimeter_grade_x_index(&cool);
+    let cool_grade_c = cool.cell_temperature_c(ix_p, 0).expect("perimeter grade");
+    let warm_grade_c = warm.cell_temperature_c(ix_p, 0).expect("perimeter grade");
+    assert!(
+        cool_grade_c < forcing.outdoor_air_temp_c && warm_grade_c > forcing.outdoor_air_temp_c,
+        "steady-state bracket must straddle T_air={}: cool={cool_grade_c}, warm={warm_grade_c}",
+        forcing.outdoor_air_temp_c
+    );
+    assert_equilibrium("warm bracket endpoint", &mut warm);
+
+    let mut pinch = solve_at(25.56171);
+    let pinch_grade_c = pinch.cell_temperature_c(ix_p, 0).expect("perimeter grade");
+    assert!(
+        pinch_grade_c > forcing.outdoor_air_temp_c && pinch_grade_c < warm_grade_c,
+        "steady-state pinch solution must converge onto the enhanced-convection branch \
+         between T_air={} and warm={warm_grade_c}, got {pinch_grade_c}",
+        forcing.outdoor_air_temp_c
+    );
+    assert_equilibrium("pinch point", &mut pinch);
+}
+
+#[test]
+fn weather_history_initialization_converges_across_tarp_oscillatory_picard_stall() {
+    // On the enhanced-convection side just above `T_air` (`delta_T ~ +2e-4 K`),
+    // `grade_boundary_newton_extra` clamps the large positive TARP derivative
+    // to zero (Picard fallback). Near `s ~ -8`, damped Picard at `omega = 0.25`
+    // alternates sign every iteration with `|1 + 0.25 s| ~ 0.99`, refreshing
+    // the 0.1% stale threshold each step so `omega` never halves to the
+    // contracting `0.125` regime.
+    let history_days = radiative_cooling_annual_history();
+    let history = WeatherHistory {
+        days: &history_days,
+    };
+    let final_block_air_c = final_block_air_temperature_c(&history_days);
+
+    let (lo_domain, _) = initialize_slab_at(&history, 21.5350);
+    let (hi_domain, _) = initialize_slab_at(&history, 21.5353);
+    let ix_p = perimeter_grade_x_index(&lo_domain);
+    let lo_grade_c = lo_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    let hi_grade_c = hi_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    assert!(
+        lo_grade_c > final_block_air_c && hi_grade_c > lo_grade_c,
+        "oscillatory stall bracket must lie on the enhanced-convection branch above T_air \
+         ({final_block_air_c} C): lo={lo_grade_c} C, hi={hi_grade_c} C"
+    );
+
+    let (stall_domain, stall_report) = initialize_slab_at(&history, 21.53508);
+    assert_eq!(stall_report.mode, InitializationMode::WeatherHistory);
+    assert_eq!(stall_report.accelerated_steps, 4);
+
+    let stall_state = stall_domain.export_state();
+    assert!(
+        stall_state
+            .cell_temperatures_c
+            .iter()
+            .all(|t| t.is_finite()),
+        "initialized cell temperatures must all be finite"
+    );
+    let stall_grade_c = stall_domain
+        .cell_temperature_c(ix_p, 0)
+        .expect("perimeter grade cell");
+    assert!(
+        stall_grade_c > lo_grade_c && stall_grade_c < hi_grade_c,
+        "oscillatory-stall setpoint must converge smoothly inside its enhanced-branch bracket \
+         ({lo_grade_c} C .. {hi_grade_c} C), got {stall_grade_c} C"
+    );
+
+    let lo_floor_c = lo_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("lo floor temperature");
+    let stall_floor_c = stall_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("stall floor temperature");
+    let hi_floor_c = hi_domain
+        .face_temperature_c(FoundationFace::Floor)
+        .expect("hi floor temperature");
+    assert!(
+        lo_floor_c < stall_floor_c && stall_floor_c < hi_floor_c,
+        "initialized floor temperature must stay strictly bracketed: \
+         lo={lo_floor_c}, stall={stall_floor_c}, hi={hi_floor_c}"
+    );
+
+    let (repeat_domain, _) = initialize_slab_at(&history, 21.53508);
+    assert_eq!(
+        repeat_domain.export_state(),
+        stall_state,
+        "oscillatory-stall recovery must be deterministic"
+    );
+}
+
+struct WeatherHistorySweep {
+    grade_offset_min: f64,
+    grade_offset_max: f64,
+    max_grade_jump: f64,
+    max_floor_jump: f64,
+    rescued: usize,
+    max_iterations: usize,
+}
+
+fn sweep_weather_history_crossing(
+    history: &WeatherHistory<'_>,
+    air_c: f64,
+    start_indoor_c: f64,
+    spacing_c: f64,
+    steps: usize,
+) -> WeatherHistorySweep {
+    let mut summary = WeatherHistorySweep {
+        grade_offset_min: f64::INFINITY,
+        grade_offset_max: f64::NEG_INFINITY,
+        max_grade_jump: 0.0,
+        max_floor_jump: 0.0,
+        rescued: 0,
+        max_iterations: 0,
+    };
+    let mut prev: Option<(f64, f64)> = None;
+    for step in 0..=steps {
+        let indoor_c = start_indoor_c + step as f64 * spacing_c;
+        let (domain, report) = initialize_slab_at(history, indoor_c);
+        let state = domain.export_state();
+        assert!(
+            state.cell_temperatures_c.iter().all(|t| t.is_finite()),
+            "cell temperatures must be finite at indoor={indoor_c} C"
+        );
+        assert!(
+            state
+                .pending_interface_temperatures_c
+                .iter()
+                .all(|t| t.is_finite()),
+            "pending interface temperatures must be finite at indoor={indoor_c} C"
+        );
+        let ix_p = perimeter_grade_x_index(&domain);
+        let grade_c = domain
+            .cell_temperature_c(ix_p, 0)
+            .expect("perimeter grade cell");
+        let floor_c = domain
+            .face_temperature_c(FoundationFace::Floor)
+            .expect("floor temperature");
+        let offset = grade_c - air_c;
+        summary.grade_offset_min = summary.grade_offset_min.min(offset);
+        summary.grade_offset_max = summary.grade_offset_max.max(offset);
+        if let Some((prev_grade, prev_floor)) = prev {
+            summary.max_grade_jump = summary.max_grade_jump.max((grade_c - prev_grade).abs());
+            summary.max_floor_jump = summary.max_floor_jump.max((floor_c - prev_floor).abs());
+        }
+        prev = Some((grade_c, floor_c));
+        assert!(
+            (5..=5 * 2 * 500).contains(&report.outer_iterations),
+            "honest total outer iterations out of range at indoor={indoor_c} C: {}",
+            report.outer_iterations
+        );
+        summary.max_iterations = summary.max_iterations.max(report.outer_iterations);
+        if report.outer_iterations > 500 {
+            summary.rescued += 1;
+            let (repeat_domain, repeat_report) = initialize_slab_at(history, indoor_c);
+            assert_eq!(repeat_report, report);
+            assert_eq!(repeat_domain.export_state(), state);
+        }
+    }
+    summary
+}
+
+#[test]
+fn weather_history_initialization_converges_across_fold_band_sweep() {
+    let history_days = radiative_cooling_annual_history();
+    let history = WeatherHistory {
+        days: &history_days,
+    };
+    let air_c = final_block_air_temperature_c(&history_days);
+    let sweep = sweep_weather_history_crossing(&history, air_c, 21.528, 1.0e-5, 300);
+    assert!(
+        sweep.grade_offset_min < 0.0 && sweep.grade_offset_max > 0.0,
+        "fold sweep must cross the TARP air-temperature branch switch: \
+         offsets [{:e}, {:e}]",
+        sweep.grade_offset_min,
+        sweep.grade_offset_max
+    );
+    assert!(
+        sweep.grade_offset_min > -0.01 && sweep.grade_offset_max < 0.01,
+        "every fold-sweep solution must stay near the TARP cusp: \
+         offsets [{:e}, {:e}]",
+        sweep.grade_offset_min,
+        sweep.grade_offset_max
+    );
+    assert!(
+        sweep.max_grade_jump < 5.0e-3 && sweep.max_floor_jump < 5.0e-4,
+        "fold sweep must stay continuous without root hopping: \
+         grade jump {:e}, floor jump {:e}",
+        sweep.max_grade_jump,
+        sweep.max_floor_jump
+    );
+    assert!(
+        sweep.rescued > 0 && sweep.max_iterations > 500,
+        "fold sweep must exercise rescued solves with honest dual-pass totals: \
+         rescued={}, max_iterations={}",
+        sweep.rescued,
+        sweep.max_iterations
+    );
+}
+
+#[test]
+fn weather_history_initialization_converges_across_oscillation_band_sweep() {
+    let history_days = radiative_cooling_annual_history();
+    let history = WeatherHistory {
+        days: &history_days,
+    };
+    let air_c = final_block_air_temperature_c(&history_days);
+    let sweep = sweep_weather_history_crossing(&history, air_c, 21.535, 1.0e-6, 300);
+    assert!(
+        sweep.grade_offset_min > 0.0 && sweep.grade_offset_max < 1.0e-2,
+        "oscillation sweep must stay on the enhanced-convection branch above T_air: \
+         offsets [{:e}, {:e}]",
+        sweep.grade_offset_min,
+        sweep.grade_offset_max
+    );
+    assert!(
+        sweep.max_grade_jump < 1.0e-5 && sweep.max_floor_jump < 1.0e-4,
+        "oscillation sweep must stay continuous without root hopping: \
+         grade jump {:e}, floor jump {:e}",
+        sweep.max_grade_jump,
+        sweep.max_floor_jump
+    );
+    assert!(
+        sweep.rescued > 0 && sweep.max_iterations > 500,
+        "oscillation sweep must exercise rescued solves with honest dual-pass totals: \
+         rescued={}, max_iterations={}",
+        sweep.rescued,
+        sweep.max_iterations
+    );
+}
+
+#[test]
+fn steady_state_solve_converges_across_fold_band_sweep() {
+    let config = slab_config(140.0, 50.0);
+    let forcing = hares_physics::kiva_2d::GradeForcing {
+        outdoor_air_temp_c: 13.0,
+        sky_temp_c: 3.0,
+        global_horizontal_solar_w_m2: 0.0,
+        local_wind_speed_m_s: 0.7,
+    };
+    let mut grade_offset_min = f64::INFINITY;
+    let mut grade_offset_max = f64::NEG_INFINITY;
+    let mut max_grade_jump = 0.0_f64;
+    let mut max_floor_jump = 0.0_f64;
+    let mut max_drift = 0.0_f64;
+    let mut max_heat_rate = 0.0_f64;
+    let mut pinch_state = None;
+    let mut pinch_indoor_c = 0.0_f64;
+    let mut prev: Option<(f64, f64)> = None;
+    for step in 0..=100 {
+        let indoor_c = 25.5615 + step as f64 * 5.0e-6;
+        let mut domain = slab_with_boundaries(&config, indoor_c, 0.17);
+        domain.solve_steady_state(&forcing).unwrap_or_else(|err| {
+            panic!("steady-state solve at indoor={indoor_c} C failed: {err}")
+        });
+        if step == 42 {
+            // 25.5615 + 42 * 5e-6 = 25.56171 C, the base-failing pinch witness.
+            pinch_state = Some(domain.export_state());
+            pinch_indoor_c = indoor_c;
+        }
+        let ix_p = perimeter_grade_x_index(&domain);
+        let grade_c = domain
+            .cell_temperature_c(ix_p, 0)
+            .expect("perimeter grade cell");
+        let floor_c = domain
+            .face_temperature_c(FoundationFace::Floor)
+            .expect("floor temperature");
+        let offset = grade_c - forcing.outdoor_air_temp_c;
+        grade_offset_min = grade_offset_min.min(offset);
+        grade_offset_max = grade_offset_max.max(offset);
+        if let Some((prev_grade, prev_floor)) = prev {
+            max_grade_jump = max_grade_jump.max((grade_c - prev_grade).abs());
+            max_floor_jump = max_floor_jump.max((floor_c - prev_floor).abs());
+        }
+        prev = Some((grade_c, floor_c));
+
+        let before = domain.export_state().cell_temperatures_c;
+        let outcome = domain
+            .advance(3600.0, &forcing)
+            .expect("advance from steady state");
+        let after = domain.export_state().cell_temperatures_c;
+        let drift = before
+            .iter()
+            .zip(after.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        let heat_rate = (outcome.net_boundary_energy_j / 3600.0).abs();
+        max_drift = max_drift.max(drift);
+        max_heat_rate = max_heat_rate.max(heat_rate);
+        assert!(drift < 1.0e-7, "drift {drift:e} at indoor={indoor_c} C");
+        assert!(
+            heat_rate < 1.0e-5,
+            "heat rate {heat_rate:e} at indoor={indoor_c} C"
+        );
+    }
+    assert!(
+        grade_offset_min < 0.0 && grade_offset_max > 0.0,
+        "steady fold sweep must cross the TARP air-temperature branch switch: \
+         offsets [{grade_offset_min:e}, {grade_offset_max:e}]"
+    );
+    assert!(
+        grade_offset_min > -0.01 && grade_offset_max < 0.01,
+        "every steady-sweep solution must stay near the TARP cusp: \
+         offsets [{grade_offset_min:e}, {grade_offset_max:e}]"
+    );
+    assert!(
+        max_grade_jump < 5.0e-3 && max_floor_jump < 5.0e-4,
+        "steady fold sweep must stay continuous without root hopping: \
+         grade jump {max_grade_jump:e}, floor jump {max_floor_jump:e}"
+    );
+    assert!(
+        max_drift < 1.0e-7 && max_heat_rate < 1.0e-5,
+        "steady fold sweep equilibrium residual too large: drift {max_drift:e}, heat rate {max_heat_rate:e}"
+    );
+    let pinch_state = pinch_state.expect("steady fold sweep visits 25.56171 C");
+    assert!((pinch_indoor_c - 25.56171).abs() < 1.0e-11);
+    let mut repeat = slab_with_boundaries(&config, pinch_indoor_c, 0.17);
+    repeat
+        .solve_steady_state(&forcing)
+        .expect("repeat pinch steady solve");
+    assert_eq!(
+        repeat.export_state(),
+        pinch_state,
+        "rescued steady-state solve must be deterministic"
+    );
 }

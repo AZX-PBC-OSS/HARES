@@ -12,7 +12,10 @@ use hares_physics::kiva_2d::{
     WeatherHistory, WeatherHistoryInitialization,
 };
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
-use kiva_2d_support::{SOIL_DIFFUSIVITY_M2_DAY, SOIL_K_W_M_K, basement_with_boundaries};
+use kiva_2d_support::{
+    SOIL_DIFFUSIVITY_M2_DAY, SOIL_K_W_M_K, basement_with_boundaries, grade_forcing,
+    radiative_cooling_annual_history, slab_config, slab_with_boundaries,
+};
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
@@ -132,6 +135,55 @@ fn weather_history_initialization_reuses_one_banded_scratch_across_all_solves() 
         init_allocs, steady_allocs,
         "initialize_from_weather_history runs 5 banded solves and must reuse one local scratch \
          ({steady_allocs} allocations for a single solve, got {init_allocs} across initialization)"
+    );
+}
+
+#[test]
+fn rescued_weather_history_initialization_reuses_scratch_without_allocating() {
+    let config = slab_config(140.0, 50.0);
+    let history_days = radiative_cooling_annual_history();
+    let history = WeatherHistory {
+        days: &history_days,
+    };
+    let options = WeatherHistoryInitialization {
+        start_day_of_year: 1.0,
+        indoor_temperature_c: 21.52929,
+        floor_surface_resistance_m2_k_w: 0.17,
+        wall_surface_resistance_m2_k_w: 0.17,
+    };
+    let forcing = grade_forcing(13.0, 0.0, 0.7);
+
+    let mut steady_domain = slab_with_boundaries(&config, 21.52929, 0.17);
+    let steady_before = thread_allocations().expect("counting allocator is installed");
+    steady_domain
+        .solve_steady_state(&forcing)
+        .expect("valid steady solve");
+    let steady_after = thread_allocations().expect("counting allocator is installed");
+    let steady_allocs = steady_after - steady_before;
+
+    let mut init_domain = GroundDomain2D::new(&config).expect("valid slab domain");
+    let init_before = thread_allocations().expect("counting allocator is installed");
+    let report = init_domain
+        .initialize_from_weather_history(&history, options)
+        .expect("rescued weather-history initialization");
+    let init_after = thread_allocations().expect("counting allocator is installed");
+    let init_allocs = init_after - init_before;
+    std::hint::black_box(report.outer_iterations);
+
+    assert!(
+        report.outer_iterations > 500,
+        "precondition: the pinch setpoint must require the rescue pass, got {} outer iterations",
+        report.outer_iterations
+    );
+    assert!(
+        init_domain.memory_footprint_bytes() <= 8 * 1024,
+        "banded scratch must stay local rather than inflating domain memory footprint ({} bytes)",
+        init_domain.memory_footprint_bytes()
+    );
+    assert_eq!(
+        init_allocs, steady_allocs,
+        "rescued initialize_from_weather_history must reuse one local scratch and allocate nothing \
+         on retry ({steady_allocs} allocations for a single solve, got {init_allocs} across initialization)"
     );
 }
 
