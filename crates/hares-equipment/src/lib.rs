@@ -1092,7 +1092,10 @@ pub trait Equipment: Send + Sync {
     /// Whether applying `solved_capacity_w` for `target_c` under this unit's
     /// current control and override state will produce nonzero
     /// space-conditioning delivery during [`Self::step`] (a magnitude above
-    /// 1.0 W in the unit's active heating/cooling sign).
+    /// 1.0 W in the unit's active heating/cooling sign). Forced calls on
+    /// single-zone heat-pump heaters instead evaluate every positive request
+    /// against their delivery gates and follow their full-duty fallback for a
+    /// zero or wrong-sign request.
     ///
     /// The window interlock reads this to distinguish a solver request the
     /// unit will actually deliver from one suppressed by a forced-off,
