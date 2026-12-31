@@ -22,11 +22,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import signal
 import sys
-import threading
 from pathlib import Path
-from types import FrameType
 from typing import Any, Final
 
 from eplus_benchmark import (
@@ -50,9 +47,9 @@ from eplus_benchmark import (
 )
 from eplus_prepare import DEFAULT_PREPARE_TIMEOUT_S, HarnessError, prepare_fixture
 from eplus_process import (
-    clear_cancellation_request,
     discover_tool,
-    request_cancellation,
+    install_cancellation_handlers,
+    restore_cancellation_handlers,
 )
 from eplus_run import (
     DEFAULT_REPEATS,
@@ -91,47 +88,6 @@ __all__ = [
 ]
 
 DEFAULT_MANIFEST: Final[Path] = REPO_ROOT / "benchmarks" / "eplus" / "fixtures.toml"
-_CANCELLATION_SIGNALS: Final[tuple[int, ...]] = tuple(
-    int(signum)
-    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
-    if signum is not None
-)
-
-
-def _install_cancellation_handlers(saved: dict[int, Any] | None = None) -> dict[int, Any]:
-    if saved is None:
-        saved = {}
-    if threading.current_thread() is not threading.main_thread():
-        return saved
-    clear_cancellation_request()
-    cancelling = False
-
-    def cancel(signum: int, _frame: FrameType | None) -> None:
-        nonlocal cancelling
-        if cancelling:
-            return
-        request_cancellation(signum)
-        cancelling = True
-        raise SystemExit(128 + signum)
-
-    for signum in _CANCELLATION_SIGNALS:
-        try:
-            previous = signal.getsignal(signum)
-            signal.signal(signum, cancel)
-        except (ValueError, OSError):
-            continue
-        saved[signum] = previous
-    return saved
-
-
-def _restore_cancellation_handlers(saved: dict[int, Any]) -> None:
-    for signum, previous in list(saved.items()):
-        try:
-            signal.signal(signum, previous)
-        except (ValueError, OSError):
-            pass
-    saved.clear()
-    clear_cancellation_request()
 
 
 def _render_fixtures(manifest: BenchmarkManifest, *, check: bool) -> tuple[str, bool]:
@@ -386,10 +342,10 @@ def main(argv: list[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
     saved_handlers: dict[int, Any] = {}
     try:
-        _install_cancellation_handlers(saved_handlers)
+        install_cancellation_handlers(saved_handlers)
         return _run_command(args)
     finally:
-        _restore_cancellation_handlers(saved_handlers)
+        restore_cancellation_handlers(saved_handlers)
 
 
 if __name__ == "__main__":

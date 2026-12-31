@@ -44,11 +44,13 @@ one fleet aggregates one profile.
 
 `fast` is an explicit typed opt-in that restores the legacy simplified
 interior-exchange wiring inside the same solver. **In this release `fast` is
-provisional and unadvertised: no measured Fast validation envelope is
-published or claimed, and `fast` makes no BESTEST, A3, EnergyPlus-parity, or
-performance claim.** Accurate remains the correctness default; Fast is for
-callers who explicitly accept its documented simplifications and is accepted
-publicly only after the pre-registered validation plan below lands green.
+provisional and unadvertised: the committed measured validation envelope
+records legitimate cases above the pre-registered ceilings, and the paired
+resource campaign did not pass every wall/RSS acceptance comparison, so
+`fast` makes no BESTEST, A3, EnergyPlus-parity, or performance claim.**
+Accurate remains the correctness default; Fast is for callers who explicitly
+accept its documented simplifications and is accepted publicly only after
+the pre-registered validation gates pass.
 
 ### Profile matrix
 
@@ -61,8 +63,8 @@ publicly only after the pre-registered validation plan below lands green.
 | Floor-buoyancy projection | Retired as a separate mechanism; the unified two-sided TARP projection covers every conditioned interior surface and both signs of `delta_h` | Omitted; neither the retired slab floor-buoyancy projection nor the unified TARP projection runs |
 | Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
 | Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
-| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | No committed Fast golden manifests in this release |
-| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; no measured envelope claims in this release |
+| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | Three committed Fast golden manifests and headers explicitly declare `fast` |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195 and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
 
 `accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
 parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
@@ -166,12 +168,216 @@ acceptance; Accurate vectors and thresholds do not change.
 | Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
 
 The profile validation test suite, metric kernel, declared-envelope artifact,
-and dedicated CI job arrive with that validation campaign. This release
-records the pre-registered plan and ceilings only; it makes no measured Fast
-envelope claim. A Fast failure narrows Fast's documented scope or prevents
-public Fast acceptance; measured ceilings are never widened after measurement,
-and the existing Accurate bands, tolerances, golden fixtures, and benchmark
-gate remain unchanged.
+and dedicated CI job are in the repository. The committed measured envelope
+records the observed maxima and the failing legitimate cases (Case 195 cooling
+hourly load MBE and delivered-energy ratio 0.195886, Case 950 cooling 0.158894,
+and delivered-energy active median 0.059958 against their pre-registered
+ceilings), so Fast is not accepted publicly: a Fast failure narrows Fast's
+documented scope or prevents public Fast acceptance. Measured ceilings are
+never widened after measurement, and the existing Accurate bands, tolerances,
+golden fixtures, and benchmark gate remain unchanged.
+
+### Paired release performance and resource measurements
+
+These measurements compare the two physics profiles on identical inputs in
+fresh child processes, with even rounds running Fast then Accurate and odd
+rounds running Accurate then Fast. The campaign ran three paired alternating
+rounds per workload with no reruns to chase a number. Wall time for
+the existing benchmark binaries is Criterion's median point estimate; wall
+time for the profiles harness is the child's own simulation runtime: stepping
+for one dwelling and `Fleet::simulate` for fleets. Peak RSS
+is the fresh child's `wait4` `ru_maxrss` (Linux KiB reported as MiB), with
+the child also recording `/proc/self/status` `VmHWM`. Ratios are Fast divided
+by Accurate, so a value below 1.00 is better for Fast. Spread is MAD and IQR
+over the three per-round ratios. No wall-clock performance assertions exist
+in unit or integration tests; `tests/python/test_bench_physics_profiles.py`
+covers only pure math and parsing, while the shared benchmark process tests
+cover cancellation and cleanup.
+
+Host and build metadata:
+
+| Item | Value |
+|------|-------|
+| Engine commit | `d2e32044671f74878b02dd7c0d2fa1cd87f839b9` with the local measurement harness changes |
+| Rust toolchain | `rustc 1.99.0 (b940084d7 2026-09-28)` |
+| Build profile | release for `profile_sim`; Criterion binaries use the bench profile (inherits release, codegen-units 16); allocation census build with `profiling`; no extra runtime features |
+| CPU model | AMD Ryzen 9 9950X3D 16-Core Processor |
+| Cores | 28 logical, 14 physical |
+| Host load average before | 6.94 14.83 18.67 |
+| Host load average after | 13.19 10.76 12.70 |
+| Kernel | 6.18.58.1-microsoft-standard-WSL2 x86_64 |
+| RSS method | fresh child `wait4` `ru_maxrss` (Linux KiB reported as MiB) plus child `/proc/self/status` `VmHWM` |
+| Measurement date | 2026-12-31 |
+
+Existing profile-explicit Criterion benchmarks (three paired rounds):
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall median | Fast / Accurate RSS median (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `single_building/30_day` | 0.6662 | 0.0237 | 0.0485 | 1.0461 | 0.0290 | 0.0914 | 541.925 / 843.942 ms | 44.21 / 44.07 |
+| `single_building/1_year` | 0.6209 | 0.0198 | 0.0223 | 0.9865 | 0.0069 | 0.0131 | 6.243 / 10.201 s | 71.78 / 72.76 |
+| `fleet_fold/chunk_64/100` | 0.6394 | 0.0010 | 0.1345 | 1.0366 | 0.0059 | 0.0401 | 51.284 / 78.423 ms | 70.71 / 68.21 |
+| `fleet_fold/chunk_64/1000` | 0.6184 | 0.0036 | 0.0109 | 0.9687 | 0.0078 | 0.0355 | 469.111 / 754.183 ms | 63.76 / 65.71 |
+| `rl_step/dwelling_step_single` | 0.4719 | 0.0054 | 0.0258 | 1.0033 | 0.0270 | 0.0448 | 3.572 / 7.466 us | 39.79 / 39.66 |
+| `rl_episode/reset/from_toml_config` | 0.7141 | 0.0438 | 0.0683 | 0.9479 | 0.0001 | 0.0130 | 43.701 / 61.079 ms | 38.46 / 40.55 |
+| `rl_episode/episode_single/96_steps` | 0.6825 | 0.0104 | 0.0237 | 1.0252 | 0.0135 | 0.0282 | 4.868 / 7.348 ms | 39.87 / 38.89 |
+| `rl_episode/episode_single/8760_steps` | 0.7036 | 0.0222 | 0.0789 | 1.0061 | 0.0056 | 0.0059 | 50.104 / 74.051 ms | 43.11 / 43.11 |
+| `checkpoint/save/large` | 1.0164 | 0.1089 | 0.1121 | 0.9744 | 0.0037 | 0.0907 | 47.29 / 47.53 us | 59.13 / 60.68 |
+| `checkpoint/restore/large` | 0.8570 | 0.0088 | 0.0108 | 0.9830 | 0.0087 | 0.0175 | 91.39 / 108.32 us | 55.51 / 56.59 |
+| `fleet_snapshot/postcard_snapshot/100` | 0.9206 | 0.0042 | 0.0211 | 1.0024 | 0.0360 | 0.0461 | 1.387 / 1.507 ms | 1696.89 / 1722.50 |
+| `invariant_cost/on/large` | 0.5901 | 0.0019 | 0.0253 | 0.9677 | 0.0316 | 0.0665 | 1.664 / 2.819 ms | 50.78 / 52.48 |
+
+Single-building fresh-process runs at 30 s, 60 s, and 900 s resolutions
+(30-day and 1-year horizons, ResStock 2025.1 fixture, warm-up disabled):
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Accurate construction / runtime (s) | Fast construction / runtime (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `single_building/30_day@30s` | 0.7475 | 0.0157 | 0.1198 | 0.9989 | 0.0011 | 0.0053 | 0.1038 / 1.1681 | 0.1053 / 0.6303 | 31.24 / 31.49 |
+| `single_building/30_day@60s` | 0.7656 | 0.0025 | 0.0224 | 0.9877 | 0.0024 | 0.0088 | 0.0563 / 0.4165 | 0.0549 / 0.3183 | 28.96 / 29.29 |
+| `single_building/30_day@900s` | 0.7064 | 0.0001 | 0.0002 | 0.9907 | 0.0045 | 0.0059 | 0.0245 / 0.0303 | 0.0246 / 0.0214 | 26.70 / 26.95 |
+| `single_building/1_year@30s` | 0.7535 | 0.0023 | 0.0108 | 1.0044 | 0.0075 | 0.0134 | 0.0277 / 10.4059 | 0.0289 / 7.8174 | 26.82 / 26.70 |
+| `single_building/1_year@60s` | 0.7434 | 0.0068 | 0.0148 | 0.9890 | 0.0017 | 0.0067 | 0.3338 / 4.6701 | 0.3342 / 3.4715 | 54.57 / 55.17 |
+| `single_building/1_year@900s` | 0.7163 | 0.0010 | 0.0020 | 0.9956 | 0.0075 | 0.0100 | 0.0415 / 0.3491 | 0.0413 / 0.2499 | 27.45 / 27.75 |
+
+Construction includes the dwelling build and any configured warm-up; runtime
+is the configured horizon stepping. The fresh-process annual peak RSS is the
+1-year row for each resolution, from 26.70 to 55.17 MiB across the two
+profiles.
+
+Fleet fresh-process runs at 900 s steps, 24-hour horizon, 8 worker threads,
+chunk size 64, hourly Fleet report with verbosity 0:
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `fleet/10@900s` | 0.9646 | 0.0134 | 0.0139 | 0.9849 | 0.0180 | 0.0217 | 0.0277 / 0.0285 | 32.96 / 33.46 |
+| `fleet/100@900s` | 0.9282 | 0.0175 | 0.0268 | 0.9856 | 0.0024 | 0.0436 | 0.0867 / 0.0934 | 42.80 / 43.55 |
+| `fleet/1000@900s` | 0.9358 | 0.0050 | 0.0134 | 1.0039 | 0.0224 | 0.0234 | 0.7825 / 0.8172 | 49.52 / 50.07 |
+
+Retained memory at a fixed live count of 100 ResStock 2025.1 dwellings:
+Accurate retained 8133.64 KiB per dwelling (7.76 GiB projected per 1,000 live
+homes); Fast retained 8094.88 KiB per dwelling (7.72 GiB projected per 1,000
+live homes). The
+process peak RSS was 799.91 MiB for Accurate and 796.08 MiB for Fast, a
+Fast/Accurate ratio of 0.9952. The per-1,000-live-homes figures are a stated
+projection from the fixed live count, never a fictional million-home resident
+set.
+
+Three-run steady-state allocation census over 100 steps after 4 settle steps
+on the ResStock 2025.1 fixture, via the counting allocator and `profiling`
+feature: both profiles measured 0 allocation calls and 0 bytes for every one
+of the three runs (0.0 allocation calls per step and 0.0 bytes per step).
+
+Checkpoint measurements on the ResStock 2025.1 fixture at 900 s steps after
+96 prefix steps, 5 restore samples per round:
+
+| Item | Accurate | Fast | Fast/Accurate ratio |
+|---|---:|---:|---:|
+| Serialized JSON bytes | 15416 | 15051 | 0.9763 |
+| Postcard payload bytes | 6012 | 5788 | 0.9627 |
+| Save + serialize median (us) | 68.33 | 63.65 | 0.9314 |
+| Deserialize median (us) | 99.80 | 99.44 | 0.9963 |
+| Restore median per round (us) | 41.29, 58.96, 42.82 | 30.65, 33.72, 30.92 | median 0.7221 (MAD 0.0202, IQR 0.0852) |
+
+Real-corpus runs (annual hourly, warm-up converge max 40 days; ResStock tiers
+use 8 threads, chunk size 64, hourly Fleet report and declared `local_clock`
+alignment; NZERTF years run one dwelling each with typical weather year and
+`America/New_York` civil time):
+
+| Workload | Homes | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `nzertf_year1` | 1 | 0.1797 | 0.0060 | 0.0107 | 1.0049 | 0.0031 | 0.0046 | 0.1281 / 0.7134 | 28.93 / 28.79 |
+| `nzertf_year2` | 1 | 0.1807 | 0.0063 | 0.0076 | 0.9941 | 0.0078 | 0.0101 | 0.1350 / 0.7542 | 28.87 / 28.89 |
+| `resstock_tier1b` | 42 | 0.1095 | 0.0076 | 0.0105 | 0.9953 | 0.0004 | 0.0016 | 1.3793 / 12.4390 | 340.39 / 341.87 |
+| `resstock_tier2` | 12 | 0.1514 | 0.0437 | 0.0548 | 0.9841 | 0.0051 | 0.0057 | 1.0205 / 4.8331 | 134.60 / 137.48 |
+
+Engine versus Python and fleet wrapper overhead, on the same engine build
+with the Python extension asserting the resolved profile:
+
+| Workload | Python wall median (s) | Rust child wall median (s) | Wrapper overhead (s) | Wrapper overhead (%) | Python / Rust RSS (MiB) |
+|---|---:|---:|---:|---:|---|
+| Single dwelling, 30-day 900 s | 0.02877 | 0.03032 | -0.00155 | -5.12 | 66.12 / 26.95 |
+| Tier 1B fleet, 42 homes, annual hourly | 14.0160 | 12.4390 | +1.5770 | +12.68 | 382.62 / 341.87 |
+
+The single-dwelling Python and Rust walls differ by less than run noise; the
+fleet Python wrapper adds 1.577 s (12.68%) over the direct Rust child on the
+42-home annual run.
+
+Section utility formulas use `homes * simulated_years / wall_hours` for
+home-years per wall-hour, `1,000,000 * CPU_seconds_per_home_year / 3600` for
+CPU-hours per million home-years, and `CPU-hours / effective_cores` for
+wall-hours per million home-years. Wall throughput uses the single-building
+stepping-runtime and fleet/corpus `Fleet::simulate` medians above; the fleet
+simulation interval includes per-home construction, configured warm-up,
+stepping, and folding. CPU cost uses the median whole-child `wait4` user+system CPU
+time, including construction and process overhead, rather than estimating CPU
+from thread count. The 24-hour fleet rows use `1/365` simulated year and the
+annual corpus rows use one simulated year. The annual ResStock corpus runs
+used 8 effective worker threads, chunk size 64, warm-up converge max 40 days, an
+hourly Fleet report at verbosity 0 (the reporting overhead included above),
+and `Fleet` streaming folded batch simulation rather than `SteppableFleet`;
+NZERTF used one thread and one dwelling.
+
+| Workload | Homes | Threads | Fast home-years/wall-hour | Accurate home-years/wall-hour | Fast CPU-hours/million home-years | Accurate CPU-hours/million home-years | Fast wall-hours/million home-years | Accurate wall-hours/million home-years |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `corpus_c/tier1b` | 42 | 8 | 109623.1 | 12155.3 | 70.55 | 460.37 | 8.82 | 57.55 |
+| `corpus_c/tier2` | 12 | 8 | 42332.3 | 8938.4 | 91.70 | 352.16 | 11.46 | 44.02 |
+| `corpus_b/nzertf_year1` | 1 | 1 | 28107.4 | 5046.1 | 48.61 | 229.60 | 48.61 | 229.60 |
+| `corpus_b/nzertf_year2` | 1 | 1 | 26660.8 | 4773.5 | 50.44 | 241.99 | 50.44 | 241.99 |
+| `fleet/1000@900s` | 1000 | 8 | 12604.6 | 12068.8 | 467.84 | 506.40 | 58.48 | 63.30 |
+| `fleet/100@900s` | 100 | 8 | 11373.8 | 10557.0 | 486.08 | 539.30 | 60.76 | 67.41 |
+| `fleet/10@900s` | 10 | 8 | 3558.0 | 3464.0 | 767.31 | 818.84 | 95.91 | 102.35 |
+
+The paired acceptance rule required Fast median wall ratio at most 1.00 and
+Fast median peak-RSS ratio at most 1.00 on every affected workload. The
+measured campaign does not pass that rule: 15 of 26 affected workload
+comparisons pass both ratios and 11 fail. The failures are `checkpoint/save/large`
+wall ratio 1.0164; and peak RSS ratios above 1.00 on
+`single_building/30_day` 1.0461, `fleet_fold/chunk_64/100` 1.0366,
+`rl_step/dwelling_step_single` 1.0033, `rl_episode/episode_single/96_steps`
+1.0252, `rl_episode/episode_single/8760_steps` 1.0061,
+`fleet_snapshot/postcard_snapshot/100` 1.0024, `single_building/1_year@30s`
+1.0044, `fleet/1000@900s` 1.0039, `checkpoint` restore process 1.0014, and
+`corpus_b/nzertf_year1` 1.0049. The published values are reported as measured;
+no ratio, ceiling, threshold, tolerance, or pin was changed and no blind
+reruns were made. Fast therefore remains provisional and unadvertised.
+
+The informational retention-review trigger asks whether the median wall or
+wall/RSS-adjusted throughput improvement on `single_building/1_year` or
+`rl_step/dwelling_step_single` falls below 10%. It did not trigger:
+`single_building/1_year` measured 37.91% wall and 38.75% wall/RSS-adjusted
+improvement; `single_building/1_year@900s` measured 28.37% wall and 28.69%
+adjusted; `rl_step/dwelling_step_single` measured 52.81% wall and 52.65%
+adjusted.
+
+Neutral controls `thermal_step` and `rc_solver` are profile-neutral (no
+profile axis) and remain unchanged, with `THRESHOLD_RATIO=1.20` and
+`ACCEPTED_RATIOS=()` untouched in `.github/scripts/bench-gate.sh` and its
+self-test green. The external EnergyPlus wall/RSS comparison is pending:
+no EnergyPlus or OpenStudio binary is installed on this host, so no
+EnergyPlus parity or speed claim is made.
+
+The measurement runner is `scripts/bench_physics_profiles.py` with pure unit
+tests in `tests/python/test_bench_physics_profiles.py`; the profile-aware
+child harness is `crates/hares-core/examples/profile_sim.rs`. Corpus inputs
+are resolved inside their declared roots, checked against the manifest's
+SHA-256 pins, and checked for agreement with its bedroom overrides. The
+Criterion binaries were built with `bash .github/scripts/bench-gate.sh build-binaries
+target/profile-bench`. The two `profile_sim` binaries share one example
+source and were built in release mode, with the allocation census copy built
+using `--features profiling` (the profiling build installs the counting
+allocator, so the timing copy is built without extra features). The campaign
+then ran once with three paired alternating rounds:
+
+```bash
+bash .github/scripts/bench-gate.sh build-binaries target/profile-bench
+cargo build --release -p hares-core --example profile_sim --locked
+cp target/release/examples/profile_sim target/release/examples/profile_sim-measure
+cargo build --release -p hares-core --features profiling --example profile_sim --locked
+mv target/release/examples/profile_sim target/release/examples/profile_sim-alloc
+mv target/release/examples/profile_sim-measure target/release/examples/profile_sim
+uv run --no-sync maturin develop --release --locked
+uv run --no-sync python scripts/bench_physics_profiles.py campaign \
+    --output /tmp/profile-campaign.json --rounds 3
+```
 
 ---
 

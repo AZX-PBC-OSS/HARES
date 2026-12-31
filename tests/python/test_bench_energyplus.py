@@ -1,4 +1,4 @@
-"""Behavioural tests for scripts/bench_energyplus.py and its domain module.
+"""Behavioural tests for the benchmark CLIs and their domain modules.
 
 Covers manifest validation and path resolution, paired summary statistics and
 throughput formulas, process failure/timeout cleanup, descriptive output
@@ -35,6 +35,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = _REPO_ROOT / "scripts"
 sys.path.insert(0, str(_SCRIPTS_DIR))
 import bench_energyplus as _bench  # noqa: E402
+import bench_physics_profiles as _profile  # noqa: E402
 import eplus_benchmark as _core  # noqa: E402
 import eplus_hares_child as _hares_child  # noqa: E402
 import eplus_outputs as _outputs  # noqa: E402
@@ -4158,6 +4159,143 @@ def test_cli_sigterm_kills_measured_child_group_and_cleans_scratch(tmp_path: Pat
                         pass
 
 
+def test_profile_campaign_json_write_preserves_previous_record_on_failure(
+    tmp_path: Path,
+) -> None:
+    output = tmp_path / "campaign.json"
+    output.write_text("previous valid campaign\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="Out of range float values"):
+        _profile._write_json(output, {"invalid": math.nan})
+
+    assert output.read_text(encoding="utf-8") == "previous valid campaign\n"
+
+
+def test_profile_campaign_metadata_only_writes_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        _profile,
+        "collect_host_metadata",
+        lambda: {
+            "git_sha": "test",
+            "host_load_before": [0.0, 0.0, 0.0],
+            "host_load_after": [0.0, 0.0, 0.0],
+        },
+    )
+    output = tmp_path / "campaign.json"
+
+    args = _profile.build_parser().parse_args(
+        ["campaign", "--output", str(output), "--phases", "metadata"]
+    )
+    exit_code = _profile.run_campaign(args)
+
+    assert exit_code == 0
+    document = json.loads(output.read_text(encoding="utf-8"))
+    assert document["metadata"]["git_sha"] == "test"
+    assert "j10_acceptance" not in document
+
+
+def test_profile_campaign_rejects_unknown_phase(tmp_path: Path) -> None:
+    with pytest.raises(_profile.MeasurementError, match="unknown campaign phase"):
+        args = _profile.build_parser().parse_args(
+            [
+                "campaign",
+                "--output",
+                str(tmp_path / "campaign.json"),
+                "--phases",
+                "metadata,unknown",
+            ]
+        )
+        _profile.run_campaign(args)
+
+
+def test_profile_command_spawn_failure_preserves_cause(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing = tmp_path / "missing-bench"
+
+    def fail_spawn(*_args: Any, **_kwargs: Any) -> object:
+        raise OSError(2, "No such file or directory", str(missing))
+
+    monkeypatch.setattr(_proc.subprocess, "Popen", fail_spawn)
+    with pytest.raises(_profile.MeasurementError, match="failed to start") as exc_info:
+        _profile._run_command([str(missing)], cwd=tmp_path, timeout_s=1.0)
+
+    assert str(missing) in str(exc_info.value)
+
+
+def test_profile_campaign_sigterm_kills_measured_child(tmp_path: Path) -> None:
+    pid_marker = tmp_path / "child_pid.json"
+    fake_bench = tmp_path / "python-hanging-bench"
+    fake_bench.write_text(
+        "#!/usr/bin/env python3\n"
+        "import json, os, signal\n"
+        "from pathlib import Path\n"
+        f"marker = Path({str(pid_marker)!r})\n"
+        "tmp = marker.with_suffix('.tmp')\n"
+        "tmp.write_text(json.dumps({'child': os.getpid()}), encoding='utf-8')\n"
+        "os.replace(tmp, marker)\n"
+        "signal.pause()\n",
+        encoding="utf-8",
+    )
+    fake_bench.chmod(0o755)
+    campaign_output = tmp_path / "campaign.json"
+    campaign_output.write_text('{"metadata":{"git_sha":"test"}}', encoding="utf-8")
+
+    child_pid: int | None = None
+    with subprocess.Popen(
+        [
+            sys.executable,
+            str(_SCRIPTS_DIR / "bench_physics_profiles.py"),
+            "campaign",
+            "--phases",
+            "bench",
+            "--bench-dir",
+            str(tmp_path),
+            "--bench-workloads",
+            "single=python-hanging-bench:group/id",
+            "--output",
+            str(campaign_output),
+            "--timeout-s",
+            "30",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    ) as cli_proc:
+        try:
+            deadline = time.monotonic() + 10.0
+            while not pid_marker.is_file():
+                if cli_proc.poll() is not None:
+                    _, stderr_bytes = cli_proc.communicate()
+                    raise AssertionError(
+                        f"campaign exited early with {cli_proc.returncode}: "
+                        f"{stderr_bytes.decode('utf-8', errors='replace')}"
+                    )
+                if time.monotonic() >= deadline:
+                    raise AssertionError("timed out waiting for hanging bench child")
+                time.sleep(0.01)
+            child_pid = int(json.loads(pid_marker.read_text(encoding="utf-8"))["child"])
+
+            cli_proc.send_signal(signal.SIGTERM)
+            exit_code = cli_proc.wait(timeout=5.0)
+            reap_deadline = time.monotonic() + 1.0
+            while time.monotonic() < reap_deadline and _pid_is_alive(child_pid):
+                time.sleep(0.01)
+
+            assert exit_code == 128 + int(signal.SIGTERM)
+            assert not _pid_is_alive(child_pid)
+        finally:
+            if cli_proc.poll() is None:
+                cli_proc.kill()
+                cli_proc.wait(timeout=5.0)
+            if child_pid is not None:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+
 def test_matched_prepare_accepts_relative_work_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -4301,9 +4439,9 @@ def test_main_restores_cancellation_signal_handlers(
 
 
 def test_repeated_cancellation_signal_does_not_interrupt_cleanup() -> None:
-    saved = _bench._install_cancellation_handlers()
+    saved = _proc.install_cancellation_handlers()
     try:
-        for signum in _bench._CANCELLATION_SIGNALS:
+        for signum in _proc.CANCELLATION_SIGNALS:
             assert callable(signal.getsignal(signum))
         cancel = signal.getsignal(signal.SIGTERM)
         assert callable(cancel)
@@ -4316,7 +4454,7 @@ def test_repeated_cancellation_signal_does_not_interrupt_cleanup() -> None:
         assert signal.getsignal(signal.SIGTERM) is cancel
         cancel(signal.SIGTERM, None)
     finally:
-        _bench._restore_cancellation_handlers(saved)
+        _proc.restore_cancellation_handlers(saved)
 
 
 def test_cancellation_during_spawn_kills_and_reaps_child_group(
@@ -4332,7 +4470,7 @@ def test_cancellation_during_spawn_kills_and_reaps_child_group(
         return process
 
     monkeypatch.setattr(_proc.subprocess, "Popen", popen_then_signal)
-    saved = _bench._install_cancellation_handlers()
+    saved = _proc.install_cancellation_handlers()
     try:
         with pytest.raises(SystemExit) as exc_info:
             _proc.run_measured_process(
@@ -4341,7 +4479,7 @@ def test_cancellation_during_spawn_kills_and_reaps_child_group(
             )
         assert exc_info.value.code == 128 + int(signal.SIGTERM)
     finally:
-        _bench._restore_cancellation_handlers(saved)
+        _proc.restore_cancellation_handlers(saved)
 
     assert len(spawned_pids) == 1
     assert not _pid_is_alive(spawned_pids[0])
@@ -4372,7 +4510,7 @@ def test_swallowed_cancellation_exception_is_observed_by_wait_path(
             captured.append(exc_value)
 
     monkeypatch.setattr(sys, "unraisablehook", capture_unraisable)
-    saved = _bench._install_cancellation_handlers()
+    saved = _proc.install_cancellation_handlers()
     triggered = False
     try:
         cancel = signal.getsignal(signal.SIGTERM)
@@ -4403,7 +4541,7 @@ def test_swallowed_cancellation_exception_is_observed_by_wait_path(
             )
         assert exc_info.value.code == 128 + int(signal.SIGTERM)
     finally:
-        _bench._restore_cancellation_handlers(saved)
+        _proc.restore_cancellation_handlers(saved)
 
     assert triggered
     assert any(isinstance(error, SystemExit) for error in captured)

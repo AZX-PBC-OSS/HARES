@@ -18,19 +18,24 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Final
+from types import FrameType
+from typing import Any, Final
 
 __all__ = [
+    "CANCELLATION_SIGNALS",
     "THREAD_ENV_KEYS",
     "ProcessMeasurement",
     "ToolLookup",
     "clear_cancellation_request",
     "discover_tool",
+    "install_cancellation_handlers",
     "request_cancellation",
+    "restore_cancellation_handlers",
     "run_measured_process",
     "stderr_tail",
     "thread_environment",
@@ -54,6 +59,11 @@ _SPAWN_BLOCKED_SIGNALS: Final[tuple[int, ...]] = tuple(
         signal.SIGTERM,
         getattr(signal, "SIGHUP", None),
     )
+    if signum is not None
+)
+CANCELLATION_SIGNALS: Final[tuple[int, ...]] = tuple(
+    int(signum)
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
     if signum is not None
 )
 _cancellation_signum: int | None = None
@@ -130,6 +140,44 @@ def clear_cancellation_request() -> None:
     """Clear any recorded cancellation signal."""
     global _cancellation_signum
     _cancellation_signum = None
+
+
+def install_cancellation_handlers(saved: dict[int, Any] | None = None) -> dict[int, Any]:
+    """Install idempotent SIGTERM/SIGHUP cancellation for a benchmark CLI."""
+    if saved is None:
+        saved = {}
+    if threading.current_thread() is not threading.main_thread():
+        return saved
+    clear_cancellation_request()
+    cancelling = False
+
+    def cancel(signum: int, _frame: FrameType | None) -> None:
+        nonlocal cancelling
+        if cancelling:
+            return
+        request_cancellation(signum)
+        cancelling = True
+        raise SystemExit(128 + signum)
+
+    for signum in CANCELLATION_SIGNALS:
+        try:
+            previous = signal.getsignal(signum)
+            signal.signal(signum, cancel)
+        except (ValueError, OSError):
+            continue
+        saved[signum] = previous
+    return saved
+
+
+def restore_cancellation_handlers(saved: dict[int, Any]) -> None:
+    """Restore the signal dispositions replaced by ``install_cancellation_handlers``."""
+    for signum, previous in list(saved.items()):
+        try:
+            signal.signal(signum, previous)
+        except (ValueError, OSError):
+            pass
+    saved.clear()
+    clear_cancellation_request()
 
 
 def _raise_if_cancellation_requested() -> None:
