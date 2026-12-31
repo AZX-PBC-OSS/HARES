@@ -17,7 +17,7 @@ def _cz2a_dwelling():
     dw = Dwelling.from_hpxml(
         str(CZ2A / "building.xml"),
         str(CZ2A / "schedule.csv"),
-        str(CZ2A / "weather.epw"),
+        str(ROOT / "data/examples/USA_CO_Denver.epw"),
         defaults=str(HARES_DEFAULTS),
         bldg_id=1,
         config=SimulationConfig(

@@ -2094,7 +2094,7 @@ class TestDaylightSavingTimeDomains:
         dwelling = Dwelling.from_hpxml(
             str(fixture / "building.xml"),
             str(fixture / "schedule.csv"),
-            str(fixture / "weather.epw"),
+            str(ROOT / "data/examples/USA_CO_Denver.epw"),
             config=sim_config,
             defaults=str(HARES_DEFAULTS),
             bldg_id=1,
@@ -2177,7 +2177,7 @@ class TestNaturalVentilationModes:
     FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
     HPXML = str(FIXTURE / "building.xml")
     SCHEDULE = str(FIXTURE / "schedule.csv")
-    WEATHER = str(FIXTURE / "weather.epw")
+    WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
     def _ventilation_kwh(self, config) -> float:
         from hares import Dwelling, SimulationConfig

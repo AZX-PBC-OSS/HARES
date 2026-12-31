@@ -28,6 +28,10 @@ fn weather_fixture(name: &str) -> PathBuf {
     project_root().join("tests/fixtures/weather").join(name)
 }
 
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn config(time_res: i64, duration_secs: i64, start: &str) -> SimulationConfig {
     SimulationConfig {
         metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
@@ -177,7 +181,7 @@ fn expected_reads(
 /// every index against the 365-day file).
 #[test]
 fn leap_year_start_after_feb29_reads_its_calendar_date() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(900, 86_400, "2020-03-01T00:00:00-07:00");
     let batch = resample_weather(
@@ -207,7 +211,7 @@ fn leap_year_start_after_feb29_reads_its_calendar_date() {
 /// hour it ends).
 #[test]
 fn leap_year_run_realigns_after_feb29() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(3600, 70 * 86_400, "2020-01-01T00:00:00-07:00");
     let batch = resample_weather(
@@ -243,7 +247,7 @@ fn leap_year_run_realigns_after_feb29() {
 /// the Mar 1 records.
 #[test]
 fn typical_file_without_feb29_skips_the_day() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(900, 5 * 86_400, "2024-02-27T00:00:00-07:00");
     let batch = resample_weather(
@@ -291,7 +295,7 @@ fn typical_file_without_feb29_skips_the_day() {
 /// days the calendar says.
 #[test]
 fn day_types_after_a_skipped_feb29_follow_the_calendar() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(900, 5 * 86_400, "2024-02-27T00:00:00-07:00");
     let batch = resample_weather(
@@ -408,7 +412,7 @@ fn start_on_skipped_feb29_is_a_validate_error() {
     let result = Dwelling::from_config(DwellingConfig {
         hpxml: hares_input::InputSource::Path(home.join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(home.join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(home.join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(canonical_weather()),
         defaults: hares_input::DefaultsSource::directory(
             project_root().join("python/hares/defaults"),
         ),
@@ -432,7 +436,7 @@ fn start_on_skipped_feb29_is_a_validate_error() {
 /// own schedule row, read beside the weather channel).
 #[test]
 fn weather_and_schedule_agree_on_every_date_of_a_leap_year() {
-    let weather_path = cz4a_dir().join("weather.epw");
+    let weather_path = canonical_weather();
     let parsed = hares_input::parse_weather(&weather_path).expect("the weather parses");
     let building = hares_input::parse_hpxml(&cz4a_dir().join("building.xml")).expect("parses");
     let schedule =
@@ -496,7 +500,7 @@ fn weather_and_schedule_agree_on_every_date_of_a_leap_year() {
 /// (A pin: the wrap over a non-leap year boundary was already correct.)
 #[test]
 fn typical_year_wraps_by_day_of_year() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(900, 4 * 86_400, "2023-12-30T00:00:00-07:00");
     let batch = resample_weather(
@@ -540,7 +544,7 @@ fn typical_year_wraps_by_day_of_year() {
 /// year's extra day shifted the modulo).
 #[test]
 fn wrap_survives_a_leap_year() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let cfg = config(900, 4 * 86_400, "2024-12-30T00:00:00-07:00");
     let batch = resample_weather(
@@ -608,7 +612,7 @@ fn partial_year_file_is_an_error() {
 /// weather records step for step.
 #[test]
 fn weather_is_read_by_standard_time_under_daylight_saving() {
-    let weather = cz4a_dir().join("weather.epw");
+    let weather = canonical_weather();
     let site = resolved_site(&weather);
     let mut cfg = config(3600, 86_400, "2023-07-01T00:00:00-07:00");
     cfg.civil_timezone = Some("America/Denver".to_string());

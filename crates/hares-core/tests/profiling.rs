@@ -5,7 +5,8 @@
 //!
 //! Every fixture-driven test here steps "the cz2a fixture": the
 //! `tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/` inputs (`building.xml`,
-//! `schedule.csv`, `weather.epw`) at their config start
+//! `schedule.csv`) with the shared canonical weather,
+//! `data/examples/USA_CO_Denver.epw`, at their config start
 //! `2023-01-01T00:00:00-07:00`, no warm-up, no report configured.
 #![cfg(feature = "profiling")]
 
@@ -52,7 +53,9 @@ fn load_cz2a_fixture() -> Dwelling {
     let config = DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
@@ -101,7 +104,9 @@ fn load_cz2a_fixture_with_parquet(path: &std::path::Path) -> Dwelling {
     let config = DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),

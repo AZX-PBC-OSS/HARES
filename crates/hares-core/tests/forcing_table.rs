@@ -32,6 +32,10 @@ fn cz4a() -> PathBuf {
     repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
 }
 
+fn canonical_weather() -> PathBuf {
+    repo_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 /// A `FixedOffset` parsed from an RFC 3339 string: the offset travels with
 /// the instant, which is what the site-offset tests need.
 fn start_at(rfc3339: &str) -> DateTime<chrono::FixedOffset> {
@@ -86,7 +90,7 @@ fn cz4a_config(
     DwellingConfig {
         hpxml: hares_input::InputSource::Path(cz4a().join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(cz4a().join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(canonical_weather()),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings {
             // The warm-up rides the sim config's warmup field: on for the
@@ -196,9 +200,9 @@ struct SharedCz4a {
 impl SharedCz4a {
     fn new() -> Self {
         let weather = Arc::new(
-            hares_input::ParsedWeather::parse(&hares_input::WeatherInput::Path(
-                cz4a().join("weather.epw"),
-            ))
+            hares_input::ParsedWeather::parse(
+                &hares_input::WeatherInput::Path(canonical_weather()),
+            )
             .expect("weather parses"),
         );
         let schedule = Arc::new(
@@ -1139,7 +1143,7 @@ fn dropped_dwellings_drop_their_forcing_tables() {
 /// A parsed-weather handle for the cz4a fixture: the forcing cache's own
 /// state, without the HPXML and defaults a dwelling build also parses.
 fn cz4a_weather() -> hares_input::ParsedWeather {
-    hares_input::ParsedWeather::parse(&hares_input::WeatherInput::Path(cz4a().join("weather.epw")))
+    hares_input::ParsedWeather::parse(&hares_input::WeatherInput::Path(canonical_weather()))
         .expect("weather parses")
 }
 

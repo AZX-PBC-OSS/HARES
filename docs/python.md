@@ -444,7 +444,7 @@ from hares import Destination, Dwelling, ReportSpec, Selection, SimulationConfig
 dw = Dwelling.from_hpxml(
     hpxml="tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml",
     schedule="tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/schedule.csv",
-    weather="tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/weather.epw",
+    weather="data/examples/USA_CO_Denver.epw",
     config=SimulationConfig(
         start_time="2023-01-01T00:00:00-07:00",
         duration=6 * 3600,

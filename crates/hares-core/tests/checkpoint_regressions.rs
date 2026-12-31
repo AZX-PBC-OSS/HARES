@@ -1450,7 +1450,7 @@ fn hybrid_checkpoint_dwelling() -> Dwelling {
         schedule: Some(InputSource::Path(
             root.join("data/examples/BEopt_example_schedule.csv"),
         )),
-        weather: WeatherInput::Path(root.join("tests/fixtures/weather/test_location.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             SimulationConfig::from_toml(

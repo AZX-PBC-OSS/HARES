@@ -30,7 +30,7 @@ HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
 HPXML = str(FIXTURE / "building.xml")
 SCHEDULE = str(FIXTURE / "schedule.csv")
-WEATHER = str(FIXTURE / "weather.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
 
 def replay_config() -> Any:
@@ -129,8 +129,9 @@ def build_replayable(tmp_path: Path, defaults: Any = None, natural_ventilation: 
     tree."""
     import hares
 
-    for name in ("building.xml", "schedule.csv", "weather.epw"):
+    for name in ("building.xml", "schedule.csv"):
         shutil.copy(FIXTURE / name, tmp_path / name)
+    shutil.copy(WEATHER, tmp_path / "weather.epw")
     dwelling = hares.Dwelling.from_hpxml(
         str(tmp_path / "building.xml"),
         str(tmp_path / "schedule.csv"),
@@ -249,8 +250,9 @@ def test_replay_export_admits_a_blueprint_natural_ventilation_mutation(tmp_path:
 
     inputs = tmp_path / "inputs"
     inputs.mkdir()
-    for name in ("building.xml", "schedule.csv", "weather.epw"):
+    for name in ("building.xml", "schedule.csv"):
         shutil.copy(FIXTURE / name, inputs / name)
+    shutil.copy(WEATHER, inputs / "weather.epw")
     blueprint = hares.DwellingBlueprint.from_hpxml(
         str(inputs / "building.xml"),
         str(inputs / "schedule.csv"),
@@ -387,9 +389,7 @@ def test_replay_round_trip_preserves_zip_class_overrides(tmp_path: Path) -> None
 
 ASSEMBLED_FIXTURE = ROOT / "tests/fixtures/hpxml/ochre_samples/base-pv-battery.xml"
 ASSEMBLED_SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
-ASSEMBLED_WEATHER = str(
-    ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"
-)
+ASSEMBLED_WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 
 # The sixteen EN 50549-1 DSO interface-protection fields at a coherent set of
 # thresholds (0.6 pu sits between UV2 and UV1, so UV1 trips).
@@ -695,8 +695,9 @@ def test_noop_electrical_service_mutation_does_not_block_replay(tmp_path: Path) 
 
     inputs3 = tmp_path / "inputs3"
     inputs3.mkdir()
-    for name in ("building.xml", "schedule.csv", "weather.epw"):
+    for name in ("building.xml", "schedule.csv"):
         shutil.copy(FIXTURE / name, inputs3 / name)
+    shutil.copy(WEATHER, inputs3 / "weather.epw")
     service: ElectricalService = {
         "phase": "split_phase",
         "line_to_neutral_v": 120.0,

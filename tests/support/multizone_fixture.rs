@@ -200,7 +200,7 @@ warmup = "disabled"
     DwellingConfig {
         hpxml: InputSource::Text(Arc::from(two_zone_ideal_xml())),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, None, 42, None),
         zone_manifest: Some(InputSource::Text(Arc::from(multizone_manifest()))),

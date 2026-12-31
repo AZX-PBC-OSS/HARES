@@ -71,7 +71,7 @@ fn cz4a_config_at_step(
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings {
             sim_config: sim_config(start, duration_s, step_s),
@@ -611,9 +611,11 @@ fn site_offset_reads_content_sources() {
         ),
         schedule: None,
         weather: WeatherInput::Text {
-            content: std::fs::read_to_string(fixture.join("weather.epw"))
-                .expect("the weather reads")
-                .into(),
+            content: std::fs::read_to_string(
+                project_root().join("data/examples/USA_CO_Denver.epw"),
+            )
+            .expect("the weather reads")
+            .into(),
             format: WeatherFormat::Epw,
         },
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),

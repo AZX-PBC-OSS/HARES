@@ -123,7 +123,7 @@ fn fourteen_day_config(overrides: Option<serde_json::Value>) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Text(zero_draw.into()),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, overrides, 1, None),
         zone_manifest: None,

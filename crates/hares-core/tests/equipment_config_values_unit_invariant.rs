@@ -229,9 +229,7 @@ fn plug_load_ev_capacity_j_is_unit_invariant() {
         schedule: Some(InputSource::Path(
             root.join("tests/fixtures/parity/cz6b_pv_battery_ev/schedule.csv"),
         )),
-        weather: WeatherInput::Path(
-            root.join("tests/fixtures/parity/cz6b_pv_battery_ev/weather.epw"),
-        ),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(
             sim_config(),

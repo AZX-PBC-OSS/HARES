@@ -519,7 +519,7 @@ class TestWarmupResiduals:
         source = Dwelling.from_hpxml(
             str(cz4a / "building.xml"),
             str(cz4a / "schedule.csv"),
-            str(cz4a / "weather.epw"),
+            str(ROOT / "data/examples/USA_CO_Denver.epw"),
             defaults=str(HARES_DEFAULTS),
             bldg_id=1,
             config=SimulationConfig(

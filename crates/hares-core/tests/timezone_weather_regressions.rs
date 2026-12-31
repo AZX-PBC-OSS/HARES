@@ -883,6 +883,10 @@ fn cz4a_dir() -> PathBuf {
     repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh")
 }
 
+fn canonical_weather() -> PathBuf {
+    repo_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 /// A dwelling config over the given HPXML and weather, one summer or winter
 /// day at hourly steps, warm-up disabled (the OCHRE fixtures' premise).
 fn cz4a_config_paths(
@@ -909,7 +913,7 @@ fn cz4a_config_paths(
 fn cz4a_config(start: &str, daylight_saving: DaylightSavingMode) -> DwellingConfig {
     cz4a_config_paths(
         cz4a_dir().join("building.xml"),
-        cz4a_dir().join("weather.epw"),
+        canonical_weather(),
         start,
         daylight_saving,
     )
@@ -958,8 +962,7 @@ fn hpxml_with_dst_observed_false(dir: &tempfile::TempDir) -> PathBuf {
 /// The fixture weather with its `HOLIDAYS/DAYLIGHT SAVINGS` header replaced
 /// by `header` (a full header line).
 fn weather_with_dst_header(dir: &tempfile::TempDir, header: &str) -> PathBuf {
-    let original =
-        std::fs::read_to_string(cz4a_dir().join("weather.epw")).expect("the fixture weather reads");
+    let original = std::fs::read_to_string(canonical_weather()).expect("the fixture weather reads");
     let replaced = original.replacen("HOLIDAYS/DAYLIGHT SAVINGS,No,0,0,0", header, 1);
     assert_ne!(original, replaced, "the fixture has the DST header");
     let path = dir.path().join("weather.epw");
@@ -1147,7 +1150,7 @@ fn dst_observed_false_home_runs_standard_time_in_summer() {
     let hpxml = hpxml_with_dst_observed_false(&dir);
     let mut dwelling = Dwelling::from_config(cz4a_config_paths(
         hpxml,
-        cz4a_dir().join("weather.epw"),
+        canonical_weather(),
         "2024-06-01T00:00:00-07:00",
         DaylightSavingMode::Hpxml,
     ))
@@ -1172,7 +1175,7 @@ fn explicit_civil_timezone_takes_precedence_over_hpxml_dst() {
     let hpxml = hpxml_with_dst_observed_false(&dir);
     let mut config = cz4a_config_paths(
         hpxml,
-        cz4a_dir().join("weather.epw"),
+        canonical_weather(),
         "2024-06-01T00:00:00-07:00",
         DaylightSavingMode::Hpxml,
     );
@@ -1285,7 +1288,7 @@ fn dst_observed_home_falls_back_to_the_us_default_window() {
     let hpxml = hpxml_without_dst_dates(&dir);
     let mut dwelling = Dwelling::from_config(cz4a_config_paths(
         hpxml,
-        cz4a_dir().join("weather.epw"),
+        canonical_weather(),
         "2024-06-01T00:00:00-07:00",
         DaylightSavingMode::Hpxml,
     ))
@@ -1528,7 +1531,7 @@ fn out_of_range_hpxml_utc_offset_with_dst_fails_closed() {
         let hpxml = hpxml_with_utc_offset(&dir, &format!("bldg_{bad_offset}.xml"), bad_offset);
         let config = cz4a_config_paths(
             hpxml,
-            cz4a_dir().join("weather.epw"),
+            canonical_weather(),
             "2024-06-01T00:00:00-07:00",
             DaylightSavingMode::Hpxml,
         );
@@ -1551,7 +1554,7 @@ fn boundary_hpxml_utc_offsets_succeed_under_active_dst() {
         let hpxml = hpxml_with_utc_offset(&dir, &format!("bldg_{offset_str}.xml"), offset_str);
         let mut config = cz4a_config_paths(
             hpxml,
-            cz4a_dir().join("weather.epw"),
+            canonical_weather(),
             "2024-06-01T00:00:00-07:00",
             DaylightSavingMode::Hpxml,
         );
@@ -1583,8 +1586,7 @@ fn out_of_range_epw_timezone_offset_fails_closed() {
     let hpxml = dir.path().join("building_no_utc.xml");
     std::fs::write(&hpxml, hpxml_no_utc).expect("write HPXML");
 
-    let epw_raw =
-        std::fs::read_to_string(cz4a_dir().join("weather.epw")).expect("the fixture EPW reads");
+    let epw_raw = std::fs::read_to_string(canonical_weather()).expect("the fixture EPW reads");
     let mut lines = epw_raw.lines();
     let header = lines.next().expect("EPW LOCATION line");
     let mut fields: Vec<&str> = header.split(',').collect();

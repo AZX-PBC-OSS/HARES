@@ -21,6 +21,7 @@ from hares import SimulationConfig, WarmupConfig
 START = "2023-01-01T00:00:00-07:00"
 
 CZ4A = Path("tests/fixtures/parity/cz4a_ashp_hpwh")
+DENVER_EPW = Path("data/examples/USA_CO_Denver.epw")
 
 _OMITTED = object()
 
@@ -40,7 +41,7 @@ def cz4a_kwargs(warmup: object = _OMITTED, **extra: Any) -> dict[str, Any]:
     return {
         "hpxml": str(CZ4A / "building.xml"),
         "schedule": str(CZ4A / "schedule.csv"),
-        "weather": str(CZ4A / "weather.epw"),
+        "weather": str(DENVER_EPW),
         "defaults": str(HARES_DEFAULTS),
         "config": SimulationConfig(**config_kwargs),
         **extra,

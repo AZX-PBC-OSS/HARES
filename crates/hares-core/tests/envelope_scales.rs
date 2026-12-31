@@ -360,7 +360,7 @@ fn cz2a_config(duration_s: i64, step_s: i64, scales: Option<(f64, f64)>) -> Dwel
     config_for(
         fixture.join("building.xml"),
         fixture.join("schedule.csv"),
-        fixture.join("weather.epw"),
+        project_root().join("data/examples/USA_CO_Denver.epw"),
         duration_s,
         step_s,
         scales,
@@ -372,7 +372,7 @@ fn cz4a_config(duration_s: i64, step_s: i64, scales: Option<(f64, f64)>) -> Dwel
     config_for(
         fixture.join("building.xml"),
         fixture.join("schedule.csv"),
-        fixture.join("weather.epw"),
+        project_root().join("data/examples/USA_CO_Denver.epw"),
         duration_s,
         step_s,
         scales,

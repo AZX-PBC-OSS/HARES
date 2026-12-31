@@ -9291,7 +9291,7 @@ destination = "memory"
             Dwelling::from_config(DwellingConfig {
                 hpxml: InputSource::Path(home.join("building.xml")),
                 schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-                weather: WeatherInput::Path(home.join("weather.epw")),
+                weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: DwellingSettings::new(
                     hares_input::SimulationConfig::from_toml(&sim_toml).expect("sim config parses"),
@@ -9894,7 +9894,10 @@ destination = "memory"
         Dwelling::from_config(DwellingConfig {
             hpxml: InputSource::Path(fixture.join("building.xml")),
             schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-            weather: WeatherInput::Path(fixture.join("weather.epw")),
+            weather: WeatherInput::Path(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../data/examples/USA_CO_Denver.epw"),
+            ),
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: DwellingSettings::new(
                 SimulationConfig {
@@ -16764,7 +16767,7 @@ master_seed = 0
             Dwelling::from_config(DwellingConfig {
                 hpxml: InputSource::Path(home.join("building.xml")),
                 schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-                weather: WeatherInput::Path(home.join("weather.epw")),
+                weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: DwellingSettings::new(sim_config.clone(), None, 1, None),
                 zone_manifest: None,
@@ -19657,7 +19660,7 @@ destination = "memory"
         Dwelling::from_config(DwellingConfig {
             hpxml: InputSource::Path(home.join("building.xml")),
             schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-            weather: WeatherInput::Path(home.join("weather.epw")),
+            weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
             settings: DwellingSettings::new(
                 hares_input::SimulationConfig::from_toml(&sim_toml).expect("sim config parses"),
@@ -24496,7 +24499,10 @@ latent_gain_fraction = 0.08
         DwellingConfig {
             hpxml: InputSource::Path(fixture.join("building.xml")),
             schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-            weather: WeatherInput::Path(fixture.join("weather.epw")),
+            weather: WeatherInput::Path(
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../data/examples/USA_CO_Denver.epw"),
+            ),
             defaults: DefaultsSource::directory(
                 PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
             ),
@@ -27596,9 +27602,7 @@ destination = "memory"
             schedule: Some(InputSource::Path(
                 root.join("tests/fixtures/parity/cz4a_ashp_hpwh/schedule.csv"),
             )),
-            weather: WeatherInput::Path(
-                root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
-            ),
+            weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: DwellingSettings::new(
                 SimulationConfig::from_toml(sim_toml).expect("sim config parses"),
@@ -27670,7 +27674,7 @@ destination = "memory"
     #[test]
     fn dwelling_assembly_scales_the_ceiling_fan_by_the_weather_cooling_months() {
         let root = repo_root();
-        let weather_path = root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw");
+        let weather_path = root.join("data/examples/USA_CO_Denver.epw");
         let config = DwellingConfig {
             hpxml: cz4a_with_ceiling_fan(),
             schedule: Some(cz4a_schedule_with_ceiling_fan()),
@@ -27733,7 +27737,7 @@ destination = "memory"
     #[test]
     fn dwelling_assembly_fails_closed_without_full_year_weather_months() {
         let root = repo_root();
-        let weather_path = root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw");
+        let weather_path = root.join("data/examples/USA_CO_Denver.epw");
         let mut partial = hares_input::parse_weather(&weather_path).expect("weather parses");
         let keep = 8000;
         partial.stamps.truncate(keep);

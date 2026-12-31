@@ -33,20 +33,24 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn fixture(name: &str) -> PathBuf {
     project_root()
         .join("tests/fixtures/hpxml/ochre_samples")
         .join(name)
 }
 
-/// The overhung parity fixture's own weather and schedule, over the same
+/// The shared canonical weather and overhung parity fixture's schedule, over the same
 /// settings the base fixture uses: the assembly-time read-back is independent
 /// of the run, so only the HPXML's overhangs matter here.
 fn cz4a_config() -> DwellingConfig {
     let home = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
     let mut config = config(&home.join("building.xml"));
     config.schedule = Some(InputSource::Path(home.join("schedule.csv")));
-    config.weather = WeatherInput::Path(home.join("weather.epw"));
+    config.weather = WeatherInput::Path(canonical_weather());
     config
 }
 
@@ -387,7 +391,7 @@ fn parity_furnace_dwelling() -> Dwelling {
     Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(canonical_weather()),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
         zone_manifest: None,
@@ -2773,7 +2777,7 @@ fn resolved_model_reports_gross_wall_side_ratios() {
     let dwelling = dwelling_from_fixture(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &canonical_weather(),
     );
     assert_natural_ventilation_mirrors_solver(&dwelling);
 
@@ -3030,7 +3034,7 @@ fn lockout_hpwh_dwelling(
 
     let mut config = config(&hpxml_path);
     config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
-    config.weather = WeatherInput::Path(dir.join("weather.epw"));
+    config.weather = WeatherInput::Path(canonical_weather());
     config.settings.sim_config.start_time =
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start parses");

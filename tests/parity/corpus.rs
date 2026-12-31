@@ -2,10 +2,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-pub const REQUIRED_FILES: [&str; 5] = [
+pub const REQUIRED_FILES: [&str; 4] = [
     "building.xml",
     "schedule.csv",
-    "weather.epw",
     "reference_output.parquet",
     "config.toml",
 ];
@@ -15,9 +14,12 @@ pub struct ParityFixture {
     pub id: String,
     pub building_xml: PathBuf,
     pub schedule_csv: PathBuf,
+    /// The fixture's hourly weather source: a case-local `weather.epw`
+    /// override when present, else the shared canonical Denver file.
+    pub hourly_weather_epw: PathBuf,
     /// The case's simulation step in seconds, from `[simulation] time_res`.
     /// The harness generates the case's OCHRE-held weather at this step from
-    /// the shared hourly Denver source.
+    /// `hourly_weather_epw`.
     pub time_res_s: u32,
     pub reference_output_parquet: PathBuf,
     pub config_toml: PathBuf,
@@ -105,6 +107,7 @@ pub fn discover_fixtures() -> io::Result<Vec<DiscoveredFixture>> {
                 id: fixture_id,
                 building_xml: entry_path.join("building.xml"),
                 schedule_csv: entry_path.join("schedule.csv"),
+                hourly_weather_epw: super::ochre_hold::parity_hourly_epw(&entry_path),
                 time_res_s,
                 reference_output_parquet: entry_path.join("reference_output.parquet"),
                 config_toml: entry_path.join("config.toml"),
@@ -177,11 +180,32 @@ mod tests {
     }
 
     #[test]
+    fn fixture_weather_defaults_to_the_shared_canonical_source() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        assert_eq!(
+            crate::ochre_hold::parity_hourly_epw(dir.path()),
+            crate::ochre_hold::denver_hourly_epw()
+        );
+    }
+
+    #[test]
+    fn fixture_weather_override_takes_precedence_over_the_shared_source() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let override_epw = dir.path().join("weather.epw");
+        std::fs::write(&override_epw, "case-local weather").expect("override writes");
+        assert_eq!(
+            crate::ochre_hold::parity_hourly_epw(dir.path()),
+            override_epw
+        );
+    }
+
+    #[test]
     fn complete_fixtures_pass_the_guard_despite_incomplete_entries() {
         let complete = ParityFixture {
             id: "real".to_string(),
             building_xml: hermetic_root().join("real/building.xml"),
             schedule_csv: hermetic_root().join("real/schedule.csv"),
+            hourly_weather_epw: super::super::ochre_hold::denver_hourly_epw(),
             time_res_s: 900,
             reference_output_parquet: hermetic_root().join("real/reference_output.parquet"),
             config_toml: hermetic_root().join("real/config.toml"),

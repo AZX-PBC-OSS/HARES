@@ -201,7 +201,9 @@ pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(
             SimulationConfig {

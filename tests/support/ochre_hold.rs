@@ -58,6 +58,18 @@ pub fn denver_hourly_epw() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw")
 }
 
+/// Resolves a parity fixture's hourly weather source: a case-local
+/// `weather.epw` override when present, else the shared canonical Denver
+/// hourly file.
+pub fn parity_hourly_epw(fixture_dir: &Path) -> PathBuf {
+    let override_epw = fixture_dir.join("weather.epw");
+    if override_epw.is_file() {
+        override_epw
+    } else {
+        denver_hourly_epw()
+    }
+}
+
 /// Returns the OCHRE hold of an hourly EPW source at `time_res_s` seconds.
 ///
 /// The source must be hourly (its DATA PERIODS records-per-hour field must be

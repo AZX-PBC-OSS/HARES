@@ -325,7 +325,7 @@ pub fn cz6b_der_config(
     DwellingConfig {
         hpxml: InputSource::Path(home.join("building.xml")),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, overrides, 1, None),
         zone_manifest: None,
@@ -789,7 +789,7 @@ pub fn cz2a_config(
     DwellingConfig {
         hpxml: InputSource::Path(fixture.join("building.xml")),
         schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings {
             sim_config: sim_config(duration_s, step_s),

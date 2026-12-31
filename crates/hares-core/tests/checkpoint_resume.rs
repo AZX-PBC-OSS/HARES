@@ -90,7 +90,7 @@ fn dwelling() -> Dwelling {
     let mut dwelling = Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(home.join("building.xml")),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
         zone_manifest: None,
@@ -117,7 +117,7 @@ fn furnace_and_ac_dwelling() -> Dwelling {
     Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(home.join("building.xml")),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
         zone_manifest: None,
@@ -1154,7 +1154,7 @@ fn kiva_full_year_dwelling(kind: &str) -> Dwelling {
             (
                 home.join("building.xml"),
                 Some(home.join("schedule.csv")),
-                home.join("weather.epw"),
+                root.join("data/examples/USA_CO_Denver.epw"),
             )
         }
         "conditioned_basement" => (

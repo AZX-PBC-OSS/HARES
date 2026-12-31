@@ -284,7 +284,7 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
 /// 2 percent).
 const RESSTOCK_HPXML: &str = "data/examples/bldg0112631-up00.xml";
 const RESSTOCK_SCHEDULE: &str = "data/examples/bldg0112631_schedule.csv";
-const RESSTOCK_WEATHER: &str = "tests/fixtures/parity/resstock_bldg0112631_24h/weather.epw";
+const RESSTOCK_WEATHER: &str = "data/examples/USA_CO_Denver.epw";
 const LOAD_DRIFT_BOUND_PERCENT: f64 = 2.0;
 
 fn project_file(relative: &str) -> PathBuf {

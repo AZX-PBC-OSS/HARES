@@ -66,7 +66,7 @@ fn build(hpxml: &Path) -> Dwelling {
     Dwelling::from_hpxml(
         hpxml,
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &project_root().join("data/examples/USA_CO_Denver.epw"),
         start_time(),
         TIME_RES,
         DURATION,
@@ -83,7 +83,7 @@ fn build_ochre_sample(hpxml: &Path) -> Dwelling {
     Dwelling::from_hpxml(
         hpxml,
         &root.join("data/examples/BEopt_example_schedule.csv"),
-        &root.join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        &root.join("data/examples/USA_CO_Denver.epw"),
         DateTime::parse_from_rfc3339("2023-01-15T00:00:00-07:00")
             .expect("the sample start time parses"),
         TIME_RES,

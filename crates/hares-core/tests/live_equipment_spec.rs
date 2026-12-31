@@ -1956,7 +1956,7 @@ fn live_furnace_replacements_repair_and_release_central_ac_shared_airflow() {
     let home = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
     let mut config = base_config_with(&home.join("building.xml"), Duration::hours(1), None);
     config.schedule = Some(InputSource::Path(home.join("schedule.csv")));
-    config.weather = WeatherInput::Path(home.join("weather.epw"));
+    config.weather = WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw"));
     config.settings.sim_config.start_time = denver_offset::denver_offset()
         .with_ymd_and_hms(2023, 7, 1, 12, 0, 0)
         .unwrap();

@@ -1,8 +1,9 @@
 """Regenerate OCHRE reference parquet files for the HARES parity test corpus.
 
-For each complete parity fixture (building.xml + schedule.csv + weather.epw + config.toml),
-runs OCHRE with the fixture simulation parameters and writes the output DataFrame to
-reference_output.parquet.
+For each complete parity fixture (building.xml + schedule.csv + config.toml), runs
+OCHRE with the fixture simulation parameters and the fixture's weather source (the
+canonical data/examples/USA_CO_Denver.epw unless the fixture carries its own
+weather.epw override), and writes the output DataFrame to reference_output.parquet.
 
 OCHRE's HVAC runs on its ideal load-to-setpoint capacity path
 (`use_ideal_capacity = True` for `HVAC Heating` and `HVAC Cooling`) so the
@@ -34,11 +35,11 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     import pandas as pd
 
-ROOT = Path(__file__).resolve().parents[2]
-FIXTURE_ROOT = ROOT / "tests" / "fixtures" / "parity"
+from parity_paths import FIXTURE_ROOT, ROOT, fixture_weather_epw
+
 VENDOR_OCHRE = ROOT / "vendors" / "OCHRE"
 
-REQUIRED_FILES = ("building.xml", "schedule.csv", "weather.epw", "config.toml")
+REQUIRED_FILES = ("building.xml", "schedule.csv", "config.toml")
 
 # Comparator control-law contract: HARES's unified load-to-setpoint controller
 # holds setpoints through the deadband at sub-300 s steps. OCHRE defaults
@@ -225,7 +226,7 @@ def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
         duration=sim_cfg["duration"],
         hpxml_file=str((fixture_dir / "building.xml").resolve()),
         hpxml_schedule_file=str((fixture_dir / "schedule.csv").resolve()),
-        weather_file=str((fixture_dir / "weather.epw").resolve()),
+        weather_file=str(fixture_weather_epw(fixture_dir).resolve()),
         verbosity=sim_cfg["verbosity"],
         save_results=False,
         **extra,

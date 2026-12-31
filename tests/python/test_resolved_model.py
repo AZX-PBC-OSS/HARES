@@ -113,7 +113,7 @@ def test_resolved_model_reports_each_windows_geometric_overhang():
     shaded = Dwelling.from_hpxml(
         str(cz4a / "building.xml"),
         str(cz4a / "schedule.csv"),
-        str(cz4a / "weather.epw"),
+        WEATHER,
         config=SimulationConfig(
             start_time="2023-01-15T10:00:00", duration=300, time_res=60
         ),
@@ -811,7 +811,7 @@ def test_resolved_model_natural_ventilation_gross_wall_geometry():
     dwelling = _build_fixture(
         fixture / "building.xml",
         fixture / "schedule.csv",
-        fixture / "weather.epw",
+        WEATHER,
     )
 
     nv = dwelling.resolved_model()["natural_ventilation"]

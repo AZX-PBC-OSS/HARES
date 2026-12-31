@@ -30,7 +30,7 @@ EXAMPLES = ROOT / "data" / "examples"
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 RESSTOCK_FIXTURES = ROOT / "tests" / "fixtures" / "resstock" / "2025.1"
 RESSTOCK_FIXTURE_WEATHER = RESSTOCK_FIXTURES / "weather"
-CZ4A_TYPICAL_EPW = ROOT / "tests" / "fixtures" / "parity" / "cz4a_ashp_hpwh" / "weather.epw"
+SHARED_DENVER_EPW = ROOT / "data" / "examples" / "USA_CO_Denver.epw"
 
 _RESSTOCK_HPXML = """<?xml version="1.0" encoding="UTF-8"?>
 <HPXML xmlns="http://hpxmlonline.com/2023/09" schemaVersion="4.0">
@@ -68,13 +68,13 @@ def _write_extracted_building(buildings_dir: Path, bldg_id: int) -> Path:
 
 def _write_typical_epw_weather(tmp_path: Path) -> Path:
     """Write the typical-year (TMY3) weather directory the 2024.x
-    constructor resolves: the committed cz4a typical EPW at the synthetic
-    building's own station name."""
+    constructor resolves: the shared Denver EPW at the synthetic building's
+    own station name."""
     import shutil
 
     weather_dir = tmp_path / "weather"
     weather_dir.mkdir(exist_ok=True)
-    shutil.copyfile(CZ4A_TYPICAL_EPW, weather_dir / "G0900090.epw")
+    shutil.copyfile(SHARED_DENVER_EPW, weather_dir / "G0900090.epw")
     return weather_dir
 
 

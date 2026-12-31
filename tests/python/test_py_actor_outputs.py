@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
 HPXML = str(FIXTURE / "building.xml")
 SCHEDULE = str(FIXTURE / "schedule.csv")
-WEATHER = str(FIXTURE / "weather.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 DEFAULTS = str(ROOT / "python" / "hares" / "defaults")
 
 POWER_COLUMN = "actor:Probe:probe_power_w"

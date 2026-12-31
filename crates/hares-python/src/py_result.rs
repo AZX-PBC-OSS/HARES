@@ -1466,7 +1466,7 @@ mod tests {
         let fixture = root.join("../../tests/fixtures/parity/cz4a_ashp_hpwh");
         let hpxml = fixture.join("building.xml");
         let schedule = fixture.join("schedule.csv");
-        let weather = fixture.join("weather.epw");
+        let weather = root.join("../../data/examples/USA_CO_Denver.epw");
         let defaults = root.join("../../python/hares/defaults");
 
         Python::attach(|py| {

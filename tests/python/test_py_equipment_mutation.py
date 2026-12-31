@@ -3032,7 +3032,7 @@ def test_mid_run_additions_extend_duct_humidity_and_fluid_ports():
     dwelling = hares.Dwelling.from_hpxml(
         str(fixture / "building.xml"),
         str(fixture / "schedule.csv"),
-        str(fixture / "weather.epw"),
+        str(ROOT / "data/examples/USA_CO_Denver.epw"),
         defaults=str(HARES_DEFAULTS),
         bldg_id=42,
         overrides={"ASHP Heater": {"duct": duct}},

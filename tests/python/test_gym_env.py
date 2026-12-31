@@ -48,7 +48,7 @@ from hares.rl.vec_env import VecDwellingGymEnv
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
-WEATHER = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 
 _DWELLING_CONFIG = GymDwellingConfig(
@@ -109,7 +109,7 @@ def test_gym_reset_restores_snapshot_and_reseeds():
     dwelling = PyDwelling.from_hpxml(
         hpxml=str(fixture / "building.xml"),
         schedule=str(fixture / "schedule.csv"),
-        weather=str(fixture / "weather.epw"),
+        weather=WEATHER,
         defaults=str(HARES_DEFAULTS),
         config=SimulationConfig(
             start_time="2023-01-01T00:00:00-07:00",

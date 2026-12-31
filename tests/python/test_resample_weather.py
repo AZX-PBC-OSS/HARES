@@ -29,6 +29,7 @@ from hares import (
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURE = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+WEATHER = ROOT / "data/examples/USA_CO_Denver.epw"
 
 WEATHER_VARIABLES = [
     "Outdoor Dry Bulb (C)",
@@ -72,7 +73,7 @@ def _site_dict() -> dict[str, float]:
     """The resolved site, the values the run's dwelling was built with:
     the fixture's HPXML site, whose elevation falls back to the weather
     header's."""
-    weather = ParsedWeather.from_path(str(FIXTURE / "weather.epw"))
+    weather = ParsedWeather.from_path(str(WEATHER))
     return {
         "latitude_deg": 40.01,
         "longitude_deg": -105.27,
@@ -84,12 +85,12 @@ def _site_dict() -> dict[str, float]:
 def test_resample_weather_matches_in_python():
     site = _site_dict()
     config = _config(900)
-    frame = resample_weather(str(FIXTURE / "weather.epw"), site, config)
+    frame = resample_weather(str(WEATHER), site, config)
 
     dwelling = Dwelling.from_hpxml(
         str(FIXTURE / "building.xml"),
         str(FIXTURE / "schedule.csv"),
-        str(FIXTURE / "weather.epw"),
+        str(WEATHER),
         config=_report_config(900),
         defaults=str(HARES_DEFAULTS),
         bldg_id=1,
@@ -115,7 +116,7 @@ def test_resample_weather_matches_in_python():
 @pytest.mark.parametrize("time_res", [900, 3600])
 def test_resample_weather_row_counts(time_res: int):
     site = _site_dict()
-    frame = resample_weather(str(FIXTURE / "weather.epw"), site, _config(time_res))
+    frame = resample_weather(str(WEATHER), site, _config(time_res))
     steps = (48 * 3600) // time_res
     assert frame.height == steps
     assert frame.columns == ["Time", *WEATHER_VARIABLES]
@@ -218,7 +219,7 @@ class TestResStockSitePressure:
         assert expected_value in message.lower()
 
     def test_malformed_epw_header_latitude_raises_value_error(self, tmp_path: Path):
-        epw_text = (FIXTURE / "weather.epw").read_text(encoding="utf-8")
+        epw_text = WEATHER.read_text(encoding="utf-8")
         first_line, rest = epw_text.split("\n", 1)
         fields = first_line.split(",")
         fields[6] = "-200.0"

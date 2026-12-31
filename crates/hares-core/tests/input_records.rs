@@ -16,12 +16,16 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn canonical_weather() -> PathBuf {
+    project_root().join("data/examples/USA_CO_Denver.epw")
+}
+
 fn cz4a_paths() -> (PathBuf, PathBuf, PathBuf) {
     let fixture = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
     (
         fixture.join("building.xml"),
         fixture.join("schedule.csv"),
-        fixture.join("weather.epw"),
+        canonical_weather(),
     )
 }
 
@@ -119,9 +123,10 @@ fn copy_defaults_light(src: &Path, dst: &Path) {
 
 fn copy_fixture(src: &Path, dst: &Path) {
     fs::create_dir_all(dst).expect("fixture directory");
-    for name in ["building.xml", "schedule.csv", "weather.epw"] {
+    for name in ["building.xml", "schedule.csv"] {
         fs::copy(src.join(name), dst.join(name)).expect("fixture file copies");
     }
+    fs::copy(canonical_weather(), dst.join("weather.epw")).expect("shared weather copies");
 }
 
 /// Two runs on the same inputs record equal input records.

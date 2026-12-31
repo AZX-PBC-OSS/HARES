@@ -446,7 +446,7 @@ fn fixture_builder_from_hpxml(
     DwellingBlueprintBuilder::from_config(DwellingConfig {
         hpxml,
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-        weather: WeatherInput::Path(home.join("weather.epw")),
+        weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
         zone_manifest: None,

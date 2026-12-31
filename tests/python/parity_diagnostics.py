@@ -21,6 +21,7 @@ from typing import Any, cast
 import matplotlib.pyplot as plt
 import pandas as pd
 from ochre_units import register_removed_units
+from parity_paths import fixture_weather_epw
 
 from hares import SimulationConfig
 
@@ -150,7 +151,8 @@ def parse_args() -> argparse.Namespace:
         default=Path("tests/fixtures/parity/cz4a_ashp_hpwh"),
         help=(
             "Parity fixture directory "
-            "(contains building.xml/schedule.csv/weather.epw/config.toml)."
+            "(contains building.xml/schedule.csv/config.toml; a case-local "
+            "weather.epw overrides the shared hourly weather)."
         ),
     )
     parser.add_argument(
@@ -254,7 +256,7 @@ def run_ochre(
         duration=dt.timedelta(seconds=sim_cfg["duration_s"]),
         hpxml_file=str((fixture_dir / "building.xml").resolve()),
         hpxml_schedule_file=str((fixture_dir / "schedule.csv").resolve()),
-        weather_file=str((fixture_dir / "weather.epw").resolve()),
+        weather_file=str(fixture_weather_epw(fixture_dir).resolve()),
         verbosity=sim_cfg["verbosity"],
         save_results=False,
     ).simulate()
@@ -324,7 +326,7 @@ def run_hares(
     dwelling_sim = hares.Dwelling.from_hpxml(
         str((fixture_dir / "building.xml").resolve()),
         str((fixture_dir / "schedule.csv").resolve()),
-        str((fixture_dir / "weather.epw").resolve()),
+        str(fixture_weather_epw(fixture_dir).resolve()),
         defaults=str(
             (Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()
         ),
@@ -343,7 +345,7 @@ def run_hares(
     dwelling_obs = hares.Dwelling.from_hpxml(
         str((fixture_dir / "building.xml").resolve()),
         str((fixture_dir / "schedule.csv").resolve()),
-        str((fixture_dir / "weather.epw").resolve()),
+        str(fixture_weather_epw(fixture_dir).resolve()),
         defaults=str(
             (Path(__file__).resolve().parents[2] / "python" / "hares" / "defaults").resolve()
         ),

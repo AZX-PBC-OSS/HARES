@@ -18,5 +18,5 @@ destination = "memory"
 bldg_id = 1
 hpxml = "tests/fixtures/parity/cz6b_pv_battery_ev/building.xml"
 schedule = "tests/fixtures/parity/cz6b_pv_battery_ev/schedule.csv"
-weather = "tests/fixtures/parity/cz6b_pv_battery_ev/weather.epw"
+weather = "data/examples/USA_CO_Denver.epw"
 overrides = { Battery = { bms_mode = "{\"SelfConsumption\": {\"min_soc\": 0.1, \"max_soc\": 0.95, \"solar_only_charging\": false}}" } }

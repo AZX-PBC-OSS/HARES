@@ -36,7 +36,7 @@ import pyarrow.parquet  # noqa: E402, F401  (must precede any helics import)
 
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
 HPXML = str(ROOT / "tests/fixtures/hpxml/ochre_samples/base.xml")
-WEATHER = str(ROOT / "data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw")
+WEATHER = str(ROOT / "data/examples/USA_CO_Denver.epw")
 SCHEDULE = str(ROOT / "data/examples/BEopt_example_schedule.csv")
 
 # The ResStock corpus home whose weather is CSV (no pressure column): the

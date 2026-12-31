@@ -64,7 +64,9 @@ fn cz4a_config(start_time: DateTime<chrono::FixedOffset>) -> hares_core::Dwellin
     hares_core::DwellingConfig {
         hpxml: hares_input::InputSource::Path(cz4a().join("building.xml")),
         schedule: Some(hares_input::InputSource::Path(cz4a().join("schedule.csv"))),
-        weather: hares_input::WeatherInput::Path(cz4a().join("weather.epw")),
+        weather: hares_input::WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
+        ),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings {
             sim_config: sim_config(start_time),

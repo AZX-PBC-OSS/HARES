@@ -2084,7 +2084,7 @@ destination = "memory"
         .map(|idx| DwellingConfig {
             hpxml: InputSource::Path(home.join("building.xml")),
             schedule: Some(InputSource::Path(home.join("schedule.csv"))),
-            weather: WeatherInput::Path(home.join("weather.epw")),
+            weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
             defaults: DefaultsSource::directory(repo_defaults_path()),
             settings: DwellingSettings::new(
                 sim_config.clone(),

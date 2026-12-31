@@ -18,7 +18,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::{Actor, Dwelling, DwellingConfig, SimulationEngine, StepResult};
 use hares_input::SimulationConfig;
 use hares_types::{ControlSignal, DRLevel, EndUse, OperatingMode, TelemetryField};
-use ochre_hold::{HeldWeatherFiles, denver_hourly_epw};
+use ochre_hold::{HeldWeatherFiles, parity_hourly_epw};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
@@ -104,6 +104,10 @@ impl ParityFixture {
 
     fn schedule_csv(&self) -> PathBuf {
         self.root.join("schedule.csv")
+    }
+
+    fn hourly_weather_epw(&self) -> PathBuf {
+        parity_hourly_epw(&self.root)
     }
 
     /// The fixture's step, from its config: the held weather file's interval
@@ -706,15 +710,15 @@ fn build_dwelling_config(fixture: &ParityFixture) -> (HeldWeatherFiles, Dwelling
     let mut sim_config = sim_config;
     sim_config.reports = Vec::new();
 
-    // These tests compare against OCHRE reference output, so the weather is
-    // the shared hourly Denver file held at the fixture's step by the shared
-    // Rust helper: the comparison's zero-order hold lives in the adapter, not
-    // in an engine override. The guard keeps the temporary held file alive
-    // for the caller's run.
+    // These tests compare against OCHRE reference output, so the fixture's
+    // hourly weather source (shared Denver unless the case supplies an
+    // override) is held at its step by the shared Rust helper: the
+    // comparison's zero-order hold lives in the adapter, not in an engine
+    // override. The guard keeps the temporary held file alive for the run.
     let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
     let weather_path = held_weather
-        .path(&denver_hourly_epw(), fixture.time_res_s())
-        .expect("the fixture's OCHRE-held Denver weather generates")
+        .path(&fixture.hourly_weather_epw(), fixture.time_res_s())
+        .expect("the fixture's OCHRE-held weather generates")
         .to_path_buf();
 
     let dwelling_config = DwellingConfig {

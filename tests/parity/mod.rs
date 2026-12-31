@@ -25,7 +25,7 @@ use metrics::{
     INDOOR_TEMPERATURE_COLUMN, ReconciledInstance, compare_metrics, integrate_kw_series,
     require_finite_series, required_metrics,
 };
-use ochre_hold::{HeldWeatherFiles, denver_hourly_epw};
+use ochre_hold::HeldWeatherFiles;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 use tolerance::MetricCheck;
@@ -454,7 +454,7 @@ fn run_fixture_columns_with_verbosity(
         }
     }
     let weather_path = held_weather
-        .path(&denver_hourly_epw(), fixture.time_res_s)
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
         .map_err(|err| format!("{}: held weather: {err}", fixture.id))?
         .to_path_buf();
     let output_dir =
@@ -870,7 +870,7 @@ fn reconcile_fixture(
     };
 
     let weather_path = held_weather
-        .path(&denver_hourly_epw(), fixture.time_res_s)
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
         .map_err(|err| vec![format!("{}: held weather: {err}", fixture.id)])?
         .to_path_buf();
     let defaults_path =
@@ -1768,10 +1768,11 @@ fn fixture_dwelling_config(
         hpxml: InputSource::Path(fixture.building_xml.clone()),
         schedule: Some(InputSource::Path(fixture.schedule_csv.clone())),
         weather: WeatherInput::Path(
-            // The weather the engine reads is the shared hourly Denver file
-            // held at the case's step by the shared Rust helper: the OCHRE
-            // comparison's zero-order hold lives in the adapter, not in an
-            // engine override, and is generated on demand.
+            // The weather the engine reads is the fixture's hourly source
+            // (shared Denver unless the case supplies an override), held at
+            // its step by the shared Rust helper: the OCHRE comparison's
+            // zero-order hold lives in the adapter, not in an engine override,
+            // and is generated on demand.
             weather_path.to_path_buf(),
         ),
         defaults: DefaultsSource::directory(defaults_path),
@@ -1894,7 +1895,7 @@ fn run_and_compare_fixture(
     let (time_res_s, expected_rows) = fixture_time_grid(&sim_config)?;
     let verbosity = report_verbosity(&sim_config)?;
     let weather_path = held_weather
-        .path(&denver_hourly_epw(), fixture.time_res_s)
+        .path(&fixture.hourly_weather_epw, fixture.time_res_s)
         .map_err(|err| format!("{}: held weather: {err}", fixture.id))?
         .to_path_buf();
 

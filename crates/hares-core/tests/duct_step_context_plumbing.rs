@@ -266,7 +266,7 @@ fn cz4a_exhaust_dwelling() -> Dwelling {
     Dwelling::from_hpxml(
         &dir.join("building.xml"),
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &project_root().join("data/examples/USA_CO_Denver.epw"),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),
@@ -613,7 +613,7 @@ fn multiple_fans_use_the_envelopes_first_fan_flow() {
     let mut dwelling = Dwelling::from_hpxml(
         &hpxml,
         &dir.join("schedule.csv"),
-        &dir.join("weather.epw"),
+        &project_root().join("data/examples/USA_CO_Denver.epw"),
         chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
             .expect("the fixture start time parses"),
         chrono::Duration::hours(1),

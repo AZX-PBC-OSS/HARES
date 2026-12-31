@@ -523,9 +523,7 @@ fn run_fleet_member(hpxml_name: &str, override_text: &str) -> FleetRun {
         schedule: Some(InputSource::Path(
             project_root().join("data/examples/BEopt_example_schedule.csv"),
         )),
-        weather: WeatherInput::Path(
-            project_root().join("tests/fixtures/weather/test_location.epw"),
-        ),
+        weather: WeatherInput::Path(project_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(
             SimulationConfig::from_toml(

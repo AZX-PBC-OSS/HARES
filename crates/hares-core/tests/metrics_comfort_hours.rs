@@ -40,7 +40,7 @@ fn parity_metrics_dwelling_with_overrides(
     let config = DwellingConfig {
         hpxml: InputSource::Path(root.join("building.xml")),
         schedule: Some(InputSource::Path(root.join("schedule.csv"))),
-        weather: WeatherInput::Path(root.join("weather.epw")),
+        weather: WeatherInput::Path(repo_root().join("data/examples/USA_CO_Denver.epw")),
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(
             hares_input::SimulationConfig::from_toml(sim_toml).expect("the config parses"),

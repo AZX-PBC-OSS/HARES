@@ -565,11 +565,8 @@ fn resstock_typical_year_fleet_wraps_by_day_of_year() {
     // name (2024.x resolves `{fips}.epw`).
     let weather_dir = tempdir().expect("weather dir");
     let epw = weather_dir.path().join("G5300330.epw");
-    fs::copy(
-        repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
-        &epw,
-    )
-    .expect("the cz4a typical file copies");
+    fs::copy(repo_root().join("data/examples/USA_CO_Denver.epw"), &epw)
+        .expect("the shared typical-year Denver file copies");
 
     let mut fleet = Fleet::from_resstock(
         &pq,
