@@ -92,8 +92,6 @@ pub struct ElectricFurnace {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
-    /// Solver's post-DSE heating demand for the current step (transient).
-    ideal_capacity_w: f64,
     telemetry_caches: FurnaceTelemetryCaches,
 }
 
@@ -126,8 +124,6 @@ pub struct GasFurnace {
     zip: hares_physics::zip::ResolvedZip,
     /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
     zip_pf_cache: hares_physics::zip::PowerFactorCache,
-    /// Solver's post-DSE heating demand for the current step (transient).
-    ideal_capacity_w: f64,
     telemetry_caches: FurnaceTelemetryCaches,
 }
 
@@ -254,7 +250,6 @@ impl ElectricFurnace {
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
-            ideal_capacity_w: 0.0,
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
     }
@@ -532,13 +527,13 @@ impl Equipment for ElectricFurnace {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
-        let ideal_capacity_signal_arrived =
-            std::mem::take(&mut self.hvac.runtime.ideal_capacity_signal_arrived);
+        let ideal_capacity_request_w = self.hvac.runtime.ideal_capacity_request_w.take();
+        let ideal_capacity_signal_arrived = ideal_capacity_request_w.is_some();
         let control_forced_off = std::mem::take(&mut self.hvac.control_forced_off);
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
-        let ideal_capacity_w = std::mem::take(&mut self.ideal_capacity_w);
+        let ideal_capacity_w = ideal_capacity_request_w.unwrap_or(0.0);
         let mut duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
         let dynamic_resolution = if self.hvac.dynamic_ducts_active() {
             Some(self.hvac.resolve_dynamic_duct(env)?)
@@ -976,7 +971,6 @@ impl Equipment for ElectricFurnace {
                 self.operating_mode = OperatingMode::Off;
                 self.run_time_s = 0.0;
                 self.use_ideal = false;
-                self.ideal_capacity_w = 0.0;
                 self.last_nominal_draw_w = None;
                 self.mode_override = None;
                 self.dr_level = DRLevel::Normal;
@@ -1096,8 +1090,7 @@ impl Equipment for ElectricFurnace {
         // switch time also restores the min-on/min-off clock's start.
         self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
-        self.ideal_capacity_w = 0.0;
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         if duct_modified {
             self.hvac.commit_duct_snapshot(duct);
@@ -1172,9 +1165,6 @@ impl Equipment for ElectricFurnace {
         )? {
             return Ok(());
         }
-        if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
-            self.ideal_capacity_w = *capacity_w;
-        }
         self.hvac.apply_control_signal(signal)?;
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
@@ -1206,11 +1196,6 @@ impl Equipment for ElectricFurnace {
             SimpleHeatingPreviewInputs {
                 fan_power_w: self.fan_power_w,
                 served_full_on_sensible_w: self.served_full_on_sensible_w(env),
-                ideal_capacity_w: self
-                    .hvac
-                    .runtime
-                    .ideal_capacity_signal_arrived
-                    .then_some(self.ideal_capacity_w),
             },
         )
     }
@@ -1328,7 +1313,6 @@ impl GasFurnace {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
-            ideal_capacity_w: 0.0,
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
     }
@@ -1623,13 +1607,13 @@ impl Equipment for GasFurnace {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
-        let ideal_capacity_signal_arrived =
-            std::mem::take(&mut self.hvac.runtime.ideal_capacity_signal_arrived);
+        let ideal_capacity_request_w = self.hvac.runtime.ideal_capacity_request_w.take();
+        let ideal_capacity_signal_arrived = ideal_capacity_request_w.is_some();
         let control_forced_off = std::mem::take(&mut self.hvac.control_forced_off);
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
-        let ideal_capacity_w = std::mem::take(&mut self.ideal_capacity_w);
+        let ideal_capacity_w = ideal_capacity_request_w.unwrap_or(0.0);
         let mut duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
         let dynamic_resolution = if self.hvac.dynamic_ducts_active() {
             Some(self.hvac.resolve_dynamic_duct(env)?)
@@ -2052,7 +2036,6 @@ impl Equipment for GasFurnace {
                 self.operating_mode = OperatingMode::Off;
                 self.run_time_s = 0.0;
                 self.use_ideal = false;
-                self.ideal_capacity_w = 0.0;
                 self.mode_override = None;
                 self.dr_level = DRLevel::Normal;
                 self.dr_duration_remaining_s = None;
@@ -2167,8 +2150,7 @@ impl Equipment for GasFurnace {
         // switch time also restores the min-on/min-off clock's start.
         self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
-        self.ideal_capacity_w = 0.0;
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         if duct_modified {
             self.hvac.commit_duct_snapshot(duct);
@@ -2242,9 +2224,6 @@ impl Equipment for GasFurnace {
         )? {
             return Ok(());
         }
-        if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
-            self.ideal_capacity_w = *capacity_w;
-        }
         self.hvac.apply_control_signal(signal)?;
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
@@ -2276,11 +2255,6 @@ impl Equipment for GasFurnace {
             SimpleHeatingPreviewInputs {
                 fan_power_w: self.fan_power_w,
                 served_full_on_sensible_w: self.served_full_on_sensible_w(env),
-                ideal_capacity_w: self
-                    .hvac
-                    .runtime
-                    .ideal_capacity_signal_arrived
-                    .then_some(self.ideal_capacity_w),
             },
         )
     }
@@ -4072,6 +4046,83 @@ mod tests {
         check!(ElectricFurnace, "Electric Furnace");
     }
 
+    /// A non-dynamic furnace's preview agrees with its committing pass on an
+    /// arrived zero ideal request: both hold off with no delivered heat, while
+    /// a positive request previews and delivers.
+    #[test]
+    fn static_furnace_zero_ideal_request_holds_off_preview_and_step() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 1.0, None, None);
+            let environment = env(18.0);
+            for (request, expected_call) in [(0.0, false), (4_000.0, true)] {
+                let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                eq.prepare_control(&environment);
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: request,
+                    degraded: false,
+                })
+                .unwrap();
+
+                assert_eq!(
+                    eq.preview_hvac_call(&environment),
+                    expected_call,
+                    "{class}: request {request} W preview"
+                );
+                eq.update_control(&environment);
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&environment, Duration::from_secs(60), &mut ports)
+                    .unwrap();
+                assert_eq!(
+                    eq.core_output().flows.thermal_output_w.unwrap() > 0.0,
+                    expected_call,
+                    "{class}: request {request} W stepped delivery"
+                );
+            }
+        }
+    }
+
+    /// A forced `Heating` override re-arms full duty in the committing control
+    /// pass, so a non-dynamic furnace previews and delivers heat beside an
+    /// arrived zero ideal request.
+    #[test]
+    fn forced_heating_override_keeps_furnace_call_beside_zero_ideal_request() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = ducted_furnace_config(class, 10_000.0, 1.0, None, None);
+            let environment = env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.prepare_control(&environment);
+            eq.apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Heating,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 0.0,
+                degraded: false,
+            })
+            .unwrap();
+
+            assert!(
+                eq.preview_hvac_call(&environment),
+                "{class}: the forced heating override keeps the furnace call active"
+            );
+            assert_eq!(
+                eq.update_control(&environment),
+                OperatingMode::Heating,
+                "{class}"
+            );
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            assert_eq!(
+                eq.core_output().flows.thermal_output_w,
+                Some(10_000.0),
+                "{class}: the forced heating commit must deliver rated output"
+            );
+        }
+    }
+
     /// Unity-DSE furnaces stay bit-identical: the solved load passes through
     /// the pre-DSE inversion unchanged and lands in the served zone exactly.
     #[test]
@@ -4671,16 +4722,16 @@ mod tests {
         );
     }
 
-    /// The transient arrival flag is consumed by a successful step and is
+    /// The transient ideal request is consumed by a successful step and is
     /// cleared on the early control-error exit, checkpoint restore, and the
     /// warm-up stochastic reset for both furnace variants.
     #[test]
-    fn furnace_arrival_flag_clears_on_step_error_restore_and_reset() {
+    fn furnace_ideal_request_clears_on_step_error_restore_and_reset() {
         let environment = env(18.0);
-        macro_rules! assert_flag_clears {
+        macro_rules! assert_request_clears {
             ($eq:expr) => {{
                 let eq = &mut $eq;
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.step(
                     &environment,
                     Duration::from_secs(60),
@@ -4688,12 +4739,12 @@ mod tests {
                 )
                 .unwrap();
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "a completed step must consume the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "a completed step must consume the ideal request"
                 );
 
                 let state = eq.save_state().unwrap();
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.hvac
                     .record_control_error(HaresError::Equipment("parked test error".to_string()));
                 assert!(
@@ -4706,27 +4757,27 @@ mod tests {
                     "the parked control error must fail the step"
                 );
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "the early control-error exit must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "the early control-error exit must clear the ideal request"
                 );
 
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 eq.hvac.control_forced_off = true;
                 eq.load_state(&state).unwrap();
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "checkpoint restore must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "checkpoint restore must clear the ideal request"
                 );
                 assert!(
                     !eq.hvac.control_forced_off,
                     "checkpoint restore must clear the prepared forced-off cache"
                 );
 
-                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
                 Equipment::reset_stochastic_state(eq);
                 assert!(
-                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
-                    "the warm-up reset must clear the arrival flag"
+                    eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+                    "the warm-up reset must clear the ideal request"
                 );
             }};
         }
@@ -4734,12 +4785,12 @@ mod tests {
         let electric_cfg = ef_config(8_000.0, 1.0);
         let mut electric = ElectricFurnace::new(electric_cfg.clone());
         electric.init(&electric_cfg, &environment).unwrap();
-        assert_flag_clears!(electric);
+        assert_request_clears!(electric);
 
         let gas_cfg = gf_config(10_000.0, 0.8);
         let mut gas = GasFurnace::new(gas_cfg.clone());
         gas.init(&gas_cfg, &environment).unwrap();
-        assert_flag_clears!(gas);
+        assert_request_clears!(gas);
     }
 
     /// Electric furnace main_power = total_input - fan (heating element only).
@@ -7537,12 +7588,11 @@ mod tests {
                 replacement.hvac.thermostat_fsm.min_off_time_s = 180.0;
                 replacement.hvac.thermostat_fsm.mode = ThermostatMode::Heating;
                 replacement.hvac.runtime.duty_cycle = 0.8;
-                replacement.hvac.runtime.ideal_capacity_signal_arrived = true;
+                replacement.hvac.runtime.ideal_capacity_request_w = Some(2_500.0);
                 replacement.hvac.control.max_capacity_fraction = 0.3;
                 replacement.operating_mode = OperatingMode::Heating;
                 replacement.run_time_s = 600.0;
                 replacement.use_ideal = true;
-                replacement.ideal_capacity_w = 2_500.0;
                 replacement.mode_override = Some(OperatingMode::Off);
                 replacement.dr_level = DRLevel::Critical;
                 replacement.dr_duration_remaining_s = Some(120.0);
@@ -7582,7 +7632,7 @@ mod tests {
                 );
                 assert_eq!(replacement.hvac.runtime.duty_cycle, 0.0, "{}", $label);
                 assert!(
-                    !replacement.hvac.runtime.ideal_capacity_signal_arrived,
+                    replacement.hvac.runtime.ideal_capacity_request_w.is_none(),
                     "{}",
                     $label
                 );
@@ -7594,7 +7644,6 @@ mod tests {
                 assert_eq!(replacement.operating_mode, OperatingMode::Off, "{}", $label);
                 assert_eq!(replacement.run_time_s, 0.0, "{}", $label);
                 assert!(!replacement.use_ideal, "{}", $label);
-                assert_eq!(replacement.ideal_capacity_w, 0.0, "{}", $label);
                 assert_eq!(replacement.mode_override, None, "{}", $label);
                 assert_eq!(replacement.dr_level, DRLevel::Normal, "{}", $label);
                 assert_eq!(replacement.dr_duration_remaining_s, None, "{}", $label);

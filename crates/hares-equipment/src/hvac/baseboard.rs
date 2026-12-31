@@ -336,7 +336,7 @@ impl Equipment for ElectricBaseboard {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
@@ -618,7 +618,7 @@ impl Equipment for ElectricBaseboard {
         // switch time also restores the min-on/min-off clock's start.
         self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
-        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.runtime.ideal_capacity_request_w = None;
         self.hvac.control_forced_off = false;
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
         self.telemetry
@@ -696,11 +696,7 @@ impl Equipment for ElectricBaseboard {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
-            SimpleHeatingPreviewInputs {
-                fan_power_w: 0.0,
-                served_full_on_sensible_w: 0.0,
-                ideal_capacity_w: None,
-            },
+            SimpleHeatingPreviewInputs::ductless(),
         )
     }
 
@@ -1398,6 +1394,81 @@ mod tests {
         );
     }
 
+    /// An arrived zero ideal request holds the baseboard off: the preview
+    /// reports no call and the committed step delivers no heat, while a
+    /// positive request keeps the preview and the committed delivery in step.
+    #[test]
+    fn zero_ideal_request_holds_off_baseboard_preview_and_step() {
+        let cfg = config(3_000.0);
+        let environment = env(18.0);
+        for (request_w, expected_call) in [(0.0, false), (1_500.0, true)] {
+            let mut eq = ElectricBaseboard::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            eq.prepare_control(&environment);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+
+            assert_eq!(
+                eq.preview_hvac_call(&environment),
+                expected_call,
+                "request {request_w} W preview"
+            );
+            eq.update_control(&environment);
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            assert_eq!(
+                ports.thermal[0].sensible_gain_w > 0.0,
+                expected_call,
+                "request {request_w} W stepped delivery"
+            );
+        }
+    }
+
+    /// A forced `Heating` override re-arms full duty in the committing control
+    /// pass, so the preview keeps reporting a call beside an arrived zero
+    /// request and the step delivers at full rated output.
+    #[test]
+    fn forced_heating_override_keeps_baseboard_call_beside_zero_ideal_request() {
+        let cfg = config(3_000.0);
+        let environment = env(18.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.prepare_control(&environment);
+        eq.apply_control(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Heating,
+        })
+        .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.0,
+            degraded: false,
+        })
+        .unwrap();
+
+        assert!(
+            eq.preview_hvac_call(&environment),
+            "the forced heating override keeps the baseboard call active"
+        );
+        assert_eq!(eq.update_control(&environment), OperatingMode::Heating);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert!(
+            (ports.thermal[0].sensible_gain_w - 3_000.0).abs() < 1e-9,
+            "the forced heating commit must deliver rated output, got {:.3} W",
+            ports.thermal[0].sensible_gain_w
+        );
+    }
+
     /// Run one minute-long step of an electric baseboard configured with the
     /// given HPXML load fraction.
     fn run_baseboard_step(fraction_load_served: Option<f64>) -> (ElectricBaseboard, PortSlots) {
@@ -1498,17 +1569,17 @@ mod tests {
         assert_eq!(ports.electrical.net_active_w(), 0.0);
     }
 
-    /// The transient arrival flag is consumed by a successful step and is
+    /// The transient ideal request is consumed by a successful step and is
     /// cleared on the early control-error exit, checkpoint restore, and the
     /// warm-up stochastic reset.
     #[test]
-    fn baseboard_arrival_flag_clears_on_step_error_restore_and_reset() {
+    fn baseboard_ideal_request_clears_on_step_error_restore_and_reset() {
         let environment = env(18.0);
         let cfg = config(3_000.0);
         let mut eq = ElectricBaseboard::new(cfg.clone());
         eq.init(&cfg, &environment).unwrap();
 
-        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
         eq.step(
             &environment,
             Duration::from_secs(60),
@@ -1516,12 +1587,12 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !eq.hvac.runtime.ideal_capacity_signal_arrived,
-            "a completed step must consume the arrival flag"
+            eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+            "a completed step must consume the ideal request"
         );
 
         let state = eq.save_state().unwrap();
-        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
         eq.hvac
             .record_control_error(HaresError::Equipment("parked test error".to_string()));
         assert!(
@@ -1534,27 +1605,27 @@ mod tests {
             "the parked control error must fail the step"
         );
         assert!(
-            !eq.hvac.runtime.ideal_capacity_signal_arrived,
-            "the early control-error exit must clear the arrival flag"
+            eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+            "the early control-error exit must clear the ideal request"
         );
 
-        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
         eq.hvac.control_forced_off = true;
         eq.load_state(&state).unwrap();
         assert!(
-            !eq.hvac.runtime.ideal_capacity_signal_arrived,
-            "checkpoint restore must clear the arrival flag"
+            eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+            "checkpoint restore must clear the ideal request"
         );
         assert!(
             !eq.hvac.control_forced_off,
             "checkpoint restore must clear the prepared forced-off cache"
         );
 
-        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac.runtime.ideal_capacity_request_w = Some(0.0);
         Equipment::reset_stochastic_state(&mut eq);
         assert!(
-            !eq.hvac.runtime.ideal_capacity_signal_arrived,
-            "the warm-up reset must clear the arrival flag"
+            eq.hvac.runtime.ideal_capacity_request_w.is_none(),
+            "the warm-up reset must clear the ideal request"
         );
     }
 
