@@ -1,0 +1,2131 @@
+{
+  "kind": "fleet",
+  "physics_profile": "fast",
+  "features": [],
+  "defaults_dir": "python/hares/defaults",
+  "defaults_digest": "0f2aeaec0698b7b4d533f2b9dabb0911329df65869caee5377ec6588f48dff56",
+  "git_head": "496a4db8425d07520204f52e5d8a42fb52a079f3",
+  "git_dirty": true,
+  "metrics": [
+    {
+      "comfort_hours": {
+        "bits": "0x40474aaaaaaaaaaa",
+        "value": 46.58333333333333
+      },
+      "coverage": "PartialYear",
+      "efficiency.battery_round_trip_efficiency": {
+        "bits": null,
+        "value": null
+      },
+      "efficiency.hvac_cooling_cop": {
+        "bits": "0x3ffd788c438d5219",
+        "value": 1.8419306410552336
+      },
+      "efficiency.hvac_cooling_runtime_fraction": {
+        "bits": "0x3fd3aaaaaaaaaaab",
+        "value": 0.3072916666666667
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": "0x401923c43987f062",
+        "value": 6.2849282254429415
+      },
+      "efficiency.hvac_heating_cop": {
+        "bits": "0x405a3d9d0ea0b51f",
+        "value": 104.96271100706188
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fe338e38e38e38e",
+        "value": 0.6006944444444444
+      },
+      "efficiency.water_heater_cop": {
+        "bits": null,
+        "value": null
+      },
+      "envelope_loads_kwh": {
+        "duct_loss_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "hvac_cooling_kwh": {
+          "bits": "0x40203666aea1047c",
+          "value": 8.106252152591189
+        },
+        "hvac_heating_kwh": {
+          "bits": "0x40466ad5cff40d1f",
+          "value": 44.83465003410878
+        },
+        "infiltration_kwh": {
+          "bits": "0xc031c5d6ad4166bd",
+          "value": -17.772806957690353
+        },
+        "interior_lwr_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "internal_gains_kwh": {
+          "bits": "0x40419ef49f16f25f",
+          "value": 35.24184025402496
+        },
+        "internal_mass_kwh": {
+          "bits": "0x40339764536b722f",
+          "value": 19.591374601108495
+        },
+        "opaque_conduction_kwh": {
+          "bits": "0xc035c4550019e158",
+          "value": -21.766922003096028
+        },
+        "ventilation_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "window_conduction_kwh": {
+          "bits": "0xc03327ae98c8dedb",
+          "value": -19.155007885971695
+        },
+        "window_solar_kwh": {
+          "bits": "0x4028514018c1eb98",
+          "value": 12.15869214408103
+        }
+      },
+      "grid_interaction_metrics.peak_export_kw": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "grid_interaction_metrics.peak_import_kw": {
+        "bits": "0x4008ad6974276b3d",
+        "value": 3.0846737932710355
+      },
+      "metrics_reliability": "Reliable",
+      "nan_step_count": 0,
+      "peak_power_kw.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3f85aa3b35e20e4b",
+          "value": 0.01057859667003593
+        },
+        "hvac_cooling": {
+          "bits": "0x3feb6295b202ed99",
+          "value": 0.8557842709337137
+        },
+        "hvac_heating": {
+          "bits": "0x3fb550c8cfd1eb6a",
+          "value": 0.08326392244081907
+        },
+        "lighting": {
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
+        },
+        "other": {
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
+        },
+        "plug_loads": {
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
+        },
+        "refrigeration": {
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "peak_power_kw.rolling.peak_15min_kw": {
+        "bits": "0x4008311efd0bf8f7",
+        "value": 3.0239848870543216
+      },
+      "peak_power_kw.rolling.peak_30min_kw": {
+        "bits": "0x40082de5a0b63894",
+        "value": 3.022410636483139
+      },
+      "peak_power_kw.rolling.peak_60min_kw": {
+        "bits": "0x400672572899b12c",
+        "value": 2.8058303043273067
+      },
+      "renewable_energy_fraction": {
+        "bits": null,
+        "value": null
+      },
+      "rows_with_partial_setpoint_data_fraction": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "simulation_duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.gross_consumption_kwh": {
+        "bits": "0x4043492752740713",
+        "value": 38.571512514738195
+      },
+      "total_energy_kwh.gross_pv_generation_kwh": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "total_energy_kwh.net_energy_kwh": {
+        "bits": "0x4043492752740713",
+        "value": 38.571512514738195
+      },
+      "total_energy_kwh.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3fd7a105eedcdfda",
+          "value": 0.3692030747074547
+        },
+        "hvac_cooling": {
+          "bits": "0x40119a93b4326970",
+          "value": 4.4009540706414185
+        },
+        "hvac_heating": {
+          "bits": "0x3fdb566614e2d733",
+          "value": 0.4271483615842612
+        },
+        "lighting": {
+          "bits": "0x4002ee0920a721c1",
+          "value": 2.3662283469204515
+        },
+        "other": {
+          "bits": "0x401bbc1ac718e450",
+          "value": 6.93369589890888
+        },
+        "plug_loads": {
+          "bits": "0x4035fdb097c6ddcb",
+          "value": 21.990975843478548
+        },
+        "refrigeration": {
+          "bits": "0x4000aa9cd153cf1d",
+          "value": 2.0833069184972275
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "unmet_load_hours": {
+        "bits": "0x3ff6aaaaaaaaaaaa",
+        "value": 1.4166666666666665
+      }
+    },
+    {
+      "comfort_hours": {
+        "bits": "0x4047b55555555555",
+        "value": 47.416666666666664
+      },
+      "coverage": "PartialYear",
+      "efficiency.battery_round_trip_efficiency": {
+        "bits": null,
+        "value": null
+      },
+      "efficiency.hvac_cooling_cop": {
+        "bits": "0x3ffbe460d45734c8",
+        "value": 1.7432564062649352
+      },
+      "efficiency.hvac_cooling_runtime_fraction": {
+        "bits": "0x3fe08e38e38e38e4",
+        "value": 0.5173611111111112
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": "0x4017cafed6ee0de6",
+        "value": 5.948237760810548
+      },
+      "efficiency.hvac_heating_cop": {
+        "bits": "0x405a3d9d0ea0b51c",
+        "value": 104.96271100706184
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fdc71c71c71c71c",
+        "value": 0.4444444444444444
+      },
+      "efficiency.water_heater_cop": {
+        "bits": null,
+        "value": null
+      },
+      "envelope_loads_kwh": {
+        "duct_loss_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "hvac_cooling_kwh": {
+          "bits": "0x403919392192b5ac",
+          "value": 25.098528002088344
+        },
+        "hvac_heating_kwh": {
+          "bits": "0x404436be0cc126be",
+          "value": 40.427674860298325
+        },
+        "infiltration_kwh": {
+          "bits": "0xc02a41d50c07db98",
+          "value": -13.128578544577792
+        },
+        "interior_lwr_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "internal_gains_kwh": {
+          "bits": "0x4041971447c75369",
+          "value": 35.18030640824038
+        },
+        "internal_mass_kwh": {
+          "bits": "0x4040458d49cf022e",
+          "value": 32.54337427718961
+        },
+        "opaque_conduction_kwh": {
+          "bits": "0xc014f2b8980e2df0",
+          "value": -5.237032295098729
+        },
+        "ventilation_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "window_conduction_kwh": {
+          "bits": "0xc027446394aeb9f9",
+          "value": -11.633572241143144
+        },
+        "window_solar_kwh": {
+          "bits": "0x4034dcf745bac4aa",
+          "value": 20.86314807710429
+        }
+      },
+      "grid_interaction_metrics.peak_export_kw": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "grid_interaction_metrics.peak_import_kw": {
+        "bits": "0x400aa5384e027f5f",
+        "value": 3.330673798991412
+      },
+      "metrics_reliability": "Reliable",
+      "nan_step_count": 0,
+      "peak_power_kw.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3f820ddc023c613e",
+          "value": 0.008815497225029941
+        },
+        "hvac_cooling": {
+          "bits": "0x3ff04f9cc2a5f942",
+          "value": 1.019436607689912
+        },
+        "hvac_heating": {
+          "bits": "0x3fb6910651efdb5d",
+          "value": 0.08815040111936186
+        },
+        "lighting": {
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
+        },
+        "other": {
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
+        },
+        "plug_loads": {
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
+        },
+        "refrigeration": {
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "peak_power_kw.rolling.peak_15min_kw": {
+        "bits": "0x400aa1dd5de97e7c",
+        "value": 3.329035504997419
+      },
+      "peak_power_kw.rolling.peak_30min_kw": {
+        "bits": "0x400a9bd424c362d8",
+        "value": 3.326088225567542
+      },
+      "peak_power_kw.rolling.peak_60min_kw": {
+        "bits": "0x400702fbf9e270fb",
+        "value": 2.8764571687917146
+      },
+      "renewable_energy_fraction": {
+        "bits": null,
+        "value": null
+      },
+      "rows_with_partial_setpoint_data_fraction": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "simulation_duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.gross_consumption_kwh": {
+        "bits": "0x40483b75e1f3c30e",
+        "value": 48.46453499224127
+      },
+      "total_energy_kwh.gross_pv_generation_kwh": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "total_energy_kwh.net_energy_kwh": {
+        "bits": "0x40483b75e1f3c30e",
+        "value": 48.46453499224127
+      },
+      "total_energy_kwh.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3fd3b0da470d6523",
+          "value": 0.3076692289228779
+        },
+        "hvac_cooling": {
+          "bits": "0x402ccb84a92b6515",
+          "value": 14.397496496722434
+        },
+        "hvac_heating": {
+          "bits": "0x3fd8a67f9a4a455a",
+          "value": 0.38516225879091837
+        },
+        "lighting": {
+          "bits": "0x4002ee0920a721c1",
+          "value": 2.3662283469204515
+        },
+        "other": {
+          "bits": "0x401bbc1ac718e450",
+          "value": 6.93369589890888
+        },
+        "plug_loads": {
+          "bits": "0x4035fdb097c6ddcb",
+          "value": 21.990975843478548
+        },
+        "refrigeration": {
+          "bits": "0x4000aa9cd153cf1d",
+          "value": 2.0833069184972275
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "unmet_load_hours": {
+        "bits": "0x3fe2aaaaaaaaaaaa",
+        "value": 0.5833333333333333
+      }
+    },
+    {
+      "comfort_hours": {
+        "bits": "0x4047955555555555",
+        "value": 47.166666666666664
+      },
+      "coverage": "PartialYear",
+      "efficiency.battery_round_trip_efficiency": {
+        "bits": null,
+        "value": null
+      },
+      "efficiency.hvac_cooling_cop": {
+        "bits": "0x3ffc698b8c009eb8",
+        "value": 1.7757678479046444
+      },
+      "efficiency.hvac_cooling_runtime_fraction": {
+        "bits": "0x3fdac71c71c71c72",
+        "value": 0.4184027777777778
+      },
+      "efficiency.hvac_cooling_seasonal_eer": {
+        "bits": "0x40183c976dbaa6e2",
+        "value": 6.059171404378249
+      },
+      "efficiency.hvac_heating_cop": {
+        "bits": "0x405a3d9d0ea0b51b",
+        "value": 104.96271100706183
+      },
+      "efficiency.hvac_heating_runtime_fraction": {
+        "bits": "0x3fe12aaaaaaaaaab",
+        "value": 0.5364583333333334
+      },
+      "efficiency.water_heater_cop": {
+        "bits": null,
+        "value": null
+      },
+      "envelope_loads_kwh": {
+        "duct_loss_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "hvac_cooling_kwh": {
+          "bits": "0x402ba0f655ac784c",
+          "value": 13.81437938433023
+        },
+        "hvac_heating_kwh": {
+          "bits": "0x40417c4458b6f1ab",
+          "value": 34.970835770919926
+        },
+        "infiltration_kwh": {
+          "bits": "0xc02abe695881cbc7",
+          "value": -13.371897474140395
+        },
+        "interior_lwr_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "internal_gains_kwh": {
+          "bits": "0x40417f7341d87681",
+          "value": 34.99570487088659
+        },
+        "internal_mass_kwh": {
+          "bits": "0x403587c688dc24b9",
+          "value": 21.530373147722205
+        },
+        "opaque_conduction_kwh": {
+          "bits": "0xc028f73916c080f8",
+          "value": -12.482857428549764
+        },
+        "ventilation_kwh": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        },
+        "window_conduction_kwh": {
+          "bits": "0xc02d8f1185e081f3",
+          "value": -14.779430564552035
+        },
+        "window_solar_kwh": {
+          "bits": "0x402b0d24612a5fec",
+          "value": 13.52566817896146
+        }
+      },
+      "grid_interaction_metrics.peak_export_kw": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "grid_interaction_metrics.peak_import_kw": {
+        "bits": "0x4008af76a050a486",
+        "value": 3.085675480328578
+      },
+      "metrics_reliability": "Reliable",
+      "nan_step_count": 0,
+      "peak_power_kw.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3f6ce2f99d2d6863",
+          "value": 0.0035261988900119764
+        },
+        "hvac_cooling": {
+          "bits": "0x3febd8b2ccb8a5c3",
+          "value": 0.870202445837258
+        },
+        "hvac_heating": {
+          "bits": "0x3fb4d06822d649ba",
+          "value": 0.08130503511919232
+        },
+        "lighting": {
+          "bits": "0x3fc0e9bb00612967",
+          "value": 0.13213288801700715
+        },
+        "other": {
+          "bits": "0x400157944cd4f85a",
+          "value": 2.167763328790028
+        },
+        "plug_loads": {
+          "bits": "0x3fedc312a476b7b5",
+          "value": 0.9300626003439364
+        },
+        "refrigeration": {
+          "bits": "0x3faaa3c2a64f3b32",
+          "value": 0.05203064232011058
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "peak_power_kw.rolling.peak_15min_kw": {
+        "bits": "0x4008a063ab5bd2fb",
+        "value": 3.078315104236365
+      },
+      "peak_power_kw.rolling.peak_30min_kw": {
+        "bits": "0x400897e068666004",
+        "value": 3.0741584926836385
+      },
+      "peak_power_kw.rolling.peak_60min_kw": {
+        "bits": "0x400669cfcc9f1b59",
+        "value": 2.801665876966052
+      },
+      "renewable_energy_fraction": {
+        "bits": null,
+        "value": null
+      },
+      "rows_with_partial_setpoint_data_fraction": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "simulation_duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.duration_hours": {
+        "bits": "0x4048000000000000",
+        "value": 48.0
+      },
+      "total_energy_kwh.gross_consumption_kwh": {
+        "bits": "0x4044ce0efbca21fc",
+        "value": 41.609832261750825
+      },
+      "total_energy_kwh.gross_pv_generation_kwh": {
+        "bits": "0x0000000000000000",
+        "value": 0.0
+      },
+      "total_energy_kwh.net_energy_kwh": {
+        "bits": "0x4044ce0efbca21fc",
+        "value": 41.609832261750825
+      },
+      "total_energy_kwh.per_end_use": {
+        "ceiling_fan": {
+          "bits": "0x3fbf815d3e7bd550",
+          "value": 0.1230676915691522
+        },
+        "hvac_cooling": {
+          "bits": "0x401f1e16c03564ee",
+          "value": 7.779383662470748
+        },
+        "hvac_heating": {
+          "bits": "0x3fd552b89efe81b7",
+          "value": 0.33317389990591145
+        },
+        "lighting": {
+          "bits": "0x4002ee0920a721c1",
+          "value": 2.3662283469204515
+        },
+        "other": {
+          "bits": "0x401bbc1ac718e450",
+          "value": 6.93369589890888
+        },
+        "plug_loads": {
+          "bits": "0x4035fdb097c6ddcb",
+          "value": 21.990975843478548
+        },
+        "refrigeration": {
+          "bits": "0x4000aa9cd153cf1d",
+          "value": 2.0833069184972275
+        },
+        "water_heating": {
+          "bits": "0x0000000000000000",
+          "value": 0.0
+        }
+      },
+      "unmet_load_hours": {
+        "bits": "0x3feaaaaaaaaaaaaa",
+        "value": 0.8333333333333333
+      }
+    }
+  ],
+  "products": {
+    "aggregate": {
+      "num_rows": 192,
+      "schema": [
+        {
+          "name": "Time",
+          "arrow_type": "Timestamp(ms)",
+          "nullable": false
+        },
+        {
+          "name": "Total Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Total Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Total Reactive Power (kVAR)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Outdoor Dry Bulb (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Temperature - Indoor (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Gas Boiler Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Boiler Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Room AC Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Water Heater Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Water Heater Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Clothes Washer Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Clothes Dryer Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Refrigerator Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Cooking Range Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Exterior Lighting Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Indoor Lighting Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Ceiling Fan Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "TV Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "MELs Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "HVAC Heating End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "HVAC Cooling End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Water Heating End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Other End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Refrigeration End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Lighting End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Ceiling Fan End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Plug Loads End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Unmet HVAC Load (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Temperature - Ground (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        }
+      ],
+      "columns": [
+        {
+          "name": "Time",
+          "digest": "3f512dd75a64ca47ffd406fd24eb130a0880b1db9a4f8b070774c624f47c11ad",
+          "blocks": [
+            "3f5914fbfdef2c926be9c30bd08803e2132f09b8fe71be517599a4ab91b6b67c",
+            "280c90809ff070a0306108bbf230df440615688e50045f49e2033736c6894737"
+          ]
+        },
+        {
+          "name": "Total Electric Power (kW)",
+          "digest": "d4e5486d1dbf8756e2dd31e742924dfdf9b30f747b6541929c8b697605f7d24a",
+          "blocks": [
+            "d871168033e7f153fc9f199fc2e9cee43e1e6a699a844a08920b8ee613347b17",
+            "ad9fc9735e4735c15e69945a5ed4df75a16d4e0e6c45a7927ccf2dbf68b99a49"
+          ]
+        },
+        {
+          "name": "Total Gas Power (therms/hour)",
+          "digest": "83a6dcf097d66de76e4e072a85ba4a5b43659b9ce0a5a988777e985e02a591fb",
+          "blocks": [
+            "f72a673939fe5e6e74bb53ab5847c6ec6451b48ef477fb1ad5dbf909b7483294",
+            "7578e9533218f92f5952473ce8b0c8f7260b0c0f741d13814517c80d055c9782"
+          ]
+        },
+        {
+          "name": "Total Reactive Power (kVAR)",
+          "digest": "93213fc29da61b2a8a901111bd935dc42dad3fe4dbd50a2a5ce9439038b63438",
+          "blocks": [
+            "b1e46066f0b83bf65e7da57608264b57ab8d9da03cb82001ea1bf85e6b6c0f30",
+            "9fb6a93d9f76893133a81b0311184804893943f080456677367a83cf5f2580d0"
+          ]
+        },
+        {
+          "name": "Outdoor Dry Bulb (C)",
+          "digest": "7767a486a5c4531d25b2202d7b54cff359df95147c44976292a9f826a54237fa",
+          "blocks": [
+            "5cd4986b14f4d52a131ca30ea2e901b8db36aa0b91b4cfef415674b9c228ffc0",
+            "6d79b0f36f662e70557d6784b1923f79aa51fa78d4ad35719d7b903ac1eb92ea"
+          ]
+        },
+        {
+          "name": "Temperature - Indoor (C)",
+          "digest": "02f4e6a41cf43cd89c569310218134b582d81e65a231f4c5a9245aed91e73045",
+          "blocks": [
+            "9fb7e8ccae09f8816c57dba14271a807ba6e3d05dcc5f852df4656a8afe50966",
+            "c6678b1a25d9374c82e4d2d8cea84267b0b22fc3168772362f312d811464eee4"
+          ]
+        },
+        {
+          "name": "Gas Boiler Electric Power (kW)",
+          "digest": "162f4bb35fde6d04503e8276e8bc7007f106f3ec881d0ebef716bcf45d4671d8",
+          "blocks": [
+            "4b88e935b9230403b8a6016ca90513740e32943242802add36b09c8a08296f71",
+            "a6600427ef708ff2845e1151b71be0b7b03307c219c0033948d12d6346cfd01f"
+          ]
+        },
+        {
+          "name": "Gas Boiler Gas Power (therms/hour)",
+          "digest": "40ddf9d334fceb0d034640fe1b537d6f2fb0589279fc1ca6f935dc40853277b4",
+          "blocks": [
+            "53852318b3cc69b98c921c63ca0f41ea4442461266aef2b8792960495628ad83",
+            "e8f242817e00c956f58481b594f63a05452b7b48da821e1ad320a8ecfe7dc921"
+          ]
+        },
+        {
+          "name": "Room AC Electric Power (kW)",
+          "digest": "57999f42836fe8f2ff8254ad56bae5084a8a69e4a77bdfb3ccbeeccf149389d8",
+          "blocks": [
+            "77dd32bee918c013ad7c34e4f6fecc25e9dceae8c83615666e72383c3951264b",
+            "2f3c3789ff11b44b796c520209dc51bf58ddc571cab4a7bc618ee94549ad210e"
+          ]
+        },
+        {
+          "name": "Gas Water Heater Electric Power (kW)",
+          "digest": "d6788ee4a716b994b5907371d7722b87ccc1d2ffc141713284d7cd9a1c68207f",
+          "blocks": [
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286"
+          ]
+        },
+        {
+          "name": "Gas Water Heater Gas Power (therms/hour)",
+          "digest": "86d44f7a56b6a8a0804d0237f07f3b404d51bf74b3c159fb15920dc3a5ad433d",
+          "blocks": [
+            "29e9668c52c9fb4d22e31c16d43138a871115468546d13232e966c4ebfa531ac",
+            "047c55d91f799609996c2f299e5c42b98f45edc291b1334162b12c57020a0018"
+          ]
+        },
+        {
+          "name": "Clothes Washer Electric Power (kW)",
+          "digest": "d6788ee4a716b994b5907371d7722b87ccc1d2ffc141713284d7cd9a1c68207f",
+          "blocks": [
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286"
+          ]
+        },
+        {
+          "name": "Clothes Dryer Electric Power (kW)",
+          "digest": "d6788ee4a716b994b5907371d7722b87ccc1d2ffc141713284d7cd9a1c68207f",
+          "blocks": [
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286"
+          ]
+        },
+        {
+          "name": "Refrigerator Electric Power (kW)",
+          "digest": "f50b6ffcd184e3efc74b50186dee50d90c26e8c22d1ac47211fb34463dcb9be6",
+          "blocks": [
+            "3b8913e6b22f6998c0c298111445b6454bf235ca85a5f662ac48008660580088",
+            "3b8913e6b22f6998c0c298111445b6454bf235ca85a5f662ac48008660580088"
+          ]
+        },
+        {
+          "name": "Cooking Range Electric Power (kW)",
+          "digest": "1e7bb08d434645171caff496625a5155560c7919156d72e184ed7fd5963236d3",
+          "blocks": [
+            "5aaa12929e0475bf6c248c334700e885882c8281bfffdf4fbbfcc6856f05e5c8",
+            "aef3c575b9846a6dc7667b877c5694f5572f084992ff255847f6e004b7b0f386"
+          ]
+        },
+        {
+          "name": "Exterior Lighting Electric Power (kW)",
+          "digest": "00f4bfa853a8b9c998819f3365f3cbededc715df532c7adde203d8c9fd4aeb5a",
+          "blocks": [
+            "4722457655e108d9cc297944411d3df14211bd2ee74b78308e5f0ce72739aeaa",
+            "4722457655e108d9cc297944411d3df14211bd2ee74b78308e5f0ce72739aeaa"
+          ]
+        },
+        {
+          "name": "Indoor Lighting Electric Power (kW)",
+          "digest": "57b319675fb60131776214119e08c8e580c9bd0b013c64d432ec09beb2da5afd",
+          "blocks": [
+            "63a5888f6dd0b21f964af174346b535dae2e6c708c2d35d880ccb2374ae134b5",
+            "1ffc8123fb8041d83acbd121cf42bd05376c991851c3314b4a8e9978dae23cb9"
+          ]
+        },
+        {
+          "name": "Ceiling Fan Electric Power (kW)",
+          "digest": "e89ee757566a5fd1df2056f632e5bfd648d78f7388288f7df4ac6d792eab8d6b",
+          "blocks": [
+            "1cfa7d12f3f57d8dcab1f4f7a2fd1e683a9e68bd9314cc6f1c8887d8e768ae95",
+            "08e0b9b9b70236eff20f4e8c94642be81184c91c7ce0606afc6ccc8dd24e85bc"
+          ]
+        },
+        {
+          "name": "TV Electric Power (kW)",
+          "digest": "83a2e8fa7ba976455c70d87d1ec88e334695023b15842187ab6a57189cbd9ec4",
+          "blocks": [
+            "d3d84500c7f1354ab5470946e94bece128d8d0ee9dad6d60825dbabd23c8e685",
+            "311d44f2c52510b23f2b3071f5abbcf87be29fe74f7ddfcf08125509b29518e1"
+          ]
+        },
+        {
+          "name": "MELs Electric Power (kW)",
+          "digest": "ce7935b960392617670d5e8b575b99e05ea1fea963f6ffd0efca8f20ba23d6c2",
+          "blocks": [
+            "0339ea0994b1ce3b0ea888c4c455f307276bef1f74a1d1af193d061f51de8375",
+            "8356ae819c7049449b234e44736f44277805d422cb12c7329766534f72218fee"
+          ]
+        },
+        {
+          "name": "HVAC Heating End Use Electric Power (kW)",
+          "digest": "162f4bb35fde6d04503e8276e8bc7007f106f3ec881d0ebef716bcf45d4671d8",
+          "blocks": [
+            "4b88e935b9230403b8a6016ca90513740e32943242802add36b09c8a08296f71",
+            "a6600427ef708ff2845e1151b71be0b7b03307c219c0033948d12d6346cfd01f"
+          ]
+        },
+        {
+          "name": "HVAC Cooling End Use Electric Power (kW)",
+          "digest": "57999f42836fe8f2ff8254ad56bae5084a8a69e4a77bdfb3ccbeeccf149389d8",
+          "blocks": [
+            "77dd32bee918c013ad7c34e4f6fecc25e9dceae8c83615666e72383c3951264b",
+            "2f3c3789ff11b44b796c520209dc51bf58ddc571cab4a7bc618ee94549ad210e"
+          ]
+        },
+        {
+          "name": "Water Heating End Use Electric Power (kW)",
+          "digest": "d6788ee4a716b994b5907371d7722b87ccc1d2ffc141713284d7cd9a1c68207f",
+          "blocks": [
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286",
+            "763d04c917dc9f2a90c82e705c1b24f8d940704f276a568012c3df1e1d088286"
+          ]
+        },
+        {
+          "name": "Other End Use Electric Power (kW)",
+          "digest": "1e7bb08d434645171caff496625a5155560c7919156d72e184ed7fd5963236d3",
+          "blocks": [
+            "5aaa12929e0475bf6c248c334700e885882c8281bfffdf4fbbfcc6856f05e5c8",
+            "aef3c575b9846a6dc7667b877c5694f5572f084992ff255847f6e004b7b0f386"
+          ]
+        },
+        {
+          "name": "Refrigeration End Use Electric Power (kW)",
+          "digest": "f50b6ffcd184e3efc74b50186dee50d90c26e8c22d1ac47211fb34463dcb9be6",
+          "blocks": [
+            "3b8913e6b22f6998c0c298111445b6454bf235ca85a5f662ac48008660580088",
+            "3b8913e6b22f6998c0c298111445b6454bf235ca85a5f662ac48008660580088"
+          ]
+        },
+        {
+          "name": "Lighting End Use Electric Power (kW)",
+          "digest": "f3dc08d8f5fb8d9116620df2ab2184ddd05a5c148f47fb7634db45b53094a8aa",
+          "blocks": [
+            "1547579a874bab53a69c8c83d0ea899922b3b685e73bddb63c1d0009022f29fa",
+            "5132982e82cd489918de401e4f7c575a2f2dd5843d7863d1fd6d3c04ddab6d6f"
+          ]
+        },
+        {
+          "name": "Ceiling Fan End Use Electric Power (kW)",
+          "digest": "e89ee757566a5fd1df2056f632e5bfd648d78f7388288f7df4ac6d792eab8d6b",
+          "blocks": [
+            "1cfa7d12f3f57d8dcab1f4f7a2fd1e683a9e68bd9314cc6f1c8887d8e768ae95",
+            "08e0b9b9b70236eff20f4e8c94642be81184c91c7ce0606afc6ccc8dd24e85bc"
+          ]
+        },
+        {
+          "name": "Plug Loads End Use Electric Power (kW)",
+          "digest": "4443c550591b9af87a240fa1cedb53b272a35b62f39fd2a0e34cfa535c56e8ba",
+          "blocks": [
+            "eec8dd12504f407c7a19902d75bc3e2d17a3b7174eea8f5968b53e73889bb5a4",
+            "34f1dcc392a64c481522808fd3d37e44b4bfd400a7fbdc786fc93ba93835158b"
+          ]
+        },
+        {
+          "name": "Unmet HVAC Load (C)",
+          "digest": "841eefcaca2c91a2dffd8425285b6a7ab189628d1346e9c9a576975f65507edf",
+          "blocks": [
+            "52f2507fa998134d6ff8429f19522ea617471b2699a7b16f42c98142963cc3f5",
+            "1a708b9f7582d083ccf898d8d3a8d41af6b044042c1e5318aa5a506ff0197bf9"
+          ]
+        },
+        {
+          "name": "Temperature - Ground (C)",
+          "digest": "d1d5c91b7d90b8f4d8f4226e0e9dac6c54730cb29a3f60ff722e324b4b24b1a5",
+          "blocks": [
+            "38a766dca3ec86b60119641a9c6608c85b1571a5afbe99773a54f03b99b8606d",
+            "4bbe5e7069e83e9ee6bfaad89d8d81d42d9d1f3ec6f61c220897ad53660013ca"
+          ]
+        }
+      ]
+    },
+    "covered_weight": {
+      "num_rows": 192,
+      "schema": [
+        {
+          "name": "Time",
+          "arrow_type": "Timestamp(ms)",
+          "nullable": false
+        },
+        {
+          "name": "Total Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Total Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Total Reactive Power (kVAR)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Outdoor Dry Bulb (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Temperature - Indoor (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Gas Boiler Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Boiler Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Room AC Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Water Heater Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Gas Water Heater Gas Power (therms/hour)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Clothes Washer Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Clothes Dryer Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Refrigerator Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Cooking Range Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Exterior Lighting Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Indoor Lighting Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Ceiling Fan Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "TV Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "MELs Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "HVAC Heating End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "HVAC Cooling End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Water Heating End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Other End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Refrigeration End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Lighting End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Ceiling Fan End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Plug Loads End Use Electric Power (kW)",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "Unmet HVAC Load (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "Temperature - Ground (C)",
+          "arrow_type": "Float64",
+          "nullable": true
+        }
+      ],
+      "columns": [
+        {
+          "name": "Time",
+          "digest": "3f512dd75a64ca47ffd406fd24eb130a0880b1db9a4f8b070774c624f47c11ad",
+          "blocks": [
+            "3f5914fbfdef2c926be9c30bd08803e2132f09b8fe71be517599a4ab91b6b67c",
+            "280c90809ff070a0306108bbf230df440615688e50045f49e2033736c6894737"
+          ]
+        },
+        {
+          "name": "Total Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Total Gas Power (therms/hour)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Total Reactive Power (kVAR)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Outdoor Dry Bulb (C)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Temperature - Indoor (C)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Gas Boiler Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Gas Boiler Gas Power (therms/hour)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Room AC Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Gas Water Heater Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Gas Water Heater Gas Power (therms/hour)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Clothes Washer Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Clothes Dryer Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Refrigerator Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Cooking Range Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Exterior Lighting Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Indoor Lighting Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Ceiling Fan Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "TV Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "MELs Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "HVAC Heating End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "HVAC Cooling End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Water Heating End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Other End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Refrigeration End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Lighting End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Ceiling Fan End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Plug Loads End Use Electric Power (kW)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Unmet HVAC Load (C)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        },
+        {
+          "name": "Temperature - Ground (C)",
+          "digest": "1351d1ee715176643b8be90c342c0d098decb49aaeeb6924c7d6540e486e632d",
+          "blocks": [
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c",
+            "e11e21813d291db51fc02b36f43f53aca05b505ea4068d50680c1f08d116b53c"
+          ]
+        }
+      ]
+    },
+    "homes": {
+      "num_rows": 3,
+      "schema": [
+        {
+          "name": "bldg_id",
+          "arrow_type": "Int64",
+          "nullable": false
+        },
+        {
+          "name": "weight",
+          "arrow_type": "Float64",
+          "nullable": false
+        },
+        {
+          "name": "status",
+          "arrow_type": "Utf8",
+          "nullable": false
+        },
+        {
+          "name": "reason",
+          "arrow_type": "Utf8",
+          "nullable": true
+        },
+        {
+          "name": "steps",
+          "arrow_type": "Int64",
+          "nullable": false
+        },
+        {
+          "name": "periods_folded",
+          "arrow_type": "Int64",
+          "nullable": false
+        },
+        {
+          "name": "total_energy_kwh",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "peak_power_kw",
+          "arrow_type": "Float64",
+          "nullable": true
+        },
+        {
+          "name": "health_port_rollbacks",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_rejected_control_signals",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_clamped_actions",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_curve_index_clamps",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_fluid_payload_absences",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_evicted_actors",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_cross_tier_deadband_events",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_ideal_capacity_unsolved_steps",
+          "arrow_type": "Int64",
+          "nullable": true
+        },
+        {
+          "name": "health_discarded_state_energy_wh",
+          "arrow_type": "Float64",
+          "nullable": true
+        }
+      ],
+      "columns": [
+        {
+          "name": "bldg_id",
+          "digest": "1d76c18ba918c0d24fbe73352d9870d2aac5ba6d5d1e296e5845a8dde40c3aa1",
+          "blocks": [
+            "1d76c18ba918c0d24fbe73352d9870d2aac5ba6d5d1e296e5845a8dde40c3aa1"
+          ]
+        },
+        {
+          "name": "weight",
+          "digest": "0bd22d2a3d890120a468c62febf61cc7d48cb4b0909407b8705789d696f0f3d2",
+          "blocks": [
+            "0bd22d2a3d890120a468c62febf61cc7d48cb4b0909407b8705789d696f0f3d2"
+          ]
+        },
+        {
+          "name": "status",
+          "digest": "73432e712fa7a6a5343cfb080584e4606f11956f603d3f604d88e1661f203474",
+          "blocks": [
+            "73432e712fa7a6a5343cfb080584e4606f11956f603d3f604d88e1661f203474"
+          ]
+        },
+        {
+          "name": "reason",
+          "digest": "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96",
+          "blocks": [
+            "dd46c3eebb1884ff3b5258c0a2fc9398e560a29e0780d4b53869b6254aa46a96"
+          ]
+        },
+        {
+          "name": "steps",
+          "digest": "03076eea5f248b4fbb771359764db0cfff5b429e774e534f6d68cae889fb8ffa",
+          "blocks": [
+            "03076eea5f248b4fbb771359764db0cfff5b429e774e534f6d68cae889fb8ffa"
+          ]
+        },
+        {
+          "name": "periods_folded",
+          "digest": "30eec373f3db69b65562a47fee0c617a8aedea72de83b53b5b723e6745b34b69",
+          "blocks": [
+            "30eec373f3db69b65562a47fee0c617a8aedea72de83b53b5b723e6745b34b69"
+          ]
+        },
+        {
+          "name": "total_energy_kwh",
+          "digest": "ae4f0400916f5168c597b201bc685f85a1965f84f65b8bdf0579f82243b7b8f3",
+          "blocks": [
+            "ae4f0400916f5168c597b201bc685f85a1965f84f65b8bdf0579f82243b7b8f3"
+          ]
+        },
+        {
+          "name": "peak_power_kw",
+          "digest": "c6c7fdd63ee91f88f69d1bd58e99bcc3dd73f0f3ae03eb531f54102890de271d",
+          "blocks": [
+            "c6c7fdd63ee91f88f69d1bd58e99bcc3dd73f0f3ae03eb531f54102890de271d"
+          ]
+        },
+        {
+          "name": "health_port_rollbacks",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_rejected_control_signals",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_clamped_actions",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_curve_index_clamps",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_fluid_payload_absences",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_evicted_actors",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_cross_tier_deadband_events",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_ideal_capacity_unsolved_steps",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        },
+        {
+          "name": "health_discarded_state_energy_wh",
+          "digest": "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104",
+          "blocks": [
+            "45e37fe90eba91b75735401c33dcef946ed61248544f0e62c7c5b401700fb104"
+          ]
+        }
+      ]
+    }
+  },
+  "resolved": [
+    [
+      {
+        "name": "Gas Boiler",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40c5aee9a03db81c"
+          },
+          {
+            "name": "afue",
+            "unit": "fraction",
+            "bits": "0x3fe8f5c28f5c28f6"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3ff4834834834834"
+          }
+        ]
+      },
+      {
+        "name": "Room AC",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40a2126b7f49e221"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3fd9b100dbdac46f"
+          },
+          {
+            "name": "rated_shr",
+            "unit": "fraction",
+            "bits": "0x3fe4cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Gas Water Heater",
+        "parameters": [
+          {
+            "name": "heating_capacity_w",
+            "unit": "W",
+            "bits": "0x40c49b477d955715"
+          },
+          {
+            "name": "setpoint_c",
+            "unit": "C",
+            "bits": "0x4049d55555555555"
+          },
+          {
+            "name": "tank_volume_m3",
+            "unit": "m3",
+            "bits": "0x3fc26988d2188884"
+          },
+          {
+            "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Washer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Dryer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Refrigerator",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Cooking Range",
+        "parameters": [
+          {
+            "name": "active_power_w",
+            "unit": "W",
+            "bits": "0x408f400000000000"
+          },
+          {
+            "name": "active_duration_s",
+            "unit": "s",
+            "bits": "0x408c200000000000"
+          }
+        ]
+      },
+      {
+        "name": "Exterior Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Indoor Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Ceiling Fan",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "TV",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      },
+      {
+        "name": "MELs",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "name": "Gas Boiler",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40c5aee9a03db81c"
+          },
+          {
+            "name": "afue",
+            "unit": "fraction",
+            "bits": "0x3fe8f5c28f5c28f6"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3ff4834834834834"
+          }
+        ]
+      },
+      {
+        "name": "Room AC",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40a2126b7f49e221"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3fd9b100dbdac46f"
+          },
+          {
+            "name": "rated_shr",
+            "unit": "fraction",
+            "bits": "0x3fe4cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Gas Water Heater",
+        "parameters": [
+          {
+            "name": "heating_capacity_w",
+            "unit": "W",
+            "bits": "0x40c49b477d955715"
+          },
+          {
+            "name": "setpoint_c",
+            "unit": "C",
+            "bits": "0x4049d55555555555"
+          },
+          {
+            "name": "tank_volume_m3",
+            "unit": "m3",
+            "bits": "0x3fc26988d2188884"
+          },
+          {
+            "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Washer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Dryer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Refrigerator",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Cooking Range",
+        "parameters": [
+          {
+            "name": "active_power_w",
+            "unit": "W",
+            "bits": "0x408f400000000000"
+          },
+          {
+            "name": "active_duration_s",
+            "unit": "s",
+            "bits": "0x408c200000000000"
+          }
+        ]
+      },
+      {
+        "name": "Exterior Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Indoor Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Ceiling Fan",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "TV",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      },
+      {
+        "name": "MELs",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "name": "Gas Boiler",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40c5aee9a03db81c"
+          },
+          {
+            "name": "afue",
+            "unit": "fraction",
+            "bits": "0x3fe8f5c28f5c28f6"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3ff4834834834834"
+          }
+        ]
+      },
+      {
+        "name": "Room AC",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40a2126b7f49e221"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3fd9b100dbdac46f"
+          },
+          {
+            "name": "rated_shr",
+            "unit": "fraction",
+            "bits": "0x3fe4cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Gas Water Heater",
+        "parameters": [
+          {
+            "name": "heating_capacity_w",
+            "unit": "W",
+            "bits": "0x40c49b477d955715"
+          },
+          {
+            "name": "setpoint_c",
+            "unit": "C",
+            "bits": "0x4049d55555555555"
+          },
+          {
+            "name": "tank_volume_m3",
+            "unit": "m3",
+            "bits": "0x3fc26988d2188884"
+          },
+          {
+            "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Washer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Dryer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Refrigerator",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Cooking Range",
+        "parameters": [
+          {
+            "name": "active_power_w",
+            "unit": "W",
+            "bits": "0x408f400000000000"
+          },
+          {
+            "name": "active_duration_s",
+            "unit": "s",
+            "bits": "0x408c200000000000"
+          }
+        ]
+      },
+      {
+        "name": "Exterior Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Indoor Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Ceiling Fan",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "TV",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      },
+      {
+        "name": "MELs",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      }
+    ]
+  ],
+  "health": null
+}

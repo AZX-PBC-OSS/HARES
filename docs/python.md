@@ -2841,7 +2841,18 @@ Maturin builds against the Python in the active virtualenv. Verify with
   record, or resolved model changed; the digest tracks the defaults tree
   bytes, not numeric output.
 
-
+- 2026-12-31: Three representative Fast physics-profile golden fixtures were
+  added with explicit `physics_profile = "fast"` and captured `.golden.json`
+  headers: `fast_profile_dwelling_900s` (five-day 900 s dwelling),
+  `fast_profile_fleet_300s` (two-day 300 s three-home same-offset fleet), and
+  `fast_profile_resstock_hourly` (two-day hourly three-home ResStock 2025.1
+  fleet). Their golden documents record the `fast` profile, live defaults
+  digest, frame digests, and resolved products; the dwelling and fleet
+  documents also carry run metrics. All fifteen manifests compare bitwise
+  identical under `compare-all`: fourteen in the default lane and
+  `full_year_900s_dst` in the `-F dst` lane. The twelve Accurate manifests and
+  golden documents are unchanged; no schema or checkpoint version, ASHRAE
+  band, tolerance, `THRESHOLD_RATIO` (`1.20`), or `ACCEPTED_RATIOS` changes.
 - 2026-12-30: Heating-forcing `ModeOverride`s (`Heating`/`On` for simple
   heating; `HeatingHP`/`HeatingER`/`HeatingHPAndER` for heat pumps) own
   delivery when an ideal request is absent, zero, or wrong-sign, so the
