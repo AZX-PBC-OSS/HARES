@@ -6656,10 +6656,11 @@ Picard-clamped branch cusp can stall that damping in two ways: a monotone
 folded-slope crawl that the stale rule misreads and dampens down, and a
 sign-alternating oscillation whose slowly decaying envelope never triggers the
 stale rule. A solve that exhausts the 500-iteration baseline therefore retries
-once from the untouched starting iterate with a direction-aware rescue policy
-— over-relaxation capped at 4.0 through monotone same-sign progress, a
-midpoint-safe pullback on a dominant-cell sign flip, and an eight-iteration
-windowed stagnation guard — under the same discrete equations, 1e-9 K
+once from the untouched starting iterate with a direction-aware rescue policy:
+over-relaxation capped at 4.0 through monotone same-sign progress, a
+midpoint-safe pullback on a dominant-cell sign flip, oscillation-aware
+halving at unit damping, and an eight-iteration windowed stagnation guard,
+under the same discrete equations, 1e-9 K
 raw-step tolerance, per-pass iteration cap, relaxation floor, and Picard
 guard, restoring the Newton iterate with no heap allocation. Inputs that
 converge on the baseline keep it bit for bit, and the total outer-iteration

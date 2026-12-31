@@ -769,7 +769,7 @@ pub enum Kiva2DError {
         "ground domain solver did not converge in {iterations} iterations (max delta {max_delta_k} K)"
     )]
     SolverDidNotConverge {
-        /// Iterations performed.
+        /// Total iterations performed across baseline and rescue passes.
         iterations: usize,
         /// Final maximum temperature change per sweep `[K]`.
         max_delta_k: f64,
@@ -780,7 +780,8 @@ pub enum Kiva2DError {
         "ground domain banded Cholesky failed at row {index} in outer iteration {iteration}: pivot {pivot}"
     )]
     InvalidCholeskyPivot {
-        /// Outer iteration during which the factorization failed.
+        /// Outer iteration during which the factorization failed, counting
+        /// cumulatively across baseline and rescue passes.
         iteration: usize,
         /// Matrix row of the failing pivot.
         index: usize,
@@ -3445,7 +3446,7 @@ fn solve_nonlinear_banded_system(
     )
 }
 
-/// Run the baseline pass, then — only on [`Kiva2DError::SolverDidNotConverge`] —
+/// Run the baseline pass, then, only on [`Kiva2DError::SolverDidNotConverge`],
 /// one direction-aware rescue pass from the untouched starting iterate.
 /// `max_iterations` bounds each pass; production passes
 /// [`SOLVER_MAX_OUTER_ITERATIONS`] and the returned count sums both passes.
@@ -3776,8 +3777,10 @@ fn solve_nonlinear_banded_attempt(
                 let magnitude = delta.abs();
                 if magnitude > max_delta {
                     max_delta = magnitude;
-                    dom_idx = start + offset;
-                    dom_step = delta;
+                    if rescue {
+                        dom_idx = start + offset;
+                        dom_step = delta;
+                    }
                 }
             }
         }
@@ -3806,9 +3809,10 @@ fn solve_nonlinear_banded_attempt(
         let mut effective_omega = omega;
         if rescue {
             // Windowed stagnation guard: halve after eight iterations without
-            // an 80% drop in `max_delta`, escaping asymmetric cycles where
-            // neither sign-flip nor stale detection fires. The direction-aware
-            // branch below still runs on the updated `omega`.
+            // `max_delta` falling below 80% of the window minimum, escaping
+            // asymmetric cycles where neither sign-flip nor stale detection
+            // fires. The direction-aware branch below still runs on the
+            // updated `omega`.
             if max_delta < window_best * SOLVER_RESCUE_PROGRESS_FACTOR {
                 window_best = max_delta;
                 last_improve_iter = iteration;
@@ -3827,9 +3831,10 @@ fn solve_nonlinear_banded_attempt(
                     // Sign flip at the previously dominant cell: oscillation.
                     same_sign_count = 0;
                     if omega > 1.0 {
-                        // Pull back to the midpoint between the previous and
-                        // current raw steps instead of plain halving, which
-                        // would badly undershoot after a cusp overshoot.
+                        // Pull back so the applied step is half the previous
+                        // applied step magnitude instead of plain halving
+                        // `omega`, which would badly undershoot after a cusp
+                        // overshoot.
                         omega = (0.5 * prev_applied_dom_step.abs()
                             / curr_at_prev.abs().max(f64::MIN_POSITIVE))
                         .clamp(SOLVER_MIN_OMEGA, 0.5);
@@ -3899,11 +3904,11 @@ fn solve_nonlinear_banded_attempt(
                 let capped = (SOLVER_MAX_RESCUE_STEP_K / max_delta.max(f64::MIN_POSITIVE)).max(1.0);
                 effective_omega = effective_omega.min(capped);
             }
+            prev_dom_idx = Some(dom_idx);
+            prev_dom_step = dom_step;
+            prev_max_delta = max_delta;
             prev_applied_dom_step = effective_omega * dom_step;
         }
-        prev_dom_idx = Some(dom_idx);
-        prev_dom_step = dom_step;
-        prev_max_delta = max_delta;
         for iz in 0..nz {
             let start = iz * nx + geometry.active_ix_start(iz);
             let end = (iz + 1) * nx;

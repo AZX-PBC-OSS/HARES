@@ -810,10 +810,10 @@ fn steady_state_solve_converges_to_physical_equilibrium_across_tarp_branch_switc
 
 #[test]
 fn weather_history_initialization_converges_across_tarp_oscillatory_picard_stall() {
-    // On the enhanced-convection side just above `T_air` (`ΔT ≈ +2e-4 K`),
+    // On the enhanced-convection side just above `T_air` (`delta_T ~ +2e-4 K`),
     // `grade_boundary_newton_extra` clamps the large positive TARP derivative
-    // to zero (Picard fallback). Near `s ≈ -8`, damped Picard at `omega = 0.25`
-    // alternates sign every iteration with `|1 + 0.25 s| ≈ 0.99`, refreshing
+    // to zero (Picard fallback). Near `s ~ -8`, damped Picard at `omega = 0.25`
+    // alternates sign every iteration with `|1 + 0.25 s| ~ 0.99`, refreshing
     // the 0.1% stale threshold each step so `omega` never halves to the
     // contracting `0.125` regime.
     let history_days = radiative_cooling_annual_history();
