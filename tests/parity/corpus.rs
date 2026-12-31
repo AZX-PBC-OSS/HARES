@@ -107,7 +107,8 @@ pub fn discover_fixtures() -> io::Result<Vec<DiscoveredFixture>> {
                 id: fixture_id,
                 building_xml: entry_path.join("building.xml"),
                 schedule_csv: entry_path.join("schedule.csv"),
-                hourly_weather_epw: super::ochre_hold::parity_hourly_epw(&entry_path),
+                hourly_weather_epw: super::ochre_hold::parity_hourly_epw(&entry_path)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?,
                 time_res_s,
                 reference_output_parquet: entry_path.join("reference_output.parquet"),
                 config_toml: entry_path.join("config.toml"),
@@ -183,7 +184,7 @@ mod tests {
     fn fixture_weather_defaults_to_the_shared_canonical_source() {
         let dir = tempfile::tempdir().expect("temp dir");
         assert_eq!(
-            crate::ochre_hold::parity_hourly_epw(dir.path()),
+            crate::ochre_hold::parity_hourly_epw(dir.path()).expect("default resolves"),
             crate::ochre_hold::denver_hourly_epw()
         );
     }
@@ -194,9 +195,40 @@ mod tests {
         let override_epw = dir.path().join("weather.epw");
         std::fs::write(&override_epw, "case-local weather").expect("override writes");
         assert_eq!(
-            crate::ochre_hold::parity_hourly_epw(dir.path()),
+            crate::ochre_hold::parity_hourly_epw(dir.path()).expect("override resolves"),
             override_epw
         );
+    }
+
+    #[test]
+    fn fixture_weather_directory_override_fails_closed_naming_the_fixture() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fixture = dir.path().join("broken_fixture");
+        std::fs::create_dir_all(fixture.join("weather.epw")).expect("directory override");
+        let err = crate::ochre_hold::parity_hourly_epw(&fixture)
+            .expect_err("a directory weather override must fail closed");
+        let message = err.to_string();
+        assert!(message.contains("broken_fixture"), "{message}");
+        assert!(message.contains("weather.epw"), "{message}");
+        assert!(message.contains("not a regular file"), "{message}");
+        assert!(message.contains("directory"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fixture_weather_dangling_symlink_fails_closed_naming_the_fixture() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fixture = dir.path().join("broken_fixture");
+        std::fs::create_dir_all(&fixture).expect("fixture directory");
+        std::os::unix::fs::symlink(fixture.join("missing.epw"), fixture.join("weather.epw"))
+            .expect("dangling symlink");
+        let err = crate::ochre_hold::parity_hourly_epw(&fixture)
+            .expect_err("a dangling weather override must fail closed");
+        let message = err.to_string();
+        assert!(message.contains("broken_fixture"), "{message}");
+        assert!(message.contains("weather.epw"), "{message}");
+        assert!(message.contains("not a regular file"), "{message}");
+        assert!(message.contains("dangling symbolic link"), "{message}");
     }
 
     #[test]

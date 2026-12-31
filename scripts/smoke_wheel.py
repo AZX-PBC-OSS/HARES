@@ -71,6 +71,10 @@ REQUIRED_NOTICE_CONTENT: Final[dict[str, tuple[str, ...]]] = {
         "EVI-Pro",
         "ODbL-1.0",
         "timezone-boundary-builder",
+        "ResStock(TM)",
+        "Sengupta et al. (2018)",
+        "NSRDB",
+        "CC-BY-4.0",
     ),
     "THIRD_PARTY_RUST_NOTICES.txt": (
         "MIT License",
@@ -81,6 +85,15 @@ REQUIRED_NOTICE_CONTENT: Final[dict[str, tuple[str, ...]]] = {
         "tzf-dist",
     ),
 }
+
+# The generated Rust notice bundle covers third-party crates only and must not
+# carry first-party entries or upstream template placeholders.
+FORBIDDEN_RUST_NOTICE_CONTENT: Final[tuple[str, ...]] = (
+    "- hares-",
+    "<year>",
+    "<owner>",
+    "<copyright holders>",
+)
 
 # Committed fixtures the smoke run loads. They live in the repository, not
 # in the OCHRE submodule, so the wheel CI checkout needs no submodule.
@@ -174,6 +187,12 @@ def audit(
                     attribution in notice_text,
                     f"{notice_member} is missing required attribution {attribution!r}",
                 )
+            if filename == "THIRD_PARTY_RUST_NOTICES.txt":
+                for forbidden in FORBIDDEN_RUST_NOTICE_CONTENT:
+                    _require(
+                        forbidden not in notice_text,
+                        f"{notice_member} contains forbidden content {forbidden!r}",
+                    )
         vendors_entries = [
             name
             for name in members

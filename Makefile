@@ -6,7 +6,7 @@
 
 .DEFAULT_GOAL := check
 
-.PHONY: check install dev lint test test-rust test-scriptf test-py fmt check-version bench \
+.PHONY: check install dev lint test test-rust test-scriptf test-etna-archive test-py fmt check-version bench \
         check-no-magic-config check-si-guard check-ocv check-ashrae-reference \
         check-rust-notices check-workspace-lints check-numeric-changes deny \
         fuzz-quick fuzz
@@ -111,6 +111,13 @@ test-rust:
 # feature adds no collected tests.
 test-scriptf:
 	CARGO_TEST="$(CARGO_TEST)" bash scripts/test-scriptf.sh
+
+# Fetch and hash-verify the ASHRAE Section 13 archive, then run the
+# archive-dependent ETNA tests normally left ignored and fail if the runner
+# proves zero tests executed. The scheduled etna.yml lane runs this same
+# target.
+test-etna-archive:
+	CARGO_TEST="$(CARGO_TEST)" bash scripts/etna-archive-lane.sh
 
 # Depends on `dev` so pytest imports the extension built from the current tree,
 # never a stale wheel.

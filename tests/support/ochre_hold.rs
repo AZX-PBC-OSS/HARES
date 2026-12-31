@@ -26,9 +26,21 @@ const FIRST_DATA_LINE: usize = 8;
 
 #[derive(Debug)]
 pub enum HoldWeatherError {
-    InvalidStep { time_res_s: u32 },
-    InvalidSource { reason: String },
-    Io { context: String, source: io::Error },
+    InvalidStep {
+        time_res_s: u32,
+    },
+    InvalidSource {
+        reason: String,
+    },
+    InvalidWeatherOverride {
+        fixture: PathBuf,
+        override_path: PathBuf,
+        reason: String,
+    },
+    Io {
+        context: String,
+        source: io::Error,
+    },
 }
 
 impl fmt::Display for HoldWeatherError {
@@ -39,6 +51,16 @@ impl fmt::Display for HoldWeatherError {
                 "time_res_s must be positive and divide the hour in whole minutes, got {time_res_s}"
             ),
             Self::InvalidSource { reason } => formatter.write_str(reason),
+            Self::InvalidWeatherOverride {
+                fixture,
+                override_path,
+                reason,
+            } => write!(
+                formatter,
+                "fixture {}: weather override {} is not a regular file ({reason})",
+                fixture.display(),
+                override_path.display()
+            ),
             Self::Io { context, source } => write!(formatter, "{context}: {source}"),
         }
     }
@@ -60,13 +82,48 @@ pub fn denver_hourly_epw() -> PathBuf {
 
 /// Resolves a parity fixture's hourly weather source: a case-local
 /// `weather.epw` override when present, else the shared canonical Denver
-/// hourly file.
-pub fn parity_hourly_epw(fixture_dir: &Path) -> PathBuf {
+/// hourly file. An override path that exists but is not a regular file
+/// (including a directory or dangling symbolic link) fails closed instead of
+/// falling back to the shared file.
+pub fn parity_hourly_epw(fixture_dir: &Path) -> Result<PathBuf, HoldWeatherError> {
     let override_epw = fixture_dir.join("weather.epw");
-    if override_epw.is_file() {
-        override_epw
-    } else {
-        denver_hourly_epw()
+    match fs::symlink_metadata(&override_epw) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(denver_hourly_epw()),
+        Err(err) => Err(HoldWeatherError::Io {
+            context: format!(
+                "inspecting weather override {} for fixture {}",
+                override_epw.display(),
+                fixture_dir.display()
+            ),
+            source: err,
+        }),
+        Ok(_) => match fs::metadata(&override_epw) {
+            Ok(metadata) if metadata.is_file() => Ok(override_epw),
+            Ok(metadata) => Err(HoldWeatherError::InvalidWeatherOverride {
+                fixture: fixture_dir.to_path_buf(),
+                override_path: override_epw,
+                reason: if metadata.is_dir() {
+                    "directory".to_string()
+                } else {
+                    "special file".to_string()
+                },
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                Err(HoldWeatherError::InvalidWeatherOverride {
+                    fixture: fixture_dir.to_path_buf(),
+                    override_path: override_epw,
+                    reason: "dangling symbolic link".to_string(),
+                })
+            }
+            Err(err) => Err(HoldWeatherError::Io {
+                context: format!(
+                    "resolving weather override {} for fixture {}",
+                    override_epw.display(),
+                    fixture_dir.display()
+                ),
+                source: err,
+            }),
+        },
     }
 }
 

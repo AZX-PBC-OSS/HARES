@@ -2725,6 +2725,13 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-31: Refreshed the golden `defaults_digest` values after rewording
+  `python/hares/defaults/README.md` and `python/hares/defaults/ev/README.md`
+  to name the distribution notice metadata instead of repository-relative
+  links. No data value, schema, frame digest, metric value, health record, or
+  resolved model changed; the digest tracks the defaults tree bytes, not
+  numeric output.
+
 - 2026-12-31: Refreshed the golden `defaults_digest` values after removing
   the unused EV CSVs from `python/hares/defaults/ev/` and adding
   `python/hares/defaults/README.md`. No frame digest, metric value, health

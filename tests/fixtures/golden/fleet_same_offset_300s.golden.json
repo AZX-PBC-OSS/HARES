@@ -2,7 +2,7 @@
   "kind": "fleet",
   "features": [],
   "defaults_dir": "python/hares/defaults",
-  "defaults_digest": "5cfc0128d3a1d1e3acb19e517d6bf9bf7aad971a162674b2caa98459044592b1",
+  "defaults_digest": "9e91c310c03b2f33acfa0263b171dc3eb2ff189b95e8eabd1091b8d1febec9f0",
   "git_head": "447ce4713c2b601fddbe54edc2f93a94af701a5e",
   "git_dirty": false,
   "metrics": [

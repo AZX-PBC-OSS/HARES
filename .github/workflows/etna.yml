@@ -1,0 +1,52 @@
+# Scheduled validation against the fetched ASHRAE 140-2023 Addendum b
+# Section 13 ETNA archive. The byte-exact archive members are hash-pinned and
+# fetched on demand rather than redistributed in git, so the normal PR CI
+# keeps them ignored and hermetic. This lane runs the pinned fetch script,
+# verifies the cache, and runs the archive-dependent tests through the same
+# make target contributors use locally.
+
+name: ETNA
+
+on:
+  schedule:
+    # Wednesdays at 05:00 UTC.
+    - cron: "0 5 * * 3"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# A scheduled run and a manual dispatch can both target the same commit: the
+# commit-scoped group makes the later run wait, and cancel-in-progress stays
+# false because an interrupted lane gives no validation verdict. The job's
+# timeout-minutes bounds a stuck holder.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  etna-archive:
+    name: "ETNA archive validation"
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: etna-archive
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
+        with:
+          tool: cargo-nextest
+      # The fetch script verifies every hash on reuse, so a cached fixture
+      # directory is safe to restore: a corrupted or partial cache falls through
+      # to a fresh pinned download or fails --check closed.
+      - name: Cache verified ETNA fixtures
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/hares/etna
+          key: etna-section13-970927ec622edf237b715f3c9fd2649d0bd4a7a421c5720900b10addf38fa058-${{ hashFiles('scripts/fetch_etna_fixtures.py', 'tests/fixtures/etna/et_cases.toml') }}
+      - name: Fetch, verify, and run the archive-dependent ETNA tests
+        run: make test-etna-archive

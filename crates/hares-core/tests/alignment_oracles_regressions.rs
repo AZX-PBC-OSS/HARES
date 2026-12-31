@@ -18,7 +18,7 @@ use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_core::{Actor, Dwelling, DwellingConfig, SimulationEngine, StepResult};
 use hares_input::SimulationConfig;
 use hares_types::{ControlSignal, DRLevel, EndUse, OperatingMode, TelemetryField};
-use ochre_hold::{HeldWeatherFiles, parity_hourly_epw};
+use ochre_hold::{HeldWeatherFiles, HoldWeatherError, parity_hourly_epw};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde::Deserialize;
 
@@ -106,7 +106,7 @@ impl ParityFixture {
         self.root.join("schedule.csv")
     }
 
-    fn hourly_weather_epw(&self) -> PathBuf {
+    fn hourly_weather_epw(&self) -> Result<PathBuf, HoldWeatherError> {
         parity_hourly_epw(&self.root)
     }
 
@@ -716,8 +716,11 @@ fn build_dwelling_config(fixture: &ParityFixture) -> (HeldWeatherFiles, Dwelling
     // comparison's zero-order hold lives in the adapter, not in an engine
     // override. The guard keeps the temporary held file alive for the run.
     let mut held_weather = HeldWeatherFiles::new().expect("held-weather temp dir");
+    let hourly_weather = fixture
+        .hourly_weather_epw()
+        .expect("the fixture's hourly weather resolves");
     let weather_path = held_weather
-        .path(&fixture.hourly_weather_epw(), fixture.time_res_s())
+        .path(&hourly_weather, fixture.time_res_s())
         .expect("the fixture's OCHRE-held weather generates")
         .to_path_buf();
 

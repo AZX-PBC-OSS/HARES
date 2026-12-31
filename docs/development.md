@@ -226,6 +226,7 @@ incremental state on: run the build through `make` (which pins
 | `make test` | `test-rust` + `test-py` |
 | `make test-rust` | `cargo nextest run --workspace --locked` + `cargo test --doc --workspace --locked` |
 | `make test-scriptf` | the `experimental-scriptf`-gated tests in the four `hares-core` targets (fails if the feature adds no executable tests, adds one outside those targets, or ignores one) |
+| `make test-etna-archive` | fetch and verify the hash-pinned ASHRAE Section 13 archive, then run the archive-dependent ETNA tests (fails if zero tests execute; the scheduled `etna.yml` lane runs this target) |
 | `make test-py` | `uv run --no-sync pytest` (after rebuilding the extension) |
 | `make fmt` | `cargo fmt` across the workspace, `tools/panic_hook_gate` and `fuzz` |
 | `make check-version` | `python3 scripts/check_version_sync.py` |

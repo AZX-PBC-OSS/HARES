@@ -44,6 +44,9 @@ edition = "2024"
 rust-version = "1.99"
 license = "BSD-3-Clause"
 repository = "https://github.com/AZX-PBC-OSS/HARES"
+# Every workspace crate is first-party and unpublished; cargo-about ignores
+# private packages so the third-party notice bundle excludes them.
+publish = false
 
 [workspace.dependencies]
 # Internal crates. The version beside each path is what a published consumer

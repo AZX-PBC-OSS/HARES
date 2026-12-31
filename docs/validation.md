@@ -363,6 +363,13 @@ python3 scripts/fetch_etna_fixtures.py --check
 cargo nextest run -p hares-core --test etna --locked --run-ignored all
 ```
 
+The scheduled `.github/workflows/etna.yml` lane (also runnable by
+`workflow_dispatch`) runs the same archive check weekly through
+`make test-etna-archive`. It caches the verified fixture files keyed to the
+pinned archive hashes, fails closed on download, hash, or missing-file
+errors, and requires the runner to report a non-zero number of executed
+archive tests so none can be silently skipped.
+
 ### The comparison kernel
 
 `tests/etna/kernel.rs` mirrors the archive's own acceptance machinery:
@@ -424,6 +431,9 @@ python3 scripts/fetch_etna_fixtures.py
 python3 scripts/fetch_etna_fixtures.py --check
 cargo nextest run -p hares-core --test etna --locked --run-ignored all
 ```
+
+`make test-etna-archive` runs the same fetch, verification, and ignored-test
+sequence locally, matching the scheduled `.github/workflows/etna.yml` lane.
 
 ---
 

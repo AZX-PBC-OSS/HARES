@@ -16,8 +16,10 @@ For published-tool-validated correctness testing, see:
 
 ## License
 
-The OCHRE-generated reference outputs and shared Denver weather are
-covered by OCHRE's BSD-3-Clause notice. The
+The OCHRE-generated reference outputs are covered by OCHRE's BSD-3-Clause
+notice. The shared `data/examples/USA_CO_Denver.epw` weather source is NREL
+TMY3 data with NREL NSRDB attribution and CC BY terms, and the Denver copy
+is also covered by OCHRE's BSD-3-Clause notice. The
 `resstock_bldg0112631_24h` building and schedule are ResStock-derived and
 carry the [ResStock CC-BY-4.0 attribution](../resstock/README.md).
 Repository-wide third-party notices and license texts are collected in

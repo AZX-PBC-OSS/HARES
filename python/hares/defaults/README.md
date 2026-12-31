@@ -10,5 +10,6 @@ Default tables loaded by the Python defaults store.
 - `ev/vehicle_mapping.csv` is derived from NREL EVI-Pro data; see
   `ev/README.md`.
 
-License texts and attributions are collected in
-[THIRD_PARTY_NOTICES.md](../../../THIRD_PARTY_NOTICES.md).
+License texts and attributions are included in the distribution's project
+notices (`THIRD_PARTY_NOTICES.md` at the source tree root and in the wheel's
+`dist-info/licenses/` metadata).

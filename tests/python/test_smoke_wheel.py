@@ -46,6 +46,8 @@ _NOTICE_TEXT = {
         "OpenStudio-HPXML: Alliance for Energy Innovation, LLC\n"
         "PyBaMM and battery parameter sets\n"
         "NREL Data License for the EVI-Pro-derived vehicle mapping\n"
+        "NREL TMY3/NSRDB weather: Sengupta et al. (2018)\n"
+        "ResStock(TM) dataset attribution under CC-BY-4.0\n"
         "tzf-dist ODbL-1.0 timezone-boundary-builder polygons\n"
     ),
     "THIRD_PARTY_RUST_NOTICES.txt": (
@@ -163,6 +165,10 @@ def test_audit_rejects_a_missing_notice_file(tmp_path, filename):
         ("THIRD_PARTY_NOTICES.md", "EVI-Pro"),
         ("THIRD_PARTY_NOTICES.md", "ODbL-1.0"),
         ("THIRD_PARTY_NOTICES.md", "timezone-boundary-builder"),
+        ("THIRD_PARTY_NOTICES.md", "ResStock(TM)"),
+        ("THIRD_PARTY_NOTICES.md", "Sengupta et al. (2018)"),
+        ("THIRD_PARTY_NOTICES.md", "NSRDB"),
+        ("THIRD_PARTY_NOTICES.md", "CC-BY-4.0"),
         ("THIRD_PARTY_RUST_NOTICES.txt", "MIT License"),
         ("THIRD_PARTY_RUST_NOTICES.txt", "Apache License"),
         (
@@ -183,6 +189,19 @@ def test_audit_rejects_a_missing_required_attribution(tmp_path, filename, attrib
     wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
 
     with pytest.raises(smoke_wheel.WheelCheckError, match="missing required attribution"):
+        smoke_wheel.audit(wheel, _TAG)
+
+
+@pytest.mark.parametrize("forbidden", smoke_wheel.FORBIDDEN_RUST_NOTICE_CONTENT)
+def test_audit_rejects_forbidden_rust_notice_content(tmp_path, forbidden):
+    members = dict(_MEMBERS)
+    original = _NOTICE_TEXT["THIRD_PARTY_RUST_NOTICES.txt"]
+    members[f"{_LICENSES_PREFIX}THIRD_PARTY_RUST_NOTICES.txt"] = (
+        f"{original}\n{forbidden}\n"
+    ).encode()
+    wheel = _wheel(tmp_path, f"hares_py-0.1.0-{_TAG}.whl", tags=[_TAG], members=members)
+
+    with pytest.raises(smoke_wheel.WheelCheckError, match="contains forbidden content"):
         smoke_wheel.audit(wheel, _TAG)
 
 

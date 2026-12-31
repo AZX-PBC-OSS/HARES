@@ -109,6 +109,17 @@ python3 scripts/fetch_etna_fixtures.py --check
 cargo nextest run -p hares-core --test etna --locked --run-ignored all
 ```
 
+The scheduled `.github/workflows/etna.yml` lane (also runnable by
+`workflow_dispatch`) runs the same workflow every Wednesday at 05:00 UTC. It
+caches the verified fixture files keyed to the pinned archive hashes and
+runs `make test-etna-archive`, which fetches and checks the cache, executes
+only the archive-dependent tests, and fails if the runner reports zero
+executed tests or any failure. Run the same target locally for parity:
+
+```bash
+make test-etna-archive
+```
+
 The archive-dependent tests in `tests/etna/` are marked ignored in the
 offline lane and fail closed with an error naming
 `scripts/fetch_etna_fixtures.py` when run without fetched files.
