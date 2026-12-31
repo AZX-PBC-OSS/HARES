@@ -609,8 +609,9 @@ damping.
 Outdoor window and skylight surfaces solve their exterior glass skin each step
 against the zone-side resistance (Step-1 interior film plus glass) and the live
 combined exterior film (DOE-2 convection at the live wind plus exact
-linearised longwave at the boundary's declared emittance, defaulting to the
-0.84 glass value) with the shared bracketed safeguarded-Newton solver in
+linearised longwave at the programmatically supplied Boundary emittance,
+defaulting to the 0.84 glass value; HPXML and synthetic windows currently
+always use the default) with the shared bracketed safeguarded-Newton solver in
 `hares_physics::scalar_solver` in the signed cube-root coordinate
 `y = cbrt(T_s - T_ext)`, using separate residual-only bracket-endpoint and
 derivative-carrying interior hooks with `(t_surface_c, h_out)` context and

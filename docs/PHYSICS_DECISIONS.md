@@ -5885,10 +5885,11 @@ opaque-surface default exterior longwave emissivity 0.9 are unchanged; outdoor
 fenestration later
 joined the live exterior balance with a site-average combined film baseline
 and Woodbury conductance residual (D-023, D-026, D-064). That baseline's
-linearised radiation uses the boundary's declared emittance, defaulting to
-the 0.84 glass value, and the experimental ScriptF window interior-LWR split
-divides the interior film into the assembled boundary series (glass,
-interior film, and baseline exterior film).
+linearised radiation uses the programmatically supplied Boundary emittance,
+defaulting to the 0.84 glass value; HPXML and synthetic windows currently
+always leave it unset and take that default. The experimental ScriptF window
+interior-LWR split divides the interior film into the assembled boundary
+series (glass, interior film, and baseline exterior film).
 
 Each timestep evaluates live exterior convection from the current wind and
 direction (MoWITT forced `3.26 * V^0.89` windward/horizontal and
@@ -5949,8 +5950,9 @@ bracketed safeguarded-Newton kernel in `hares_physics::scalar_solver`, passing
 separate residual-only bracket-endpoint and derivative-carrying interior hooks
 with `(t_surface_c, h_out)` context, certifying a `<= 1e-13 K` temperature
 bracket and evaluating DOE-2 convection at the live local wind plus the exact
-linearised longwave at the boundary's declared emittance (defaulting to the
-0.84 glass value) without per-iteration cube roots. The exact-input
+linearised longwave at the programmatically supplied Boundary emittance
+(defaulting to the 0.84 glass value; HPXML and synthetic windows currently
+always use it) without per-iteration cube roots. The exact-input
 window memo keys on `(t_ext, wind_speed, wind_dir, t_zone)` (sky temperature
 does not enter the skin solve) and caches its derived conductance residual
 and `U_live / h_out_live` ratio so memo hits repeat the same bits without

@@ -2832,13 +2832,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
 ## Numeric changes
 
 - 2026-12-31: Window baseline emittance and experimental ScriptF interior-LWR
-  split. The outdoor window site-baseline exterior film now uses the boundary's
-  declared emittance (defaulting to the 0.84 glass value), and the experimental
-  ScriptF window interior-LWR split divides the interior film into the
-  assembled boundary series rather than the rated Step-1 1/U. No parsed HPXML
-  input declares a window emittance and the split is energy-inert in production
-  StarMesh, so no default output, frame digest, metric, health record, or golden
-  manifest changed.
+  split. The outdoor window site-baseline exterior film now uses the
+  programmatically supplied Boundary emittance (defaulting to the 0.84 glass
+  value), and the experimental ScriptF window interior-LWR split divides the
+  interior film into the assembled boundary series rather than the rated
+  Step-1 1/U. No parsed HPXML input and no synthetic TOML window declares an
+  emittance; both currently always use the 0.84 default, and the split is
+  energy-inert in production StarMesh, so no default output, frame digest,
+  metric, health record, or golden manifest changed.
 
 - 2026-12-31: Refreshed the golden `defaults_digest` values after rewording
   `python/hares/defaults/README.md` and `python/hares/defaults/ev/README.md`

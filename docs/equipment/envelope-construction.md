@@ -296,8 +296,9 @@ The interior film is convection-only, using the ASHRAE Simple/TARP orientation
 and zone-temperature rules. An outdoor exterior face adds DOE-2 forced
 convection; an adjacent-zone face uses its interior film, and a ground face has
 no air film. Outdoor fenestration combines that site convective film with
-linearised radiation at the site mean ambient for the boundary's declared
-emittance (defaulting to the 0.84 NFRC glass value) as its RC baseline, while
+linearised radiation at the site mean ambient for the programmatically
+supplied Boundary emittance (defaulting to the 0.84 NFRC glass value; HPXML
+and synthetic windows currently always use it) as its RC baseline, while
 inter-zone fenestration keeps the EnergyPlus Simple Window Model Step 1
 exterior film described below; the runtime solver updates outdoor fenestration
 to the live film. Each film resistance is divided by boundary area when it is
@@ -395,8 +396,9 @@ interior film on the fenestration `BoundaryInput`; for an outdoor boundary its
 `1 / (1 / r_film_ext_site_conv + h_rad_site)` where the convective part is
 the DOE-2 film at the terrain- and height-corrected annual local wind and
 `h_rad_site` is the linearised radiation at the site mean ambient for the
-boundary's declared emittance (defaulting to the 0.84 NFRC glass value), and
-for an inter-zone boundary it keeps Step-1 `r_film_exterior`. A
+programmatically supplied Boundary emittance (defaulting to the 0.84 NFRC
+glass value; HPXML and synthetic windows currently always use that default),
+and for an inter-zone boundary it keeps Step-1 `r_film_exterior`. A
 missing or non-positive U-factor is a hard `HaresError::Dwelling`; a value above
 `MAX_WINDOW_U_W_M2_K` (`9.6616 W/(m²·K)`, the first binary64 value where the
 Step 1 residual `1/U - Ri - Ro` is not strictly positive) is rejected as
@@ -429,8 +431,9 @@ let rad_res = coupling.map_or(res_int / sb.area_m2.max(1e-9), |c| c.rad_res_k_w)
 At runtime an outdoor window solves its exterior glass skin each step against
 the zone-side resistance (interior film plus glass) and the live combined
 exterior film (DOE-2 convection at the live wind plus exact linearised
-longwave at the boundary's declared emittance, defaulting to the 0.84 glass
-value). The conductance residual `(U_live - U_base) * A` enters the
+longwave at the programmatically supplied Boundary emittance, defaulting to
+the 0.84 glass value; HPXML and synthetic windows currently always use the
+default). The conductance residual `(U_live - U_base) * A` enters the
 full-column Woodbury coupling on the window zone column against the
 site-average baseline, the sky correction scales by `U_live / h_out_live`, and
 window exterior conduction diagnostics carry the owning window's

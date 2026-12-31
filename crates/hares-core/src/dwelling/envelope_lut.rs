@@ -594,11 +594,12 @@ pub(crate) fn convert_building_boundaries_with_site(
                 // Outdoor fenestration uses the site's combined exterior film
                 // (DOE-2 convection at the terrain/height-corrected local wind
                 // plus linearised radiation at the site mean ambient, using the
-                // boundary's declared emittance and defaulting to the 0.84 glass
-                // value like the live skin) as the static baseline; the runtime
-                // solver tracks the live film per step. Step-1 Ro,w stays the
-                // rating decomposition and the inter-zone exterior face film,
-                // where no outdoor film applies.
+                // programmatically supplied Boundary emittance and defaulting to
+                // the 0.84 glass value like the live skin; HPXML and synthetic
+                // windows currently always use the default) as the static
+                // baseline; the runtime solver tracks the live film per step.
+                // Step-1 Ro,w stays the rating decomposition and the inter-zone
+                // exterior face film, where no outdoor film applies.
                 let r_ext = if is_outdoor {
                     let site_emissivity = bd.emittance.unwrap_or(EMISSIVITY_WINDOW);
                     let h_rad_site = linearised_h_rad(
@@ -6182,10 +6183,12 @@ mod tests {
     }
 
     /// Outdoor fenestration's site baseline exterior film combines the site
-    /// DOE-2 convection with linearised radiation at the boundary's declared
-    /// emittance, defaulting to the 0.84 NFRC glass value when absent.
+    /// DOE-2 convection with linearised radiation at the programmatically
+    /// supplied Boundary emittance, defaulting to the 0.84 NFRC glass value when
+    /// absent. HPXML and synthetic windows currently always leave it unset, so
+    /// only the programmatic Boundary contract selects another value.
     #[test]
-    fn outdoor_window_site_baseline_film_uses_declared_emittance() {
+    fn outdoor_window_site_baseline_film_uses_programmatic_boundary_emittance() {
         let convert = |building: &hares_input::Building| {
             convert_building_boundaries(
                 building,
@@ -6229,7 +6232,7 @@ mod tests {
         assert_eq!(
             default_actual.to_bits(),
             default_expected.to_bits(),
-            "an undeclared window emittance keeps the NFRC glass site film"
+            "an unset Boundary emittance keeps the NFRC glass site film"
         );
 
         for (emittance, label) in [(0.6, "low-e"), (0.9, "high-e")] {
@@ -6244,7 +6247,7 @@ mod tests {
             assert_eq!(
                 actual.to_bits(),
                 expected.to_bits(),
-                "{label}: site baseline radiation uses the declared window emittance"
+                "{label}: site baseline radiation uses the programmatically supplied Boundary emittance"
             );
             let moved_toward_declared = if emittance < EMISSIVITY_WINDOW {
                 actual > default_actual
@@ -6253,7 +6256,7 @@ mod tests {
             };
             assert!(
                 moved_toward_declared,
-                "{label}: a declared window emittance must move the site baseline film"
+                "{label}: a programmatically supplied Boundary emittance must move the site baseline film"
             );
         }
     }
