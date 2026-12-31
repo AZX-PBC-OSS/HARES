@@ -115,8 +115,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   The committed declared envelope
   `tests/fixtures/profile-validation/fast-envelope.json` records the frozen
   corpus run, observed maxima, and ceiling verdict: Fast records legitimate
-  cases above the pre-registered ceilings (Case 195 and 950 cooling hourly load
-  MBE and delivered-energy ratio, and the delivered-energy active median), so
+  cases above the pre-registered ceilings (Case 195, 395, and 950 cooling
+  hourly load MBE and delivered-energy ratio, and the delivered-energy active median), so
   Fast remains provisional and unadvertised with no BESTEST, A3,
   EnergyPlus-parity, or performance claim. No schema, checkpoint, Accurate
   golden, band, tolerance, or benchmark threshold changed.

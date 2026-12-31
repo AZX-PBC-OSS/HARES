@@ -4351,8 +4351,8 @@ the references' differing scopes.
   threshold (`1.20`) and accepted-ratio list are unchanged. The committed
   measured validation envelope
   (`tests/fixtures/profile-validation/fast-envelope.json`) records legitimate
-  Fast cases above the pre-registered ceilings (Case 195 and 950 cooling hourly
-  load MBE and delivered-energy ratio, and the delivered-energy active median),
+  Fast cases above the pre-registered ceilings (Case 195, 395, and 950 cooling
+  hourly load MBE and delivered-energy ratio, and the delivered-energy active median),
   so Fast remains provisional and unadvertised and makes no BESTEST, A3,
   EnergyPlus-parity, or performance claim. The paired release campaign does
   not pass every affected wall/RSS comparison (15 of 26 affected comparisons

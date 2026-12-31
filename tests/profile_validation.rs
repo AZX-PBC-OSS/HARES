@@ -48,7 +48,8 @@ use crate::corpus::{CorpusCHome, CorpusRoots};
 use crate::envelope::{
     A3FastDistanceSummary, A3RangeDistance, A3TimeSeriesDistance, BestestBandDistance,
     CorpusCDistributionSummary, CorpusCHomeDiagnosticSummary, CorpusFingerprints, Envelope,
-    EnvelopeDiagnostics, NzertfMeasuredBaseline, parse_nzertf_measured_baseline,
+    EnvelopeDiagnostics, FixtureDiagnosticSummary, NzertfMeasuredBaseline,
+    parse_nzertf_measured_baseline,
 };
 use crate::metrics::{
     CorpusCHomePair, FixtureKind, FixtureMetrics, Metering, ObservedMaxAbsError, ProfileRun,
@@ -263,35 +264,6 @@ fn read_report_column(
     Ok(Some(values))
 }
 
-fn require_finite_column(
-    column: Option<Vec<Option<f64>>>,
-    column_name: &str,
-    rows: usize,
-    label: &str,
-) -> Vec<f64> {
-    let values = column
-        .unwrap_or_else(|| panic!("{label}: report frame lacks required column {column_name:?}"));
-    assert_eq!(
-        values.len(),
-        rows,
-        "{label}: column {column_name:?} has {} rows for {rows} steps",
-        values.len()
-    );
-    values
-        .into_iter()
-        .enumerate()
-        .map(|(row, value)| {
-            let value = value
-                .unwrap_or_else(|| panic!("{label}: column {column_name:?} row {row} is null"));
-            assert!(
-                value.is_finite(),
-                "{label}: column {column_name:?} row {row} is non-finite: {value}"
-            );
-            value
-        })
-        .collect()
-}
-
 fn optional_zero_finite_column(
     column: Option<Vec<Option<f64>>>,
     column_name: &str,
@@ -414,6 +386,35 @@ fn build_bestest_dwelling(
     dwelling
 }
 
+fn apply_report_metering(result: &RunResult, label: &str, samples: &mut [StepSample]) -> Metering {
+    let batches = memory_batches(result);
+    let rows = samples.len();
+    let electric_column =
+        read_report_column(&batches, "Total Electric Power (kW)").expect("read electric column");
+    let gas_column =
+        read_report_column(&batches, "Total Gas Power (therms/hour)").expect("read gas column");
+    let metering = Metering {
+        electric: electric_column.is_some(),
+        gas: gas_column.is_some(),
+    };
+    let electric =
+        optional_zero_finite_column(electric_column, "Total Electric Power (kW)", rows, label);
+    let gas_therms_per_hour =
+        optional_zero_finite_column(gas_column, "Total Gas Power (therms/hour)", rows, label);
+    let pv = optional_zero_finite_column(
+        read_report_column(&batches, "PV End Use Electric Power (kW)").expect("read PV column"),
+        "PV End Use Electric Power (kW)",
+        rows,
+        label,
+    );
+    for (index, sample) in samples.iter_mut().enumerate() {
+        sample.total_electric_power_kw = electric[index];
+        sample.pv_power_kw = pv[index];
+        sample.gas_power_w = gas_therms_per_hour[index] * GAS_THERMS_PER_HOUR_TO_W;
+    }
+    metering
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_bestest_profile(
     case_id: &str,
@@ -450,9 +451,14 @@ fn run_bestest_profile(
     let result = dwelling
         .finish()
         .unwrap_or_else(|err| panic!("BESTEST case {case_id} {profile} finish failed: {err}"));
+    let metering = apply_report_metering(
+        &result,
+        &format!("bestest/{case_id}/{profile}"),
+        &mut samples,
+    );
     let run = ProfileRun {
         zones,
-        metering: Metering::ABSENT,
+        metering,
         samples,
         diagnostics: reported_diagnostics(&result),
     };
@@ -550,34 +556,15 @@ fn run_hpxml_profile(request: &HpxmlRunRequest<'_>) -> SimulatedProfile {
     let result = dwelling
         .finish()
         .unwrap_or_else(|err| panic!("{}: finish failed: {err}", request.label));
-    let batches = memory_batches(&result);
-    let rows = samples.len();
-    let electric = require_finite_column(
-        read_report_column(&batches, "Total Electric Power (kW)").expect("read electric column"),
-        "Total Electric Power (kW)",
-        rows,
-        request.label,
+    let metering = apply_report_metering(&result, request.label, &mut samples);
+    assert!(
+        metering.electric || metering.gas,
+        "{}: HPXML report lacks both electric and gas meter columns; the delivered-energy fallback is only for synthetic IdealHVAC fixtures",
+        request.label
     );
-    let gas_therms_per_hour = require_finite_column(
-        read_report_column(&batches, "Total Gas Power (therms/hour)").expect("read gas column"),
-        "Total Gas Power (therms/hour)",
-        rows,
-        request.label,
-    );
-    let pv = optional_zero_finite_column(
-        read_report_column(&batches, "PV End Use Electric Power (kW)").expect("read PV column"),
-        "PV End Use Electric Power (kW)",
-        rows,
-        request.label,
-    );
-    for (index, sample) in samples.iter_mut().enumerate() {
-        sample.total_electric_power_kw = electric[index];
-        sample.pv_power_kw = pv[index];
-        sample.gas_power_w = gas_therms_per_hour[index] * GAS_THERMS_PER_HOUR_TO_W;
-    }
     let run = ProfileRun {
         zones,
-        metering: Metering::PRESENT,
+        metering,
         samples,
         diagnostics: reported_diagnostics(&result),
     };
@@ -774,18 +761,6 @@ fn short_paired_bestest_600_and_600ff_extract_j1_metrics_and_corpus_d_invariants
                     .expect("conditioned delivered energy");
                 assert_eq!(delivered.len(), 2);
                 assert!(delivered.iter().all(|check| check.ratio.is_finite()));
-                let site = &fixture_metrics.diagnostics.site_energy_kwh;
-                assert!(
-                    site[0].is_finite() && site[0] > 0.0,
-                    "case {case_id}: synthetic fallback site energy must be positive"
-                );
-                let accurate_summary =
-                    metrics::summarize_run(&accurate.run).expect("accurate summary");
-                let expected_site = accurate_summary.heating_kwh + accurate_summary.cooling_kwh;
-                assert!(
-                    (site[0] - expected_site).abs() < 1e-9,
-                    "case {case_id}: synthetic fallback site energy must equal delivered heating + cooling"
-                );
             }
             FixtureKind::FreeFloat => {
                 assert!(fixture_metrics.load_mbe.is_none());
@@ -814,6 +789,47 @@ fn short_paired_bestest_600_and_600ff_extract_j1_metrics_and_corpus_d_invariants
             );
         }
     }
+}
+
+#[test]
+fn bestest_present_meter_columns_govern_site_energy() {
+    let fixture_path = repo_root().join("tests/fixtures/bestest/600.toml");
+    let accurate = run_bestest_profile(
+        "600",
+        &fixture_path,
+        PhysicsProfile::Accurate,
+        SHORT_WINDOW_START,
+        SHORT_WINDOW_DURATION_S,
+        HOURLY_S,
+        true,
+    );
+    let batches = memory_batches(&accurate.result);
+    for column in ["Total Electric Power (kW)", "Total Gas Power (therms/hour)"] {
+        assert!(
+            read_report_column(&batches, column)
+                .expect("read BESTEST meter column")
+                .is_some(),
+            "BESTEST report must expose the present meter column {column:?}"
+        );
+    }
+
+    let run_metrics = accurate
+        .result
+        .metrics
+        .as_ref()
+        .expect("BESTEST run metrics");
+    let expected_site = run_metrics.total_energy_kwh.gross_consumption_kwh
+        + run_metrics
+            .gas_energy
+            .as_ref()
+            .map_or(0.0, |gas| gas.total_kwh_equivalent);
+    let actual_site = metrics::summarize_run(&accurate.run)
+        .expect("BESTEST summary")
+        .site_energy_kwh;
+    assert!(
+        (actual_site - expected_site).abs() <= 1e-6 * expected_site.max(1.0),
+        "present meter columns require gross+gas site energy {expected_site}, not the IdealHVAC fallback {actual_site}"
+    );
 }
 
 #[test]
@@ -1396,6 +1412,16 @@ fn committed_declared_envelope_validates_fingerprints_baseline_diagnostics_and_v
             && !diagnostics.corpus_a_a3.time_series.is_empty(),
         "Corpus A A3 diagnostics must be present"
     );
+    assert!(
+        !diagnostics.corpus_ab_fixtures.is_empty(),
+        "Corpus A/B non-blocking fixture diagnostics must be present"
+    );
+    assert!(
+        diagnostics.corpus_ab_fixtures.iter().any(
+            |fixture| fixture.fixture_id == "600" && fixture.diagnostics.monthly_gl14.is_some()
+        ),
+        "annual fixture diagnostics must carry GL14 monthly NMBE/CV(RMSE)"
+    );
 
     let observed = &envelope.observed_max_abs_error;
     let exceeded: Vec<&str> = [
@@ -1734,6 +1760,20 @@ fn annual_paired_abc_validation_gate() {
         ab.active_channel_count,
         ab.active_median_delivered_ratio
     );
+    for fixture in &ab_fixtures {
+        let diagnostics = &fixture.diagnostics;
+        eprintln!(
+            "[J-1][Corpus A/B diagnostics] fixture={} monthly_gl14={:?} peak_electric_power_kw={:?} comfort_hours={:?} unmet_load_hours={:?} component_loads_kwh={:?} delivered_kwh={:?} site_energy_kwh={:?}",
+            fixture.id,
+            diagnostics.monthly_gl14,
+            diagnostics.peak_electric_power_kw,
+            diagnostics.comfort_hours,
+            diagnostics.unmet_load_hours,
+            diagnostics.component_loads_kwh,
+            diagnostics.delivered_kwh,
+            diagnostics.site_energy_kwh,
+        );
+    }
     for failure in &ab.failures {
         eprintln!("[J-1][FAIL] {failure}");
     }
@@ -1777,6 +1817,13 @@ fn annual_paired_abc_validation_gate() {
     let diagnostics = EnvelopeDiagnostics {
         corpus_a_bestest: bestest_diagnostics,
         corpus_a_a3: fast_a3_diagnostics,
+        corpus_ab_fixtures: ab_fixtures
+            .iter()
+            .map(|fixture| FixtureDiagnosticSummary {
+                fixture_id: fixture.id.clone(),
+                diagnostics: fixture.diagnostics.clone(),
+            })
+            .collect(),
         corpus_c: corpus_c_diagnostics,
     };
     let candidate = Envelope::from_measured(

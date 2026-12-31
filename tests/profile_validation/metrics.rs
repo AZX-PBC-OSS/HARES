@@ -215,14 +215,16 @@ pub struct DeliveredEnergyMetric {
     pub passed: bool,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Gl14Diagnostics {
     pub months: usize,
     pub monthly_nmbe_pct: Option<f64>,
     pub monthly_cv_rmse_pct: Option<f64>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FixtureDiagnostics {
     pub monthly_gl14: Option<Gl14Diagnostics>,
     pub peak_electric_power_kw: [Option<f64>; 2],
@@ -1152,7 +1154,7 @@ pub fn evaluate_corpus_c(homes: &[CorpusCHomePair]) -> Result<CorpusCResult, Met
                     channel,
                     ratio(
                         (fast_kwh - accurate_kwh).abs(),
-                        accurate_kwh.max(SITE_FLOOR_DELIVERED_FRACTION * site),
+                        accurate_kwh.max(SITE_FLOOR_LOAD_FRACTION * site),
                     )?,
                 ));
             }
@@ -1780,6 +1782,32 @@ mod tests {
         let result = evaluate_corpus_c(&homes).expect("Corpus C evaluates");
         // Metric #5 denominator floor: max(E=0, 0.01*1000) = 10 kWh; 1/10 = 0.1.
         assert!((result.delivered_ratios[0] - 0.1).abs() < 1e-12);
+    }
+
+    #[test]
+    fn corpus_c_near_zero_end_use_ratios_use_the_one_percent_site_floor() {
+        let mut homes = Vec::new();
+        for id in 0..42 {
+            let accurate_energy = if id == 0 { 0.0 } else { 10.0 };
+            let fast_energy = if id == 0 { 5.0 } else { 10.0 };
+            homes.push(corpus_c_pair(
+                id,
+                accurate_energy,
+                fast_energy,
+                1_000.0,
+                1_000.0,
+                0.0,
+            ));
+        }
+        let result = evaluate_corpus_c(&homes).expect("Corpus C evaluates");
+        let heating_ratio = result.diagnostics[0]
+            .near_zero_end_use_ratios
+            .iter()
+            .find(|(channel, _)| *channel == Channel::Heating)
+            .map(|(_, ratio_value)| *ratio_value)
+            .expect("zero-heating home has a near-zero heating diagnostic");
+        // Near-zero end use uses max(accurate_kwh, 0.01 * site): 5 / 10 = 0.5.
+        assert!((heating_ratio - 0.5).abs() < 1e-12);
     }
 
     #[test]

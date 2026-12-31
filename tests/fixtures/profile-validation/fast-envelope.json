@@ -3,7 +3,7 @@
   "profile_contract_version": "hares-profile-contract-1",
   "build_identity": {
     "version": "0.1.0",
-    "commit": "dea058aca7b128faef07a59f4c2b26ea73662985",
+    "commit": "0ffa82aab8b89398747e0045b4aad7e7c4e9244a",
     "dirty": true,
     "profile": "release",
     "features": [],
@@ -31,21 +31,23 @@
     "failures": [
       "195: cooling hourly load MBE 0.195886 exceeds |0.10|",
       "195: cooling delivered energy ratio 0.195886 exceeds 0.10",
+      "395: cooling hourly load MBE 0.361204 exceeds |0.10|",
+      "395: cooling delivered energy ratio 0.361204 exceeds 0.10",
       "950: cooling hourly load MBE 0.158894 exceeds |0.10|",
       "950: cooling delivered energy ratio 0.158894 exceeds 0.10",
-      "Corpus A/B delivered-energy active median 0.059958 exceeds 0.05",
-      "hourly_load_mbe_abs 0.1958861507249166 exceeds pre-registered ceiling 0.1",
-      "delivered_energy_ratio 0.1958861507249175 exceeds pre-registered ceiling 0.1",
-      "delivered_energy_active_median 0.05995761035531988 exceeds pre-registered ceiling 0.05"
+      "Corpus A/B delivered-energy active median 0.064112 exceeds 0.05",
+      "hourly_load_mbe_abs 0.3612039080424237 exceeds pre-registered ceiling 0.1",
+      "delivered_energy_ratio 0.36120390804242286 exceeds pre-registered ceiling 0.1",
+      "delivered_energy_active_median 0.06411224567276744 exceeds pre-registered ceiling 0.05"
     ]
   },
   "observed_max_abs_error": {
-    "hourly_load_mbe_abs": 0.1958861507249166,
+    "hourly_load_mbe_abs": 0.3612039080424237,
     "hourly_zone_temp_rmse_k": 0.3665349199992925,
     "free_float_peak_delta_k": 0.5208563732618927,
     "free_float_min_delta_k": 0.28500292286888573,
-    "delivered_energy_ratio": 0.1958861507249175,
-    "delivered_energy_active_median": 0.05995761035531988,
+    "delivered_energy_ratio": 0.36120390804242286,
+    "delivered_energy_active_median": 0.06411224567276744,
     "corpus_c_delivered_median": 0.0715006291606017,
     "corpus_c_delivered_p95": 0.1286659907427675,
     "corpus_c_site_median": 0.037730326422628364,
@@ -1081,6 +1083,704 @@
         }
       ]
     },
+    "corpus_ab_fixtures": [
+      {
+        "fixture_id": "195",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": null,
+            "monthly_cv_rmse_pct": null
+          },
+          "peak_electric_power_kw": [
+            0.0,
+            0.0
+          ],
+          "comfort_hours": [
+            1578.0,
+            4788.0
+          ],
+          "unmet_load_hours": [
+            7182.0,
+            3972.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 600.0813646901952,
+              "hvac_heating_kwh": 4069.212994458218,
+              "infiltration_kwh": 0.0,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 0.0,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": -3469.187410071266,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": 0.0,
+              "window_solar_kwh": 0.0
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 717.6289933411131,
+              "hvac_heating_kwh": 4406.88981364338,
+              "infiltration_kwh": 0.0,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 0.0,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": -2084.182348402212,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": 0.0,
+              "window_solar_kwh": 0.0
+            }
+          ],
+          "delivered_kwh": [
+            4669.294359148426,
+            5124.518806984485
+          ],
+          "site_energy_kwh": [
+            0.0,
+            0.0
+          ]
+        }
+      },
+      {
+        "fixture_id": "395",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": null,
+            "monthly_cv_rmse_pct": null
+          },
+          "peak_electric_power_kw": [
+            0.0,
+            0.0
+          ],
+          "comfort_hours": [
+            6435.0,
+            7295.0
+          ],
+          "unmet_load_hours": [
+            2325.0,
+            1465.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 10.729808208185672,
+              "hvac_heating_kwh": 4637.335136088516,
+              "infiltration_kwh": 0.0,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 0.0,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": -4626.6717844946315,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": 0.0,
+              "window_solar_kwh": 0.0
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 14.60545686552802,
+              "hvac_heating_kwh": 4960.194300569269,
+              "infiltration_kwh": 0.0,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 0.0,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": -2754.9615005810406,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": 0.0,
+              "window_solar_kwh": 0.0
+            }
+          ],
+          "delivered_kwh": [
+            4648.064944296708,
+            4974.799757434801
+          ],
+          "site_energy_kwh": [
+            0.0,
+            0.0
+          ]
+        }
+      },
+      {
+        "fixture_id": "600",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            4935.0,
+            7003.0
+          ],
+          "unmet_load_hours": [
+            3825.0,
+            1757.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5940.353075064412,
+              "hvac_heating_kwh": 4434.271976905286,
+              "infiltration_kwh": -2031.5388506749703,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 3274.084106828321,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3056.53903339186,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5997.4923777801005,
+              "hvac_heating_kwh": 4690.368336004552,
+              "infiltration_kwh": -2037.6807268911107,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 4837.239160237871,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3301.9768303663886,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            10374.625051969695,
+            10687.86071378466
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "600ff",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            null,
+            null
+          ],
+          "unmet_load_hours": [
+            null,
+            null
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 0.0,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -2244.563655355314,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2064.804356672947,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3241.8341779793527,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 0.0,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -2244.8370596452532,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2631.6920060058987,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3801.0496993240426,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            0.0,
+            0.0
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "640",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            5362.0,
+            7253.0
+          ],
+          "unmet_load_hours": [
+            3398.0,
+            1507.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5702.9614163146425,
+              "hvac_heating_kwh": 2747.273724604749,
+              "infiltration_kwh": -1710.0036204680441,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 4191.956247281887,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -2562.2598421494986,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5747.302794489113,
+              "hvac_heating_kwh": 2918.047975178115,
+              "infiltration_kwh": -1717.8410103560366,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 5278.185536177922,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -2787.359408548847,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            8450.235140919418,
+            8665.35076966724
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "650",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            2234.0,
+            3212.0
+          ],
+          "unmet_load_hours": [
+            1781.0,
+            803.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 4858.870398173798,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -599.8790519083655,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 7011.690970134925,
+              "ventilation_kwh": -2479.9715841927036,
+              "window_conduction_kwh": -955.3385153650283,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 4872.322691978101,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -604.7090450883879,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 7206.243838792118,
+              "ventilation_kwh": -2659.0738217176677,
+              "window_conduction_kwh": -1000.3367803034108,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            4858.870398173789,
+            4872.32269197811
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "900",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            6309.0,
+            7395.0
+          ],
+          "unmet_load_hours": [
+            2451.0,
+            1365.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 2439.531559078875,
+              "hvac_heating_kwh": 1768.0771226119582,
+              "infiltration_kwh": -2173.528590186957,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2609.45776050529,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3274.7757420307307,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 2566.476387151466,
+              "hvac_heating_kwh": 1922.9522990045357,
+              "infiltration_kwh": -2173.0750773813625,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2675.3906071826614,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3533.9680971314606,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            4207.608681690845,
+            4489.428686156002
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "900ff",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            null,
+            null
+          ],
+          "unmet_load_hours": [
+            null,
+            null
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 0.0,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -2289.2935856489576,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2106.041196674243,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3407.2487790896935,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 0.0,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -2274.9252648244387,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 2321.3876452760705,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3778.6952746563206,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            0.0,
+            0.0
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "920",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            5455.0,
+            7029.0
+          ],
+          "unmet_load_hours": [
+            3305.0,
+            1731.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 2793.316344261307,
+              "hvac_heating_kwh": 3411.801428050815,
+              "infiltration_kwh": -2043.6843527915867,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 1380.264410119846,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3094.524021633705,
+              "window_solar_kwh": 7510.450142064856
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 2947.9995741103967,
+              "hvac_heating_kwh": 3680.5117239116425,
+              "infiltration_kwh": -2045.5323719971173,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 1653.9096013015971,
+              "ventilation_kwh": 0.0,
+              "window_conduction_kwh": -3315.1965681083784,
+              "window_solar_kwh": 7510.450142064856
+            }
+          ],
+          "delivered_kwh": [
+            6205.117772312113,
+            6628.511298022044
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "950",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": 0.0,
+            "monthly_cv_rmse_pct": 0.0
+          },
+          "peak_electric_power_kw": [
+            0.20000000000000004,
+            0.20000000000000004
+          ],
+          "comfort_hours": [
+            3427.0,
+            3722.0
+          ],
+          "unmet_load_hours": [
+            588.0,
+            293.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 696.6162370888125,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -564.0987157925925,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 7467.1868121254965,
+              "ventilation_kwh": -7234.386873286041,
+              "window_conduction_kwh": -996.011898775732,
+              "window_solar_kwh": 9716.487935984056
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 807.3046910768395,
+              "hvac_heating_kwh": 0.0,
+              "infiltration_kwh": -563.7290508644783,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 1752.0000000000002,
+              "internal_mass_kwh": 0.0,
+              "opaque_conduction_kwh": 7445.514199082553,
+              "ventilation_kwh": -7280.334920651523,
+              "window_conduction_kwh": -916.6853039486638,
+              "window_solar_kwh": 9716.487935984056
+            }
+          ],
+          "delivered_kwh": [
+            696.6162370888121,
+            807.3046910768427
+          ],
+          "site_energy_kwh": [
+            1752.0000000002613,
+            1752.0000000002613
+          ]
+        }
+      },
+      {
+        "fixture_id": "nzertf_year1",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": -2.1095018902898457,
+            "monthly_cv_rmse_pct": 2.256208796572475
+          },
+          "peak_electric_power_kw": [
+            8.054425227521302,
+            8.252944926313372
+          ],
+          "comfort_hours": [
+            8019.0,
+            7985.0
+          ],
+          "unmet_load_hours": [
+            741.0,
+            775.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 3940.7057114189706,
+              "hvac_heating_kwh": 5166.300130167949,
+              "infiltration_kwh": -1528.8225784282486,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 5487.497456911439,
+              "internal_mass_kwh": 481.39580702359575,
+              "opaque_conduction_kwh": -2408.028043921962,
+              "ventilation_kwh": -1306.658494086867,
+              "window_conduction_kwh": -3349.8415190928495,
+              "window_solar_kwh": 4293.315709951085
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 4132.501714581874,
+              "hvac_heating_kwh": 5507.602132676108,
+              "infiltration_kwh": -1526.8823462050882,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 5487.497456911439,
+              "internal_mass_kwh": 476.90942379335667,
+              "opaque_conduction_kwh": -1589.5246664461372,
+              "ventilation_kwh": -1305.6141340748482,
+              "window_conduction_kwh": -3529.1502502526055,
+              "window_solar_kwh": 4293.315709951085
+            }
+          ],
+          "delivered_kwh": [
+            9107.005841586915,
+            9640.103847257986
+          ],
+          "site_energy_kwh": [
+            10068.425768482677,
+            10263.119931065527
+          ]
+        }
+      },
+      {
+        "fixture_id": "nzertf_year2",
+        "diagnostics": {
+          "monthly_gl14": {
+            "months": 12,
+            "monthly_nmbe_pct": -1.553433857950973,
+            "monthly_cv_rmse_pct": 1.7502242142008393
+          },
+          "peak_electric_power_kw": [
+            8.065293441527627,
+            8.248918094022564
+          ],
+          "comfort_hours": [
+            8086.0,
+            8126.0
+          ],
+          "unmet_load_hours": [
+            674.0,
+            634.0
+          ],
+          "component_loads_kwh": [
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5160.591372825983,
+              "hvac_heating_kwh": 3958.4554913697852,
+              "infiltration_kwh": -1340.3681176243945,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 5374.672456911455,
+              "internal_mass_kwh": 464.9252878476757,
+              "opaque_conduction_kwh": -1387.7849026194951,
+              "ventilation_kwh": -958.1789795801736,
+              "window_conduction_kwh": -2994.906106682035,
+              "window_solar_kwh": 4202.564996313459
+            },
+            {
+              "duct_loss_kwh": 0.0,
+              "hvac_cooling_kwh": 5356.1259632873525,
+              "hvac_heating_kwh": 4246.189118305428,
+              "infiltration_kwh": -1336.1408154888484,
+              "interior_lwr_kwh": 0.0,
+              "internal_gains_kwh": 5374.672456911455,
+              "internal_mass_kwh": 461.03805644422636,
+              "opaque_conduction_kwh": -1082.8968088614315,
+              "ventilation_kwh": -955.8549733325316,
+              "window_conduction_kwh": -3157.1787953513553,
+              "window_solar_kwh": 4202.564996313459
+            }
+          ],
+          "delivered_kwh": [
+            9119.04686419579,
+            9602.315081592791
+          ],
+          "site_energy_kwh": [
+            9928.935689110502,
+            10070.321850445269
+          ]
+        }
+      }
+    ],
     "corpus_c": {
       "home_count": 42,
       "delivered_median": 0.0715006291606017,

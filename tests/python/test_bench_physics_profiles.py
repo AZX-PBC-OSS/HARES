@@ -91,6 +91,14 @@ def test_round_profile_order_flips_every_round() -> None:
         _bench.round_profile_order(-1)
 
 
+def test_require_physics_profile_accepts_match_and_fails_closed_on_mismatch() -> None:
+    _bench.require_physics_profile("fast", "fast", "child")
+    with pytest.raises(SystemExit, match="physics profile mismatch in child"):
+        _bench.require_physics_profile("accurate", "fast", "child")
+    with pytest.raises(SystemExit):
+        _bench.require_physics_profile(None, "fast", "child")
+
+
 def test_utility_formulas_match_section_2_7() -> None:
     result = _bench.utility_formulas(
         homes=2,

@@ -7781,9 +7781,9 @@ fleet never mixes profiles.
 `fast` is a first-class typed opt-in inside the same solver, not a separate
 implementation and not a silent downgrade. In this release it remains
 **provisional and unadvertised**: the committed measured validation envelope
-records legitimate cases above the pre-registered ceilings (Case 195 and 950
-cooling hourly load MBE and delivered-energy ratio, and the delivered-energy
-active median), and the paired resource campaign does not pass every affected
+records legitimate cases above the pre-registered ceilings (Case 195, 395,
+and 950 cooling hourly load MBE and delivered-energy ratio, and the
+delivered-energy active median), and the paired resource campaign does not pass every affected
 wall/RSS comparison, so Fast carries no BESTEST, A3, EnergyPlus-parity, or
 performance claim and is not publicly accepted. Its measured summary, declared
 envelope, and pre-registered ceilings are in `docs/validation.md`; three

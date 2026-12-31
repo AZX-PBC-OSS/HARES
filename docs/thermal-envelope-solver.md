@@ -270,8 +270,8 @@ never on `PhysicsProfile`.
 | Per-step projection | Unified two-sided TARP `delta_h` projection, exact-minus-linear T^4 longwave, dynamic ISO 15099 window film, and fused ideal-capacity fold | None; frozen ASHRAE Simple films, baked 293.15 K linearized StarMesh, and static U-factor window film |
 
 Fast remains provisional and unadvertised: the committed measured validation
-envelope records legitimate cases above the pre-registered ceilings (Case 195
-and 950 cooling hourly load MBE and delivered-energy ratio, and the
+envelope records legitimate cases above the pre-registered ceilings (Case 195,
+395, and 950 cooling hourly load MBE and delivered-energy ratio, and the
 delivered-energy active median), and the paired resource campaign does not
 pass every affected wall/RSS comparison. Fast therefore makes no BESTEST, A3,
 EnergyPlus-parity, or performance claim; see `docs/validation.md`.

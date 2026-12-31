@@ -7,7 +7,7 @@
 //! error per metric. A later measurement may not exceed the pinned declared
 //! envelope or move the corpus fingerprint; both fail closed here.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::path::Path;
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
 
-use crate::metrics::{ObservedMaxAbsError, ceilings};
+use crate::metrics::{FixtureDiagnostics, ObservedMaxAbsError, ceilings};
 
 pub const ENVELOPE_SCHEMA_VERSION: u32 = 1;
 pub const PROFILE_CONTRACT_VERSION: &str = "hares-profile-contract-1";
@@ -34,6 +34,20 @@ const REQUIRED_WHOLE_HOME_CHANNELS: [&str; 2] = ["net_elec", "gross_elec"];
 const REQUIRED_SUB_METER_CHANNELS: [&str; 5] = ["hvac", "dhw", "base", "pv", "indoor_temp_c"];
 const REQUIRED_NIST_FILES: [&str; 2] = ["All-Subsystems-hour.csv", "Metadata-hour.csv"];
 const REQUIRED_PROFILES: [&str; 2] = ["accurate", "fast"];
+const REQUIRED_CORPUS_AB_FIXTURES: [&str; 12] = [
+    "195",
+    "395",
+    "600",
+    "600ff",
+    "640",
+    "650",
+    "900",
+    "900ff",
+    "920",
+    "950",
+    "nzertf_year1",
+    "nzertf_year2",
+];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnvelopeError {
@@ -195,9 +209,17 @@ pub struct NzertfChannelDiagnostics {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FixtureDiagnosticSummary {
+    pub fixture_id: String,
+    pub diagnostics: FixtureDiagnostics,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EnvelopeDiagnostics {
     pub corpus_a_bestest: Vec<BestestBandDistance>,
     pub corpus_a_a3: A3FastDistanceSummary,
+    pub corpus_ab_fixtures: Vec<FixtureDiagnosticSummary>,
     pub corpus_c: CorpusCDistributionSummary,
 }
 
@@ -613,6 +635,36 @@ fn validate_diagnostics(diagnostics: &EnvelopeDiagnostics) -> Result<(), Envelop
         }
     }
 
+    if diagnostics.corpus_ab_fixtures.is_empty() {
+        return Err(invalid(
+            "diagnostics.corpus_ab_fixtures",
+            "must carry at least one Corpus A/B fixture diagnostics record",
+        ));
+    }
+    let expected_fixture_ids: BTreeSet<&str> = REQUIRED_CORPUS_AB_FIXTURES.into_iter().collect();
+    let actual_fixture_ids: BTreeSet<&str> = diagnostics
+        .corpus_ab_fixtures
+        .iter()
+        .map(|fixture| fixture.fixture_id.as_str())
+        .collect();
+    if actual_fixture_ids != expected_fixture_ids {
+        return Err(invalid(
+            "diagnostics.corpus_ab_fixtures",
+            "must carry exactly the 12 Corpus A/B fixture diagnostics records",
+        ));
+    }
+    let mut fixture_ids = BTreeSet::new();
+    for (index, fixture) in diagnostics.corpus_ab_fixtures.iter().enumerate() {
+        let base = format!("diagnostics.corpus_ab_fixtures[{index}]");
+        if fixture.fixture_id.trim().is_empty() {
+            return Err(invalid(&base, "fixture_id must be nonempty"));
+        }
+        if !fixture_ids.insert(fixture.fixture_id.as_str()) {
+            return Err(invalid(&base, "fixture_id must be unique"));
+        }
+        validate_fixture_diagnostics(&format!("{base}.diagnostics"), &fixture.diagnostics)?;
+    }
+
     let a3 = &diagnostics.corpus_a_a3;
     if a3.single_value_within > a3.single_value_evaluated
         || a3.time_series_within > a3.time_series_evaluated
@@ -706,6 +758,68 @@ fn validate_diagnostics(diagnostics: &EnvelopeDiagnostics) -> Result<(), Envelop
         }
         for (index, value) in home.hourly_load_rmse_kwh.iter().enumerate() {
             check_finite_nonnegative(&format!("{base}.hourly_load_rmse_kwh[{index}]"), *value)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_fixture_diagnostics(
+    base: &str,
+    diagnostics: &FixtureDiagnostics,
+) -> Result<(), EnvelopeError> {
+    if let Some(gl14) = &diagnostics.monthly_gl14 {
+        if gl14.months < 2 {
+            return Err(invalid(
+                &format!("{base}.monthly_gl14.months"),
+                "GL14 monthly diagnostics require at least two months",
+            ));
+        }
+        if let Some(value) = gl14.monthly_nmbe_pct {
+            check_finite_any(&format!("{base}.monthly_gl14.monthly_nmbe_pct"), value)?;
+        }
+        if let Some(value) = gl14.monthly_cv_rmse_pct {
+            check_finite_nonnegative(&format!("{base}.monthly_gl14.monthly_cv_rmse_pct"), value)?;
+        }
+    }
+    for (profile_index, value) in diagnostics.peak_electric_power_kw.iter().enumerate() {
+        if let Some(value) = *value {
+            check_finite_any(
+                &format!("{base}.peak_electric_power_kw[{profile_index}]"),
+                value,
+            )?;
+        }
+    }
+    for (field, values) in [
+        ("comfort_hours", &diagnostics.comfort_hours),
+        ("unmet_load_hours", &diagnostics.unmet_load_hours),
+    ] {
+        for (profile_index, value) in values.iter().enumerate() {
+            if let Some(value) = *value {
+                check_finite_nonnegative(&format!("{base}.{field}[{profile_index}]"), value)?;
+            }
+        }
+    }
+    for (profile_index, loads) in diagnostics.component_loads_kwh.iter().enumerate() {
+        let Some(loads) = loads else { continue };
+        for (name, value) in loads {
+            if name.trim().is_empty() {
+                return Err(invalid(
+                    &format!("{base}.component_loads_kwh[{profile_index}]"),
+                    "component names must be nonempty",
+                ));
+            }
+            check_finite_any(
+                &format!("{base}.component_loads_kwh[{profile_index}].{name}"),
+                *value,
+            )?;
+        }
+    }
+    for (field, values) in [
+        ("delivered_kwh", &diagnostics.delivered_kwh),
+        ("site_energy_kwh", &diagnostics.site_energy_kwh),
+    ] {
+        for (profile_index, value) in values.iter().enumerate() {
+            check_finite_nonnegative(&format!("{base}.{field}[{profile_index}]"), *value)?;
         }
     }
     Ok(())
@@ -1137,6 +1251,25 @@ mod tests {
                 accurate_distance: 0.0,
                 fast_distance: 0.0,
             }],
+            corpus_ab_fixtures: REQUIRED_CORPUS_AB_FIXTURES
+                .into_iter()
+                .map(|fixture_id| FixtureDiagnosticSummary {
+                    fixture_id: fixture_id.to_string(),
+                    diagnostics: FixtureDiagnostics {
+                        monthly_gl14: Some(crate::metrics::Gl14Diagnostics {
+                            months: 12,
+                            monthly_nmbe_pct: Some(1.5),
+                            monthly_cv_rmse_pct: Some(2.5),
+                        }),
+                        peak_electric_power_kw: [None, None],
+                        comfort_hours: [Some(10.0), Some(12.0)],
+                        unmet_load_hours: [Some(0.0), Some(0.0)],
+                        component_loads_kwh: [None, None],
+                        delivered_kwh: [100.0, 101.0],
+                        site_energy_kwh: [100.0, 101.0],
+                    },
+                })
+                .collect(),
             corpus_a_a3: A3FastDistanceSummary {
                 single_value_within: 1,
                 single_value_evaluated: 1,
@@ -1330,6 +1463,22 @@ mod tests {
     }
 
     #[test]
+    fn committed_validation_requires_every_corpus_ab_fixture_diagnostic() {
+        let mut incomplete = envelope();
+        incomplete
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_ab_fixtures
+            .truncate(1);
+
+        let error = incomplete
+            .validate_committed()
+            .expect_err("a committed envelope must not omit Corpus A/B fixtures");
+        assert!(error.to_string().contains("corpus_ab_fixtures"), "{error}");
+    }
+
+    #[test]
     fn validation_rejects_non_finite_or_inconsistent_diagnostics() {
         let mut non_finite = envelope();
         non_finite
@@ -1361,6 +1510,28 @@ mod tests {
             .corpus_a_a3
             .single_value_evaluated = 2;
         assert!(wrong_a3_count.validate().is_err());
+
+        let mut empty_ab = envelope();
+        empty_ab
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_ab_fixtures
+            .clear();
+        assert!(empty_ab.validate().is_err());
+
+        let mut non_finite_fixture = envelope();
+        non_finite_fixture
+            .diagnostics
+            .as_mut()
+            .expect("diagnostics")
+            .corpus_ab_fixtures[0]
+            .diagnostics
+            .comfort_hours[1] = Some(f64::NAN);
+        assert!(matches!(
+            non_finite_fixture.validate(),
+            Err(EnvelopeError::NonFinite { .. })
+        ));
     }
 
     #[test]

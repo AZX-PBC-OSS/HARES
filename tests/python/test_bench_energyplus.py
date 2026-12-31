@@ -4502,7 +4502,12 @@ def test_cancellation_during_spawn_kills_and_reaps_child_group(
     def popen_then_signal(*args: Any, **kwargs: Any) -> object:
         process = real_popen(*args, **kwargs)
         spawned_pids.append(process.pid)
-        os.kill(os.getpid(), signal.SIGTERM)
+        cancel = signal.getsignal(signal.SIGTERM)
+        assert callable(cancel)
+        # Run the installed handler synchronously inside spawn, as happens when
+        # a background thread receives SIGTERM while the main thread is blocked
+        # around Popen: the child must still be recorded and killed, not leaked.
+        cancel(signal.SIGTERM, None)
         return process
 
     monkeypatch.setattr(_proc.subprocess, "Popen", popen_then_signal)
@@ -4519,6 +4524,30 @@ def test_cancellation_during_spawn_kills_and_reaps_child_group(
 
     assert len(spawned_pids) == 1
     assert not _pid_is_alive(spawned_pids[0])
+
+
+def test_cancellation_during_failed_spawn_preserves_cancellation_and_spawn_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fail_spawn(*_args: Any, **_kwargs: Any) -> object:
+        cancel = signal.getsignal(signal.SIGTERM)
+        assert callable(cancel)
+        cancel(signal.SIGTERM, None)
+        raise OSError(2, "No such file or directory")
+
+    monkeypatch.setattr(_proc.subprocess, "Popen", fail_spawn)
+    saved = _proc.install_cancellation_handlers()
+    try:
+        with pytest.raises(SystemExit) as exc_info:
+            _proc.run_measured_process(["missing-bench"], timeout_s=1.0)
+        assert exc_info.value.code == 128 + int(signal.SIGTERM)
+        notes = getattr(exc_info.value, "__notes__", [])
+        assert any(
+            "failed to start missing-bench: [Errno 2] No such file or directory" in note
+            for note in notes
+        )
+    finally:
+        _proc.restore_cancellation_handlers(saved)
 
 
 def test_measured_child_restores_unblocked_cancellation_signals() -> None:

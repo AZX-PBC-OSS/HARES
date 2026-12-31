@@ -101,6 +101,15 @@ def round_profile_order(round_index: int) -> tuple[ProfileName, ProfileName]:
     return ("fast", "accurate") if round_index % 2 == 0 else ("accurate", "fast")
 
 
+def require_physics_profile(actual: object, requested: str, context: str) -> None:
+    """Fail closed when a child read-back profile differs from the requested one."""
+    if actual != requested:
+        raise SystemExit(
+            f"physics profile mismatch in {context}: "
+            f"requested {requested!r}, got {actual!r}"
+        )
+
+
 def _require_finite_values(values: Sequence[float], context: str) -> list[float]:
     if not values:
         raise MeasurementError(f"{context}: at least one value is required")
@@ -1088,8 +1097,11 @@ def _python_child(args: argparse.Namespace) -> int:
         dwelling.initialize()
         construction_s = time.perf_counter() - started
         resolved = dwelling.resolved_model().get("physics")
-        if not isinstance(resolved, dict) or resolved.get("profile") != profile:
-            raise SystemExit("resolved physics profile mismatch in Python child")
+        require_physics_profile(
+            resolved.get("profile") if isinstance(resolved, dict) else None,
+            profile,
+            "Python dwelling child",
+        )
         started = time.perf_counter()
         dwelling.simulate()
         runtime_s = time.perf_counter() - started
@@ -1119,16 +1131,18 @@ def _python_child(args: argparse.Namespace) -> int:
                 "[warmup]\n"
                 f"max_days = {int(home.get('warmup_max_days') or 25)}\n"
             )
-            configs.append(
-                DwellingConfig(
-                    home["hpxml"],
-                    home.get("schedule"),
-                    home["weather"],
-                    SimulationConfig.from_toml(toml),
-                    bldg_id=int(home["bldg_id"]),
-                    defaults=home["defaults"],
-                )
+            config = DwellingConfig(
+                home["hpxml"],
+                home.get("schedule"),
+                home["weather"],
+                SimulationConfig.from_toml(toml),
+                bldg_id=int(home["bldg_id"]),
+                defaults=home["defaults"],
             )
+            require_physics_profile(
+                config.config.physics_profile, profile, "Python fleet child"
+            )
+            configs.append(config)
         started = time.perf_counter()
         alignment = Alignment.local_clock() if spec.get("alignment") == "local_clock" else None
         fleet = (

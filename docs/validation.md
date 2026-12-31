@@ -64,7 +64,7 @@ the pre-registered validation gates pass.
 | Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
 | Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
 | Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | Three committed Fast golden manifests and headers explicitly declare `fast` |
-| Validation status | Existing ASHRAE 140 B8/A3, ETNA kernel and example-software, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195 and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA kernel and example-software, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195, 395, and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
 
 `accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
 parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
@@ -163,8 +163,16 @@ The committed declared envelope
 `tests/fixtures/profile-validation/fast-envelope.json` (schema version 1)
 records the frozen-corpus two-profile run from 2026-12-31 under profile
 contract `hares-profile-contract-1`, release build `0.1.0` at commit
-`dea058aca7b128faef07a59f4c2b26ea73662985` with `rustc 1.99.0
-(b940084d7 2026-09-28)`. The frozen corpus SHA-256 fingerprints are:
+`0ffa82aab8b89398747e0045b4aad7e7c4e9244a` with `rustc 1.99.0
+(b940084d7 2026-09-28)`. The envelope records `build_identity.dirty: true`:
+the measured build carried uncommitted validation-harness changes in
+`tests/profile_validation.rs`, `tests/profile_validation/envelope.rs`,
+`tests/profile_validation/metrics.rs`, and `scripts/bench_physics_profiles.py`
+that add the per-fixture non-blocking diagnostics reporting, correct the
+Corpus C near-zero end-use diagnostic floor, use present BESTEST meter
+columns for gross site energy, and add the fleet child's configured-profile
+check; the engine library sources match the recorded commit. The frozen corpus
+SHA-256 fingerprints are:
 
 | Corpus | SHA-256 |
 |--------|---------|
@@ -183,21 +191,22 @@ Pre-registered Fast-vs-Accurate ceilings against the observed maxima:
 
 | Metric | Ceiling | Observed maximum | Verdict |
 |--------|---------|------------------|---------|
-| A/B hourly load `\|MBE\|` | `<= 0.10` | `0.195886` | FAIL: Case 195 cooling; Case 950 cooling `0.158894` |
+| A/B hourly load `\|MBE\|` | `<= 0.10` | `0.361204` | FAIL: Case 395 cooling; Case 195 cooling `0.195886`; Case 950 cooling `0.158894` |
 | A/B hourly zone-temperature RMSE | `<= 0.5 K` | `0.366535 K` | pass |
 | A/B free-float peak delta | `<= 1.5 K` | `0.520856 K` | pass |
 | A/B free-float minimum delta | `<= 1.5 K` | `0.285003 K` | pass |
-| A/B per-channel delivered-energy ratio | `<= 0.10` | `0.195886` | FAIL: Case 195 cooling; Case 950 cooling `0.158894` |
-| A/B delivered-energy active median | `<= 0.05` | `0.059958` | FAIL |
+| A/B per-channel delivered-energy ratio | `<= 0.10` | `0.361204` | FAIL: Case 395 cooling; Case 195 cooling `0.195886`; Case 950 cooling `0.158894` |
+| A/B delivered-energy active median | `<= 0.05` | `0.064112` | FAIL |
 | Corpus C delivered-energy median | `<= 0.10` | `0.071501` | pass |
 | Corpus C delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
 | Corpus C site-energy median | `<= 0.05` | `0.037730` | pass |
 | Corpus C pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
 
 The envelope records `passed = false` with the complete failing-case list:
-Case 195 cooling hourly load MBE and delivered-energy ratio `0.195886`, Case
-950 cooling hourly load MBE and delivered-energy ratio `0.158894`, and the
-Corpus A/B delivered-energy active median `0.059958`. No ceiling was widened
+Case 395 cooling hourly load MBE and delivered-energy ratio `0.361204`, Case
+195 cooling hourly load MBE and delivered-energy ratio `0.195886`, Case 950
+cooling hourly load MBE and delivered-energy ratio `0.158894`, and the Corpus
+A/B delivered-energy active median `0.064112`. No ceiling was widened
 after measurement. Fast is therefore not accepted publicly and remains
 provisional and unadvertised, with no BESTEST, A3, EnergyPlus-parity, or
 performance claim.
@@ -296,6 +305,86 @@ carries the full 42-home per-home distribution, hourly load MBE/RMSE
 diagnostics, and site/delivered energy totals. Those per-home hourly
 diagnostics remain non-blocking.
 
+#### Non-blocking Corpus A/B diagnostics
+
+The declared envelope carries per-fixture non-blocking diagnostics for all
+12 Corpus A/B fixtures. Monthly NMBE/CV(RMSE) are at GL14 monthly scale;
+peak power comes from each report's meter columns, while comfort/unmet hours
+and component loads come from each run's recorded metrics. Values below are
+rounded to three decimal places; the envelope holds the exact recorded values.
+
+| Fixture | Months | Monthly NMBE (%) | Monthly CV(RMSE) (%) |
+|---------|--------|------------------|----------------------|
+| `195` | 12 | n/a | n/a |
+| `395` | 12 | n/a | n/a |
+| `600` | 12 | 0.000 | 0.000 |
+| `600ff` | 12 | 0.000 | 0.000 |
+| `640` | 12 | 0.000 | 0.000 |
+| `650` | 12 | 0.000 | 0.000 |
+| `900` | 12 | 0.000 | 0.000 |
+| `900ff` | 12 | 0.000 | 0.000 |
+| `920` | 12 | 0.000 | 0.000 |
+| `950` | 12 | 0.000 | 0.000 |
+| `nzertf_year1` | 12 | -2.110 | 2.256 |
+| `nzertf_year2` | 12 | -1.553 | 1.750 |
+
+Peak electric power and comfort/unmet hours:
+
+| Fixture | Peak power accurate (kW) | Peak power fast (kW) | Comfort hours accurate | Comfort hours fast | Unmet load hours accurate | Unmet load hours fast |
+|---------|--------------------------|----------------------|------------------------|--------------------|---------------------------|-----------------------|
+| `195` | 0.000 | 0.000 | 1578.0 | 4788.0 | 7182.0 | 3972.0 |
+| `395` | 0.000 | 0.000 | 6435.0 | 7295.0 | 2325.0 | 1465.0 |
+| `600` | 0.200 | 0.200 | 4935.0 | 7003.0 | 3825.0 | 1757.0 |
+| `600ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
+| `640` | 0.200 | 0.200 | 5362.0 | 7253.0 | 3398.0 | 1507.0 |
+| `650` | 0.200 | 0.200 | 2234.0 | 3212.0 | 1781.0 | 803.0 |
+| `900` | 0.200 | 0.200 | 6309.0 | 7395.0 | 2451.0 | 1365.0 |
+| `900ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
+| `920` | 0.200 | 0.200 | 5455.0 | 7029.0 | 3305.0 | 1731.0 |
+| `950` | 0.200 | 0.200 | 3427.0 | 3722.0 | 588.0 | 293.0 |
+| `nzertf_year1` | 8.054 | 8.253 | 8019.0 | 7985.0 | 741.0 | 775.0 |
+| `nzertf_year2` | 8.065 | 8.249 | 8086.0 | 8126.0 | 674.0 | 634.0 |
+
+The BESTEST reports carry present electric and gas meter columns, so gross
+site energy comes from those columns rather than the synthetic IdealHVAC
+fallback. Their meters record the fixtures' non-HVAC electric loads: zero for
+195 and 395, and the 200 W internal gains for the other cases. The free-float
+fixtures carry no conditioned comfort or unmet-load metrics.
+
+Component loads (accurate, kWh):
+
+| Fixture | Win solar | Win cond | Opaque | Int LWR | Infil | Vent | HVAC heat | HVAC cool | Int gains | Duct loss | Int mass |
+|---------|---|---|---|---|---|---|---|---|---|---|---|
+| `195` | 0.000 | 0.000 | -3469.187 | 0.000 | 0.000 | 0.000 | 4069.213 | 600.081 | 0.000 | 0.000 | 0.000 |
+| `395` | 0.000 | 0.000 | -4626.672 | 0.000 | 0.000 | 0.000 | 4637.335 | 10.730 | 0.000 | 0.000 | 0.000 |
+| `600` | 9716.488 | -3056.539 | 3274.084 | 0.000 | -2031.539 | 0.000 | 4434.272 | 5940.353 | 1752.000 | 0.000 | 0.000 |
+| `600ff` | 9716.488 | -3241.834 | 2064.804 | 0.000 | -2244.564 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9716.488 | -2562.260 | 4191.956 | 0.000 | -1710.004 | 0.000 | 2747.274 | 5702.961 | 1752.000 | 0.000 | 0.000 |
+| `650` | 9716.488 | -955.339 | 7011.691 | 0.000 | -599.879 | -2479.972 | 0.000 | 4858.870 | 1752.000 | 0.000 | 0.000 |
+| `900` | 9716.488 | -3274.776 | 2609.458 | 0.000 | -2173.529 | 0.000 | 1768.077 | 2439.532 | 1752.000 | 0.000 | 0.000 |
+| `900ff` | 9716.488 | -3407.249 | 2106.041 | 0.000 | -2289.294 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `920` | 7510.450 | -3094.524 | 1380.264 | 0.000 | -2043.684 | 0.000 | 3411.801 | 2793.316 | 1752.000 | 0.000 | 0.000 |
+| `950` | 9716.488 | -996.012 | 7467.187 | 0.000 | -564.099 | -7234.387 | 0.000 | 696.616 | 1752.000 | 0.000 | 0.000 |
+| `nzertf_year1` | 4293.316 | -3349.842 | -2408.028 | 0.000 | -1528.823 | -1306.658 | 5166.300 | 3940.706 | 5487.497 | 0.000 | 481.396 |
+| `nzertf_year2` | 4202.565 | -2994.906 | -1387.785 | 0.000 | -1340.368 | -958.179 | 3958.455 | 5160.591 | 5374.672 | 0.000 | 464.925 |
+
+Component loads (fast, kWh):
+
+| Fixture | Win solar | Win cond | Opaque | Int LWR | Infil | Vent | HVAC heat | HVAC cool | Int gains | Duct loss | Int mass |
+|---------|---|---|---|---|---|---|---|---|---|---|---|
+| `195` | 0.000 | 0.000 | -2084.182 | 0.000 | 0.000 | 0.000 | 4406.890 | 717.629 | 0.000 | 0.000 | 0.000 |
+| `395` | 0.000 | 0.000 | -2754.962 | 0.000 | 0.000 | 0.000 | 4960.194 | 14.605 | 0.000 | 0.000 | 0.000 |
+| `600` | 9716.488 | -3301.977 | 4837.239 | 0.000 | -2037.681 | 0.000 | 4690.368 | 5997.492 | 1752.000 | 0.000 | 0.000 |
+| `600ff` | 9716.488 | -3801.050 | 2631.692 | 0.000 | -2244.837 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9716.488 | -2787.359 | 5278.186 | 0.000 | -1717.841 | 0.000 | 2918.048 | 5747.303 | 1752.000 | 0.000 | 0.000 |
+| `650` | 9716.488 | -1000.337 | 7206.244 | 0.000 | -604.709 | -2659.074 | 0.000 | 4872.323 | 1752.000 | 0.000 | 0.000 |
+| `900` | 9716.488 | -3533.968 | 2675.391 | 0.000 | -2173.075 | 0.000 | 1922.952 | 2566.476 | 1752.000 | 0.000 | 0.000 |
+| `900ff` | 9716.488 | -3778.695 | 2321.388 | 0.000 | -2274.925 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `920` | 7510.450 | -3315.197 | 1653.910 | 0.000 | -2045.532 | 0.000 | 3680.512 | 2948.000 | 1752.000 | 0.000 | 0.000 |
+| `950` | 9716.488 | -916.685 | 7445.514 | 0.000 | -563.729 | -7280.335 | 0.000 | 807.305 | 1752.000 | 0.000 | 0.000 |
+| `nzertf_year1` | 4293.316 | -3529.150 | -1589.525 | 0.000 | -1526.882 | -1305.614 | 5507.602 | 4132.502 | 5487.497 | 0.000 | 476.909 |
+| `nzertf_year2` | 4202.565 | -3157.179 | -1082.897 | 0.000 | -1336.141 | -955.855 | 4246.189 | 5356.126 | 5374.672 | 0.000 | 461.038 |
+
 ### Live timestep convergence suites
 
 Every applicable Fast failure on these three suites blocks public Fast
@@ -357,8 +446,8 @@ the child also recording `/proc/self/status` `VmHWM`. Ratios are Fast divided
 by Accurate, so a value below 1.00 is better for Fast. Spread is MAD and IQR
 over the three per-round ratios. No wall-clock performance assertions exist
 in unit or integration tests; `tests/python/test_bench_physics_profiles.py`
-covers only pure math and parsing, while the shared benchmark process tests
-cover cancellation and cleanup.
+covers only pure math, parsing, and profile-guard helpers, while the shared
+benchmark process tests cover cancellation and cleanup.
 
 Host and build metadata:
 
@@ -455,8 +544,11 @@ alignment; NZERTF years run one dwelling each with typical weather year and
 | `resstock_tier1b` | 42 | 0.1095 | 0.0076 | 0.0105 | 0.9953 | 0.0004 | 0.0016 | 1.3793 / 12.4390 | 340.39 / 341.87 |
 | `resstock_tier2` | 12 | 0.1514 | 0.0437 | 0.0548 | 0.9841 | 0.0051 | 0.0057 | 1.0205 / 4.8331 | 134.60 / 137.48 |
 
-Engine versus Python and fleet wrapper overhead, on the same engine build
-with the Python extension asserting the resolved profile:
+Engine versus Python and fleet wrapper overhead, on the same engine build. The
+single-dwelling Python child asserts the resolved physics profile through the
+extension's `resolved_model()` readback. The fleet Python child asserts every
+home's configured profile and builds the fleet through `Fleet.from_buildings`,
+which rejects mixed-profile fleets:
 
 | Workload | Python wall median (s) | Rust child wall median (s) | Wrapper overhead (s) | Wrapper overhead (%) | Python / Rust RSS (MiB) |
 |---|---:|---:|---:|---:|---|
