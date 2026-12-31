@@ -1,0 +1,1897 @@
+{
+  "manifest_version": 1,
+  "profile_contract_version": "hares-profile-contract-1",
+  "corpus_a": {
+    "bestest_active_cases": [
+      "195",
+      "395",
+      "600",
+      "600ff",
+      "640",
+      "650",
+      "900",
+      "900ff",
+      "920",
+      "950"
+    ],
+    "weather": {
+      "root": "repo",
+      "path": "data/examples/USA_CO_Denver.epw",
+      "sha256": "6aacee75402057baefa50d14873d07b70e33c535d3aded200f4393bf2ae6077d"
+    },
+    "etna_disposition": {
+      "status": "pending_model_surface",
+      "reason": "The HARES ETNA case models are pending on the existing model-surface limitation: per-surface guard-zone boundary temperatures and per-surface constant combined film coefficients are not expressible through current input surfaces. The engine's exterior boundary carries one shared outdoor temperature, the films are engine-computed, and the synthetic fixture builder constructs a single conditioned zone; see tests/etna/mod.rs.",
+      "owner_path": "tests/etna/mod.rs"
+    }
+  },
+  "corpus_b": {
+    "years": [
+      {
+        "study_year": 1,
+        "hpxml": {
+          "root": "calibration",
+          "path": "data/real_homes/nzertf_y1.xml",
+          "sha256": "7daf89f5bbb63d1a8f8f5f6e5305474bf683ab1400528b89067e9a29d3a32ff6"
+        },
+        "schedule": {
+          "root": "calibration",
+          "path": "data/real_homes/nzertf_y1_sched.csv",
+          "sha256": "061751215b093c6fc92a038d528936a3280d3ec5df4eb0f0f044229553c63074"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "real_homes/year1/nzertf_y1_weather_hybrid.csv",
+          "sha256": "31fd8fa5aee55bda23a78c956ea784cc47b56024c828e8a68a9aac7514fca7aa"
+        },
+        "measured_baseline_files": [
+          {
+            "name": "All-Subsystems-hour.csv",
+            "root": "cache",
+            "path": "real_homes/year1/All-Subsystems-hour.csv",
+            "sha256": "101a6ea26862254a30f2643d177fe2b346990f0f9d2514a7be0be30e19841b68"
+          },
+          {
+            "name": "Metadata-hour.csv",
+            "root": "cache",
+            "path": "real_homes/year1/Metadata-hour.csv",
+            "sha256": "9380ed87f1187813b405259beb267aa4abb23431d090b7f2b2baf75c3cb50aec"
+          }
+        ]
+      },
+      {
+        "study_year": 2,
+        "hpxml": {
+          "root": "calibration",
+          "path": "data/real_homes/nzertf_y2.xml",
+          "sha256": "7469e52b981445641a2395bbac9b9a14a82c84dcf30873fbd4013f2d68ab2914"
+        },
+        "schedule": {
+          "root": "calibration",
+          "path": "data/real_homes/nzertf_y2_sched.csv",
+          "sha256": "f3255a9bef9f7ad01fe3ae3e843b3b2c3f23f8922ec9a17bca349b674f630873"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "real_homes/year2/nzertf_y2_weather_hybrid.csv",
+          "sha256": "86b093f6f861d73d05d07332d8fa00c1b876c4093969934040d92bc7a5e32643"
+        },
+        "measured_baseline_files": [
+          {
+            "name": "All-Subsystems-hour.csv",
+            "root": "cache",
+            "path": "real_homes/year2/All-Subsystems-hour.csv",
+            "sha256": "2551921c6aa8584ff111e7e0e3d11dff5ecb045c7e02def711da9cda58d6add7"
+          },
+          {
+            "name": "Metadata-hour.csv",
+            "root": "cache",
+            "path": "real_homes/year2/Metadata-hour.csv",
+            "sha256": "d960162aa5120397da4f33180066815406ffa8808fbef40bcac3bdd74f89b631"
+          }
+        ]
+      }
+    ]
+  },
+  "corpus_c": {
+    "resstock_version": "2025.1",
+    "tier1b": {
+      "preset": "full",
+      "home_count": 42,
+      "homes": [
+        {
+          "bldg_id": 49,
+          "cell": "4C Pierce / Vented Crawlspace / Electricity ASHP",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 79,
+          "cell": "2B Maricopa / Slab / Electricity ASHP",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 447,
+          "cell": "3B Los Angeles / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 519,
+          "cell": "2B Maricopa / Slab / Natural Gas Fuel Furnace",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 644,
+          "cell": "4C Pierce / Heated Basement / Natural Gas Fuel Furnace",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 682,
+          "cell": "3B Los Angeles / Slab / Natural Gas Fuel Furnace",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 709,
+          "cell": "2A Harris / Slab / Natural Gas Fuel Furnace",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 945,
+          "cell": "5A Cook / Heated Basement / Natural Gas Fuel Furnace",
+          "county": "G1700310",
+          "state": "IL",
+          "climate": "5A",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1228,
+          "cell": "2A Harris / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1238,
+          "cell": "3A Tarrant / Slab / Electricity Electric Furnace",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity Electric Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1276,
+          "cell": "4C Pierce / Slab / Electricity Electric Furnace",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity Electric Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1349,
+          "cell": "3B Los Angeles / Slab / Electricity ASHP",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1597,
+          "cell": "5A Cook / Slab / Natural Gas Fuel Furnace",
+          "county": "G1700310",
+          "state": "IL",
+          "climate": "5A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 1998,
+          "cell": "6A Hennepin / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G2700530",
+          "state": "MN",
+          "climate": "6A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 2344,
+          "cell": "3A Tarrant / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 2869,
+          "cell": "3A Tarrant / Vented Crawlspace / Electricity ASHP",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 3040,
+          "cell": "2A Harris / Slab / Electricity ASHP",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 3243,
+          "cell": "2A Harris / Vented Crawlspace / Electricity ASHP",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 3418,
+          "cell": "6A Hennepin / Slab / Natural Gas Fuel Furnace",
+          "county": "G2700530",
+          "state": "MN",
+          "climate": "6A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 4204,
+          "cell": "3A Tarrant / Slab / Natural Gas Fuel Furnace",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 4624,
+          "cell": "3A Tarrant / Slab / Electricity ASHP",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 4770,
+          "cell": "4A Baltimore / Slab / Natural Gas Fuel Furnace",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 5659,
+          "cell": "3B Los Angeles / Unheated Basement / Natural Gas Fuel Furnace",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Unheated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 7014,
+          "cell": "4A Baltimore / Heated Basement / Natural Gas Fuel Furnace",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 8423,
+          "cell": "2B Maricopa / Slab / Electricity ASHP / PV",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": true
+        },
+        {
+          "bldg_id": 11620,
+          "cell": "4A Baltimore / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 12564,
+          "cell": "4C Pierce / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 13289,
+          "cell": "4A Baltimore / Vented Crawlspace / Electricity ASHP",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 13486,
+          "cell": "2A Harris / Unheated Basement / Natural Gas Fuel Furnace",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Unheated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 13532,
+          "cell": "4C Pierce / Slab / Natural Gas Fuel Furnace",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 18913,
+          "cell": "3B Los Angeles / Vented Crawlspace / Electricity ASHP",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 30808,
+          "cell": "2B Maricopa / Vented Crawlspace / Electricity ASHP",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 32163,
+          "cell": "4C Pierce / Slab / Electricity ASHP",
+          "county": "G5300530",
+          "state": "WA",
+          "climate": "4C",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 38003,
+          "cell": "4A Baltimore / Slab / Electricity ASHP",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 47659,
+          "cell": "4A Baltimore / Heated Basement / Electricity Electric Furnace",
+          "county": "G2400050",
+          "state": "MD",
+          "climate": "4A",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Electricity Electric Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 48767,
+          "cell": "3B Los Angeles / Vented Crawlspace / Natural Gas Fuel Furnace / PV",
+          "county": "G0600370",
+          "state": "CA",
+          "climate": "3B",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": true
+        },
+        {
+          "bldg_id": 49018,
+          "cell": "6A Hennepin / Heated Basement / Electricity ASHP",
+          "county": "G2700530",
+          "state": "MN",
+          "climate": "6A",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 54372,
+          "cell": "2B Maricopa / Vented Crawlspace / Natural Gas Fuel Furnace",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Vented Crawlspace",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 58417,
+          "cell": "3A Tarrant / Heated Basement / Natural Gas Fuel Furnace",
+          "county": "G4804390",
+          "state": "TX",
+          "climate": "3A",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 142523,
+          "cell": "2A Harris / Slab / Natural Gas Fuel Furnace / PV",
+          "county": "G4802010",
+          "state": "TX",
+          "climate": "2A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": true
+        },
+        {
+          "bldg_id": 213651,
+          "cell": "5A Cook / Slab / Electricity ASHP",
+          "county": "G1700310",
+          "state": "IL",
+          "climate": "5A",
+          "foundation": "Slab",
+          "heating_type_and_fuel": "Electricity ASHP",
+          "has_pv": false
+        },
+        {
+          "bldg_id": 462437,
+          "cell": "2B Maricopa / Heated Basement / Natural Gas Fuel Furnace",
+          "county": "G0400130",
+          "state": "AZ",
+          "climate": "2B",
+          "foundation": "Heated Basement",
+          "heating_type_and_fuel": "Natural Gas Fuel Furnace",
+          "has_pv": false
+        }
+      ]
+    },
+    "tier2": {
+      "preset": "full",
+      "premise_count": 12,
+      "premises": [
+        {
+          "cell": "2A Harris / Natural Gas Fuel Furnace",
+          "county": "G4802010",
+          "state": "TX",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 709,
+          "sibling_ids": [
+            184553,
+            202766
+          ]
+        },
+        {
+          "cell": "2A Harris / Electricity ASHP",
+          "county": "G4802010",
+          "state": "TX",
+          "hvac": "Electricity ASHP",
+          "truth_id": 3040,
+          "sibling_ids": [
+            112835,
+            296980
+          ]
+        },
+        {
+          "cell": "2B Maricopa / Natural Gas Fuel Furnace",
+          "county": "G0400130",
+          "state": "AZ",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 519,
+          "sibling_ids": [
+            15828,
+            82622
+          ]
+        },
+        {
+          "cell": "2B Maricopa / Electricity ASHP",
+          "county": "G0400130",
+          "state": "AZ",
+          "hvac": "Electricity ASHP",
+          "truth_id": 79,
+          "sibling_ids": [
+            47393,
+            61136
+          ]
+        },
+        {
+          "cell": "3A Tarrant / Natural Gas Fuel Furnace",
+          "county": "G4804390",
+          "state": "TX",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 2344,
+          "sibling_ids": [
+            80647,
+            131088
+          ]
+        },
+        {
+          "cell": "3A Tarrant / Electricity ASHP",
+          "county": "G4804390",
+          "state": "TX",
+          "hvac": "Electricity ASHP",
+          "truth_id": 2869,
+          "sibling_ids": [
+            38161,
+            76607
+          ]
+        },
+        {
+          "cell": "4A Baltimore / Natural Gas Fuel Furnace",
+          "county": "G2400050",
+          "state": "MD",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 4770,
+          "sibling_ids": [
+            189816
+          ]
+        },
+        {
+          "cell": "4A Baltimore / Electricity ASHP",
+          "county": "G2400050",
+          "state": "MD",
+          "hvac": "Electricity ASHP",
+          "truth_id": 13289,
+          "sibling_ids": []
+        },
+        {
+          "cell": "4C Pierce / Natural Gas Fuel Furnace",
+          "county": "G5300530",
+          "state": "WA",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 644,
+          "sibling_ids": [
+            95002,
+            436295
+          ]
+        },
+        {
+          "cell": "4C Pierce / Electricity ASHP",
+          "county": "G5300530",
+          "state": "WA",
+          "hvac": "Electricity ASHP",
+          "truth_id": 49,
+          "sibling_ids": []
+        },
+        {
+          "cell": "5A Cook / Natural Gas Fuel Furnace",
+          "county": "G1700310",
+          "state": "IL",
+          "hvac": "Natural Gas Fuel Furnace",
+          "truth_id": 371,
+          "sibling_ids": [
+            239752,
+            314749
+          ]
+        },
+        {
+          "cell": "5A Cook / Electricity ASHP",
+          "county": "G1700310",
+          "state": "IL",
+          "hvac": "Electricity ASHP",
+          "truth_id": 4842,
+          "sibling_ids": [
+            128672
+          ]
+        }
+      ]
+    },
+    "homes": {
+      "bldg0000049": {
+        "bldg_id": 49,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000049/home.xml",
+          "sha256": "2eaa9e6dd707beaaead1b917883eba1ae7fd098c0bce45f15dcaf39b887260de"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000049/in.schedules.csv",
+          "sha256": "82c40af87980edaf6b1798f765feb1bf3a2fce1c65fd536949481d42efc8b7e9"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0000079": {
+        "bldg_id": 79,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000079/home.xml",
+          "sha256": "7b91b31f8a83021a1d89619d018f5d9a7132f21d75976f249515240efd5be9fa"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000079/in.schedules.csv",
+          "sha256": "66ccb41d2bfcbe4c546f87982dea81e41d2facd0a802d65fde71a13b8daac26c"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0000371": {
+        "bldg_id": 371,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000371/home.xml",
+          "sha256": "1dacb795411b021a028a04f7bbbf797e4aeaabe13c4a50e800721aa6517a8fc0"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000371/in.schedules.csv",
+          "sha256": "28eff3325fd33137043ac10e1aa4adadceb05e0a07747b5ad03f3816939d006d"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0000447": {
+        "bldg_id": 447,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000447/home.xml",
+          "sha256": "28a394e5b127dce82adfb42002e2a0f00a2b0c519f1dc95ceceed92046ba49af"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000447/in.schedules.csv",
+          "sha256": "18b4882f96554f8c7c4587ead8d5086f028dbc6be35d1324ca7e4bdf55e60724"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0000519": {
+        "bldg_id": 519,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000519/home.xml",
+          "sha256": "9e52907a2e48d7e9ccb7a01b10610391d99b2526f12073c3634d8c927b345c05"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000519/in.schedules.csv",
+          "sha256": "e74aff3530db3ac0c121aa477d732b7b9b843b0ae2579bc4ea62276dd500fad9"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 5.0
+      },
+      "bldg0000644": {
+        "bldg_id": 644,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000644/home.xml",
+          "sha256": "1e52ca098f0e35bb259b6732ea43f97d22642eb8ebeeab99590037d06733c99f"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000644/in.schedules.csv",
+          "sha256": "ca839ccb932d619d50d9c805aac739ff55a95145457f9547983e4084b5ecd17d"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0000682": {
+        "bldg_id": 682,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000682/home.xml",
+          "sha256": "927d92a083cb78c20041ba0ef670f1591b73b0b8506687b70d694b18da7375be"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000682/in.schedules.csv",
+          "sha256": "20690152bd87f7c34647c47bcc799bd4066376915970964e73efce63c9025cad"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0000709": {
+        "bldg_id": 709,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000709/home.xml",
+          "sha256": "9b5eb339976e5771169f93226ff818ba61eeff75193a91fe971454b8af65753a"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000709/in.schedules.csv",
+          "sha256": "2215ea3d53232b9e1203507c98ff75feb48748178d321bc5fd08691a82e03254"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0000945": {
+        "bldg_id": 945,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000945/home.xml",
+          "sha256": "9ee6b61837c7e36b468a28f67c209e059ee84100a0f445c84b4f867d9354c3cf"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0000945/in.schedules.csv",
+          "sha256": "57e6a626b410fd43298cca79cea6c54ee0f56dce50be82699c7d0ed5a1843b22"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0001228": {
+        "bldg_id": 1228,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001228/home.xml",
+          "sha256": "e46b1834283a9b286cdeea5123e6ef4f15d4856717b1f8bbff0e0533ba57b9f3"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001228/in.schedules.csv",
+          "sha256": "84eb5266644fc744c8b14857dc1b499eda39318cd152b9bf9d83d262e7826c77"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0001238": {
+        "bldg_id": 1238,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001238/home.xml",
+          "sha256": "297eeb6b6eb72df444e20f3f8523704a0cd88a443289f3ef7611768733642c5e"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001238/in.schedules.csv",
+          "sha256": "40e0fd326d2b92909dbe775243d62a06a677679377541076e4b73d620026dd9e"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0001276": {
+        "bldg_id": 1276,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001276/home.xml",
+          "sha256": "bcfcacf0ae84beb064f6f9c76e4117224a42001e6d81353d842678afd86177a0"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001276/in.schedules.csv",
+          "sha256": "9fd03a3ab434514d1f2b6d4b1e5f281cae5afc316e070229ab9bfca9ee73fe80"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0001349": {
+        "bldg_id": 1349,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001349/home.xml",
+          "sha256": "d1e3c40db142710a8f3254587876c7ed9a45b74167640d5e4fef7f61c28a1b1d"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001349/in.schedules.csv",
+          "sha256": "b570fb336d498185a64b8fac417d2773dd2c120c6ea5eefc561c9711079191e1"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0001597": {
+        "bldg_id": 1597,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001597/home.xml",
+          "sha256": "d868701f1b8202abceeb22f259a54e34ac66218086cf148361df97fcd41c922d"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001597/in.schedules.csv",
+          "sha256": "867a81c9a7bf0c04dd8e50783ff3bac1900f0b33363b3309d2c0d5df69b3ad79"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 1.0
+      },
+      "bldg0001998": {
+        "bldg_id": 1998,
+        "county": "G2700530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001998/home.xml",
+          "sha256": "b41e39ca7dc6dc8532006d677cbee864dea761d5fa7c4b7ac4784a296f0ecdbc"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0001998/in.schedules.csv",
+          "sha256": "7a9fecda495aa2107b556544294e756bc3455ea04e5b1d04a46ab63d9dbc89ea"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2700530_2018.csv",
+          "sha256": "7d635caeab9786c137225fae8905a7dace874326431d09a821a65842ca3e0f32"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0002344": {
+        "bldg_id": 2344,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0002344/home.xml",
+          "sha256": "920b4760553f05477e7718cc82ca78f76603b0c481fcac0c7f394e96ff174560"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0002344/in.schedules.csv",
+          "sha256": "4770cb7509abac2f7d0f139c9189790906e59c95b5f6fb420d2ca25db8c52016"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0002869": {
+        "bldg_id": 2869,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0002869/home.xml",
+          "sha256": "1873ea45f115ce8125c71b594129b9e7838d78f89cfbcb23be75a71cf74439e0"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0002869/in.schedules.csv",
+          "sha256": "943976ec3e26e19242056d47703fa319d47a7239641fad02f83893a5485a82de"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0003040": {
+        "bldg_id": 3040,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003040/home.xml",
+          "sha256": "040c11da5c49cccb75ce68a2650b4650266f9edb30af1041fadcc5d579807913"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003040/in.schedules.csv",
+          "sha256": "f1dfb83dde5302ebb44a2228b0785a9179a7d738d6bed7421d49b5d860881960"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0003243": {
+        "bldg_id": 3243,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003243/home.xml",
+          "sha256": "5b5a2ae8d8537cb94c4a42503bbcdd2b1ea5303d383eefe77ddd011e458ea914"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003243/in.schedules.csv",
+          "sha256": "4c246f6cc905e4be2ec4d7022b3d55a604e3887a143e4ccd9d81dd62792da7bb"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0003418": {
+        "bldg_id": 3418,
+        "county": "G2700530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003418/home.xml",
+          "sha256": "08fa1cabd4f3da9364d89fdbe0671853d0997bddda14e362ee62b1b3ca3f33e4"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0003418/in.schedules.csv",
+          "sha256": "ebf33568f7b51dbcf74d195eb512ad8f96e0f463b13795816261a9f065dad06d"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2700530_2018.csv",
+          "sha256": "7d635caeab9786c137225fae8905a7dace874326431d09a821a65842ca3e0f32"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0004204": {
+        "bldg_id": 4204,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004204/home.xml",
+          "sha256": "50492e1789f4fa43b1639351dcffbf6e6a52a1097fa6adaa5d657ad344e5b88e"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004204/in.schedules.csv",
+          "sha256": "59e6df1b214c7bb0c842f0997145001dbef9777663a30a7164d1b5bc63f8c949"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0004624": {
+        "bldg_id": 4624,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004624/home.xml",
+          "sha256": "d86e34061a49074ca82da1e69592eded5d759079bc0e71950c7f874692684cf8"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004624/in.schedules.csv",
+          "sha256": "6d6f4e967cdfd5d0782201cc1a2efdbc4d7292c5e166abdddf1342f7734a386d"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0004770": {
+        "bldg_id": 4770,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004770/home.xml",
+          "sha256": "81f241cc437f8b1330cdef4ffccfd439a9543dc16466df59b2c7db61c37cfb31"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004770/in.schedules.csv",
+          "sha256": "b29cac75f2f9c4d4950e51cf622ae7ecf9c4f1fefba46f9c78398d9b11c1d703"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 5.0
+      },
+      "bldg0004842": {
+        "bldg_id": 4842,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004842/home.xml",
+          "sha256": "dbf0b3afbdbf868457e8b1b95986716565d70a65f92c5b375f767d2bddb35065"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0004842/in.schedules.csv",
+          "sha256": "a5b797bf100d4b27889e737d03ab39f2ab784b7d68fd7f058f9a96f8c17981dd"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 5.0
+      },
+      "bldg0005659": {
+        "bldg_id": 5659,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0005659/home.xml",
+          "sha256": "8c72b32f653e865d58814d025e2672d2c82adba702e52ee4147c0fa0d5287ac3"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0005659/in.schedules.csv",
+          "sha256": "edf20a6b4efcf72308a1ce0014548ca8cfb2b2dfddcc98e3f99f8af4dbf072b6"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0007014": {
+        "bldg_id": 7014,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0007014/home.xml",
+          "sha256": "87865b4ea7c4155ff2a2e1860ef3f466bf352bf8b76968089c70d83ca0ecacf5"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0007014/in.schedules.csv",
+          "sha256": "4b43ef3915d6306a12c76fc368a19f50690dfe14398ac9ffbf76ed58ab753996"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0008423": {
+        "bldg_id": 8423,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0008423/home.xml",
+          "sha256": "a60de6ec55cc24919fd66a11131bfcf527817aa4f3fbef4c9dc4540549687646"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0008423/in.schedules.csv",
+          "sha256": "fdfd1e9442c4b73d0772eab1d5069a44f75169fdd9712d8d1607e6e730bf6bb5"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0011620": {
+        "bldg_id": 11620,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0011620/home.xml",
+          "sha256": "01dbe3b5235f19b159f7deea49149317ba10423bfe9a41c4183dc07dc4992775"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0011620/in.schedules.csv",
+          "sha256": "49d4bf9ddd778cc56a8931e6d9ce12b6e7c45527fe74cbac54013d4dec79a5f3"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0012564": {
+        "bldg_id": 12564,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0012564/home.xml",
+          "sha256": "ae54818c64a4e540dcd3ac58a66372603bbda52c5ad26cd5b3cde09889d81abe"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0012564/in.schedules.csv",
+          "sha256": "d612959ff227b16565b6020d854486053dcc801a8af47a4042cc5a2044058e3c"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0013289": {
+        "bldg_id": 13289,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013289/home.xml",
+          "sha256": "7e670203c02d9ea9b52c41358f3522319c658eee457fc4db013d4e3ec28aad8e"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013289/in.schedules.csv",
+          "sha256": "258f263ca6b68e0485708ebfaf0373bad405986cd798f24c66dd0cf3a47e18ae"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0013486": {
+        "bldg_id": 13486,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013486/home.xml",
+          "sha256": "de2fb31f967d3e6cbb3d7b8456b79a7f3412c74a08809462168fe7a7ab711a5b"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013486/in.schedules.csv",
+          "sha256": "228d5268bec5095b55a62927f98b1fa544679a8e2e0a974537e457d070daa837"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0013532": {
+        "bldg_id": 13532,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013532/home.xml",
+          "sha256": "6a0e310160c763c3b6494e012eb94bf0fae433fc6bd3e4a92ab8df4b0b548295"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0013532/in.schedules.csv",
+          "sha256": "0c691aa705b9c1f4ee8099fb1c3c9facf3a69817a6b7119dabc76034f852ab49"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0015828": {
+        "bldg_id": 15828,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0015828/home.xml",
+          "sha256": "c4c9cf1ab326ab6574baad4de5aae2d2971ebe67814609ea87cb5a275f708708"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0015828/in.schedules.csv",
+          "sha256": "98fe06db0e373fcd4974b5b38452abd38d0c645b99b615d9064926ae877701ab"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0018913": {
+        "bldg_id": 18913,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0018913/home.xml",
+          "sha256": "c2bcee899fff62f722eeed51983fed334b86ab6b6d5f9034ce18cef527ec839a"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0018913/in.schedules.csv",
+          "sha256": "5286c2389f4ff703ddcea1004c4180f3f058a2646f54c9e29ba45101e226891b"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0030808": {
+        "bldg_id": 30808,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0030808/home.xml",
+          "sha256": "afd7a7314713a4d8ad35a526617638ce6bbd9690c6d7ee659777e5a272c2e454"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0030808/in.schedules.csv",
+          "sha256": "20aed9c1f7994b7ed001a7f543a4eb77ebbb112e52f2970346d0d0a7a945c1ba"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0032163": {
+        "bldg_id": 32163,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0032163/home.xml",
+          "sha256": "463fd38abdc68f376a13b15e08817c92b57b13867b6ea63e4cdb6b606f6d3d06"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0032163/in.schedules.csv",
+          "sha256": "856cdafedb26c9721e88ebafd83bc77fc841eefa007301629ef8e8d03cebe330"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0038003": {
+        "bldg_id": 38003,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0038003/home.xml",
+          "sha256": "11bcc3109a495ca1eaa4915c1a49852452346167cb58021be2b6b101a2ccf025"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0038003/in.schedules.csv",
+          "sha256": "3c06276a87d4e070a7d596bbf90bb15b235a7387ecc0fc012eeec1c27d87d6e3"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0038161": {
+        "bldg_id": 38161,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0038161/home.xml",
+          "sha256": "c0660e04970707ba9e3ea23e815d21f1fbd67a9d4ceef050425ba3eba509b944"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0038161/in.schedules.csv",
+          "sha256": "3da1db149dd53872260ea5642dc388b02a45a03324f087f5d0de41bbbcb54317"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0047393": {
+        "bldg_id": 47393,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0047393/home.xml",
+          "sha256": "2123f040b82c8c8e754e5c7ca55cf73ce5e383fc61961f3eb44f1ed77a5bf28a"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0047393/in.schedules.csv",
+          "sha256": "1cd74473a07bedf36769bf73171df45355ce3f2b94ea219f8756015d2c08d453"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0047659": {
+        "bldg_id": 47659,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0047659/home.xml",
+          "sha256": "0fbf27d7af32fc407d37c01df5ccddb66f8e460c45081eb3d9e55d14a50d2286"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0047659/in.schedules.csv",
+          "sha256": "a10c7199467ad6b270c05002ca5cf35f7e338ccc61a36e50a623bf8f538fe0c8"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0048767": {
+        "bldg_id": 48767,
+        "county": "G0600370",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0048767/home.xml",
+          "sha256": "d4f1fba1f72875a23437a2da893606ecbf62711604c8009169fc8158486a6210"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0048767/in.schedules.csv",
+          "sha256": "dc262fc6556fc067495b4f9f3bbc7b52e7f4bf9d3fd7a1327291537fa8e98492"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0600370_2018.csv",
+          "sha256": "54a79a1f34243ae1fd2a56844e1a1bef1d072f331c43e082370e48ddaf7809e3"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0049018": {
+        "bldg_id": 49018,
+        "county": "G2700530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0049018/home.xml",
+          "sha256": "8bda4e98db691c14e8c22d0645b80c82f31744b2e650786ab814a2323b9c6bbb"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0049018/in.schedules.csv",
+          "sha256": "0bfbca23a12fb5304cb4b811d57302c0d8b6857f86ff4d5711569e3d17f97d1c"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2700530_2018.csv",
+          "sha256": "7d635caeab9786c137225fae8905a7dace874326431d09a821a65842ca3e0f32"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0054372": {
+        "bldg_id": 54372,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0054372/home.xml",
+          "sha256": "24c722d723ffd16d119430936793f2b6342b7352078ff28757b324908bea4077"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0054372/in.schedules.csv",
+          "sha256": "b209b0dd0b830e0e5a6c534f0b1cf1f2de7fcd82994205f1f74c365cbaea28c7"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 1.0
+      },
+      "bldg0058417": {
+        "bldg_id": 58417,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0058417/home.xml",
+          "sha256": "6e8c341fdbe839369b0b2f50ba0fe6f3a3b353b6087d7a56bf5565e602532b62"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0058417/in.schedules.csv",
+          "sha256": "1b47da95c7cceba94c5c66441cacfeb05d652dbd4e8189d6cd1b35f542b3fc9e"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0061136": {
+        "bldg_id": 61136,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0061136/home.xml",
+          "sha256": "4f31053d523558746da73f08ce2c6f733cbb1575b43587f7f11a9c572f36600c"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0061136/in.schedules.csv",
+          "sha256": "6eddf7dc0628124db7d849c9bbb9b8a8057dab1cf06f5e47123daba51c8eb07f"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0076607": {
+        "bldg_id": 76607,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0076607/home.xml",
+          "sha256": "89fcf2f8cb26dae7b831a21cc3b34d1f6c2daec6d571c1b6ddbefd9d712e1f6f"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0076607/in.schedules.csv",
+          "sha256": "cfbdb20906ef0d27ff28659f4f0f6df71e2ef9c23c84c685a872a6ed7b1bd814"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0080647": {
+        "bldg_id": 80647,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0080647/home.xml",
+          "sha256": "28cdcb4211dc4c782ef75a1967f93d7eb0dafcf7a7cc6736018b23fa4428f49c"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0080647/in.schedules.csv",
+          "sha256": "de07fb764a215f33ceda2d908146befb65e19adaa23feffa731e5d036444a433"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0082622": {
+        "bldg_id": 82622,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0082622/home.xml",
+          "sha256": "4245a8754bf97be6f0d4f4abf0f0b17e471d81374c1a8193fa4bfd53ada62fcf"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0082622/in.schedules.csv",
+          "sha256": "95e40747cb4c3bc513160ebd653ade98fcd21494272d2157fea6b37abe3219ab"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0095002": {
+        "bldg_id": 95002,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0095002/home.xml",
+          "sha256": "5d0ac2a86ccf90e2a95587043440f6b9a451efe7db121cad6a3880370b249784"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0095002/in.schedules.csv",
+          "sha256": "a841cbc6b40b7cc7a4c5acf9f69aedb02de3c305d9ec1476bbfab240fca7766a"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0112835": {
+        "bldg_id": 112835,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0112835/home.xml",
+          "sha256": "dfa69d3a34252a3e4b2a67900594c3efa0f466d053166bd491b61865c7e4458e"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0112835/in.schedules.csv",
+          "sha256": "0d66c66ddbbcad6b17571ba4d822c1f441fc86e04e43b963f29a0a3651dd9b03"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0128672": {
+        "bldg_id": 128672,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0128672/home.xml",
+          "sha256": "51081acfd02de42271df8d3b4a215bdece2fcd86bb812d04134d6cb2f448cdd1"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0128672/in.schedules.csv",
+          "sha256": "21587920834c89e51bf97424ad3990fbaa25df1d24679fb92ab15e069f1b648c"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0131088": {
+        "bldg_id": 131088,
+        "county": "G4804390",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0131088/home.xml",
+          "sha256": "0b13f288494076971bd71995d585abb185fc502aee181767167a1573a4117a54"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0131088/in.schedules.csv",
+          "sha256": "6c321a87535304c50618cb9355d99f4b0242252c73638d113ca82f38a33da251"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4804390_2018.csv",
+          "sha256": "df458290267b74b602f17d1b483731a3e99bba6fcc9e2799461450cce2a783cf"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0142523": {
+        "bldg_id": 142523,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0142523/home.xml",
+          "sha256": "bbb0e2da655ed30fdebbc31bcef41e6d95cd7f90e5b694dd9ab3599faa838309"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0142523/in.schedules.csv",
+          "sha256": "4c271aa402da141b28e1445ae2e005e80dcfac4252ef251c4e2d0a3e719990c2"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0184553": {
+        "bldg_id": 184553,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0184553/home.xml",
+          "sha256": "027f5b15335994808670db4660415da35047ea6e4d34a8e14adf8610c647f637"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0184553/in.schedules.csv",
+          "sha256": "c4bfd6f9a96c3db3642aac2adf29ce7eb339aab1aea2a266b6fff9fa8c60850a"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0189816": {
+        "bldg_id": 189816,
+        "county": "G2400050",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0189816/home.xml",
+          "sha256": "5a17e921609480f07165cd183352e16ec95efef1970bf25e9f0141b0d2e9c2d1"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0189816/in.schedules.csv",
+          "sha256": "d1cf0af6edee5131d1b5202446365f7de4361bcd0371e0f31a4470d83be9d486"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G2400050_2018.csv",
+          "sha256": "3f41449beca476a2087beec975115ee79c9a4f521dc0e89e8c0adbe5178ffdc2"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0202766": {
+        "bldg_id": 202766,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0202766/home.xml",
+          "sha256": "7a66bfc3b83847393c6b9eb644a20d33ea7af7e4a9800747ac8ac2c23385c0bf"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0202766/in.schedules.csv",
+          "sha256": "15b491ba28d24984303480ca6fe780ea8c13b15c6420da431f06d3c99b9297f6"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0213651": {
+        "bldg_id": 213651,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0213651/home.xml",
+          "sha256": "89b05e236a845d7d4927875c8bba07785cc9de3bc0fedc115b562ea3f4a422e6"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0213651/in.schedules.csv",
+          "sha256": "51a48894b9a99ecf640f98fd9c0dd51dcfe80565b1b44367f0c7c04f210663be"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0239752": {
+        "bldg_id": 239752,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0239752/home.xml",
+          "sha256": "4beb235df4657c2b7393fa33ad176698d6144bc4255ac0b3ea802cdad063c863"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0239752/in.schedules.csv",
+          "sha256": "326c7ac41cfcc5bba7722b6e77a1ff2833bb0982b52e059760718fce131226cc"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 5.0
+      },
+      "bldg0296980": {
+        "bldg_id": 296980,
+        "county": "G4802010",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0296980/home.xml",
+          "sha256": "6bcf32df87b796d6edf8cd3b76e72cf1f3e0d415209e7402afe99bfc5f269804"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0296980/in.schedules.csv",
+          "sha256": "2b7e7f72882eb242d71cbcd406f4cb26c8646c771752372c612f5caa5ec083e8"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G4802010_2018.csv",
+          "sha256": "42bf644e491e3cf14a6043c50e3eff710b022795245e2f445796893f8b4ca8d1"
+        },
+        "bedrooms": 3.0
+      },
+      "bldg0314749": {
+        "bldg_id": 314749,
+        "county": "G1700310",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0314749/home.xml",
+          "sha256": "e1e4b10a91ee1dad8ef1a3160a640ca84c6999dd21a02270845421e28b8846f8"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0314749/in.schedules.csv",
+          "sha256": "f33c9da0a89a0caa4d68054ec0b1ba0649104821e4ac0dfb3b4e9f4044df0652"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G1700310_2018.csv",
+          "sha256": "0752b889fbc75f934c1c0def27e9ffc95a69b92c7ad930146910d68d1697d6cb"
+        },
+        "bedrooms": 4.0
+      },
+      "bldg0436295": {
+        "bldg_id": 436295,
+        "county": "G5300530",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0436295/home.xml",
+          "sha256": "0c4bd5bea29ae1446d0bc530b1cdfc074b8d343ce710da677e14a5739af4ebd7"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0436295/in.schedules.csv",
+          "sha256": "372aaaa50297df9b1b0f6975e991cf499879882af3fa8e12aad633451d495ff0"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G5300530_2018.csv",
+          "sha256": "29d8547a61e237576624662e362d63c109968e7e7f938f1cd744ebc6fe89190f"
+        },
+        "bedrooms": 2.0
+      },
+      "bldg0462437": {
+        "bldg_id": 462437,
+        "county": "G0400130",
+        "home_xml": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0462437/home.xml",
+          "sha256": "32227734dcf2f9da12a47c355a67bb2e2c283b8e6eb74e92117d5faacfae6524"
+        },
+        "schedule": {
+          "root": "cache",
+          "path": "resstock/2025.1/upgrade=0/bldg0462437/in.schedules.csv",
+          "sha256": "11f2e4b70aec7b6cf8332a520de56e9d09007b1e72b1c8e92a69460cf60aeb39"
+        },
+        "weather": {
+          "root": "cache",
+          "path": "resstock/2025.1/weather/G0400130_2018.csv",
+          "sha256": "09e26df922130ac8b6f03a745ed01adc7600e3b5d03162c6322c3bdf49b7d9c3"
+        },
+        "bedrooms": 2.0
+      }
+    }
+  }
+}

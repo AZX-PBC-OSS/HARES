@@ -622,8 +622,10 @@ pub(crate) fn apply_natural_ventilation_override(
 /// The one simulation config: a newtype over [`SimulationConfig`], so the
 /// TOML path, the synthetic TOML path and this constructor build the same
 /// typed config with the same defaults. `physics_profile` defaults to the
-/// exact `accurate` profile; `fast` is an explicit provisional opt-in with
-/// no measured parity claim.
+/// exact `accurate` profile; `fast` is an explicit provisional opt-in whose
+/// committed measured validation envelope records legitimate cases above the
+/// pre-registered ceilings, so it makes no BESTEST, A3, EnergyPlus-parity, or
+/// performance claim.
 #[pyclass(name = "SimulationConfig", from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PySimulationConfig(pub SimulationConfig);
@@ -1249,8 +1251,10 @@ impl PySimulationConfig {
     }
 
     /// The physics fidelity profile: `accurate` (the default exact interior
-    /// exchange) or the explicitly provisional `fast` opt-in (no measured
-    /// parity claim).
+    /// exchange) or the explicitly provisional `fast` opt-in, whose committed
+    /// measured validation envelope records legitimate cases above the
+    /// pre-registered ceilings with no BESTEST, A3, EnergyPlus-parity, or
+    /// performance claim.
     #[getter]
     pub fn physics_profile(&self) -> String {
         self.0.physics_profile.as_str().to_string()

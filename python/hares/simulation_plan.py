@@ -41,7 +41,8 @@ class SimulationPlan:
     """Multi-segment dwelling simulation sharing one simulation config.
 
     Every segment is assembled from the same simulation-level configuration,
-    including its ``physics_profile``; only the segment span and the
+    including its ``physics_profile`` (``"accurate"`` default or the
+    provisional unadvertised ``"fast"`` opt-in); only the segment span and the
     first-segment-only warm-up differ, so the cross-segment checkpoint is
     restored under that one profile.
     """

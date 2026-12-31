@@ -22,7 +22,7 @@ conservation laws are enforced at runtime via invariant checks.
 | [Whole-building parity](#ochre-parity-tests) | End-to-end energy, power columns | OCHRE ballpark reference | `tests/python/test_ochre_parity.py` |
 | [BESTEST](#bestest-ashrae-140) | Annual loads, peak temperatures | ASHRAE 140-2023 | `tests/bestest/` |
 | [A3 acceptance](#the-normative-a3-acceptance-mode) | The normative software acceptance criteria (single-value ranges, the two dates' hourly comparisons, the minimum-case rule) | ASHRAE 140-2023 Addendum a | `tests/bestest/a3/` |
-| [Empirical validation](#empirical-validation-ashrae-140-section-13) | Steady-state heater energy vs measured ETNA data within measurement uncertainty | ASHRAE 140-2023 Addendum b Section 13 | `tests/etna/` |
+| [Empirical validation](#empirical-validation-ashrae-140-section-13) | ETNA measured-data integrity, acceptance kernel, and example-software cross-checks; HARES case comparison pending model surface | ASHRAE 140-2023 Addendum b Section 13 | `tests/etna/` |
 | [Conservation laws](#conservation-of-energy) | Energy balance, temperature bounds | First principles | `hares-envelope/tests/solver_energy_conservation.rs` |
 | [Runtime invariants](#runtime-invariants) | Per-timestep numerical sanity | First principles | `hares-core/src/invariants.rs` |
 
@@ -44,11 +44,13 @@ one fleet aggregates one profile.
 
 `fast` is an explicit typed opt-in that restores the legacy simplified
 interior-exchange wiring inside the same solver. **In this release `fast` is
-provisional and unadvertised: no measured Fast validation envelope is
-published or claimed, and `fast` makes no BESTEST, A3, EnergyPlus-parity, or
-performance claim.** Accurate remains the correctness default; Fast is for
-callers who explicitly accept its documented simplifications and is accepted
-publicly only after the pre-registered validation plan below lands green.
+provisional and unadvertised: the committed measured validation envelope
+records legitimate cases above the pre-registered ceilings, and the paired
+resource campaign did not pass every wall/RSS acceptance comparison, so
+`fast` makes no BESTEST, A3, EnergyPlus-parity, or performance claim.**
+Accurate remains the correctness default; Fast is for callers who explicitly
+accept its documented simplifications and is accepted publicly only after
+the pre-registered validation gates pass.
 
 ### Profile matrix
 
@@ -61,8 +63,8 @@ publicly only after the pre-registered validation plan below lands green.
 | Floor-buoyancy projection | Retired as a separate mechanism; the unified two-sided TARP projection covers every conditioned interior surface and both signs of `delta_h` | Omitted; neither the retired slab floor-buoyancy projection nor the unified TARP projection runs |
 | Shared physics | All non-profile physics (exterior skin/convection/longwave, solar, infiltration, multi-zone doorway mixing and partitions, ground coupling, ducts, HVAC, equipment, weather) | Identical shared physics in the same solver |
 | Read-back | Effective built models report exact T^4 / TARP / ISO 15099 where eligible; zero-eligible categories report their effective linearized/frozen/static fallback | Linearized / frozen / static |
-| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | No committed Fast golden manifests in this release |
-| Validation status | Existing ASHRAE 140 B8/A3, ETNA, envelope oracle, parity, and golden coverage unchanged | Provisional; no measured envelope claims in this release |
+| Golden fixtures | All twelve committed golden manifests and headers explicitly declare `accurate` | Three committed Fast golden manifests and headers explicitly declare `fast` |
+| Validation status | Existing ASHRAE 140 B8/A3, ETNA kernel and example-software, envelope oracle, parity, and golden coverage unchanged | Provisional; committed measured envelope records ceiling failures (Case 195, 395, and 950 cooling load/delivered energy and the delivered-energy active median), and the paired resource campaign records failing comparisons |
 
 `accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
 parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
@@ -73,13 +75,14 @@ unchanged measured baseline.
 
 ### Pre-registered Fast-vs-Accurate validation plan
 
-The validation campaign compares both profiles on identical inputs (same
+The validation plan compares both profiles on identical inputs (same
 release binary, inputs, weather, start, duration, resolution, warm-up,
 reports, and seeds) across four corpora:
 
 - **Corpus A:** the ten active BESTEST fixtures with their unchanged B8
-  bands, strict witnesses, A3 Section 7 checks, and ETNA empirical cases,
-  plus the three live timestep convergence suites below.
+  bands, strict witnesses, A3 Section 7 checks, and the ETNA kernel and
+  explicit pending case disposition, plus the three live timestep
+  convergence suites below.
 - **Corpus B:** the NZERTF measured homes (Year 1 and Year 2), recorded
   without a silent re-baseline; the open NZERTF gaps keep their own owner.
 - **Corpus C:** the ResStock 2025.1 Tier 1B 42-home corpus, with Tier 2
@@ -151,8 +154,251 @@ nearest-rank p95 selects `sorted[ceil(0.95 * N) - 1]` (zero-based). Corpus C
 contains exactly 42 homes. The declared envelope pins the maximum absolute
 observed error per metric (including `|MBE|`, never a signed maximum),
 with the corpus fingerprint, profile-contract version, build identity, and
-date; a later movement fails tests and requires an explicit decision/docs
-update.
+date; a later result above those maxima or a changed corpus fingerprint fails
+verification and requires an explicit decision/docs update.
+
+### Measured validation results
+
+The committed declared envelope
+`tests/fixtures/profile-validation/fast-envelope.json` (schema version 1)
+records the frozen-corpus two-profile run from 2026-12-31 under profile
+contract `hares-profile-contract-1`, release build `0.1.0` at commit
+`0ffa82aab8b89398747e0045b4aad7e7c4e9244a` with `rustc 1.99.0
+(b940084d7 2026-09-28)`. The envelope records `build_identity.dirty: true`:
+the measured build carried uncommitted validation-harness changes in
+`tests/profile_validation.rs`, `tests/profile_validation/envelope.rs`,
+`tests/profile_validation/metrics.rs`, and `scripts/bench_physics_profiles.py`
+that add the per-fixture non-blocking diagnostics reporting, correct the
+Corpus C near-zero end-use diagnostic floor, use present BESTEST meter
+columns for gross site energy, and add the fleet child's configured-profile
+check; the engine library sources match the recorded commit. The frozen corpus
+SHA-256 fingerprints are:
+
+| Corpus | SHA-256 |
+|--------|---------|
+| Corpus A | `ec20b3ac7c3b7ab031ffb29fef153bd7b3f0c653aaa7a845149cecdf20700ad0` |
+| Corpus B | `f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab` |
+| Corpus C | `c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd` |
+
+The four NIST measured-baseline files carry their own SHA-256 fingerprints in
+the same envelope. The committed-envelope test validates the schema,
+fingerprints, finite nonnegative maxima, both NZERTF study years and profiles,
+and the observed-ceiling verdict. A later result above those maxima or a
+changed corpus fingerprint fails verification and requires an explicit decision
+and docs update.
+
+Pre-registered Fast-vs-Accurate ceilings against the observed maxima:
+
+| Metric | Ceiling | Observed maximum | Verdict |
+|--------|---------|------------------|---------|
+| A/B hourly load `\|MBE\|` | `<= 0.10` | `0.361204` | FAIL: Case 395 cooling; Case 195 cooling `0.195886`; Case 950 cooling `0.158894` |
+| A/B hourly zone-temperature RMSE | `<= 0.5 K` | `0.366535 K` | pass |
+| A/B free-float peak delta | `<= 1.5 K` | `0.520856 K` | pass |
+| A/B free-float minimum delta | `<= 1.5 K` | `0.285003 K` | pass |
+| A/B per-channel delivered-energy ratio | `<= 0.10` | `0.361204` | FAIL: Case 395 cooling; Case 195 cooling `0.195886`; Case 950 cooling `0.158894` |
+| A/B delivered-energy active median | `<= 0.05` | `0.064112` | FAIL |
+| Corpus C delivered-energy median | `<= 0.10` | `0.071501` | pass |
+| Corpus C delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
+| Corpus C site-energy median | `<= 0.05` | `0.037730` | pass |
+| Corpus C pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+
+The envelope records `passed = false` with the complete failing-case list:
+Case 395 cooling hourly load MBE and delivered-energy ratio `0.361204`, Case
+195 cooling hourly load MBE and delivered-energy ratio `0.195886`, Case 950
+cooling hourly load MBE and delivered-energy ratio `0.158894`, and the Corpus
+A/B delivered-energy active median `0.064112`. No ceiling was widened
+after measurement. Fast is therefore not accepted publicly and remains
+provisional and unadvertised, with no BESTEST, A3, EnergyPlus-parity, or
+performance claim.
+
+#### Corpus A: BESTEST, A3, and ETNA
+
+The ten active BESTEST cases ran against the unchanged B8 bands. Accurate is
+inside every band except the open Case 640 heating-energy residual (`65.274`
+kWh above the 2682 kWh bound, unchanged from its recorded baseline). Fast
+stays inside the B8 bands for 395 heating and cooling, 600 cooling, 600FF peak
+and minimum, 650 heating and cooling, 900 cooling, 900FF peak, 920 cooling,
+and 950 heating; its outside-band distances (negative means below the lower
+bound) are:
+
+| Case | Metric | Fast value | B8 band | Fast distance |
+|------|--------|------------|---------|---------------|
+| 195 | annual heating load (kWh) | 4406.890 | 3951 to 4217 | +189.890 |
+| 195 | annual cooling load (kWh) | 717.629 | 592 to 712 | +5.629 |
+| 600 | annual heating load (kWh) | 4690.368 | 3993 to 4504 | +186.368 |
+| 640 | annual heating energy (kWh) | 2918.048 | 2403 to 2682 | +236.048 |
+| 900 | annual heating load (kWh) | 1922.952 | 1379 to 1814 | +108.952 |
+| 920 | annual heating load (kWh) | 3680.512 | 2956 to 3607 | +73.512 |
+| 950 | annual cooling load (kWh) | 807.305 | 586 to 707 | +100.305 |
+| 900FF | minimum zone temperature (C) | 0.513 | 0.6 to 2.2 | -0.087 |
+
+On the normative A3 Section 7 checks Fast stays inside all 10 single-value
+ranges and 4 of 5 hourly time-series checks. The one outside case is Case 900
+July 14, where the hourly RMSE is `0.142529 kWh` against the `0.0967 kWh`
+limit (Pearson `0.978058` passes the `0.879` minimum).
+
+The Corpus A ETNA disposition is `pending_model_surface` in both
+`tests/fixtures/profile-validation/corpus-manifest.json` and the declared
+envelope. Per-surface guard-zone boundary temperatures and per-surface
+constant combined film coefficients are not expressible through the current
+input surfaces: the engine's exterior boundary carries one shared outdoor
+temperature, the films are engine-computed, and the synthetic fixture builder
+constructs a single conditioned zone (see `tests/etna/mod.rs`). No ETNA
+conformance claim is made for either profile. The untouched `tests/etna/`
+suite continues to pin the measured data, thresholds, comparison kernel,
+and example-software cross-checks without HARES case runs.
+
+#### Corpus B: NZERTF measured baseline
+
+`scripts/nzertf_measured_baseline.py` is the thin host-only adapter that
+selects both profiles explicitly through the rebuilt extension, fails closed
+unless the Python package, extension, and calibration modules resolve beneath
+their declared workspace and calibration roots, logs the extension's
+`build_info()` identity, asserts that each run's resolved-model readback
+matches the requested profile, and delegates NIST probe mapping, fixed-EST
+alignment, masks, channel reduction, and scoring to the established
+calibration evaluator offline; Accurate is not re-baselined. The committed
+envelope records the profile-keyed results, NIST file hashes, and both masks
+for Year 1 and Year 2.
+
+The adapter requires `HARES_CALIBRATION_SYSTEM` and resolves its cache from
+`HARES_CACHE_DIR` or `$HOME/.cache/hares`; it writes `--output` atomically so a
+failed run preserves an existing baseline. The manual invocation is:
+
+```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
+uv run --no-sync python scripts/nzertf_measured_baseline.py \
+    --output /tmp/nzertf-measured-baseline.json
+```
+
+20-probe indoor air temperature RMSE (C):
+
+| Study year | Profile | Sensor-clean | Anomaly-excluded |
+|------------|---------|--------------|------------------|
+| 1 | accurate | 0.950180 | 0.960776 |
+| 1 | fast | 0.930465 | 0.939933 |
+| 2 | accurate | 1.139977 | 1.150420 |
+| 2 | fast | 1.109750 | 1.117796 |
+
+Whole-home daily CV(RMSE) / NMBE (%) and sub-meter daily CV(RMSE) (%),
+sensor-clean mask:
+
+| Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
+|------|---------|--------------------|------------------|------|-----|------|----|
+| 1 | accurate | 31.70 / 24.99 | 1177.14 / 637.34 | 11.91 | 51.67 | 63.47 | 26.98 |
+| 1 | fast | 29.94 / 23.39 | 1143.01 / 595.85 | 11.91 | 51.79 | 59.91 | 26.98 |
+| 2 | accurate | 22.71 / 17.52 | 314.19 / 111.81 | 15.26 | 45.86 | 44.08 | 28.53 |
+| 2 | fast | 21.62 / 16.43 | 305.69 / 103.11 | 15.26 | 45.69 | 41.94 | 28.53 |
+
+Whole-home daily CV(RMSE) / NMBE (%) and sub-meter daily CV(RMSE) (%),
+anomaly-excluded mask:
+
+| Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
+|------|---------|--------------------|------------------|------|-----|------|----|
+| 1 | accurate | 31.63 / 24.60 | 891.01 / 468.33 | 12.11 | 51.71 | 64.31 | 27.39 |
+| 1 | fast | 29.86 / 23.00 | 865.71 / 437.65 | 12.11 | 51.85 | 60.72 | 27.39 |
+| 2 | accurate | 22.49 / 17.19 | 179.65 / 56.15 | 15.50 | 48.76 | 45.16 | 23.48 |
+| 2 | fast | 21.48 / 16.20 | 174.78 / 50.78 | 15.50 | 48.57 | 43.11 | 23.48 |
+
+The envelope also records hourly and 15-minute NMBE/CV(RMSE) and daily NMBE
+for every whole-home and sub-meter channel, plus the indoor-temperature
+channel's 20-probe RMSE and CV(RMSE)/NMBE for both masks.
+
+#### Corpus C: 42-home ResStock Tier 1B
+
+| Metric | Pre-registered ceiling | Observed | Verdict |
+|--------|------------------------|----------|---------|
+| Per-home delivered-energy median | `<= 0.10` | `0.071501` | pass |
+| Per-home delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
+| Per-home site-energy median | `<= 0.05` | `0.037730` | pass |
+| Pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+
+The per-home indoor-temperature RMSE p95 is `0.273472 C`, and the envelope
+carries the full 42-home per-home distribution, hourly load MBE/RMSE
+diagnostics, and site/delivered energy totals. Those per-home hourly
+diagnostics remain non-blocking.
+
+#### Non-blocking Corpus A/B diagnostics
+
+The declared envelope carries per-fixture non-blocking diagnostics for all
+12 Corpus A/B fixtures. Monthly NMBE/CV(RMSE) are at GL14 monthly scale and
+use the common `n - 1` denominator; peak power comes from each report's meter
+columns, while comfort/unmet hours and component loads come from each run's
+recorded metrics. Values below are rounded to three decimal places; the
+envelope holds the exact recorded values.
+
+| Fixture | Months | Monthly NMBE (%) | Monthly CV(RMSE) (%) |
+|---------|--------|------------------|----------------------|
+| `195` | 12 | n/a | n/a |
+| `395` | 12 | n/a | n/a |
+| `600` | 12 | 0.000 | 0.000 |
+| `600ff` | 12 | 0.000 | 0.000 |
+| `640` | 12 | 0.000 | 0.000 |
+| `650` | 12 | 0.000 | 0.000 |
+| `900` | 12 | 0.000 | 0.000 |
+| `900ff` | 12 | 0.000 | 0.000 |
+| `920` | 12 | 0.000 | 0.000 |
+| `950` | 12 | 0.000 | 0.000 |
+| `nzertf_year1` | 12 | -2.110 | 2.357 |
+| `nzertf_year2` | 12 | -1.553 | 1.828 |
+
+Peak electric power and comfort/unmet hours:
+
+| Fixture | Peak power accurate (kW) | Peak power fast (kW) | Comfort hours accurate | Comfort hours fast | Unmet load hours accurate | Unmet load hours fast |
+|---------|--------------------------|----------------------|------------------------|--------------------|---------------------------|-----------------------|
+| `195` | 0.000 | 0.000 | 1578.0 | 4788.0 | 7182.0 | 3972.0 |
+| `395` | 0.000 | 0.000 | 6435.0 | 7295.0 | 2325.0 | 1465.0 |
+| `600` | 0.200 | 0.200 | 4935.0 | 7003.0 | 3825.0 | 1757.0 |
+| `600ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
+| `640` | 0.200 | 0.200 | 5362.0 | 7253.0 | 3398.0 | 1507.0 |
+| `650` | 0.200 | 0.200 | 2234.0 | 3212.0 | 1781.0 | 803.0 |
+| `900` | 0.200 | 0.200 | 6309.0 | 7395.0 | 2451.0 | 1365.0 |
+| `900ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
+| `920` | 0.200 | 0.200 | 5455.0 | 7029.0 | 3305.0 | 1731.0 |
+| `950` | 0.200 | 0.200 | 3427.0 | 3722.0 | 588.0 | 293.0 |
+| `nzertf_year1` | 8.054 | 8.253 | 8019.0 | 7985.0 | 741.0 | 775.0 |
+| `nzertf_year2` | 8.065 | 8.249 | 8086.0 | 8126.0 | 674.0 | 634.0 |
+
+The BESTEST reports carry present electric and gas meter columns, so gross
+site energy comes from those columns rather than the synthetic IdealHVAC
+fallback. Their meters record the fixtures' non-HVAC electric loads: zero for
+195 and 395, and the 200 W internal gains for the other cases. The free-float
+fixtures carry no conditioned comfort or unmet-load metrics.
+
+Component loads (accurate, kWh):
+
+| Fixture | Win solar | Win cond | Opaque | Int LWR | Infil | Vent | HVAC heat | HVAC cool | Int gains | Duct loss | Int mass |
+|---------|---|---|---|---|---|---|---|---|---|---|---|
+| `195` | 0.000 | 0.000 | -3469.187 | 0.000 | 0.000 | 0.000 | 4069.213 | 600.081 | 0.000 | 0.000 | 0.000 |
+| `395` | 0.000 | 0.000 | -4626.672 | 0.000 | 0.000 | 0.000 | 4637.335 | 10.730 | 0.000 | 0.000 | 0.000 |
+| `600` | 9716.488 | -3056.539 | 3274.084 | 0.000 | -2031.539 | 0.000 | 4434.272 | 5940.353 | 1752.000 | 0.000 | 0.000 |
+| `600ff` | 9716.488 | -3241.834 | 2064.804 | 0.000 | -2244.564 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9716.488 | -2562.260 | 4191.956 | 0.000 | -1710.004 | 0.000 | 2747.274 | 5702.961 | 1752.000 | 0.000 | 0.000 |
+| `650` | 9716.488 | -955.339 | 7011.691 | 0.000 | -599.879 | -2479.972 | 0.000 | 4858.870 | 1752.000 | 0.000 | 0.000 |
+| `900` | 9716.488 | -3274.776 | 2609.458 | 0.000 | -2173.529 | 0.000 | 1768.077 | 2439.532 | 1752.000 | 0.000 | 0.000 |
+| `900ff` | 9716.488 | -3407.249 | 2106.041 | 0.000 | -2289.294 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `920` | 7510.450 | -3094.524 | 1380.264 | 0.000 | -2043.684 | 0.000 | 3411.801 | 2793.316 | 1752.000 | 0.000 | 0.000 |
+| `950` | 9716.488 | -996.012 | 7467.187 | 0.000 | -564.099 | -7234.387 | 0.000 | 696.616 | 1752.000 | 0.000 | 0.000 |
+| `nzertf_year1` | 4293.316 | -3349.842 | -2408.028 | 0.000 | -1528.823 | -1306.658 | 5166.300 | 3940.706 | 5487.497 | 0.000 | 481.396 |
+| `nzertf_year2` | 4202.565 | -2994.906 | -1387.785 | 0.000 | -1340.368 | -958.179 | 3958.455 | 5160.591 | 5374.672 | 0.000 | 464.925 |
+
+Component loads (fast, kWh):
+
+| Fixture | Win solar | Win cond | Opaque | Int LWR | Infil | Vent | HVAC heat | HVAC cool | Int gains | Duct loss | Int mass |
+|---------|---|---|---|---|---|---|---|---|---|---|---|
+| `195` | 0.000 | 0.000 | -2084.182 | 0.000 | 0.000 | 0.000 | 4406.890 | 717.629 | 0.000 | 0.000 | 0.000 |
+| `395` | 0.000 | 0.000 | -2754.962 | 0.000 | 0.000 | 0.000 | 4960.194 | 14.605 | 0.000 | 0.000 | 0.000 |
+| `600` | 9716.488 | -3301.977 | 4837.239 | 0.000 | -2037.681 | 0.000 | 4690.368 | 5997.492 | 1752.000 | 0.000 | 0.000 |
+| `600ff` | 9716.488 | -3801.050 | 2631.692 | 0.000 | -2244.837 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9716.488 | -2787.359 | 5278.186 | 0.000 | -1717.841 | 0.000 | 2918.048 | 5747.303 | 1752.000 | 0.000 | 0.000 |
+| `650` | 9716.488 | -1000.337 | 7206.244 | 0.000 | -604.709 | -2659.074 | 0.000 | 4872.323 | 1752.000 | 0.000 | 0.000 |
+| `900` | 9716.488 | -3533.968 | 2675.391 | 0.000 | -2173.075 | 0.000 | 1922.952 | 2566.476 | 1752.000 | 0.000 | 0.000 |
+| `900ff` | 9716.488 | -3778.695 | 2321.388 | 0.000 | -2274.925 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
+| `920` | 7510.450 | -3315.197 | 1653.910 | 0.000 | -2045.532 | 0.000 | 3680.512 | 2948.000 | 1752.000 | 0.000 | 0.000 |
+| `950` | 9716.488 | -916.685 | 7445.514 | 0.000 | -563.729 | -7280.335 | 0.000 | 807.305 | 1752.000 | 0.000 | 0.000 |
+| `nzertf_year1` | 4293.316 | -3529.150 | -1589.525 | 0.000 | -1526.882 | -1305.614 | 5507.602 | 4132.502 | 5487.497 | 0.000 | 476.909 |
+| `nzertf_year2` | 4202.565 | -3157.179 | -1082.897 | 0.000 | -1336.141 | -955.855 | 4246.189 | 5356.126 | 5374.672 | 0.000 | 461.038 |
 
 ### Live timestep convergence suites
 
@@ -165,13 +411,305 @@ acceptance; Accurate vectors and thresholds do not change.
 | Routine conditioned BESTEST fortnights and annual BESTEST provenance | `3600 -> 900 -> 300 s`, reference `300 s` | Existing 5% bound and `min_fine_abs = 1.0 kWh`; annual cases run in the annual validation gate |
 | Routine conditioned ResStock 72-hour winter/summer coarse-load checks | `3600 s` versus `300 s` held weather, reference `300 s` | Existing 2% `assert_load_drift_within` bound and `fine.abs() > 1.0 kWh` |
 
-The profile validation test suite, metric kernel, declared-envelope artifact,
-and dedicated CI job arrive with that validation campaign. This release
-records the pre-registered plan and ceilings only; it makes no measured Fast
-envelope claim. A Fast failure narrows Fast's documented scope or prevents
-public Fast acceptance; measured ceilings are never widened after measurement,
-and the existing Accurate bands, tolerances, golden fixtures, and benchmark
-gate remain unchanged.
+The profile validation test suite (`tests/profile_validation.rs` with
+`corpus.rs`, `metrics.rs`, and `envelope.rs`), declared envelope
+`tests/fixtures/profile-validation/fast-envelope.json`, short-window Fast
+zero-ULP pins (`tests/bestest/fast_pins.rs`), three committed Fast golden
+manifests (`fast_profile_dwelling_900s`, `fast_profile_fleet_300s`,
+`fast_profile_resstock_hourly`), and dedicated CI job
+`physics-profile-validation` are in the repository. The CI job runs the metric
+unit tests, committed-envelope integrity checks, and short paired
+Accurate-vs-Fast integration and invariant runs on pull requests; the full
+annual paired A/B/C corpus gate is explicitly ignored and runs as the
+release/manual gate. The ordinary golden job compares all fifteen committed
+manifests bitwise identical under `frame_golden compare-all`: fourteen in the
+default lane and `full_year_900s_dst` in the `-F dst` lane.
+
+The release/manual gate compares the measured candidate against the committed
+pinned envelope `tests/fixtures/profile-validation/fast-envelope.json` by
+default, so a regression fails even when no output path is requested. The
+environment contract is:
+
+- `HARES_CALIBRATION_SYSTEM`: required sibling calibration checkout root;
+  `HARES_CACHE_DIR` or `$HOME/.cache/hares` supplies the frozen cache root.
+- `HARES_NZERTF_MEASURED_JSON`: JSON written by the NZERTF adapter and
+  attached to the measured candidate. The default committed pinned envelope
+  carries the measured baseline, so a full gate run requires this variable;
+  a candidate without it fails pinned verification.
+- `HARES_PROFILE_ENVELOPE_PINNED`: pinned envelope to compare against
+  (defaults to `tests/fixtures/profile-validation/fast-envelope.json`).
+- `HARES_PROFILE_ENVELOPE_OUT`: optional path to write the candidate envelope
+  only after the pinned comparison passes.
+
+The pinned comparison and the pre-registered ceiling verdict stay separate:
+the candidate must not exceed the pinned observed maxima or move a corpus
+fingerprint, and its own `pre_registered_ceilings_verdict` still records any
+ceiling failures honestly. Host frozen-corpus discovery compares the
+discovered corpus fingerprints with the committed envelope as well. Run:
+
+```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
+export HARES_NZERTF_MEASURED_JSON=/tmp/nzertf-measured-baseline.json
+cargo test --release -p hares-core --test profile_validation \
+    annual_paired_abc_validation_gate -- --exact --ignored --nocapture
+```
+
+The ignored Fast annual BESTEST convergence sweep is run separately with:
+
+```bash
+cargo test --release -p hares-core --test bestest \
+    timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep \
+    -- --exact --ignored --nocapture
+```
+
+All routine Fast timestep convergence suites passed with the unchanged bounds:
+the free-float `600FF`/`900FF` `3600 -> 900 -> 300 -> 60 s` checks, the
+conditioned `3600 -> 900 -> 300 s` checks, and the ResStock 72-hour winter and
+summer `3600 s` versus `300 s` load checks. The four short-window 14-day Fast
+pins also pass. The release-mode annual Fast BESTEST provenance sweep passed
+inside the unchanged 5 percent bound:
+
+| Case | Channel or metric | 3600 s | 900 s | 300 s | Max deviation from 300 s |
+|------|-------------------|--------|-------|-------|--------------------------|
+| 600 | heating (kWh) | 4690.368336 | 4692.376620 | 4703.735177 | 13.366841 kWh |
+| 600 | cooling (kWh) | 5997.492378 | 6030.894009 | 6058.690542 | 61.198164 kWh |
+| 900 | heating (kWh) | 1922.952299 | 1898.249553 | 1896.019507 | 26.932792 kWh |
+| 900 | cooling (kWh) | 2566.476387 | 2563.545336 | 2572.635386 | 9.090049 kWh |
+| 650 | cooling (kWh) | 4872.322692 | 4860.674871 | 4874.976353 | 14.301482 kWh |
+| 950 | cooling (kWh) | 807.304691 | 800.332288 | 801.507112 | 5.797580 kWh |
+| 600FF | peak temperature (C) | 66.497927 | 66.285466 | 66.231689 | 0.266238 C |
+| 900FF | peak temperature (C) | 44.618710 | 44.433884 | 44.401849 | 0.216861 C |
+
+Measured ceilings are never widened after measurement, and the existing
+Accurate bands, tolerances, golden fixtures, and benchmark gate remain
+unchanged.
+
+### Paired release performance and resource measurements
+
+These measurements compare the two physics profiles on identical inputs in
+fresh child processes, with even rounds running Fast then Accurate and odd
+rounds running Accurate then Fast. The campaign ran three paired alternating
+rounds per workload with no reruns to chase a number. Wall time for
+the existing benchmark binaries is Criterion's median point estimate; wall
+time for the profiles harness is the child's own simulation runtime: stepping
+for one dwelling and `Fleet::simulate` for fleets. Peak RSS
+is the fresh child's `wait4` `ru_maxrss` (Linux KiB reported as MiB), with
+the child also recording `/proc/self/status` `VmHWM`. Ratios are Fast divided
+by Accurate, so a value below 1.00 is better for Fast. Spread is MAD and IQR
+over the three per-round ratios. No wall-clock performance assertions exist
+in unit or integration tests; `tests/python/test_bench_physics_profiles.py`
+covers pure math, parsing, profile-guard helpers, paired campaign composition
+with injected command execution, and cross-process child protocol contracts,
+while the shared benchmark process tests cover cancellation and cleanup.
+
+Host and build metadata:
+
+| Item | Value |
+|------|-------|
+| Engine commit | `d2e32044671f74878b02dd7c0d2fa1cd87f839b9` with the local measurement harness changes |
+| Rust toolchain | `rustc 1.99.0 (b940084d7 2026-09-28)` |
+| Build profile | release for `profile_sim`; Criterion binaries use the bench profile (inherits release, codegen-units 16); allocation census build with `profiling`; no extra runtime features |
+| CPU model | AMD Ryzen 9 9950X3D 16-Core Processor |
+| Cores | 28 logical, 14 physical |
+| Host load average before | 6.94 14.83 18.67 |
+| Host load average after | 13.19 10.76 12.70 |
+| Kernel | 6.18.58.1-microsoft-standard-WSL2 x86_64 |
+| RSS method | fresh child `wait4` `ru_maxrss` (Linux KiB reported as MiB) plus child `/proc/self/status` `VmHWM` |
+| Measurement date | 2026-12-31 |
+
+The runner's `metadata` command and campaign record now include `git_dirty`
+alongside `git_sha`, and the campaign and `metadata` commands accept
+`--build-features` (default empty) to record the measured build's extra Cargo
+features; the `metadata` command also renders the deterministic key/value
+summary to stderr, and the campaign resolves its corpus roots from
+`--calibration-root`/`--cache-root` or the established
+`HARES_CALIBRATION_SYSTEM`/`HARES_CACHE_DIR` environment variables (with
+`$HOME/.cache/hares` as the cache fallback) rather than a personal path.
+
+Existing profile-explicit Criterion benchmarks (three paired rounds):
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall median | Fast / Accurate RSS median (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `single_building/30_day` | 0.6662 | 0.0237 | 0.0485 | 1.0461 | 0.0290 | 0.0914 | 541.925 / 843.942 ms | 44.21 / 44.07 |
+| `single_building/1_year` | 0.6209 | 0.0198 | 0.0223 | 0.9865 | 0.0069 | 0.0131 | 6.243 / 10.201 s | 71.78 / 72.76 |
+| `fleet_fold/chunk_64/100` | 0.6394 | 0.0010 | 0.1345 | 1.0366 | 0.0059 | 0.0401 | 51.284 / 78.423 ms | 70.71 / 68.21 |
+| `fleet_fold/chunk_64/1000` | 0.6184 | 0.0036 | 0.0109 | 0.9687 | 0.0078 | 0.0355 | 469.111 / 754.183 ms | 63.76 / 65.71 |
+| `rl_step/dwelling_step_single` | 0.4719 | 0.0054 | 0.0258 | 1.0033 | 0.0270 | 0.0448 | 3.572 / 7.466 us | 39.79 / 39.66 |
+| `rl_episode/reset/from_toml_config` | 0.7141 | 0.0438 | 0.0683 | 0.9479 | 0.0001 | 0.0130 | 43.701 / 61.079 ms | 38.46 / 40.55 |
+| `rl_episode/episode_single/96_steps` | 0.6825 | 0.0104 | 0.0237 | 1.0252 | 0.0135 | 0.0282 | 4.868 / 7.348 ms | 39.87 / 38.89 |
+| `rl_episode/episode_single/8760_steps` | 0.7036 | 0.0222 | 0.0789 | 1.0061 | 0.0056 | 0.0059 | 50.104 / 74.051 ms | 43.11 / 43.11 |
+| `checkpoint/save/large` | 1.0164 | 0.1089 | 0.1121 | 0.9744 | 0.0037 | 0.0907 | 47.29 / 47.53 us | 59.13 / 60.68 |
+| `checkpoint/restore/large` | 0.8570 | 0.0088 | 0.0108 | 0.9830 | 0.0087 | 0.0175 | 91.39 / 108.32 us | 55.51 / 56.59 |
+| `fleet_snapshot/postcard_snapshot/100` | 0.9206 | 0.0042 | 0.0211 | 1.0024 | 0.0360 | 0.0461 | 1.387 / 1.507 ms | 1696.89 / 1722.50 |
+| `invariant_cost/on/large` | 0.5901 | 0.0019 | 0.0253 | 0.9677 | 0.0316 | 0.0665 | 1.664 / 2.819 ms | 50.78 / 52.48 |
+
+Single-building fresh-process runs at 30 s, 60 s, and 900 s resolutions
+(30-day and 1-year horizons, ResStock 2025.1 fixture, warm-up disabled):
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Accurate construction / runtime (s) | Fast construction / runtime (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|---|
+| `single_building/30_day@30s` | 0.7475 | 0.0157 | 0.1198 | 0.9989 | 0.0011 | 0.0053 | 0.1038 / 1.1681 | 0.1053 / 0.6303 | 31.24 / 31.49 |
+| `single_building/30_day@60s` | 0.7656 | 0.0025 | 0.0224 | 0.9877 | 0.0024 | 0.0088 | 0.0563 / 0.4165 | 0.0549 / 0.3183 | 28.96 / 29.29 |
+| `single_building/30_day@900s` | 0.7064 | 0.0001 | 0.0002 | 0.9907 | 0.0045 | 0.0059 | 0.0245 / 0.0303 | 0.0246 / 0.0214 | 26.70 / 26.95 |
+| `single_building/1_year@30s` | 0.7535 | 0.0023 | 0.0108 | 1.0044 | 0.0075 | 0.0134 | 0.0277 / 10.4059 | 0.0289 / 7.8174 | 26.82 / 26.70 |
+| `single_building/1_year@60s` | 0.7434 | 0.0068 | 0.0148 | 0.9890 | 0.0017 | 0.0067 | 0.3338 / 4.6701 | 0.3342 / 3.4715 | 54.57 / 55.17 |
+| `single_building/1_year@900s` | 0.7163 | 0.0010 | 0.0020 | 0.9956 | 0.0075 | 0.0100 | 0.0415 / 0.3491 | 0.0413 / 0.2499 | 27.45 / 27.75 |
+
+Construction includes the dwelling build and any configured warm-up; runtime
+is the configured horizon stepping. The fresh-process annual peak RSS is the
+1-year row for each resolution, from 26.70 to 55.17 MiB across the two
+profiles.
+
+Fleet fresh-process runs at 900 s steps, 24-hour horizon, 8 worker threads,
+chunk size 64, hourly Fleet report with verbosity 0:
+
+| Workload | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| `fleet/10@900s` | 0.9646 | 0.0134 | 0.0139 | 0.9849 | 0.0180 | 0.0217 | 0.0277 / 0.0285 | 32.96 / 33.46 |
+| `fleet/100@900s` | 0.9282 | 0.0175 | 0.0268 | 0.9856 | 0.0024 | 0.0436 | 0.0867 / 0.0934 | 42.80 / 43.55 |
+| `fleet/1000@900s` | 0.9358 | 0.0050 | 0.0134 | 1.0039 | 0.0224 | 0.0234 | 0.7825 / 0.8172 | 49.52 / 50.07 |
+
+Retained memory at a fixed live count of 100 ResStock 2025.1 dwellings:
+Accurate retained 8133.64 KiB per dwelling (7.76 GiB projected per 1,000 live
+homes); Fast retained 8094.88 KiB per dwelling (7.72 GiB projected per 1,000
+live homes). The
+process peak RSS was 799.91 MiB for Accurate and 796.08 MiB for Fast, a
+Fast/Accurate ratio of 0.9952. The per-1,000-live-homes figures are a stated
+projection from the fixed live count, never a fictional million-home resident
+set.
+
+Three-run steady-state allocation census over 100 steps after 4 settle steps
+on the ResStock 2025.1 fixture, via the counting allocator and `profiling`
+feature: both profiles measured 0 allocation calls and 0 bytes for every one
+of the three runs (0.0 allocation calls per step and 0.0 bytes per step).
+
+Checkpoint measurements on the ResStock 2025.1 fixture at 900 s steps after
+96 prefix steps, 5 restore samples per round:
+
+| Item | Accurate | Fast | Fast/Accurate ratio |
+|---|---:|---:|---:|
+| Serialized JSON bytes | 15416 | 15051 | 0.9763 |
+| Postcard payload bytes | 6012 | 5788 | 0.9627 |
+| Save + serialize median (us) | 68.33 | 63.65 | 0.9314 |
+| Deserialize median (us) | 99.80 | 99.44 | 0.9963 |
+| Restore median per round (us) | 41.29, 58.96, 42.82 | 30.65, 33.72, 30.92 | median 0.7221 (MAD 0.0202, IQR 0.0852) |
+
+Real-corpus runs (annual hourly, warm-up converge max 40 days; ResStock tiers
+use 8 threads, chunk size 64, hourly Fleet report and declared `local_clock`
+alignment; NZERTF years run one dwelling each with typical weather year and
+`America/New_York` civil time):
+
+| Workload | Homes | Fast/Accurate wall ratio | Wall MAD | Wall IQR | Fast/Accurate RSS ratio | RSS MAD | RSS IQR | Fast / Accurate wall (s) | Fast / Accurate RSS (MiB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| `nzertf_year1` | 1 | 0.1797 | 0.0060 | 0.0107 | 1.0049 | 0.0031 | 0.0046 | 0.1281 / 0.7134 | 28.93 / 28.79 |
+| `nzertf_year2` | 1 | 0.1807 | 0.0063 | 0.0076 | 0.9941 | 0.0078 | 0.0101 | 0.1350 / 0.7542 | 28.87 / 28.89 |
+| `resstock_tier1b` | 42 | 0.1095 | 0.0076 | 0.0105 | 0.9953 | 0.0004 | 0.0016 | 1.3793 / 12.4390 | 340.39 / 341.87 |
+| `resstock_tier2` | 12 | 0.1514 | 0.0437 | 0.0548 | 0.9841 | 0.0051 | 0.0057 | 1.0205 / 4.8331 | 134.60 / 137.48 |
+
+Engine versus Python and fleet wrapper overhead, on the same engine build. The
+single-dwelling Python child asserts the resolved physics profile through the
+extension's `resolved_model()` readback. The fleet Python child asserts every
+home's configured profile, builds a resolved dwelling probe read back through
+`resolved_model()`, and builds the fleet through `Fleet.from_buildings`, which
+rejects mixed-profile fleets:
+
+| Workload | Python wall median (s) | Rust child wall median (s) | Wrapper overhead (s) | Wrapper overhead (%) | Python / Rust RSS (MiB) |
+|---|---:|---:|---:|---:|---|
+| Single dwelling, 30-day 900 s | 0.02877 | 0.03032 | -0.00155 | -5.12 | 66.12 / 26.95 |
+| Tier 1B fleet, 42 homes, annual hourly | 14.0160 | 12.4390 | +1.5770 | +12.68 | 382.62 / 341.87 |
+
+The single-dwelling Python and Rust walls differ by less than run noise; the
+fleet Python wrapper adds 1.577 s (12.68%) over the direct Rust child on the
+42-home annual run.
+
+Section utility formulas use `homes * simulated_years / wall_hours` for
+home-years per wall-hour, `1,000,000 * CPU_seconds_per_home_year / 3600` for
+CPU-hours per million home-years, and `CPU-hours / effective_cores` for
+wall-hours per million home-years. Wall throughput uses the single-building
+stepping-runtime and fleet/corpus `Fleet::simulate` medians above; the fleet
+simulation interval includes per-home construction, configured warm-up,
+stepping, and folding. CPU cost uses the median whole-child `wait4` user+system CPU
+time, including construction and process overhead, rather than estimating CPU
+from thread count. The 24-hour fleet rows use `1/365` simulated year and the
+annual corpus rows use one simulated year. The annual ResStock corpus runs
+used 8 effective worker threads, chunk size 64, warm-up converge max 40 days, an
+hourly Fleet report at verbosity 0 (the reporting overhead included above),
+and `Fleet` streaming folded batch simulation rather than `SteppableFleet`;
+NZERTF used one thread and one dwelling.
+
+| Workload | Homes | Threads | Fast home-years/wall-hour | Accurate home-years/wall-hour | Fast CPU-hours/million home-years | Accurate CPU-hours/million home-years | Fast wall-hours/million home-years | Accurate wall-hours/million home-years |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `corpus_c/tier1b` | 42 | 8 | 109623.1 | 12155.3 | 70.55 | 460.37 | 8.82 | 57.55 |
+| `corpus_c/tier2` | 12 | 8 | 42332.3 | 8938.4 | 91.70 | 352.16 | 11.46 | 44.02 |
+| `corpus_b/nzertf_year1` | 1 | 1 | 28107.4 | 5046.1 | 48.61 | 229.60 | 48.61 | 229.60 |
+| `corpus_b/nzertf_year2` | 1 | 1 | 26660.8 | 4773.5 | 50.44 | 241.99 | 50.44 | 241.99 |
+| `fleet/1000@900s` | 1000 | 8 | 12604.6 | 12068.8 | 467.84 | 506.40 | 58.48 | 63.30 |
+| `fleet/100@900s` | 100 | 8 | 11373.8 | 10557.0 | 486.08 | 539.30 | 60.76 | 67.41 |
+| `fleet/10@900s` | 10 | 8 | 3558.0 | 3464.0 | 767.31 | 818.84 | 95.91 | 102.35 |
+
+The paired acceptance rule required Fast median wall ratio at most 1.00 and
+Fast median peak-RSS ratio at most 1.00 on every affected workload. The
+measured campaign does not pass that rule: 15 of 26 affected workload
+comparisons pass both ratios and 11 fail. The failures are `checkpoint/save/large`
+wall ratio 1.0164; and peak RSS ratios above 1.00 on
+`single_building/30_day` 1.0461, `fleet_fold/chunk_64/100` 1.0366,
+`rl_step/dwelling_step_single` 1.0033, `rl_episode/episode_single/96_steps`
+1.0252, `rl_episode/episode_single/8760_steps` 1.0061,
+`fleet_snapshot/postcard_snapshot/100` 1.0024, `single_building/1_year@30s`
+1.0044, `fleet/1000@900s` 1.0039, `checkpoint` restore process 1.0014, and
+`corpus_b/nzertf_year1` 1.0049. The published values are reported as measured;
+no ratio, ceiling, threshold, tolerance, or pin was changed and no blind
+reruns were made. Fast therefore remains provisional and unadvertised.
+
+The informational retention-review trigger asks whether the median wall or
+wall/RSS-adjusted throughput improvement on `single_building/1_year` or
+`rl_step/dwelling_step_single` falls below 10%. It did not trigger:
+`single_building/1_year` measured 37.91% wall and 38.75% wall/RSS-adjusted
+improvement; `single_building/1_year@900s` measured 28.37% wall and 28.69%
+adjusted; `rl_step/dwelling_step_single` measured 52.81% wall and 52.65%
+adjusted.
+
+Neutral controls `thermal_step` and `rc_solver` are profile-neutral (no
+profile axis) and remain unchanged, with `THRESHOLD_RATIO=1.20` and
+`ACCEPTED_RATIOS=()` untouched in `.github/scripts/bench-gate.sh` and its
+self-test green. The external EnergyPlus wall/RSS comparison is pending:
+no EnergyPlus or OpenStudio binary is installed on this host, so no
+EnergyPlus parity or speed claim is made.
+
+The measurement runner is `scripts/bench_physics_profiles.py` with pure unit
+tests in `tests/python/test_bench_physics_profiles.py`; the profile-aware
+child harness is `crates/hares-core/examples/profile_sim.rs`. Corpus inputs
+are resolved inside their declared roots, checked against the manifest's
+SHA-256 pins, and checked for agreement with its bedroom overrides. The
+Criterion binaries were built with `bash .github/scripts/bench-gate.sh build-binaries
+target/profile-bench`. The two `profile_sim` binaries share one example
+source and were built in release mode, with the allocation census copy built
+using `--features profiling` (the profiling build installs the counting
+allocator, so the timing copy is built without extra features). The campaign
+then ran once with three paired alternating rounds:
+
+```bash
+export HARES_CALIBRATION_SYSTEM=/path/to/HARES_CALIBRATION_SYSTEM
+export HARES_CACHE_DIR="${HOME}/.cache/hares"
+bash .github/scripts/bench-gate.sh build-binaries target/profile-bench
+cargo build --release -p hares-core --example profile_sim --locked
+cp target/release/examples/profile_sim target/release/examples/profile_sim-measure
+cargo build --release -p hares-core --features profiling --example profile_sim --locked
+mv target/release/examples/profile_sim target/release/examples/profile_sim-alloc
+mv target/release/examples/profile_sim-measure target/release/examples/profile_sim
+uv run --no-sync maturin develop --release --locked
+uv run --no-sync python scripts/bench_physics_profiles.py campaign \
+    --output /tmp/profile-campaign.json --rounds 3 \
+    --calibration-root "$HARES_CALIBRATION_SYSTEM" \
+    --cache-root "$HARES_CACHE_DIR" \
+    --build-features ""
+```
+
+Root flags override the environment; when a flag is omitted the campaign uses
+`HARES_CALIBRATION_SYSTEM` (required for corpus phases) and `HARES_CACHE_DIR`
+(falling back to `$HOME/.cache/hares`). The NZERTF adapter requires the same
+calibration/cache contract and writes its `--output` atomically.
 
 ---
 

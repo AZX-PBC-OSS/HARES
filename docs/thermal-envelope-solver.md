@@ -192,9 +192,9 @@ are unconditionally stable at any timestep and the root preserves the sign of
 `x0`.
 
 This projection is the `accurate` profile's interior convection. The
-provisional `fast` profile leaves `interior_convection_surfaces` empty and
-keeps the frozen ASHRAE Simple orientation films as its full interior
-convection model; see "PhysicsPlan and profile wiring" below.
+provisional, unadvertised `fast` profile leaves `interior_convection_surfaces`
+empty and keeps the frozen ASHRAE Simple orientation films as its full
+interior convection model; see "PhysicsPlan and profile wiring" below.
 
 For zero-allocation uncoupled solves, the per-model-variant
 `N_surf x N_surf` port interaction response `R_port` (the reconstructed
@@ -261,13 +261,20 @@ it branches only on whether metadata is empty or active
 (`config.has_nonlinear_interior_exchange()`, `config.interior_exchange.is_active()`),
 never on `PhysicsProfile`.
 
-| Wiring choice | `accurate` (default) | `fast` (provisional, unadvertised) |
+| Wiring choice | `accurate` (default) | `fast` (provisional, unadvertised opt-in) |
 |---------------|----------------------|-----------------------|
 | Primary interior Schur targets | Every eligible area-positive indoor (including floating unconditioned indoor), ground, slab, and fenestration surface, plus adjacent indoor partition faces | `Slab` surfaces only (plus massless ground-coupled foundation walls for Kiva reconstruction); `outer_schur_boundary_indices = None` |
 | Window glass-node columns | One dedicated input column and Schur map per eligible conditioned exterior window | Forced empty: no glass-node columns, maps, or exchange metadata |
 | Exact interior metadata | `interior_convection_surfaces` and `interior_exchange` (`radiation_surfaces`, `radiation_enclosures`, `window_surfaces`) populated for eligible surfaces/windows; `interior_lwr_zones` stays empty | All empty/inactive; fails closed if any exact metadata, enclosure, or extra window column appears |
 | Surface injection | Exact Schur/Norton injection with `radiation_frac = 1.0` on every eligible conditioned interior RC surface | Slab-linear Schur/Norton injection with `radiation_frac = 1.0` on slabs only; all other surfaces keep the two-path convection/radiation divider |
 | Per-step projection | Unified two-sided TARP `delta_h` projection, exact-minus-linear T^4 longwave, dynamic ISO 15099 window film, and fused ideal-capacity fold | None; frozen ASHRAE Simple films, baked 293.15 K linearized StarMesh, and static U-factor window film |
+
+Fast remains provisional and unadvertised: the committed measured validation
+envelope records legitimate cases above the pre-registered ceilings (Case 195,
+395, and 950 cooling hourly load MBE and delivered-energy ratio, and the
+delivered-energy active median), and the paired resource campaign does not
+pass every affected wall/RSS comparison. Fast therefore makes no BESTEST, A3,
+EnergyPlus-parity, or performance claim; see `docs/validation.md`.
 
 Accurate post-build validation fails closed with a typed construction error
 naming the profile and broken wiring if an eligible surface or window is

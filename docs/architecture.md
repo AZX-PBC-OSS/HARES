@@ -580,8 +580,12 @@ models from metadata after validation; zero-eligible categories report their
 effective linearized/frozen/static fallback while keeping the requested
 profile token, and the experimental ScriptF arm reports readback-only
 `experimental_script_f` / `script_f_experimental` and refuses checkpointing.
-The full equations, Fast simplification scope/limitations, and the
-pre-registered validation plan live in
+Fast remains provisional and unadvertised: the committed measured validation
+envelope records legitimate cases above the pre-registered ceilings and the
+paired resource campaign does not pass every affected wall/RSS comparison, so
+Fast makes no BESTEST, A3, EnergyPlus-parity, or performance claim. The full
+equations, Fast simplification scope/limitations, committed measured validation
+results, and the pre-registered ceilings live in
 [`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) and
 [`docs/validation.md`](validation.md).
 
@@ -634,9 +638,26 @@ and a no-default accessor returns the validated profile. Compare, Delta,
 `compare_all_one`, and `capture::materialize` check the golden header's
 profile against the manifest's before any simulation, frame digest, or file
 write, failing with typed `FrameGoldenError::PhysicsProfileMismatch` naming
-the golden path, header profile, and manifest profile. All committed
-manifests and golden headers explicitly declare `accurate`; Fast golden
-manifests are deferred to the validation campaign.
+the golden path, header profile, and manifest profile. All twelve Accurate
+manifests and headers explicitly declare `accurate`, and three Fast manifests
+and headers explicitly declare `fast`; all fifteen compare bitwise identical
+under `frame_golden compare-all` (fourteen in the default lane and
+`full_year_900s_dst` in the `-F dst` lane).
+
+### Validation harness and CI
+
+`tests/profile_validation.rs` (with
+`tests/profile_validation/{corpus.rs,metrics.rs,envelope.rs}`) holds the
+two-profile validation kernel, corpus discovery and SHA-256 fingerprints,
+declared-envelope serde I/O, short paired integration and invariant runs, and
+the explicitly ignored full annual A/B/C release/manual gate.
+`tests/fixtures/profile-validation/fast-envelope.json` is the committed
+declared envelope with corpus fingerprints, profile-contract version, build
+identity, date, observed maxima, and the recorded ceiling verdict. The CI job
+`physics-profile-validation` runs the metric unit tests, envelope integrity
+checks, and short paired runs on pull requests; the ordinary `golden` job runs
+`frame_golden compare-all` across all twelve Accurate and three Fast manifests
+in the default and `-F dst` lanes.
 
 ---
 
@@ -757,7 +778,7 @@ graph TD
 
 | Method | Description |
 |--------|-------------|
-| `SimulationConfig(..., physics_profile="accurate")` | Select the physics fidelity profile (`"accurate"` default or provisional `"fast"`); carried in TOML, provenance, replay, pickle, and checkpoint identity |
+| `SimulationConfig(..., physics_profile="accurate")` | Select the physics fidelity profile (`"accurate"` default or provisional, unadvertised `"fast"`); carried in TOML, provenance, replay, pickle, and checkpoint identity |
 | `PyDwelling.from_hpxml(hpxml, schedule, weather, **kwargs)` | Construct dwelling from HPXML, schedule, and weather inputs |
 | `PyDwelling.resolved_model()` | Read back the built model including `physics` as a `ResolvedPhysicsDict` (`profile`, `interior_longwave`, `interior_convection`, `window_interior_convection`) |
 | `PyDwelling.simulate()` | Run full simulation horizon, return the run's `RunResult` (read the frame off `result.reports[i].table()`) |
@@ -971,8 +992,8 @@ heap allocations and never rebuilds the A-matrix.
 
 Exact-only interior-exchange vectors, response bases, and scratch are sized
 only when `has_nonlinear_interior_exchange()` is active; under the
-provisional `fast` profile those allocations are zero-length or skipped, and
-the per-step path still allocates nothing in steady state.
+provisional, unadvertised `fast` profile those allocations are zero-length or
+skipped, and the per-step path still allocates nothing in steady state.
 
 ---
 

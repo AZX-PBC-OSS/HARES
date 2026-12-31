@@ -4716,7 +4716,9 @@ class SimulationConfig:
 
     `physics_profile` selects the physics fidelity profile: `"accurate"`
     (the default exact interior exchange) or the explicitly provisional
-    `"fast"` opt-in, which carries no measured parity claim."""
+    `"fast"` opt-in, whose committed measured validation envelope records
+    legitimate cases above its pre-registered ceilings with no BESTEST, A3,
+    EnergyPlus-parity, or performance claim."""
 
     def __init__(
         self,
@@ -4827,7 +4829,10 @@ class SimulationConfig:
     @property
     def physics_profile(self) -> PhysicsProfileName:
         """The physics fidelity profile: ``"accurate"`` (default) or the
-        provisional, explicitly opted-in ``"fast"`` (no parity claim)."""
+        provisional, explicitly opted-in ``"fast"`` profile, whose committed
+        measured validation envelope records legitimate cases above its
+        pre-registered ceilings with no BESTEST, A3, EnergyPlus-parity, or
+        performance claim."""
     @physics_profile.setter
     def physics_profile(self, value: PhysicsProfileName) -> None: ...
     @property
@@ -5777,8 +5782,10 @@ class Fleet:
         """Build a fleet from ResStock metadata and the unpacked buildings
         directory. ``physics_profile`` names the profile every built home
         runs: ``"accurate"`` (the default exact interior exchange) or the
-        explicitly provisional ``"fast"`` opt-in (no measured parity
-        claim); an unknown token raises ``ValueError`` naming both labels."""
+        explicitly provisional ``"fast"`` opt-in, whose committed measured
+        validation envelope records legitimate cases above its pre-registered
+        ceilings with no BESTEST, A3, EnergyPlus-parity, or performance
+        claim; an unknown token raises ``ValueError`` naming both labels."""
     def simulate(
         self,
         report: FleetReport,

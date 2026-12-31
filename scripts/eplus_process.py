@@ -18,19 +18,24 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Final
+from types import FrameType
+from typing import Any, Final
 
 __all__ = [
+    "CANCELLATION_SIGNALS",
     "THREAD_ENV_KEYS",
     "ProcessMeasurement",
     "ToolLookup",
     "clear_cancellation_request",
     "discover_tool",
+    "install_cancellation_handlers",
     "request_cancellation",
+    "restore_cancellation_handlers",
     "run_measured_process",
     "stderr_tail",
     "thread_environment",
@@ -56,7 +61,13 @@ _SPAWN_BLOCKED_SIGNALS: Final[tuple[int, ...]] = tuple(
     )
     if signum is not None
 )
+CANCELLATION_SIGNALS: Final[tuple[int, ...]] = tuple(
+    int(signum)
+    for signum in (signal.SIGTERM, getattr(signal, "SIGHUP", None))
+    if signum is not None
+)
 _cancellation_signum: int | None = None
+_spawn_critical_depth = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,6 +143,49 @@ def clear_cancellation_request() -> None:
     _cancellation_signum = None
 
 
+def install_cancellation_handlers(saved: dict[int, Any] | None = None) -> dict[int, Any]:
+    """Install idempotent SIGTERM/SIGHUP cancellation for a benchmark CLI."""
+    if saved is None:
+        saved = {}
+    if threading.current_thread() is not threading.main_thread():
+        return saved
+    clear_cancellation_request()
+    cancelling = False
+
+    def cancel(signum: int, _frame: FrameType | None) -> None:
+        nonlocal cancelling
+        if cancelling:
+            return
+        request_cancellation(signum)
+        cancelling = True
+        # A signal delivered to another thread can run this handler inside the
+        # spawn call before Popen returns its PID. Defer the exception until
+        # the child is captured so cleanup can always kill and reap its group.
+        if _spawn_critical_depth > 0:
+            return
+        raise SystemExit(128 + signum)
+
+    for signum in CANCELLATION_SIGNALS:
+        try:
+            previous = signal.getsignal(signum)
+            signal.signal(signum, cancel)
+        except (ValueError, OSError):
+            continue
+        saved[signum] = previous
+    return saved
+
+
+def restore_cancellation_handlers(saved: dict[int, Any]) -> None:
+    """Restore the signal dispositions replaced by ``install_cancellation_handlers``."""
+    for signum, previous in list(saved.items()):
+        try:
+            signal.signal(signum, previous)
+        except (ValueError, OSError):
+            pass
+    saved.clear()
+    clear_cancellation_request()
+
+
 def _raise_if_cancellation_requested() -> None:
     if _cancellation_signum is not None:
         raise SystemExit(128 + _cancellation_signum)
@@ -173,18 +227,23 @@ def run_measured_process(
                     def restore_child_mask() -> None:
                         signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
 
+                    global _spawn_critical_depth
+                    _spawn_critical_depth += 1
                     try:
-                        process = subprocess.Popen(
-                            list(command),
-                            cwd=None if cwd is None else str(cwd),
-                            env=child_env,
-                            stdout=stdout_handle,
-                            stderr=stderr_handle,
-                            start_new_session=True,
-                            preexec_fn=restore_child_mask,
-                        )
+                        try:
+                            process = subprocess.Popen(
+                                list(command),
+                                cwd=None if cwd is None else str(cwd),
+                                env=child_env,
+                                stdout=stdout_handle,
+                                stderr=stderr_handle,
+                                start_new_session=True,
+                                preexec_fn=restore_child_mask,
+                            )
+                        finally:
+                            signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
                     finally:
-                        signal.pthread_sigmask(signal.SIG_SETMASK, saved_mask)
+                        _spawn_critical_depth -= 1
                     _raise_if_cancellation_requested()
                     timed_out = False
                     while True:
@@ -218,6 +277,12 @@ def run_measured_process(
                             process.returncode = os.waitstatus_to_exitcode(status)
                     raise
         except OSError as spawn_error:
+            if _cancellation_signum is not None:
+                cancellation = SystemExit(128 + _cancellation_signum)
+                cancellation.add_note(
+                    f"failed to start {command[0] if command else '<empty>'}: {spawn_error}"
+                )
+                raise cancellation from spawn_error
             wall_s = (time.perf_counter_ns() - start_ns) / 1_000_000_000.0
             measurement = ProcessMeasurement(
                 wall_s=wall_s,
