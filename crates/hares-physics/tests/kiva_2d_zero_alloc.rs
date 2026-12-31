@@ -13,8 +13,8 @@ use hares_physics::kiva_2d::{
 };
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use kiva_2d_support::{
-    SOIL_DIFFUSIVITY_M2_DAY, SOIL_K_W_M_K, basement_with_boundaries, grade_forcing,
-    radiative_cooling_annual_history, slab_config, slab_with_boundaries,
+    SOIL_DIFFUSIVITY_M2_DAY, SOIL_K_W_M_K, basement_config, basement_with_boundaries,
+    grade_forcing, radiative_cooling_annual_history, slab_config, slab_with_boundaries,
 };
 
 #[global_allocator]
@@ -68,6 +68,49 @@ fn kiva_adi_step_and_face_flux_update_allocate_nothing() {
         after - before,
         0,
         "Kiva ADI stepping allocated {} times over 200 calls",
+        after - before
+    );
+}
+
+#[test]
+fn kiva_prepared_and_committed_advance_allocate_nothing() {
+    let config = basement_config(125.42, 45.72, 2.1336);
+    let mut domain = GroundDomain2D::new(&config).expect("valid basement domain");
+    let forcing = grade_forcing(5.0, 250.0, 2.5);
+    let mut warmup = 0.0;
+    for step in 0..8 {
+        let prepared = domain
+            .prepare_advance(
+                3_600.0,
+                Some(400.0 + step as f64),
+                Some(150.0 + step as f64 * 10.0),
+                &forcing,
+            )
+            .expect("valid preparation");
+        warmup += domain.commit_advance(prepared).net_boundary_energy_j;
+    }
+    std::hint::black_box(warmup);
+
+    let before = thread_allocations().expect("counting allocator is installed");
+    let mut sum = 0.0;
+    for step in 0..200 {
+        let prepared = domain
+            .prepare_advance(
+                900.0,
+                Some(300.0 + step as f64 * 25.0),
+                Some(150.0 + step as f64 * 15.0),
+                &forcing,
+            )
+            .expect("valid preparation");
+        sum += domain.commit_advance(prepared).net_boundary_energy_j;
+    }
+    let after = thread_allocations().expect("counting allocator is installed");
+    std::hint::black_box(sum);
+
+    assert_eq!(
+        after - before,
+        0,
+        "prepared and committed Kiva stepping allocated {} times over 200 calls",
         after - before
     );
 }

@@ -958,7 +958,7 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
-| `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
+| `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, atomic two-phase prepare/commit stepping, and snapshot restore |
 | `hares-envelope/src/thermal_solver/snapshot.rs` | `ThermalSnapshot` schema 11 and `migrate_legacy_window_inputs` |
 | `hares-envelope/src/thermal_solver/interior_exchange/` | Exact-T^4 longwave and dynamic ISO 15099 window projection state/scratch |
 | `hares-envelope/src/flat_lu.rs` | Shared allocation-free pivoted and unpivoted LU kernels for coupling and interior-exchange solves |

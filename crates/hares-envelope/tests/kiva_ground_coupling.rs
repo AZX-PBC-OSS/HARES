@@ -1,7 +1,8 @@
 //! Behavioural integration tests for two-way 2D Kiva ground coupling in the
-//! real `ThermalSolver`: energy closure, commit-only soil updates, rollback,
-//! checkpoint continuity, fail-closed snapshot validation, initialization
-//! modes, and both outer-node and direct-zone HARES interface paths.
+//! real `ThermalSolver`: energy closure, commit-only soil updates, failed-step
+//! atomicity, checkpoint continuity, fail-closed snapshot validation,
+//! initialization modes, and both outer-node and direct-zone HARES interface
+//! paths.
 
 use std::collections::HashMap;
 
@@ -558,8 +559,9 @@ fn prepare_and_ideal_capacity_solves_leave_kiva_state_unchanged_until_integrate(
 #[test]
 fn failed_commit_rolls_back_kiva_state_and_retry_matches_uninterrupted_step() {
     // Domain 1's grade wind factor makes the windy forcing overflow to a
-    // non-finite local wind, failing its ADI advance after domain 0 has
-    // already committed. The calm retry must match a clean uninterrupted step.
+    // non-finite local wind, failing its preparation after domain 0 has been
+    // prepared. No domain commits, and the calm retry must match a clean
+    // uninterrupted step.
     let extra = Some((
         GroundDomain2DConfig::new(20.0, 18.0, 2.0, 1.5, 0.05, 10.0),
         1.0e308,
@@ -588,16 +590,37 @@ fn failed_commit_rolls_back_kiva_state_and_retry_matches_uninterrupted_step() {
         .expect("coupled domain")
         .face_heat_flow_w(FoundationFace::Floor)
         .expect("floor flux");
+    let before_outcomes: Vec<u64> = (0..2)
+        .map(|idx| {
+            failing
+                .last_ground_domain_outcome(idx)
+                .expect("domain outcome")
+                .net_boundary_energy_j
+                .to_bits()
+        })
+        .collect();
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
     let err = failing
         .integrate(&p, &bad_env, &mut out)
-        .expect_err("the windy forcing must fail the second domain after the first advances");
+        .expect_err("the windy forcing must fail the second domain during preparation");
     assert!(
         err.to_string().contains("ground domain 1"),
         "the failure must name the failing domain: {err}"
     );
     let after_failed = failing.snapshot_state();
     assert_snapshot_bitwise_eq(&after_failed, &before_integrate);
+    #[cfg(feature = "profiling")]
+    {
+        let counters = failing.kiva_ground_counters();
+        assert_eq!(
+            counters.domain_advances, 0,
+            "a failed multi-domain step commits zero domain advances"
+        );
+        assert_eq!(
+            counters.backup_captures, 0,
+            "two-phase prepare/commit steps capture no rollback backups"
+        );
+    }
     assert_eq!(
         failing
             .ground_domain(0)
@@ -606,8 +629,19 @@ fn failed_commit_rolls_back_kiva_state_and_retry_matches_uninterrupted_step() {
             .expect("floor flux")
             .to_bits(),
         before_face_flux_w.to_bits(),
-        "a failed commit must not publish the attempted step's interface flux"
+        "a failed step must not publish the attempted interface flux"
     );
+    for (idx, &before) in before_outcomes.iter().enumerate() {
+        assert_eq!(
+            failing
+                .last_ground_domain_outcome(idx)
+                .expect("domain outcome")
+                .net_boundary_energy_j
+                .to_bits(),
+            before,
+            "a failed multi-domain step must leave domain {idx} last outcome unchanged"
+        );
+    }
 
     failing.prepare_inputs(&p, &env_calm).expect("calm prepare");
     reference
@@ -620,16 +654,43 @@ fn failed_commit_rolls_back_kiva_state_and_retry_matches_uninterrupted_step() {
         .integrate(&p, &env_calm, &mut out)
         .expect("reference integrate");
     assert_snapshot_bitwise_eq(&failing.snapshot_state(), &reference.snapshot_state());
+    for idx in 0..2 {
+        assert_eq!(
+            failing
+                .last_ground_domain_outcome(idx)
+                .expect("domain outcome")
+                .net_boundary_energy_j
+                .to_bits(),
+            reference
+                .last_ground_domain_outcome(idx)
+                .expect("domain outcome")
+                .net_boundary_energy_j
+                .to_bits(),
+            "retry domain {idx} outcome must match the reference bitwise"
+        );
+    }
+    #[cfg(feature = "profiling")]
+    {
+        let counters = failing.kiva_ground_counters();
+        assert_eq!(
+            counters.domain_advances, 2,
+            "only the calm retry commits the two domain advances"
+        );
+        assert_eq!(
+            counters.backup_captures, 0,
+            "two-phase prepare/commit steps capture no rollback backups"
+        );
+    }
 }
 
 #[test]
 fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_uninterrupted_step() {
     // A huge grade wind factor overflows the local wind forcing to a
-    // non-finite value after the single domain's face fluxes have been set,
-    // failing its ADI advance with no cells moved. The failed step must leave
-    // checkpointed soil state, pending interface temperatures, face
-    // boundaries, and the last outcome bitwise unchanged, and the calm retry
-    // must match an uninterrupted step.
+    // non-finite value, failing the single domain's preparation before any
+    // committed state is published. The failed step must leave checkpointed
+    // soil state, pending interface temperatures, face boundaries, and the
+    // last outcome bitwise unchanged, and the calm retry must match an
+    // uninterrupted step.
     let build = || {
         build_solver_with_face_and_tarp(
             InterfacePath::OuterNode,
@@ -674,7 +735,7 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
     let err = failing
         .integrate(&p, &bad_env, &mut out)
-        .expect_err("the overflowing local wind must fail the single domain advance");
+        .expect_err("the overflowing local wind must fail the single domain preparation");
     assert!(
         err.to_string().contains("ground domain 0"),
         "the failure must name the failing domain: {err}"
@@ -688,7 +749,7 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
             .expect("floor flux")
             .to_bits(),
         before_floor_flux.to_bits(),
-        "a failed single-domain commit must restore the floor boundary"
+        "a failed single-domain step must leave the floor boundary unchanged"
     );
     assert_eq!(
         failing
@@ -698,7 +759,7 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
             .expect("wall flux")
             .to_bits(),
         before_wall_flux.to_bits(),
-        "a failed single-domain commit must restore the wall boundary"
+        "a failed single-domain step must leave the wall boundary unchanged"
     );
     assert_eq!(
         failing
@@ -707,8 +768,20 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
             .net_boundary_energy_j
             .to_bits(),
         before_outcome.net_boundary_energy_j.to_bits(),
-        "a failed single-domain commit must not publish the attempted outcome"
+        "a failed single-domain step must not publish the attempted outcome"
     );
+    #[cfg(feature = "profiling")]
+    {
+        let counters = failing.kiva_ground_counters();
+        assert_eq!(
+            counters.domain_advances, 0,
+            "a failed single-domain step commits zero domain advances"
+        );
+        assert_eq!(
+            counters.backup_captures, 0,
+            "two-phase prepare/commit steps capture no rollback backups"
+        );
+    }
 
     failing
         .prepare_inputs(&p, &env_calm)
@@ -723,6 +796,25 @@ fn single_domain_non_finite_forcing_rolls_back_kiva_state_and_retry_matches_unin
         .integrate(&p, &env_calm, &mut out)
         .expect("reference integrate");
     assert_snapshot_bitwise_eq(&failing.snapshot_state(), &reference.snapshot_state());
+    assert_eq!(
+        failing
+            .last_ground_domain_outcome(0)
+            .expect("domain outcome")
+            .net_boundary_energy_j
+            .to_bits(),
+        reference
+            .last_ground_domain_outcome(0)
+            .expect("domain outcome")
+            .net_boundary_energy_j
+            .to_bits(),
+        "retry outcome must match the reference bitwise"
+    );
+    #[cfg(feature = "profiling")]
+    assert_eq!(
+        failing.kiva_ground_counters().domain_advances,
+        1,
+        "only the calm retry commits the single domain advance"
+    );
 }
 
 #[test]
@@ -1532,8 +1624,8 @@ fn non_finite_kiva_interior_lwr_input_returns_envelope_error_without_panicking()
 /// own massless floor interface with a cross-source reconstruction term, plus
 /// a floor-buoyancy surface writing the shared source column. The
 /// profiling-gated Kiva ground counters are measured here so per-step domain
-/// advances, coupled-driver refreshes, and backup captures are all exercised
-/// on the multi-domain path.
+/// advances, coupled-driver refreshes, and zero backup captures are all
+/// exercised on the multi-domain path.
 #[cfg(feature = "profiling")]
 fn build_two_domain_cross_source_kiva_solver() -> (ThermalSolver, EnvironmentState) {
     let drivers = [
@@ -1656,25 +1748,23 @@ fn kiva_ground_counters_track_single_domain_steps_and_reset() {
     let after = solver.kiva_ground_counters();
     // Baseline per-step work on the single-domain fixture: one committed ADI
     // advance and one coupled driver re-solve during prepare's input build
-    // (integrate adopts the prepared build). Debug-assertion builds capture
-    // one backup and copy the single domain before each advance so a failed
-    // step can restore its boundaries; release builds skip that capture.
-    let expected_captures = if cfg!(debug_assertions) { STEPS } else { 0 };
+    // (integrate adopts the prepared build). Two-phase prepare/commit
+    // stepping captures no rollback backups in any build configuration.
     assert_eq!(
         after.domain_advances, STEPS,
-        "one domain advance per stepped step"
+        "one committed domain advance per stepped step"
     );
     assert_eq!(
         after.coupled_driver_refreshes, STEPS,
         "one coupled refresh per step's prepare input build"
     );
     assert_eq!(
-        after.backup_captures, expected_captures,
-        "debug-assertion builds capture once per step; release skips it"
+        after.backup_captures, 0,
+        "two-phase prepare/commit stepping captures no rollback backups"
     );
     assert_eq!(
-        after.backup_domain_copies, expected_captures,
-        "the single domain is copied once per capture"
+        after.backup_domain_copies, 0,
+        "no domain is copied into rollback buffers"
     );
 
     // The reset surface is the assembly-time reference: `clone_with_state`
@@ -1713,12 +1803,12 @@ fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
     // column, so prepare re-solves the coupled drivers three times (the
     // outdoor-input seeding, the post-source re-solve, and the buoyancy
     // projection) while integrate re-solves twice (its post-source re-solve
-    // and its buoyancy projection). The multi-domain step always captures a
-    // backup of both domains first.
+    // and its buoyancy projection). Two-phase prepare/commit stepping
+    // captures no backup of either domain.
     assert_eq!(
         after.domain_advances,
         2 * STEPS,
-        "both domains advance per stepped step"
+        "both domains commit an advance per stepped step"
     );
     assert_eq!(
         after.coupled_driver_refreshes,
@@ -1726,13 +1816,12 @@ fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
         "three prepare re-solves plus two integrate re-solves per step"
     );
     assert_eq!(
-        after.backup_captures, STEPS,
-        "the multi-domain path captures a backup every step"
+        after.backup_captures, 0,
+        "the multi-domain path captures no rollback backups"
     );
     assert_eq!(
-        after.backup_domain_copies,
-        2 * STEPS,
-        "each capture copies both domains"
+        after.backup_domain_copies, 0,
+        "no domain is copied into rollback buffers"
     );
 
     // The reset surface is the assembly-time reference: `clone_with_state`

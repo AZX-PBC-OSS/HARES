@@ -235,6 +235,311 @@ fn rejects_invalid_forcing_timestep_and_face_boundaries_without_mutating_state()
     ));
 }
 
+fn assert_domain_state_bitwise_eq(
+    actual: &GroundDomainState,
+    expected: &GroundDomainState,
+    label: &str,
+) {
+    let actual_cells: Vec<u64> = actual
+        .cell_temperatures_c
+        .iter()
+        .map(|value| value.to_bits())
+        .collect();
+    let expected_cells: Vec<u64> = expected
+        .cell_temperatures_c
+        .iter()
+        .map(|value| value.to_bits())
+        .collect();
+    assert_eq!(actual_cells, expected_cells, "{label}: cells");
+    let actual_faces: Vec<u64> = actual
+        .pending_interface_temperatures_c
+        .iter()
+        .map(|value| value.to_bits())
+        .collect();
+    let expected_faces: Vec<u64> = expected
+        .pending_interface_temperatures_c
+        .iter()
+        .map(|value| value.to_bits())
+        .collect();
+    assert_eq!(actual_faces, expected_faces, "{label}: pending interfaces");
+}
+
+#[test]
+fn prepared_and_committed_advance_matches_advance_bitwise() {
+    let forcing = grade_forcing(7.0, 250.0, 3.0);
+    let cases = [
+        ("slab", slab_config(140.0, 50.0), 420.0, None),
+        (
+            "basement",
+            basement_config(140.0, 50.0, 2.4),
+            360.0,
+            Some(-85.0),
+        ),
+    ];
+    for (label, config, floor_flux_w, wall_flux_w) in cases {
+        let mut direct = GroundDomain2D::new(&config).expect("valid direct domain");
+        direct
+            .set_face_flux_w(FoundationFace::Floor, floor_flux_w)
+            .expect("direct floor flux");
+        if let Some(wall_flux_w) = wall_flux_w {
+            direct
+                .set_face_flux_w(FoundationFace::Wall, wall_flux_w)
+                .expect("direct wall flux");
+        }
+        let direct_outcome = direct.advance(1_800.0, &forcing).expect("direct advance");
+
+        let mut staged = GroundDomain2D::new(&config).expect("valid staged domain");
+        let before_state = staged.export_state();
+        let before_floor = staged
+            .face_boundary(FoundationFace::Floor)
+            .expect("floor boundary");
+        let before_wall = staged.face_boundary(FoundationFace::Wall).ok();
+        let prepared = staged
+            .prepare_advance(1_800.0, Some(floor_flux_w), wall_flux_w, &forcing)
+            .expect("prepared advance");
+        assert_eq!(
+            staged.export_state(),
+            before_state,
+            "{label}: preparation must leave committed state unchanged"
+        );
+        assert_eq!(
+            staged
+                .face_boundary(FoundationFace::Floor)
+                .expect("floor boundary"),
+            before_floor,
+            "{label}: preparation must not publish the staged floor flux"
+        );
+        assert_eq!(
+            staged.face_boundary(FoundationFace::Wall).ok(),
+            before_wall,
+            "{label}: preparation must not publish the staged wall flux"
+        );
+
+        let staged_outcome = staged.commit_advance(prepared);
+        assert_eq!(
+            staged_outcome.net_boundary_energy_j.to_bits(),
+            direct_outcome.net_boundary_energy_j.to_bits(),
+            "{label}: composed outcome must match advance bitwise"
+        );
+        assert_domain_state_bitwise_eq(&staged.export_state(), &direct.export_state(), label);
+        assert_eq!(
+            staged
+                .face_boundary(FoundationFace::Floor)
+                .expect("floor boundary"),
+            direct
+                .face_boundary(FoundationFace::Floor)
+                .expect("floor boundary"),
+            "{label}: committed floor boundary must match advance"
+        );
+        assert_eq!(
+            staged.face_boundary(FoundationFace::Wall).ok(),
+            direct.face_boundary(FoundationFace::Wall).ok(),
+            "{label}: committed wall boundary must match advance"
+        );
+    }
+}
+
+#[test]
+fn prepared_advance_without_flux_overrides_matches_advance_with_current_boundaries() {
+    let forcing = grade_forcing(7.0, 250.0, 3.0);
+    let config = basement_config(140.0, 50.0, 2.4);
+    let mut direct = basement_with_boundaries(&config, 21.0, 0.17, 0.13);
+    let direct_outcome = direct.advance(1_800.0, &forcing).expect("direct advance");
+
+    let mut staged = basement_with_boundaries(&config, 21.0, 0.17, 0.13);
+    let prepared = staged
+        .prepare_advance(1_800.0, None, None, &forcing)
+        .expect("prepared advance");
+    let staged_outcome = staged.commit_advance(prepared);
+
+    assert_eq!(
+        staged_outcome.net_boundary_energy_j.to_bits(),
+        direct_outcome.net_boundary_energy_j.to_bits(),
+        "composed outcome must match advance bitwise"
+    );
+    assert_domain_state_bitwise_eq(&staged.export_state(), &direct.export_state(), "basement");
+    assert_eq!(
+        staged
+            .face_boundary(FoundationFace::Floor)
+            .expect("floor boundary"),
+        direct
+            .face_boundary(FoundationFace::Floor)
+            .expect("floor boundary"),
+        "kept floor temperature boundary must match advance"
+    );
+    assert_eq!(
+        staged
+            .face_boundary(FoundationFace::Wall)
+            .expect("wall boundary"),
+        direct
+            .face_boundary(FoundationFace::Wall)
+            .expect("wall boundary"),
+        "kept wall temperature boundary must match advance"
+    );
+}
+
+#[test]
+fn prepared_advance_retains_its_grade_forcing_until_commit() {
+    let config = slab_config(140.0, 50.0);
+    let first_forcing = grade_forcing(7.0, 250.0, 3.0);
+    let second_forcing = grade_forcing(-5.0, 0.0, 0.0);
+
+    let mut direct = GroundDomain2D::new(&config).expect("valid direct domain");
+    direct
+        .set_face_flux_w(FoundationFace::Floor, 420.0)
+        .expect("direct floor flux");
+    let direct_outcome = direct
+        .advance(1_800.0, &first_forcing)
+        .expect("direct advance");
+
+    let mut staged = GroundDomain2D::new(&config).expect("valid staged domain");
+    let first = staged
+        .prepare_advance(1_800.0, Some(420.0), None, &first_forcing)
+        .expect("first preparation");
+    let _second = staged
+        .prepare_advance(1_800.0, Some(420.0), None, &second_forcing)
+        .expect("second preparation");
+    let staged_outcome = staged.commit_advance(first);
+
+    assert_eq!(
+        staged_outcome.net_boundary_energy_j.to_bits(),
+        direct_outcome.net_boundary_energy_j.to_bits(),
+        "a later preparation must not replace the first token's grade forcing"
+    );
+    assert_domain_state_bitwise_eq(
+        &staged.export_state(),
+        &direct.export_state(),
+        "first prepared forcing",
+    );
+}
+
+#[test]
+fn failed_prepare_advance_leaves_committed_state_and_boundaries_unchanged() {
+    let forcing = grade_forcing(7.0, 250.0, 3.0);
+    let config = basement_config(140.0, 50.0, 2.4);
+    let mut domain = GroundDomain2D::new(&config).expect("valid domain");
+    domain
+        .set_face_flux_w(FoundationFace::Floor, 400.0)
+        .expect("floor flux");
+    domain
+        .set_face_flux_w(FoundationFace::Wall, -75.0)
+        .expect("wall flux");
+    domain.advance(900.0, &forcing).expect("warmup step");
+    let before_state = domain.export_state();
+    let before_floor = domain
+        .face_boundary(FoundationFace::Floor)
+        .expect("floor boundary");
+    let before_wall = domain
+        .face_boundary(FoundationFace::Wall)
+        .expect("wall boundary");
+    let assert_unchanged = |domain: &GroundDomain2D, label: &str| {
+        assert_domain_state_bitwise_eq(&domain.export_state(), &before_state, label);
+        assert_eq!(
+            domain
+                .face_boundary(FoundationFace::Floor)
+                .expect("floor boundary"),
+            before_floor,
+            "{label}: floor boundary changed"
+        );
+        assert_eq!(
+            domain
+                .face_boundary(FoundationFace::Wall)
+                .expect("wall boundary"),
+            before_wall,
+            "{label}: wall boundary changed"
+        );
+    };
+
+    let bad_forcing = GradeForcing {
+        outdoor_air_temp_c: f64::NAN,
+        ..forcing
+    };
+    for (label, dt_s, floor_flux_w, wall_flux_w, forcing, expected) in [
+        ("invalid dt", 0.0, Some(10.0), Some(5.0), forcing, "dt_s"),
+        (
+            "invalid forcing",
+            900.0,
+            Some(10.0),
+            Some(5.0),
+            bad_forcing,
+            "forcing.outdoor_air_temp_c",
+        ),
+        (
+            "invalid floor flux",
+            900.0,
+            Some(f64::NAN),
+            Some(5.0),
+            forcing,
+            "face.heat_flow_w",
+        ),
+        (
+            "invalid wall flux",
+            900.0,
+            Some(10.0),
+            Some(f64::INFINITY),
+            forcing,
+            "face.heat_flow_w",
+        ),
+    ] {
+        let error = domain
+            .prepare_advance(dt_s, floor_flux_w, wall_flux_w, &forcing)
+            .expect_err("invalid preparation must fail closed");
+        assert!(
+            error.to_string().contains(expected),
+            "{label}: unexpected error {error}"
+        );
+        assert_unchanged(&domain, label);
+    }
+
+    let mut slab = GroundDomain2D::new(&slab_config(140.0, 50.0)).expect("valid slab");
+    let slab_before = slab.export_state();
+    let slab_floor_before = slab
+        .face_boundary(FoundationFace::Floor)
+        .expect("slab floor boundary");
+    let error = slab
+        .prepare_advance(900.0, Some(10.0), Some(5.0), &forcing)
+        .expect_err("a slab has no wall face to stage a wall flux on");
+    assert!(error.to_string().contains("wall face"), "{error}");
+    assert_domain_state_bitwise_eq(&slab.export_state(), &slab_before, "absent wall face");
+    assert_eq!(
+        slab.face_boundary(FoundationFace::Floor)
+            .expect("slab floor boundary"),
+        slab_floor_before,
+        "absent wall face failure must leave the floor boundary unchanged"
+    );
+
+    let discarded = domain
+        .prepare_advance(900.0, Some(350.0), Some(-60.0), &forcing)
+        .expect("discardable preparation");
+    domain.discard_advance(discarded);
+    assert_unchanged(&domain, "discarded preparation");
+
+    let mut reference = domain.clone();
+    reference
+        .set_face_flux_w(FoundationFace::Floor, 350.0)
+        .expect("reference floor flux");
+    reference
+        .set_face_flux_w(FoundationFace::Wall, -60.0)
+        .expect("reference wall flux");
+    let reference_outcome = reference
+        .advance(900.0, &forcing)
+        .expect("reference advance");
+    let prepared = domain
+        .prepare_advance(900.0, Some(350.0), Some(-60.0), &forcing)
+        .expect("valid retry preparation");
+    let retry_outcome = domain.commit_advance(prepared);
+    assert_eq!(
+        retry_outcome.net_boundary_energy_j.to_bits(),
+        reference_outcome.net_boundary_energy_j.to_bits(),
+        "retry after failed preparation must match an uninterrupted step bitwise"
+    );
+    assert_domain_state_bitwise_eq(
+        &domain.export_state(),
+        &reference.export_state(),
+        "retry after failed preparation",
+    );
+}
+
 #[test]
 fn export_and_restore_round_trip_is_deterministic_and_atomic() {
     let config = slab_config(140.0, 50.0);

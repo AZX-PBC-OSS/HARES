@@ -2192,21 +2192,12 @@ impl ThermalSolver {
                 .copy_from(&self.interior_convection_pre_u);
         }
         let mut state_swapped = false;
-        let mut ground_advanced = false;
-        let result = self.integrate_inner_commit(
-            ports,
-            env,
-            out,
-            control,
-            &mut state_swapped,
-            &mut ground_advanced,
-        );
+        let result = self.integrate_inner_commit(ports, env, out, control, &mut state_swapped);
         if result.is_err() {
             self.restore_failed_integrate(
                 previous_active_flow_model,
                 previous_input_phase,
                 state_swapped,
-                ground_advanced,
             );
         }
         result
@@ -2219,7 +2210,6 @@ impl ThermalSolver {
         previous_active_flow_model: Option<usize>,
         previous_input_phase: ThermalInputPhase,
         state_swapped: bool,
-        ground_advanced: bool,
     ) {
         // A failed integrate has not committed a new step. Restore every
         // state member the next ideal-capacity solve reads beside last_u
@@ -2241,9 +2231,6 @@ impl ThermalSolver {
         self.coupling_buf.clone_from(&self.last_coupling);
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
-        if ground_advanced {
-            self.ground_system.restore_backup();
-        }
         if state_swapped {
             std::mem::swap(&mut self.x, &mut self.rhs_buf);
         }
@@ -2273,7 +2260,6 @@ impl ThermalSolver {
         out: &mut DomainUpdate,
         control: AirflowControl,
         state_swapped: &mut bool,
-        ground_advanced: &mut bool,
     ) -> Result<(), HaresError> {
         // last_u (rebuilt here) changes on this path, so the u-dependent
         // ideal-capacity prefix is stale. `x` does not change until the swap
@@ -2594,23 +2580,13 @@ impl ThermalSolver {
         // equal-and-opposite interface energy computed from that exact discrete
         // step updates the mapped soil face and advances each domain by the
         // exact step `dt_s`. The balance/port-receipt block above is the last
-        // fallible work in the step so nothing can fail after ground commits;
-        // a multi-domain failure rolls back from the backup captured first,
-        // while a single-domain advance restores its own face boundaries.
+        // fallible work in the step: `GroundSystem::advance` prepares every
+        // domain before committing any, so a failed step leaves every domain
+        // unchanged and nothing after this block can fail.
         if !self.ground_system.is_empty() {
-            let single_domain = self.ground_system.domains().len() == 1;
-            if !single_domain || cfg!(any(test, debug_assertions)) {
-                self.ground_system.capture_backup()?;
-            }
-            if !single_domain {
-                *ground_advanced = true;
-            }
             let variant_index = self.active_flow_model.map_or(0, |idx| idx + 1);
             self.ground_system
                 .advance(&self.rhs_buf, &u, self.dt_s, env, variant_index)?;
-            if single_domain {
-                *ground_advanced = true;
-            }
         }
         // The airflow diagnostics were evaluated at the pre-step zone
         // temperature when `build_input_vector` ran. Re-evaluate them at the

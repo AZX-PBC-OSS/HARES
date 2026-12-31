@@ -2265,12 +2265,12 @@ impl ThermalSolver {
         self.ideal_capacity_counters
     }
 
-    /// Accumulated Kiva ground work counters: completed per-domain ADI
-    /// advances, including advances later rolled back when a sibling domain
-    /// fails, coupled Kiva driver temperature re-solves, and rollback backup
-    /// captures (with the domains copied per capture). Available only to unit
-    /// tests and `profiling` builds; the default release layout carries no
-    /// counters.
+    /// Accumulated Kiva ground work counters: committed per-domain ADI
+    /// advances, coupled Kiva driver temperature re-solves, and rollback
+    /// backup captures (with the domains copied per capture). A failed step
+    /// commits no domain advances, and two-phase prepare/commit stepping
+    /// captures no rollback backups. Available only to unit tests and
+    /// `profiling` builds; the default release layout carries no counters.
     #[cfg(any(test, feature = "profiling"))]
     #[must_use]
     pub fn kiva_ground_counters(&self) -> KivaGroundCounters {
