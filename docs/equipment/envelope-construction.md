@@ -296,7 +296,8 @@ The interior film is convection-only, using the ASHRAE Simple/TARP orientation
 and zone-temperature rules. An outdoor exterior face adds DOE-2 forced
 convection; an adjacent-zone face uses its interior film, and a ground face has
 no air film. Outdoor fenestration combines that site convective film with
-linearised glass radiation at the site mean ambient as its RC baseline, while
+linearised radiation at the site mean ambient for the boundary's declared
+emittance (defaulting to the 0.84 NFRC glass value) as its RC baseline, while
 inter-zone fenestration keeps the EnergyPlus Simple Window Model Step 1
 exterior film described below; the runtime solver updates outdoor fenestration
 to the live film. Each film resistance is divided by boundary area when it is
@@ -391,8 +392,10 @@ r_film_exterior)` from the shared `window_exterior_film_r_nfrc` exterior-film
 correlation. `building_to_boundary_inputs` stores `r_glass` and the Step-1
 interior film on the fenestration `BoundaryInput`; for an outdoor boundary its
 `r_film_exterior_m2_k_w` is the site-average combined film
-`1 / (1 / r_film_ext_site_conv + h_rad_glass_site)` where the convective part
-is the DOE-2 film at the terrain- and height-corrected annual local wind, and
+`1 / (1 / r_film_ext_site_conv + h_rad_site)` where the convective part is
+the DOE-2 film at the terrain- and height-corrected annual local wind and
+`h_rad_site` is the linearised radiation at the site mean ambient for the
+boundary's declared emittance (defaulting to the 0.84 NFRC glass value), and
 for an inter-zone boundary it keeps Step-1 `r_film_exterior`. A
 missing or non-positive U-factor is a hard `HaresError::Dwelling`; a value above
 `MAX_WINDOW_U_W_M2_K` (`9.6616 W/(m²·K)`, the first binary64 value where the
@@ -405,24 +408,29 @@ the solver is built and warns for U-factors above
 flat-glazing guideline).
 
 The conversion and solver paths reuse the stored `r_glass` rather than
-recomputing it from film resistances. The interior longwave split derives from
-the rated Step-1 U-factor rather than the assembled site-film resistance:
+recomputing it from film resistances. The interior longwave split divides the
+Step-1 interior film `res_int` into the assembled boundary series
+(`BoundaryDiagnostic::r_total_m2_k_w`, which for a window is glass plus
+interior film plus the in-place exterior film) through the shared
+`hares_envelope::skin_rad_coupling` helper:
 
 ```rust
-let r_total = sb.window_solar.as_ref()
-    .filter(|ws| ws.u_factor_w_m2_k > 0.0)
-    .map(|ws| 1.0 / ws.u_factor_w_m2_k)
-    .or_else(|| diag.map(|d| d.r_total_m2_k_w))
-    .unwrap_or(0.5);
-let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
-let res_int = hares_physics::solar::window_interior_film_r(u_window);
-let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
+let res_int = sb.r_film_int_m2_k_w;
+let r_total = diag.r_total_m2_k_w;
+let coupling = skin_rad_coupling(
+    res_int,
+    (r_total - res_int).max(0.0),
+    sb.area_m2.max(1e-9),
+);
+let rad_frac = coupling.map_or(1.0, |c| c.rad_frac);
+let rad_res = coupling.map_or(res_int / sb.area_m2.max(1e-9), |c| c.rad_res_k_w);
 ```
 
 At runtime an outdoor window solves its exterior glass skin each step against
 the zone-side resistance (interior film plus glass) and the live combined
-exterior film (DOE-2 convection at the live wind plus exact linearised glass
-longwave). The conductance residual `(U_live - U_base) * A` enters the
+exterior film (DOE-2 convection at the live wind plus exact linearised
+longwave at the boundary's declared emittance, defaulting to the 0.84 glass
+value). The conductance residual `(U_live - U_base) * A` enters the
 full-column Woodbury coupling on the window zone column against the
 site-average baseline, the sky correction scales by `U_live / h_out_live`, and
 window exterior conduction diagnostics carry the owning window's

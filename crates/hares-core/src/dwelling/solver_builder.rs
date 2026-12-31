@@ -2287,42 +2287,31 @@ pub(crate) fn build_default_solvers(
                     // Table 24: ε_ir = 0.9 for ALL interior surfaces including windows.
                     // The 0.84 value is the NFRC glass thermal emissivity for U-factor
                     // rating only; for interior LWR exchange ASHRAE 140 specifies 0.9.
-                    // Surface temp driven by outdoor conduction.
-                    // radiation_frac from the E+ interior film decomposition
-                    // (`hares_physics::solar::window_interior_film_r`):
-                    //   res_int = Ri,w(U)
-                    //   radiation_frac = res_int / (1/U)
+                    // Surface temp driven by outdoor conduction. The interior film
+                    // couples to the resistance the window actually sits in: the
+                    // assembled boundary series (glass + interior film + baseline
+                    // exterior film), matching the wired RC baseline that the live
+                    // exterior film corrects. The shared `skin_rad_coupling`
+                    // derivation supplies both
+                    // the current-divider fraction and the exact eliminated-skin
+                    // resistance.
                     const WINDOW_EMISSIVITY: f64 = 0.9;
-                    // The interior LWR split belongs to the rated Step-1
-                    // U-factor decomposition, not the assembled resistance:
-                    // the latter now includes the site exterior film baseline
-                    // while the interior film and the glazing stack it divides
-                    // against remain the rated U-factor's.
-                    let diag = diag_by_idx.get(&sb.surface_idx);
-                    let r_total = sb
-                        .window_solar
-                        .as_ref()
-                        .filter(|ws| ws.u_factor_w_m2_k > 0.0)
-                        .map(|ws| 1.0 / ws.u_factor_w_m2_k)
-                        .or_else(|| diag.map(|d| d.r_total_m2_k_w))
-                        .unwrap_or(0.5);
-                    let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
-                    let res_int = hares_physics::solar::window_interior_film_r(u_window);
-                    let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
-                    // Exact eliminated-skin resistance for the window
-                    // interior film — the shared derivation
-                    // (`hares_envelope::skin_rad_coupling`): the window skin
-                    // sits between the interior film `res_int` and the rest
-                    // of the glazing stack, so the exact coupling is the
-                    // parallel combination, not the bare film (which
-                    // over-drives the ScriptF window skin when the remaining
-                    // stack resistance is comparable to the film).
-                    let rad_res = skin_rad_coupling(
+                    let diag = diag_by_idx.get(&sb.surface_idx).ok_or_else(|| {
+                        HaresError::Dwelling(format!(
+                            "surface {}: window interior LWR split has no boundary diagnostic",
+                            sb.surface_idx
+                        ))
+                    })?;
+                    let res_int = sb.r_film_int_m2_k_w;
+                    let r_total = diag.r_total_m2_k_w;
+                    let coupling = skin_rad_coupling(
                         res_int,
                         (r_total - res_int).max(0.0),
                         sb.area_m2.max(1e-9),
-                    )
-                    .map_or(res_int / sb.area_m2.max(1e-9), |c| c.rad_res_k_w);
+                    );
+                    let rad_frac = coupling.map_or(1.0, |c| c.rad_frac);
+                    let rad_res =
+                        coupling.map_or(res_int / sb.area_m2.max(1e-9), |c| c.rad_res_k_w);
                     (
                         WINDOW_EMISSIVITY,
                         0.0,
@@ -7379,10 +7368,11 @@ mod tests {
         );
     }
 
-    /// A high-U window uses the linear Step 1 interior-film branch in the
-    /// longwave coupling emitted into the thermal solver configuration.
+    /// A high-U window couples its interior film to the assembled boundary
+    /// series (glass plus interior film plus the site baseline exterior film),
+    /// and its interior film follows the linear Step 1 branch.
     #[test]
-    fn high_u_window_longwave_split_uses_linear_film_branch() {
+    fn high_u_window_lwr_split_matches_assembled_resistance() {
         let dir = tempfile::tempdir().expect("temp dir");
         let toml_path = dir.path().join("high-u-window.toml");
         std::fs::write(
@@ -7431,9 +7421,8 @@ occupancy = 1.0
 
         let dwelling = crate::dwelling::Dwelling::from_toml_config(&toml_path)
             .expect("U=6.5 is inside the Step 1 domain");
-        let window_surface = dwelling
-            .thermal_solver()
-            .config()
+        let config = dwelling.thermal_solver().config();
+        let window_surface = config
             .interior_solar_zones
             .iter()
             .flat_map(|zone| &zone.surfaces)
@@ -7441,15 +7430,72 @@ occupancy = 1.0
                 surface.solar_absorptance == 0.0 && (surface.area_m2 - 4.0).abs() < 1e-12
             })
             .expect("the window must have an interior longwave coupling");
+        let window_exterior = config
+            .exterior_surfaces
+            .iter()
+            .find(|surface| {
+                surface.boundary_category == Some(hares_envelope::BoundaryCategory::Window)
+                    && (surface.area_m2 - 4.0).abs() < 1e-12
+            })
+            .expect("the window must have an exterior surface entry");
 
         let u_factor = 6.5_f64;
+        let (r_glass, r_int, _) = hares_physics::solar::window_u_factor_decomposition(u_factor)
+            .expect("U=6.5 is a valid Step 1 U-factor");
         let linear_film_r = 1.0 / (1.788041 * u_factor - 2.886625);
-        let expected_rad_frac = linear_film_r * u_factor;
+        assert!(
+            (r_int - linear_film_r).abs() < 1e-15,
+            "U=6.5 must select the linear Step 1 interior film branch"
+        );
+        let r_film_ext = 1.0 / window_exterior.h_out_w_m2_k;
+        let assembled_r = r_glass + r_int + r_film_ext;
+        let expected_rad_frac = r_int / assembled_r;
+        let rated_rad_frac = r_int / (1.0 / u_factor);
+        assert!(
+            (expected_rad_frac - rated_rad_frac).abs() > 0.1,
+            "the fixture must distinguish the assembled series from the rated 1/U"
+        );
         assert!(
             (window_surface.radiation_frac - expected_rad_frac).abs() < 1e-12,
-            "the emitted window split must use the linear film: got {}, expected {expected_rad_frac}",
+            "the emitted window split must divide the interior film into the \
+             assembled boundary series: got {}, expected {expected_rad_frac}",
             window_surface.radiation_frac
         );
+
+        #[cfg(feature = "experimental-scriptf")]
+        {
+            let expected_rad_res_k_w =
+                (r_int * (assembled_r - r_int) / assembled_r) / window_surface.area_m2;
+            let scriptf = crate::dwelling::Dwelling::from_toml_config_with_interior_lwr_method(
+                &toml_path,
+                None,
+                hares_envelope::InteriorLwrMethod::ScriptF,
+            )
+            .expect("the ScriptF dwelling builds");
+            let scriptf_surface = scriptf
+                .thermal_solver()
+                .config()
+                .interior_lwr_zones
+                .iter()
+                .flat_map(|zone| &zone.surfaces)
+                .find(|surface| {
+                    surface.driving_temp == Some(hares_envelope::DrivingTemp::Outdoor)
+                        && (surface.area_m2 - 4.0).abs() < 1e-12
+                })
+                .expect("the ScriptF window has an interior LWR surface");
+            assert!(
+                (scriptf_surface.radiation_frac - expected_rad_frac).abs() < 1e-12,
+                "the ScriptF window split must match the assembled boundary series: \
+                 got {}, expected {expected_rad_frac}",
+                scriptf_surface.radiation_frac
+            );
+            assert!(
+                (scriptf_surface.rad_res_k_w - expected_rad_res_k_w).abs() < 1e-12,
+                "the ScriptF window coupling resistance must be the exact parallel \
+                 film-and-stack resistance: got {}, expected {expected_rad_res_k_w}",
+                scriptf_surface.rad_res_k_w
+            );
+        }
     }
 
     /// Skylight solar data comes from `building.skylights`, not from a

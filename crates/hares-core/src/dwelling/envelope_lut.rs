@@ -593,13 +593,16 @@ pub(crate) fn convert_building_boundaries_with_site(
                 let (r_glass, r_int, r_ext) = window_u_factor_decomposition(u)?;
                 // Outdoor fenestration uses the site's combined exterior film
                 // (DOE-2 convection at the terrain/height-corrected local wind
-                // plus linearised glass radiation at the site mean ambient) as
-                // the static baseline; the runtime solver tracks the live film
-                // per step. Step-1 Ro,w stays the rating decomposition and the
-                // inter-zone exterior face film, where no outdoor film applies.
+                // plus linearised radiation at the site mean ambient, using the
+                // boundary's declared emittance and defaulting to the 0.84 glass
+                // value like the live skin) as the static baseline; the runtime
+                // solver tracks the live film per step. Step-1 Ro,w stays the
+                // rating decomposition and the inter-zone exterior face film,
+                // where no outdoor film applies.
                 let r_ext = if is_outdoor {
+                    let site_emissivity = bd.emittance.unwrap_or(EMISSIVITY_WINDOW);
                     let h_rad_site = linearised_h_rad(
-                        EMISSIVITY_WINDOW,
+                        site_emissivity,
                         (avg_ambient_c + CELSIUS_TO_KELVIN).max(1.0),
                     );
                     1.0 / (1.0 / r_film_ext + h_rad_site)
@@ -6176,6 +6179,83 @@ mod tests {
             0.0,
             "storey height leaves ground-side film zero"
         );
+    }
+
+    /// Outdoor fenestration's site baseline exterior film combines the site
+    /// DOE-2 convection with linearised radiation at the boundary's declared
+    /// emittance, defaulting to the 0.84 NFRC glass value when absent.
+    #[test]
+    fn outdoor_window_site_baseline_film_uses_declared_emittance() {
+        let convert = |building: &hares_input::Building| {
+            convert_building_boundaries(
+                building,
+                building.zones.len().max(1),
+                &hares_input::DefaultsStore::empty(),
+                2.0,
+                10.0,
+                10.0,
+                hares_input::LutFilterPolicy::RelaxAndWarn,
+            )
+            .expect("the envelope converts")
+        };
+        let window_film = |building: &hares_input::Building, emittance: f64| {
+            let conversion = convert(building);
+            let window_index = building
+                .boundaries
+                .iter()
+                .position(|boundary| boundary.id == "win")
+                .expect("window boundary exists");
+            let local_wind = 2.0 * conversion.exterior_conditions[window_index].local_wind_factor;
+            let (_, expected_r_ext_conv) = film_resistances(
+                90.0,
+                ZoneLabel::Conditioned,
+                ZoneLabel::Outdoor,
+                local_wind,
+                10.0,
+                10.0,
+                SurfaceRoughness::VerySmooth,
+            );
+            let expected = 1.0
+                / (1.0 / expected_r_ext_conv
+                    + linearised_h_rad(emittance, 10.0 + CELSIUS_TO_KELVIN));
+            (
+                conversion.inputs[window_index].r_film_exterior_m2_k_w,
+                expected,
+            )
+        };
+
+        let default_building = envelope_conditions_building(1.0, 2.4384);
+        let (default_actual, default_expected) = window_film(&default_building, EMISSIVITY_WINDOW);
+        assert_eq!(
+            default_actual.to_bits(),
+            default_expected.to_bits(),
+            "an undeclared window emittance keeps the NFRC glass site film"
+        );
+
+        for (emittance, label) in [(0.6, "low-e"), (0.9, "high-e")] {
+            let mut building = envelope_conditions_building(1.0, 2.4384);
+            building
+                .boundaries
+                .iter_mut()
+                .find(|boundary| boundary.id == "win")
+                .expect("window boundary exists")
+                .emittance = Some(emittance);
+            let (actual, expected) = window_film(&building, emittance);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{label}: site baseline radiation uses the declared window emittance"
+            );
+            let moved_toward_declared = if emittance < EMISSIVITY_WINDOW {
+                actual > default_actual
+            } else {
+                actual < default_actual
+            };
+            assert!(
+                moved_toward_declared,
+                "{label}: a declared window emittance must move the site baseline film"
+            );
+        }
     }
 
     fn second_conditioned_zone() -> Zone {

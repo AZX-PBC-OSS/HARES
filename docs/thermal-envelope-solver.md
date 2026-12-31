@@ -609,7 +609,8 @@ damping.
 Outdoor window and skylight surfaces solve their exterior glass skin each step
 against the zone-side resistance (Step-1 interior film plus glass) and the live
 combined exterior film (DOE-2 convection at the live wind plus exact
-linearised glass longwave) with the shared bracketed safeguarded-Newton solver in
+linearised longwave at the boundary's declared emittance, defaulting to the
+0.84 glass value) with the shared bracketed safeguarded-Newton solver in
 `hares_physics::scalar_solver` in the signed cube-root coordinate
 `y = cbrt(T_s - T_ext)`, using separate residual-only bracket-endpoint and
 derivative-carrying interior hooks with `(t_surface_c, h_out)` context and
@@ -624,9 +625,11 @@ validated and omitted from the active system), and the sky correction scales
 by `U_live / h_out_live`. Window heat-gain diagnostics additionally include
 the dynamic ISO 15099 interior convection and exact-T^4 interior longwave
 corrections at the committed glass and zone temperatures.
-The interior longwave split stays on the rated Step-1 `1 / U` decomposition,
-and design-day sizing uses the site-average baseline `u_base` because the
-sizing API carries no design-day wind speed. The Step-1
+The interior longwave split divides the Step-1 interior film into the
+assembled boundary series (glass, interior film, and baseline exterior film)
+through the shared skin coupling helper, and design-day sizing uses the
+site-average baseline `u_base` because the sizing API carries no design-day
+wind speed. The Step-1
 `r_glass + Ri + Ro = 1 / U` decomposition still feeds `r_glass`,
 `Ri`, solar parameters, and the inter-zone exterior film.
 

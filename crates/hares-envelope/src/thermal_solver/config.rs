@@ -1025,8 +1025,10 @@ pub struct InteriorSurfaceInfo {
     /// For window surfaces without RC nodes, the interior surface temperature is
     /// driven by outdoor conduction through the glass:
     ///   `T_surf = radiation_frac × T_driving + (1 - radiation_frac) × T_zone`
-    /// where `radiation_frac = R_film_int / R_total` and `T_driving` comes from
-    /// outdoor air, ground, or an adjacent zone's air.
+    /// where `radiation_frac = R_film_int / R_total` is the window's interior
+    /// film divided into its assembled boundary series (glass, interior film,
+    /// and baseline exterior film), and `T_driving` comes from outdoor air,
+    /// ground, or an adjacent zone's air.
     ///
     /// When `None`, `state_index` is used to read T_node from the state vector
     /// (standard RC-node behavior).

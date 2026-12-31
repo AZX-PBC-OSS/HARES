@@ -139,7 +139,10 @@ The balance is solved by bracketed safeguarded Newton in
 memoized on the exact `(t_air, wind_speed, wind_dir, t_zone)` bits (sky
 temperature does not enter the skin solve; live sky forcing is evaluated
 separately from `t_sky`), and uses the same DOE-2 convection correlation and
-exact linearised longwave conductance as the opaque skin. The site-average combined film is the RC baseline; the live conductance
+exact linearised longwave conductance as the opaque skin. Both the live
+radiative term and the outdoor site-average baseline use the boundary's
+declared emittance, defaulting to the 0.84 glass value when absent. The
+site-average combined film is the RC baseline; the live conductance
 residual `(U_live - U_base) * A` enters the full-column Woodbury coupling on
 the window zone column, the sky correction scales by `U_live / h_out_live`,
 and the per-step diagnostic adds only the residual owned by its configured
@@ -148,6 +151,12 @@ and the per-step diagnostic adds only the residual owned by its configured
 committed glass and zone temperatures.
 Design-day sizing keeps the site-average
 baseline `u_base` because the sizing API takes no design-day wind speed.
+
+The experimental ScriptF interior split uses that same assembled boundary
+series: the Step-1 interior film divided by glass plus interior film plus the
+baseline exterior film, rather than the rated `1/U`. The shared
+`skin_rad_coupling` helper supplies both `radiation_frac` and the exact
+parallel `rad_res_k_w`.
 
 ## Deliberate divergences from OCHRE
 
@@ -175,6 +184,11 @@ conducts comparably to the film (wood siding, stucco, metal — the ASHRAE
 - `thermal_solver/longwave.rs` window tests: live sky scaling, Woodbury
   conductance residual, baseline guard fallback, memoized checkpoint restore
   bit identity, and surface-owned diagnostic residuals.
+- `dwelling/envelope_lut.rs::tests::outdoor_window_site_baseline_film_uses_declared_emittance`
+  - exact default and declared-emittance site-baseline films.
+- `dwelling/solver_builder.rs::tests::high_u_window_lwr_split_matches_assembled_resistance`
+  - assembled-series fraction and, under `experimental-scriptf`, exact
+  parallel resistance.
 - `skin_rad_coupling_uses_parallel_resistance` — formula + identity
   `rad_res == rad_frac·r_outer_half/A` + routing edge cases.
 - Certified bracket and residual diagnostics in the safeguarded-Newton solve,
