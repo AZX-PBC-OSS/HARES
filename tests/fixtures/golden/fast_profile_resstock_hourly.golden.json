@@ -3,9 +3,9 @@
   "physics_profile": "fast",
   "features": [],
   "defaults_dir": "python/hares/defaults",
-  "defaults_digest": "0f2aeaec0698b7b4d533f2b9dabb0911329df65869caee5377ec6588f48dff56",
-  "git_head": "496a4db8425d07520204f52e5d8a42fb52a079f3",
-  "git_dirty": true,
+  "defaults_digest": "9e91c310c03b2f33acfa0263b171dc3eb2ff189b95e8eabd1091b8d1febec9f0",
+  "git_head": "54308338a8240fcc1eeb3d5dfda5d2b309c7c1ed",
+  "git_dirty": false,
   "metrics": [],
   "products": {
     "aggregate": {
