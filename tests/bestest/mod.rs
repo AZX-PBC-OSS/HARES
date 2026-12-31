@@ -1,6 +1,8 @@
 mod a3;
 mod cases;
 mod conformance;
+mod fast_pins;
+mod fixture_window;
 mod material_check;
 mod reference_bands;
 mod timestep_sweep;

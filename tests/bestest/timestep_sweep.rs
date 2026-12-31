@@ -27,123 +27,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{Duration, TimeZone};
-use hares_core::Dwelling;
+use hares_core::{Dwelling, DwellingConfig, DwellingSettings, ResolvedPhysicsProfile};
+use hares_input::{DefaultsSource, InputSource, PhysicsProfile, SimulationConfig, WeatherInput};
+
+use super::fixture_window::{
+    WindowResponse, run_window, run_window_for_duration, run_window_for_duration_with_profile,
+    run_window_with_profile, template_toml,
+};
 
 #[path = "../support/denver_offset.rs"]
 mod denver_offset;
 use denver_offset::denver_offset;
-
-/// Loads one BESTEST fixture as the sweep template. The template's EPW path
-/// is relative to the fixture file; the rewritten copies live in a temp
-/// directory one level deeper, so the path is fixed to the project root the
-/// same way `tests/warmup_regression.rs` fixes it.
-fn template_toml(fixture: &str) -> String {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let path = root.join(format!("tests/fixtures/bestest/{fixture}.toml"));
-    let original = fs::read_to_string(&path)
-        .unwrap_or_else(|err| panic!("{} must be readable: {err}", path.display()));
-    let epw_abs = root
-        .join("data/examples/USA_CO_Denver.epw")
-        .canonicalize()
-        .expect("the Denver EPW exists");
-    original.replace(
-        "../../../data/examples/USA_CO_Denver.epw",
-        &epw_abs.display().to_string(),
-    )
-}
-
-/// One sweep run's TOML: the fixture template with the window's start, length
-/// and timestep rewritten. The start times are the fixture's own year
-/// (2023): the winter fortnight opens on the year's coldest floor (January
-/// 6, mid-January's cold snap building), the summer fortnight opens two
-/// weeks before the free-float peak window the 600FF band's peak lands in.
-fn window_toml(
-    template: &str,
-    start_time: &str,
-    duration_s: u64,
-    time_res_s: u64,
-) -> tempfile::NamedTempFile {
-    let template_start = "start_time = \"2023-01-01T00:00:00-07:00\"";
-    assert!(
-        template.contains(template_start),
-        "the template's start_time line must be present to be rewritten"
-    );
-    let rewritten = template.replacen(template_start, &format!("start_time = \"{start_time}\""), 1);
-    let rewritten = rewritten
-        .replacen("time_res = 3600", &format!("time_res = {time_res_s}"), 1)
-        .replacen(
-            "duration = 31536000",
-            &format!("duration = {duration_s}"),
-            1,
-        );
-    assert!(
-        rewritten.contains(&format!("start_time = \"{start_time}\""))
-            && rewritten.contains(&format!("time_res = {time_res_s}"))
-            && rewritten.contains(&format!("duration = {duration_s}")),
-        "the template's start_time, time_res, and duration lines must be present to be rewritten"
-    );
-    let mut tmp = tempfile::Builder::new()
-        .suffix(".toml")
-        .tempfile()
-        .expect("tempfile must be createable");
-    std::io::Write::write_all(&mut tmp, rewritten.as_bytes())
-        .expect("write to tempfile must succeed");
-    tmp
-}
-
-/// The fortnight's metrics: the zone temperature extremes and mean over the
-/// window, plus delivered heating and cooling energy for conditioned cases.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct WindowResponse {
-    peak_temp_c: f64,
-    min_temp_c: f64,
-    mean_temp_c: f64,
-    heating_kwh: f64,
-    cooling_kwh: f64,
-}
-
-fn run_window(template: &str, start_time: &str, time_res_s: u64) -> WindowResponse {
-    run_window_for_duration(template, start_time, 14 * 86_400, time_res_s)
-}
-
-fn run_window_for_duration(
-    template: &str,
-    start_time: &str,
-    duration_s: u64,
-    time_res_s: u64,
-) -> WindowResponse {
-    let dt_hours = time_res_s as f64 / 3600.0;
-    let toml = window_toml(template, start_time, duration_s, time_res_s);
-    let mut dwelling = Dwelling::from_toml_config_with_reports(toml.path(), Some(Vec::new()))
-        .unwrap_or_else(|err| panic!("the {time_res_s} s window builds: {err}"));
-    let steps = dwelling.clock.total_steps() as usize;
-    let mut peak = f64::NEG_INFINITY;
-    let mut min = f64::INFINITY;
-    let mut sum = 0.0_f64;
-    let mut samples = 0_usize;
-    let mut heating_kwh = 0.0_f64;
-    let mut cooling_kwh = 0.0_f64;
-    for _ in 0..steps {
-        let step = dwelling
-            .step()
-            .unwrap_or_else(|err| panic!("the {time_res_s} s window steps: {err}"));
-        for (_, temp_c) in &step.zone_temperatures_c {
-            peak = peak.max(*temp_c);
-            min = min.min(*temp_c);
-            sum += temp_c;
-            samples += 1;
-        }
-        heating_kwh += step.hvac_heating_w / 1000.0 * dt_hours;
-        cooling_kwh += step.hvac_cooling_w / 1000.0 * dt_hours;
-    }
-    WindowResponse {
-        peak_temp_c: peak,
-        min_temp_c: min,
-        mean_temp_c: sum / samples.max(1) as f64,
-        heating_kwh,
-        cooling_kwh,
-    }
-}
 
 /// The sweep's convergence rule, one unified form for every metric: every
 /// refinement stays within 5 percent of the finest-timestep limit (the
@@ -339,6 +233,23 @@ struct ConditionedLoad {
     cooling_kwh: f64,
 }
 
+fn accumulate_conditioned_load(dwelling: &mut Dwelling, time_res_s: u64) -> ConditionedLoad {
+    let steps = dwelling.clock.total_steps();
+    let dt_hours = time_res_s as f64 / 3600.0;
+    let mut load = ConditionedLoad {
+        heating_kwh: 0.0,
+        cooling_kwh: 0.0,
+    };
+    for _ in 0..steps {
+        let step = dwelling.step().unwrap_or_else(|err| {
+            panic!("the resstock dwelling at {time_res_s} s must step: {err}")
+        });
+        load.heating_kwh += step.hvac_heating_w / 1000.0 * dt_hours;
+        load.cooling_kwh += step.hvac_cooling_w / 1000.0 * dt_hours;
+    }
+    load
+}
+
 fn run_conditioned_window(
     weather: &Path,
     time_res_s: u64,
@@ -360,20 +271,63 @@ fn run_conditioned_window(
         &project_file("python/hares/defaults"),
     )
     .unwrap_or_else(|err| panic!("the resstock dwelling at {time_res_s} s must build: {err}"));
-    let steps = dwelling.clock.total_steps();
-    let dt_hours = time_res_s as f64 / 3600.0;
-    let mut load = ConditionedLoad {
-        heating_kwh: 0.0,
-        cooling_kwh: 0.0,
+    accumulate_conditioned_load(&mut dwelling, time_res_s)
+}
+
+fn run_conditioned_window_fast(
+    weather: &Path,
+    time_res_s: u64,
+    start: (i32, u32, u32, u32),
+    duration_hours: i64,
+) -> ConditionedLoad {
+    let start = denver_offset()
+        .with_ymd_and_hms(start.0, start.1, start.2, start.3, 0, 0)
+        .single()
+        .expect("the fixture start time is a valid local timestamp");
+    let sim_config = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: start,
+        duration: Duration::hours(duration_hours),
+        time_res: Duration::seconds(time_res_s as i64),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: hares_input::FirstHour::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::default(),
+        strict_envelope_lut: false,
+        physics_profile: PhysicsProfile::Fast,
     };
-    for _ in 0..steps {
-        let step = dwelling.step().unwrap_or_else(|err| {
-            panic!("the resstock dwelling at {time_res_s} s must step: {err}")
-        });
-        load.heating_kwh += step.hvac_heating_w / 1000.0 * dt_hours;
-        load.cooling_kwh += step.hvac_cooling_w / 1000.0 * dt_hours;
-    }
-    load
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(project_file(RESSTOCK_HPXML)),
+        schedule: Some(InputSource::Path(project_file(RESSTOCK_SCHEDULE))),
+        weather: WeatherInput::Path(weather.to_path_buf()),
+        defaults: DefaultsSource::directory(project_file("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 0, None),
+        zone_manifest: None,
+    };
+    let mut dwelling = Dwelling::from_config(config).unwrap_or_else(|err| {
+        panic!("the fast resstock dwelling at {time_res_s} s must build: {err}")
+    });
+    assert_eq!(
+        dwelling.resolved_model().physics.profile,
+        ResolvedPhysicsProfile::Fast,
+        "the fast resstock helper must assemble the fast profile through Dwelling::from_config"
+    );
+    accumulate_conditioned_load(&mut dwelling, time_res_s)
 }
 
 fn assert_load_drift_within(label: &str, hourly: f64, fine: f64) {
@@ -419,6 +373,32 @@ fn the_conditioned_resstock_summer_cooling_load_converges() {
     assert_load_drift_within("summer cooling", hourly.cooling_kwh, fine.cooling_kwh);
 }
 
+#[test]
+fn fast_conditioned_resstock_winter_heating_load_converges() {
+    let held = tempfile::Builder::new()
+        .suffix(".epw")
+        .tempfile()
+        .expect("a temp EPW must be createable");
+    let source = project_file(RESSTOCK_WEATHER);
+    write_held_weather(&source, 300, held.path());
+    let hourly = run_conditioned_window_fast(&source, 3600, (2019, 1, 6, 0), 72);
+    let fine = run_conditioned_window_fast(held.path(), 300, (2019, 1, 6, 0), 72);
+    assert_load_drift_within("fast winter heating", hourly.heating_kwh, fine.heating_kwh);
+}
+
+#[test]
+fn fast_conditioned_resstock_summer_cooling_load_converges() {
+    let held = tempfile::Builder::new()
+        .suffix(".epw")
+        .tempfile()
+        .expect("a temp EPW must be createable");
+    let source = project_file(RESSTOCK_WEATHER);
+    write_held_weather(&source, 300, held.path());
+    let hourly = run_conditioned_window_fast(&source, 3600, (2019, 7, 15, 0), 72);
+    let fine = run_conditioned_window_fast(held.path(), 300, (2019, 7, 15, 0), 72);
+    assert_load_drift_within("fast summer cooling", hourly.cooling_kwh, fine.cooling_kwh);
+}
+
 fn sweep_conditioned_energy(
     fixture: &str,
     start_time: &str,
@@ -432,6 +412,21 @@ fn sweep_conditioned_energy(
         values[i] = extract(&response);
     }
     assert_converges(&format!("case {fixture} {metric}"), &values, 1.0);
+}
+
+fn sweep_conditioned_energy_fast(
+    fixture: &str,
+    start_time: &str,
+    metric: &str,
+    extract: impl Fn(&WindowResponse) -> f64,
+) {
+    let template = template_toml(fixture);
+    let mut values = [0.0_f64; 3];
+    for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+        let response = run_window_with_profile(&template, start_time, *dt, PhysicsProfile::Fast);
+        values[i] = extract(&response);
+    }
+    assert_converges(&format!("fast case {fixture} {metric}"), &values, 1.0);
 }
 
 const WINTER_START: &str = "2023-01-06T00:00:00-07:00";
@@ -494,6 +489,77 @@ fn annual_bestest_energy_and_peak_temperature_converge_over_the_sweep() {
 }
 
 #[test]
+#[ignore = "annual 300 s provenance run; select explicitly to re-measure the published annual Fast sweep"]
+fn fast_annual_bestest_energy_and_peak_temperature_converge_over_the_sweep() {
+    const ANNUAL_START: &str = "2023-01-01T00:00:00-07:00";
+    const ANNUAL_DURATION_S: u64 = 31_536_000;
+    for fixture in ["600", "900"] {
+        let template = template_toml(fixture);
+        let mut heating = [0.0_f64; 3];
+        let mut cooling = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration_with_profile(
+                &template,
+                ANNUAL_START,
+                ANNUAL_DURATION_S,
+                *dt,
+                PhysicsProfile::Fast,
+            );
+            heating[i] = response.heating_kwh;
+            cooling[i] = response.cooling_kwh;
+        }
+        assert_converges(
+            &format!("fast case {fixture} annual heating energy"),
+            &heating,
+            1.0,
+        );
+        assert_converges(
+            &format!("fast case {fixture} annual cooling energy"),
+            &cooling,
+            1.0,
+        );
+    }
+    for fixture in ["650", "950"] {
+        let template = template_toml(fixture);
+        let mut cooling = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration_with_profile(
+                &template,
+                ANNUAL_START,
+                ANNUAL_DURATION_S,
+                *dt,
+                PhysicsProfile::Fast,
+            );
+            cooling[i] = response.cooling_kwh;
+        }
+        assert_converges(
+            &format!("fast case {fixture} annual cooling energy"),
+            &cooling,
+            1.0,
+        );
+    }
+    for fixture in ["600ff", "900ff"] {
+        let template = template_toml(fixture);
+        let mut peak = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration_with_profile(
+                &template,
+                ANNUAL_START,
+                ANNUAL_DURATION_S,
+                *dt,
+                PhysicsProfile::Fast,
+            );
+            peak[i] = response.peak_temp_c;
+        }
+        assert_converges(
+            &format!("fast case {fixture} annual peak temperature"),
+            &peak,
+            1.0,
+        );
+    }
+}
+
+#[test]
 fn case_600_heating_and_cooling_energy_converge_over_the_sweep() {
     sweep_conditioned_energy("600", WINTER_START, "heating energy", |r| r.heating_kwh);
     sweep_conditioned_energy("600", SUMMER_START, "cooling energy", |r| r.cooling_kwh);
@@ -530,4 +596,57 @@ fn case_900ff_minimum_temperature_converges_over_the_sweep() {
     assert_converges("case 900FF winter minimum zone temperature", &min, 0.0);
     assert_converges("case 900FF winter peak zone temperature", &peak, 0.0);
     assert_converges("case 900FF winter mean zone temperature", &mean, 0.0);
+}
+
+fn assert_fast_free_float_converges(fixture: &str, start_time: &str, label: &str) {
+    let template = template_toml(fixture);
+    let mut peak = [0.0_f64; 4];
+    let mut min = [0.0_f64; 4];
+    let mut mean = [0.0_f64; 4];
+    for (i, dt) in [3600_u64, 900, 300, 60].iter().enumerate() {
+        let response = run_window_with_profile(&template, start_time, *dt, PhysicsProfile::Fast);
+        peak[i] = response.peak_temp_c;
+        min[i] = response.min_temp_c;
+        mean[i] = response.mean_temp_c;
+    }
+    assert_converges(&format!("fast {label} peak zone temperature"), &peak, 0.0);
+    assert_converges(&format!("fast {label} minimum zone temperature"), &min, 0.0);
+    assert_converges(&format!("fast {label} mean zone temperature"), &mean, 0.0);
+}
+
+#[test]
+fn fast_winter_fortnight_converges_over_the_sweep() {
+    assert_fast_free_float_converges("600ff", WINTER_START, "winter");
+}
+
+#[test]
+fn fast_summer_fortnight_converges_over_the_sweep() {
+    assert_fast_free_float_converges("600ff", SUMMER_START, "summer");
+}
+
+#[test]
+fn fast_case_900ff_winter_temperatures_converge_over_the_sweep() {
+    assert_fast_free_float_converges("900ff", WINTER_START, "case 900FF winter");
+}
+
+#[test]
+fn fast_case_600_heating_and_cooling_energy_converge_over_the_sweep() {
+    sweep_conditioned_energy_fast("600", WINTER_START, "heating energy", |r| r.heating_kwh);
+    sweep_conditioned_energy_fast("600", SUMMER_START, "cooling energy", |r| r.cooling_kwh);
+}
+
+#[test]
+fn fast_case_640_heating_energy_converges_over_the_sweep() {
+    sweep_conditioned_energy_fast("640", WINTER_START, "heating energy", |r| r.heating_kwh);
+}
+
+#[test]
+fn fast_case_900_heating_and_cooling_energy_converge_over_the_sweep() {
+    sweep_conditioned_energy_fast("900", WINTER_START, "heating energy", |r| r.heating_kwh);
+    sweep_conditioned_energy_fast("900", SUMMER_START, "cooling energy", |r| r.cooling_kwh);
+}
+
+#[test]
+fn fast_case_920_heating_energy_converges_over_the_sweep() {
+    sweep_conditioned_energy_fast("920", WINTER_START, "heating energy", |r| r.heating_kwh);
 }
