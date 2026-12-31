@@ -1819,6 +1819,18 @@ fn kiva_ground_counters_stay_zero_without_kiva_ground_work() {
 
 #[cfg(feature = "profiling")]
 #[test]
+fn kiva_ground_counters_exclude_construction_driver_solves() {
+    let (solver, _env) = build_cross_source_kiva_solver(false, true);
+
+    assert_eq!(
+        solver.kiva_ground_counters(),
+        KivaGroundCounters::default(),
+        "initialization must not offset the per-step work counters"
+    );
+}
+
+#[cfg(feature = "profiling")]
+#[test]
 fn kiva_ground_counters_track_single_domain_steps_and_reset() {
     let (mut solver, env, _info) = build_solver(
         InterfacePath::DirectZone,

@@ -3,11 +3,13 @@
 //! Gated out entirely without the feature: the summary fields and the phase
 //! clock they assert on only exist under `-F profiling`.
 //!
-//! Every fixture-driven test here steps "the cz2a fixture": the
+//! Most fixture-driven tests here step "the cz2a fixture": the
 //! `tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/` inputs (`building.xml`,
 //! `schedule.csv`) with the shared canonical weather,
 //! `data/examples/USA_CO_Denver.epw`, at their config start
-//! `2023-01-01T00:00:00-07:00`, no warm-up, no report configured.
+//! `2023-01-01T00:00:00-07:00`, no warm-up, no report configured. The
+//! two-slab Kiva ground counter test steps the committed ResStock 2025.1
+//! `bldg0000022` fixture with its matching weather file.
 #![cfg(feature = "profiling")]
 
 use hares_core::DwellingSettings;
@@ -17,7 +19,7 @@ use std::time::Duration as StdDuration;
 
 use chrono::Duration;
 use hares_control::DispatchRequest;
-use hares_core::{Actor, Dwelling, DwellingConfig};
+use hares_core::{Actor, Dwelling, DwellingConfig, StepResult};
 use hares_input::SimulationConfig;
 use hares_types::{EnvironmentState, TelemetryField};
 
@@ -64,6 +66,37 @@ fn load_cz2a_fixture() -> Dwelling {
     };
 
     Dwelling::from_config(config).expect("fixture dwelling must load")
+}
+
+fn project_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+/// Loads the committed two-slab ResStock fixture (a garage slab plus a
+/// conditioned-space slab) for 24 hourly January steps with no warm-up and
+/// no reports.
+fn load_two_slab_resstock_fixture() -> Dwelling {
+    let root = project_root();
+    let fixture = root.join("tests/fixtures/resstock/2025.1/bldg0000022");
+    let weather = root.join("tests/fixtures/resstock/2025.1/weather/G2600350_2018.csv");
+    let sim_toml = r#"
+start_time = "2018-01-01T00:00:00-05:00"
+duration = 86400
+time_res = 3600
+master_seed = 0
+warmup = "disabled"
+"#;
+    let sim_config = SimulationConfig::from_toml(sim_toml)
+        .expect("two-slab fixture simulation config must parse");
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("home.xml")),
+        schedule: Some(InputSource::Path(fixture.join("in.schedules.csv"))),
+        weather: WeatherInput::Path(weather),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 22, None),
+        zone_manifest: None,
+    };
+    Dwelling::from_config(config).expect("two-slab fixture dwelling must load")
 }
 
 /// The cz2a fixture with one Parquet report at verbosity 2, streamed to
@@ -115,6 +148,57 @@ fn load_cz2a_fixture_with_parquet(path: &std::path::Path) -> Dwelling {
     };
 
     Dwelling::from_config(config).expect("fixture dwelling must load")
+}
+
+/// Through the real `Dwelling` entry point, the assembled two-slab fixture
+/// advances both Kiva domains each step, captures no rollback backups, and
+/// re-solves the coupled drivers only on steps whose referenced inputs
+/// changed.
+#[test]
+fn kiva_ground_counters_track_two_slab_dwelling_steps() {
+    const STEPS: usize = 24;
+    let mut dwelling = load_two_slab_resstock_fixture();
+    let mut step_result = StepResult::default();
+    let mut heating_active = false;
+    for step in 0..STEPS {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("two-slab fixture step {step} must succeed: {err:?}"));
+        assert!(
+            !step_result.zone_temperatures_c.is_empty()
+                && step_result
+                    .zone_temperatures_c
+                    .iter()
+                    .all(|(_, temp_c)| temp_c.is_finite()),
+            "step {step} must report finite zone temperatures"
+        );
+        heating_active |= step_result.hvac_heating_w > 0.0;
+    }
+
+    let counters = dwelling.thermal_solver().kiva_ground_counters();
+    // Both slabs advance every step and two-phase prepare/commit stepping
+    // captures no rollback backups. The environment-half solve is the only
+    // coupled-driver re-solve on an unchanged step; port and buoyancy changes
+    // that leave every referenced column bitwise unchanged skip the follow-up
+    // refreshes, holding the assembled dwelling at one refresh per step.
+    assert_eq!(counters.domain_advances, STEPS * 2);
+    assert_eq!(counters.coupled_driver_refreshes, STEPS);
+    assert_eq!(counters.backup_captures, 0);
+    assert_eq!(counters.backup_domain_copies, 0);
+
+    // The January fixture runs real heating loads and keeps the integrated
+    // thermal balance closed at rounding scale.
+    assert!(heating_active, "January heating must run during the window");
+    let closure = &dwelling.health().energy_closure;
+    assert!(
+        closure.system.tolerance_gross_wh > 0.0,
+        "the energy closure must carry a live tolerance gross"
+    );
+    assert!(
+        closure.system.residual_wh.abs() < 1e-6,
+        "the integrated thermal balance must close at rounding scale, got {} Wh",
+        closure.system.residual_wh
+    );
 }
 
 /// The phases are differences of the same `Instant` readings that bound the

@@ -2293,8 +2293,9 @@ impl ThermalSolver {
     /// advances, coupled Kiva driver temperature re-solves, and rollback
     /// backup captures (with the domains copied per capture). A failed step
     /// commits no domain advances, and two-phase prepare/commit stepping
-    /// captures no rollback backups. Available only to unit tests and
-    /// `profiling` builds; the default release layout carries no counters.
+    /// captures no rollback backups. Construction-time initialization solves
+    /// are excluded. Available only to unit tests and `profiling` builds; the
+    /// default release layout carries no counters.
     #[cfg(any(test, feature = "profiling"))]
     #[must_use]
     pub fn kiva_ground_counters(&self) -> KivaGroundCounters {
@@ -3907,6 +3908,11 @@ impl ThermalSolver {
             pressure_pa: interior_exchange_state.window_environment().0,
             window_humidity: interior_exchange_state.window_environment().1.to_vec(),
         };
+        // Interior-LWR initialization may solve the coupled Kiva drivers to
+        // seed surface temperatures. Those construction solves are not
+        // per-step work and must not offset the runtime counters.
+        #[cfg(any(test, feature = "profiling"))]
+        ground_system.reset_kiva_ground_counters();
         Ok(Self {
             aggregate_conditioned_zones,
             model,
@@ -4575,6 +4581,7 @@ impl ThermalSolver {
             }
         }
         self.ensure_coupling_buffer_capacities();
+        self.ground_system.ensure_restore_scratch_capacities();
         let n_states = self.x.len();
         let n_inputs = self.last_u.len();
         let ideal_zone_count = self.zone_solve_indices.len();

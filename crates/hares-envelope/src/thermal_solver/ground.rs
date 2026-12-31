@@ -754,6 +754,15 @@ impl GroundSystem {
         Ok(())
     }
 
+    /// Reserve the per-step prepared-token capacity that cloning an empty
+    /// `Vec` drops, so the first advance after a restore does not grow it.
+    pub(crate) fn ensure_restore_scratch_capacities(&mut self) {
+        if self.prepared_advances.capacity() < self.domains.len() {
+            self.prepared_advances
+                .reserve_exact(self.domains.len() - self.prepared_advances.len());
+        }
+    }
+
     /// Restore ground domain states from a snapshot already validated by
     /// [`Self::validate_snapshot_states`].
     ///
