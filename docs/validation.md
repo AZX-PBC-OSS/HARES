@@ -577,3 +577,6 @@ cargo test
 # All Python tests
 uv run pytest
 ```
+
+The external EnergyPlus speed and memory benchmark is separate from validation
+and opt-in; see [External EnergyPlus Runtime and Memory Benchmark](eplus-benchmark.md).
