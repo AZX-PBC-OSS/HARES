@@ -1919,10 +1919,10 @@ fn kiva_ground_counters_track_two_domain_cross_source_steps_and_reset() {
     let after = solver.kiva_ground_counters();
     // Per-step work on the two-slab cross-source fixture: both domains
     // advance every step, the environment-half solve refreshes the coupled
-    // drivers once on the prepare miss, and the post-port and post-buoyancy
-    // refresh sites skip because the blank ports and inactive buoyancy leave
-    // every coupled refresh column bitwise unchanged (the integrate build
-    // adopts the coherent environment-half capture).
+    // drivers once on the prepare miss, and the post-port and post-projection
+    // refresh sites skip because the blank ports and inactive interior
+    // convection leave every coupled refresh column bitwise unchanged (the
+    // integrate build adopts the coherent environment-half capture).
     assert_eq!(
         after.domain_advances,
         2 * STEPS,

@@ -508,9 +508,9 @@ the coupled driver temperatures are solved once for the complete environment
 half (outdoor, solar, and exterior longwave inputs) before the environment
 input capture, so the captured vector
 carries driver columns consistent with its referenced inputs. After interior
-longwave, port application, a floor-buoyancy projection, an incremental port
-refresh, or a late-arrival delta, the coupled drivers are re-solved only when
-a changed input column is referenced by an interface's `cross_sources` or
+longwave, port application, an interior-exchange projection, an incremental
+port refresh, or a late-arrival delta, the coupled drivers are re-solved only
+when a changed input column is referenced by an interface's `cross_sources` or
 non-Kiva `temp_from_ext` terms, or when a driver input column itself changed;
 a non-finite referenced value still forces the solve and its fail-closed
 check. Skipped input-build and prepared-port refreshes mirror the
@@ -919,12 +919,12 @@ opposite-mode demand from a neighboring zone does not become capacity for
 the active design day. Doorway mixing uses the assembly-resolved
 `DoorwayConfig::sizing_open_fraction` rather than the
 runtime schedule, and cooling adds each zone's own sensible internal gain.
-Floor buoyancy follows the same projection paths as the scalar design day.
+Interior exchange follows the same projection paths as the scalar design day.
 Each design-day timestep resets every ground input column to the design
-outdoor temperature before solving; the coupled Kiva driver refresh in the
-floor-buoyancy path is then that timestep's only coupled solve (not a
-duplicate of an earlier refresh), so it runs once per timestep when
-floor-buoyancy surfaces and cross-surface sources are configured.
+outdoor temperature before solving; the coupled Kiva driver refresh after the
+design-day interior projection is then that timestep's only coupled solve (not
+a duplicate of an earlier refresh), so it runs once per timestep when an
+interior projection and cross-surface sources are configured.
 
 ### EnvelopeComponentGains
 

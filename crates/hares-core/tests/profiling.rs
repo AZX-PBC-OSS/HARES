@@ -176,7 +176,7 @@ fn kiva_ground_counters_track_two_slab_dwelling_steps() {
 
     let counters = dwelling.thermal_solver().kiva_ground_counters();
     // Both slabs advance every step. The environment-half solve is the only
-    // coupled-driver re-solve on an unchanged step; port and buoyancy changes
+    // coupled-driver re-solve on an unchanged step; port and projection changes
     // that leave every referenced column bitwise unchanged skip the follow-up
     // refreshes, holding the assembled dwelling at one refresh per step.
     assert_eq!(counters.domain_advances, STEPS * 2);
