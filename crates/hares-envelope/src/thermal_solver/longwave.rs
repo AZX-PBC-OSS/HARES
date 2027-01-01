@@ -502,6 +502,43 @@ fn bracket_straddles_zero(residual_a: f64, residual_b: f64) -> bool {
     opposite_signs | (residual_a == 0.0) | (residual_b == 0.0)
 }
 
+/// Exact-balance samples already evaluated by the local fast path, keyed by
+/// their `y` bits. The early-certified continuation reuses them so its
+/// trajectory matches the full-bracket kernel without recomputing points the
+/// caller already evaluated.
+#[derive(Debug, Clone, Copy, Default)]
+struct SkinSampleCache {
+    first: Option<(u64, SkinBalancePoint)>,
+    second: Option<(u64, SkinBalancePoint)>,
+}
+
+impl SkinSampleCache {
+    #[inline(always)]
+    fn record(&mut self, y: f64, point: SkinBalancePoint) {
+        let entry = Some((y.to_bits(), point));
+        if self.first.is_none() {
+            self.first = entry;
+        } else {
+            self.second = entry;
+        }
+    }
+
+    #[inline(always)]
+    fn lookup(&self, y_bits: u64) -> Option<SkinBalancePoint> {
+        if let Some((bits, point)) = self.first
+            && bits == y_bits
+        {
+            return Some(point);
+        }
+        if let Some((bits, point)) = self.second
+            && bits == y_bits
+        {
+            return Some(point);
+        }
+        None
+    }
+}
+
 /// Damping conductance `-dF_injected/dT_node` [W/K] of the eliminated-skin
 /// flux at the solved skin temperature, recovered from the residual derivative
 /// with respect to the cube-root coordinate (no extra balance evaluation).
@@ -615,7 +652,8 @@ fn try_local_tolerance_bracket(
 
 /// Exact monotonic local certified Newton fast path over the signed cube-root
 /// skin coordinate. Returns `None` whenever the local attempts cannot certify
-/// promptly, leaving the full bracketed kernel to run.
+/// promptly, leaving the early-certified continuation and full bracketed kernel
+/// to run.
 #[inline(always)]
 fn try_local_skin_certified_solve(
     balance: &SkinBalance,
@@ -623,6 +661,7 @@ fn try_local_skin_certified_solve(
     y_guess: f64,
     cached_guess_point: Option<SkinBalancePoint>,
     guess_sample_out: &mut Option<SkinBalancePoint>,
+    samples_out: &mut SkinSampleCache,
     iterations: &mut u32,
 ) -> Option<SkinSolveOutcome> {
     let SkinSolveBounds {
@@ -666,6 +705,7 @@ fn try_local_skin_certified_solve(
     }
     *iterations += 1;
     let f_next = balance.sample(next_y);
+    samples_out.record(next_y, f_next);
     if !f_next.residual.is_finite() {
         return None;
     }
@@ -728,6 +768,7 @@ fn try_local_skin_certified_solve(
     }
     *iterations += 1;
     let f_next2 = balance.sample(next2_y);
+    samples_out.record(next2_y, f_next2);
     if !f_next2.residual.is_finite() {
         return None;
     }
@@ -843,7 +884,9 @@ fn full_bracket_skin_solve<const NATURAL: bool>(
 }
 
 /// Solves the exterior-skin balance with the local certified fast path first,
-/// falling back to the full bracketed safeguarded-Newton kernel on any miss.
+/// then the early-certified Newton continuation that reuses the local
+/// samples and mirrors the full-bracket trajectory, and finally the full
+/// bracketed safeguarded-Newton kernel on any miss.
 #[inline(always)]
 fn solve_exterior_skin(
     balance: &SkinBalance,
@@ -853,6 +896,7 @@ fn solve_exterior_skin(
 ) -> Result<SkinSolveOutcome, hares_physics::scalar_solver::ScalarSolveError> {
     let mut iterations = 0u32;
     let mut guess_sample = None;
+    let mut local_samples = SkinSampleCache::default();
     let bounds = SkinSolveBounds {
         y_lo: step.skin_y_lo,
         y_hi: step.skin_y_hi,
@@ -864,8 +908,15 @@ fn solve_exterior_skin(
         y_guess,
         cached_guess_point,
         &mut guess_sample,
+        &mut local_samples,
         &mut iterations,
     ) {
+        return Ok(outcome);
+    }
+    if let Some(mut outcome) =
+        try_local_bracketed_newton::<false>(balance, step, y_guess, guess_sample, &local_samples)
+    {
+        outcome.iterations = outcome.iterations.saturating_add(iterations);
         return Ok(outcome);
     }
     full_bracket_skin_solve::<false>(balance, step, y_guess, guess_sample, iterations)
@@ -2949,7 +3000,7 @@ impl SkinBalance {
 /// every iteration; returning `None` defers to the full-bracket kernel.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn certify_skin_solve(
+fn certify_skin_solve<const NATURAL: bool>(
     balance: &SkinBalance,
     step: &SkinStepEnv,
     x: f64,
@@ -2969,21 +3020,24 @@ fn certify_skin_solve(
     if !(cert_x > lo && cert_x < hi) {
         return None;
     }
-    let f_cert = balance.natural_residual(cert_x);
+    let f_cert = if NATURAL {
+        balance.natural_sample(cert_x)
+    } else {
+        balance.sample(cert_x)
+    };
     if !f_cert.residual.is_finite() {
         return None;
     }
     if f_cert.residual == 0.0 {
-        let point = balance.natural_sample(cert_x);
         return Some(SkinSolveOutcome {
             root: cert_x,
             iterations,
             bracket_width_k: 0.0,
             residual: 0.0,
-            t_surface_c: point.t_surface_c,
-            injected_w: point.qd_total_w * balance.rad_frac,
-            q_lw_w: point.q_lw_w,
-            point,
+            t_surface_c: f_cert.t_surface_c,
+            injected_w: f_cert.qd_total_w * balance.rad_frac,
+            q_lw_w: f_cert.q_lw_w,
+            point: f_cert,
             #[cfg(feature = "observe")]
             used_full_bracket: false,
         });
@@ -3001,11 +3055,7 @@ fn certify_skin_solve(
     } else {
         f_cert.residual.abs() > f_x.residual.abs()
     };
-    let (root, point) = if choose_x {
-        (x, f_x)
-    } else {
-        (cert_x, balance.natural_sample(cert_x))
-    };
+    let (root, point) = if choose_x { (x, f_x) } else { (cert_x, f_cert) };
     Some(SkinSolveOutcome {
         root,
         iterations,
@@ -3024,15 +3074,21 @@ fn certify_skin_solve(
 /// more than the two local fast-path iterations before it can certify.
 ///
 /// This mirrors the full-bracket safeguarded-Newton early-certification path
-/// on the plain Newton/certification sequence, without evaluating the broad
-/// bracket endpoints. It returns `None` whenever the trajectory leaves that
-/// sequence or certification cannot close, so callers fall back to the
-/// full-bracket kernel and preserve the same result bits.
+/// on the plain Newton/certification sequence, evaluating only the lower
+/// bracket endpoint to establish the bracket side while skipping the upper
+/// endpoint and reusing the exact-balance samples the local fast path already
+/// evaluated. It returns `None` whenever the trajectory leaves that sequence
+/// or certification cannot close, so callers fall back to the full-bracket
+/// kernel and preserve the same result bits. Runtime eliminated skin passes
+/// forced convection (`NATURAL = false`); synthetic design-day runs use the
+/// unforced natural-convection evaluation (`NATURAL = true`).
 #[inline(never)]
-fn try_local_bracketed_newton(
+fn try_local_bracketed_newton<const NATURAL: bool>(
     balance: &SkinBalance,
     step: &SkinStepEnv,
     y_guess: f64,
+    initial_guess_sample: Option<SkinBalancePoint>,
+    cached_samples: &SkinSampleCache,
 ) -> Option<SkinSolveOutcome> {
     let x_tol = step.skin_x_tol_y;
     let half_tol = 0.5 * x_tol;
@@ -3041,6 +3097,16 @@ fn try_local_bracketed_newton(
     if !(y_guess > lo && y_guess < hi) {
         return None;
     }
+    let f_lo = if NATURAL {
+        balance.natural_residual(lo)
+    } else {
+        balance.residual(lo)
+    };
+    if !f_lo.residual.is_finite() || f_lo.residual == 0.0 {
+        return None;
+    }
+    let lo_negative = f_lo.residual < 0.0;
+    let guess_bits = y_guess.to_bits();
     let mut x = y_guess;
     let mut prev_step = f64::INFINITY;
     let mut prev_prev_step = f64::INFINITY;
@@ -3052,7 +3118,21 @@ fn try_local_bracketed_newton(
     // reproduces the full kernel exactly.
     for _ in 0..10 {
         loop_iterations = loop_iterations.saturating_add(1);
-        let f_x = balance.natural_sample(x);
+        let x_bits = x.to_bits();
+        let f_x = if x_bits == guess_bits
+            && let Some(cached) = initial_guess_sample
+        {
+            cached
+        } else if let Some(cached) = cached_samples.lookup(x_bits) {
+            cached
+        } else if NATURAL {
+            balance.natural_sample(x)
+        } else {
+            balance.sample(x)
+        };
+        if !f_x.residual.is_finite() {
+            return None;
+        }
         if f_x.residual == 0.0 {
             return Some(SkinSolveOutcome {
                 root: x,
@@ -3067,28 +3147,33 @@ fn try_local_bracketed_newton(
                 used_full_bracket: false,
             });
         }
-        let updated_lo = f_x.residual < 0.0;
+        let updated_lo = (f_x.residual < 0.0) == lo_negative;
         if updated_lo {
             lo = x;
         } else {
             hi = x;
         }
         let width = hi - lo;
-        if width <= x_tol {
+        if width <= x_tol || hi <= lo.next_up() {
             // The full kernel would bracket these two iterates directly; leave
             // that uncommon early stop to it.
             return None;
         }
-        let delta = f_x.residual / f_x.derivative;
+        let delta = if f_x.derivative.is_finite() && f_x.derivative != 0.0 {
+            f_x.residual / f_x.derivative
+        } else {
+            f64::NAN
+        };
         if delta == 0.0 {
             return None;
         }
         let abs_step = delta.abs();
-        let points_inward = if updated_lo {
-            delta <= 0.0
-        } else {
-            delta >= 0.0
-        };
+        let points_inward = delta.is_finite()
+            && if updated_lo {
+                delta <= 0.0
+            } else {
+                delta >= 0.0
+            };
         if abs_step > 0.5 * prev_prev_step {
             slow_steps += 1;
         } else {
@@ -3100,7 +3185,7 @@ fn try_local_bracketed_newton(
             linear_steps = 0;
         }
         if points_inward && abs_step <= half_tol {
-            return certify_skin_solve(
+            return certify_skin_solve::<NATURAL>(
                 balance,
                 step,
                 x,
@@ -3136,7 +3221,13 @@ fn solve_design_day_skin(
     step: &SkinStepEnv,
     y_guess: f64,
 ) -> Result<SkinSolveOutcome, hares_physics::scalar_solver::ScalarSolveError> {
-    if let Some(outcome) = try_local_bracketed_newton(balance, step, y_guess) {
+    if let Some(outcome) = try_local_bracketed_newton::<true>(
+        balance,
+        step,
+        y_guess,
+        None,
+        &SkinSampleCache::default(),
+    ) {
         return Ok(outcome);
     }
     full_bracket_skin_solve::<true>(balance, step, y_guess, None, 0)
@@ -6486,6 +6577,170 @@ mod tests {
         assert!(
             subscriber.count() > 0,
             "with DEBUG enabled the changed zone temperature must emit the lag event"
+        );
+    }
+
+    /// The early-certified continuation reuses the local fast path's exact
+    /// balance samples and reproduces the full-bracket kernel's root, fluxes,
+    /// residual, derivative, bracket width, and iteration count bit for bit on
+    /// warm starts that need more than the two local Newton attempts.
+    #[test]
+    fn skin_continuation_reuses_local_samples_and_matches_full_bracket_bits() {
+        use crate::thermal_solver::{BoundaryCategory, ExteriorSurfaceInfo};
+
+        let info = ExteriorSurfaceInfo {
+            surface_id: 200,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.9,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.5,
+            rad_res_k_w: 0.05,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: 12.0 / 0.03,
+            absorptance: 0.8,
+            boundary_category: Some(BoundaryCategory::Wall),
+            u_factor_w_m2_k: 0.0,
+            h_out_w_m2_k: 1.0 / 0.03,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, false, 0.0, None);
+        let mut compared = 0usize;
+        for (t_ext, t_sky, t_node, wind_speed, solar_w, warm_offset) in [
+            (-15.0, -30.0, 21.0, 3.5, 250.0, 5.0),
+            (-15.0, -30.0, 21.0, 3.5, 250.0, 25.0),
+            (35.0, 15.0, 25.0, 2.0, 600.0, -4.0),
+            (5.0, -10.0, 20.0, 0.0, 0.0, 3.0),
+        ] {
+            let t_air_k4 = fourth_power(t_ext + CELSIUS_TO_KELVIN);
+            let t_sky_eff_k4 = fourth_power(t_sky + CELSIUS_TO_KELVIN);
+            let forced_smooth_h = prep.live_forced_h(wind_speed, 180.0);
+            let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+            let h_lwr_inj = prep.e_factor
+                * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_sky_eff_k4);
+            let t_surf_init = info.rad_frac * t_node + (1.0 - info.rad_frac) * t_ext;
+            let balance = SkinBalance {
+                h_lwr_inj,
+                e_factor: prep.e_factor,
+                solar_w,
+                rad_frac: info.rad_frac,
+                rad_res_k_w: info.rad_res_k_w,
+                area_m2: info.area_m2,
+                g_base: prep.baseline_conductance_w_k,
+                air_temp_c: t_ext,
+                t_surf_init,
+                convection,
+            };
+            let skin_y_lo = libm::cbrt(SKIN_SOLVE_MIN_TEMP_C - t_ext);
+            let skin_y_hi = libm::cbrt(SKIN_SOLVE_MAX_TEMP_C - t_ext);
+            let skin_max_abs_y = skin_y_lo.abs().max(skin_y_hi.abs());
+            let skin_max_slope = 3.0 * skin_max_abs_y * skin_max_abs_y;
+            let step = SkinStepEnv {
+                t_ext_c: t_ext,
+                t_sky_valid: true,
+                t_air_k4,
+                t_sky_eff_k4,
+                wind_speed_m_s: wind_speed,
+                wind_dir_deg: 180.0,
+                skin_y_lo,
+                skin_y_hi,
+                skin_x_tol_y: SKIN_SOLVE_X_TOL_K / (2.0 * skin_max_slope),
+                skin_max_slope,
+            };
+            let delta_warm = t_surf_init + warm_offset - t_ext;
+            let y_guess = if delta_warm == 0.0 {
+                delta_warm
+            } else {
+                libm::cbrt(delta_warm)
+            };
+            let bounds = SkinSolveBounds {
+                y_lo: skin_y_lo,
+                y_hi: skin_y_hi,
+                x_tol_k: SKIN_SOLVE_X_TOL_K,
+            };
+            let mut local_iterations = 0u32;
+            let mut guess_sample = None;
+            let mut local_samples = SkinSampleCache::default();
+            let local = try_local_skin_certified_solve(
+                &balance,
+                bounds,
+                y_guess,
+                None,
+                &mut guess_sample,
+                &mut local_samples,
+                &mut local_iterations,
+            );
+            if local.is_some() {
+                continue;
+            }
+            let full = full_bracket_skin_solve::<false>(
+                &balance,
+                &step,
+                y_guess,
+                guess_sample,
+                local_iterations,
+            )
+            .expect("well-posed skin balance certifies on the full bracket");
+            if let Some(mut continued) = try_local_bracketed_newton::<false>(
+                &balance,
+                &step,
+                y_guess,
+                guess_sample,
+                &local_samples,
+            ) {
+                continued.iterations = continued.iterations.saturating_add(local_iterations);
+                assert_eq!(continued.root.to_bits(), full.root.to_bits());
+                assert_eq!(
+                    continued.bracket_width_k.to_bits(),
+                    full.bracket_width_k.to_bits()
+                );
+                assert_eq!(continued.residual.to_bits(), full.residual.to_bits());
+                assert_eq!(continued.t_surface_c.to_bits(), full.t_surface_c.to_bits());
+                assert_eq!(continued.injected_w.to_bits(), full.injected_w.to_bits());
+                assert_eq!(continued.q_lw_w.to_bits(), full.q_lw_w.to_bits());
+                assert_eq!(
+                    continued.point.residual.to_bits(),
+                    full.point.residual.to_bits()
+                );
+                assert_eq!(
+                    continued.point.derivative.to_bits(),
+                    full.point.derivative.to_bits()
+                );
+                assert_eq!(
+                    continued.point.q_lw_w.to_bits(),
+                    full.point.q_lw_w.to_bits()
+                );
+                assert_eq!(
+                    continued.point.t_surface_c.to_bits(),
+                    full.point.t_surface_c.to_bits()
+                );
+                assert_eq!(
+                    continued.point.qd_total_w.to_bits(),
+                    full.point.qd_total_w.to_bits()
+                );
+                assert_eq!(continued.iterations, full.iterations);
+                compared += 1;
+            }
+
+            let entry = solve_exterior_skin(&balance, &step, y_guess, None)
+                .expect("well-posed skin balance certifies through the entry point");
+            assert_eq!(entry.root.to_bits(), full.root.to_bits());
+            assert_eq!(
+                entry.bracket_width_k.to_bits(),
+                full.bracket_width_k.to_bits()
+            );
+            assert_eq!(entry.residual.to_bits(), full.residual.to_bits());
+            assert_eq!(entry.t_surface_c.to_bits(), full.t_surface_c.to_bits());
+            assert_eq!(entry.injected_w.to_bits(), full.injected_w.to_bits());
+            assert_eq!(entry.q_lw_w.to_bits(), full.q_lw_w.to_bits());
+            assert_eq!(entry.iterations, full.iterations);
+        }
+        assert!(
+            compared > 0,
+            "at least one local-miss warm start must exercise the continuation"
         );
     }
 
