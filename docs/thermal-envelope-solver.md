@@ -513,8 +513,9 @@ refresh, or a late-arrival delta, the coupled drivers are re-solved only when
 a changed input column is referenced by an interface's `cross_sources` or
 non-Kiva `temp_from_ext` terms, or when a driver input column itself changed;
 a non-finite referenced value still forces the solve and its fail-closed
-check. Skipped refreshes mirror the already-solved driver columns into the
-cached ground-temperature registry. The equal-and-opposite exterior-face
+check. Skipped input-build and prepared-port refreshes mirror the
+already-solved driver columns into the cached ground-temperature registry.
+The equal-and-opposite exterior-face
 flux advances the domain by the
 exact step `dt_s` only on a committed integrate.
 

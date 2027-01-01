@@ -510,8 +510,8 @@ impl GroundSystem {
         self.counters
     }
 
-    /// Zero every Kiva ground work counter. Called from the solver's
-    /// assembly-time reference reset beside the ideal-capacity counters.
+    /// Zero every Kiva ground work counter after construction and from the
+    /// solver's assembly-time reference reset beside the ideal-capacity counters.
     #[cfg(any(test, feature = "profiling"))]
     pub(crate) fn reset_kiva_ground_counters(&mut self) {
         self.counters = KivaGroundCounters::default();
