@@ -1604,9 +1604,9 @@ the references' differing scopes.
   face is in the same film class and was not probed) and do not
   establish it; the record's residual stays open with its cause
   unestablished. The BESTEST movement the geometric rule carries is
-  attributed in `tests/bestest/mod.rs`'s `drift_baseline` re-measurement
-  note (600 heating toward the band floor, 600FF peak and 900FF min
-  toward their ceilings).
+  recorded in the exact-T^4 interior-longwave measurement table in
+  `docs/PHYSICS_DECISIONS.md` (600 heating toward the band floor, 600FF
+  peak and 900FF min toward their ceilings).
 - **Pinning tests:**
   `crates/hares-physics/src/film_coefficients.rs`
   (`the_attic_floor_s_frozen_films_are_the_ashrae_simple_horizontal_values`
@@ -3808,7 +3808,7 @@ the references' differing scopes.
   (`infiltration_coupling_spreads_the_input_column_response_and_snapshots`),
   `tests/structural_envelope_oracle.rs`
   (`beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness`),
-  `tests/bestest/mod.rs` (`zero_ulp_pin` and `drift_baseline`), and
+  `tests/bestest/mod.rs` (`zero_ulp_pin`), and
   `frame_golden compare-all` (default and `-F dst`).
 
 ---

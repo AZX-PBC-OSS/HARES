@@ -334,13 +334,35 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   steps. Re-measured on that contract, Case 195, 600, 650, 900, 920, and 950
   annual loads, the Case 600FF and 900FF temperatures, and all 15 evaluated
   Annex A3 rows are inside their unchanged bands; Case 600 and Case 900 heating
-  and the Case 900FF minimum moved inside their Annex B8 bands, while Case 640
-  heating energy remains 2747.274 kWh against the unchanged 2682 kWh ceiling
-  (+65.274 kWh), keeping the heating disposition open. No band, tolerance,
-  fixture U-factor or SHGC, timestep, or schema version changed
+  and the Case 900FF minimum moved inside their Annex B8 bands, while at that
+  measurement Case 640 heating energy was 2747.274 kWh against the unchanged
+  2682 kWh ceiling (+65.274 kWh). The Case 640 morning recovery ramp below
+  subsequently brings it inside the band. No band, tolerance, fixture U-factor
+  or SHGC, timestep, or schema version changed at that step
   (`CHECKPOINT_VERSION` 44 at that measurement; later advanced to the final
   release schema 45 by the physics-profile change above,
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11, `ENVELOPE_VERSION` 4).
+
+- Added: synthetic dwelling `[setpoints]` tables accept
+  `heating_ramp_hours` to ramp a declared hour's heating setpoint linearly
+  from the previous hour's endpoint to that hour's endpoint, resolving each
+  step against its end time through a per-step canonical `heating_setpoint`
+  schedule column. The declaration requires the 24-element
+  `heating_schedule_c`, rejects duplicate or out-of-range hours, disabled
+  endpoints, and timesteps coarser than one hour, and corrects the start-hour
+  building profile value so a run beginning inside the ramp starts on the
+  ramp. `Ideal HVAC` consumes the canonical heating and cooling setpoint
+  schedule columns like the standard equipment classes, and replacing a
+  daily-profile setpoint source with a schedule column clears the profile's
+  companion hour-0 constant.
+
+- Changed: `tests/fixtures/bestest/640.toml` steps at 900 s and declares the
+  ASHRAE 140 Section 7.2.2.1.4 linear 07:00-08:00 setback recovery ramp.
+  Case 640 annual heating energy is 2676.354 kWh inside the unchanged Annex
+  B8 [2403, 2682] kWh band, every active BESTEST metric sits inside its
+  unchanged band, and the out-of-band `drift_baseline` bypass is retired.
+  The declared Fast profile-validation envelope was re-measured against the
+  updated Corpus A fixture.
 
 - Added: the opt-in additive combination for unbalanced scheduled ventilation.
   A synthetic `[ventilation]` table accepts `combination = "quadrature"` (the

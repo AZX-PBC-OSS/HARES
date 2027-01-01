@@ -363,19 +363,24 @@ fn case_640_ramps_heating_setpoint_linearly_across_morning_recovery_hour() {
 fn assert_case_640_recovery_start(start_time: &str, simulation_extra: &str) {
     let case = active_case("640");
     let original = std::fs::read_to_string(case.fixture_path()).expect("Case 640 fixture reads");
+    let start_marker = "start_time = \"2023-01-01T00:00:00-07:00\"";
+    let duration_marker = "duration = 31536000";
+    let epw_marker = "../../../data/examples/USA_CO_Denver.epw";
+    for marker in [start_marker, duration_marker, epw_marker] {
+        assert_eq!(
+            original.matches(marker).count(),
+            1,
+            "Case 640 fixture must carry '{marker}' exactly once to rewrite the short \
+             recovery-start fixture"
+        );
+    }
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let epw = root.join("data/examples/USA_CO_Denver.epw");
     let short_run = format!("duration = 3600\nwarmup = \"disabled\"\n{simulation_extra}");
     let fixture = original
-        .replace(
-            "start_time = \"2023-01-01T00:00:00-07:00\"",
-            &format!("start_time = \"{start_time}\""),
-        )
-        .replace("duration = 31536000", &short_run)
-        .replace(
-            "../../../data/examples/USA_CO_Denver.epw",
-            &epw.display().to_string(),
-        );
+        .replacen(start_marker, &format!("start_time = \"{start_time}\""), 1)
+        .replacen(duration_marker, &short_run, 1)
+        .replacen(epw_marker, &epw.display().to_string(), 1);
     let dir = tempfile::tempdir().expect("temporary synthetic fixture directory");
     let path = dir.path().join("640.toml");
     std::fs::write(&path, fixture).expect("synthetic fixture writes");
