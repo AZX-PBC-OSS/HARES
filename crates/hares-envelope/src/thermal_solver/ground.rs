@@ -81,13 +81,6 @@ pub struct KivaGroundCounters {
     /// Complete coupled Kiva driver temperature re-solves (each re-solves
     /// every registered driver through the shared coupled system).
     pub coupled_driver_refreshes: usize,
-    /// Backup captures of every domain's committed state into rollback
-    /// buffers. Two-phase prepare/commit stepping needs no rollback backups,
-    /// so this stays zero.
-    pub backup_captures: usize,
-    /// Domains copied into the rollback buffers by backup captures. Stays zero
-    /// with two-phase prepare/commit stepping.
-    pub backup_domain_copies: usize,
 }
 
 /// Immutable post-construction lookup and weight tables shared by clones of a
@@ -155,7 +148,7 @@ impl Default for GroundSystem {
 
 /// Solver-owned Kiva ground runtime: domains, interface weights, preallocated
 /// flux and prepared-step scratch, and the last step's per-domain outcome.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct GroundSystem {
     domains: Vec<GroundDomain2D>,
     /// Shared immutable tables; `Arc` clone instead of deep-copying them.
@@ -170,6 +163,26 @@ pub(crate) struct GroundSystem {
     /// feature so the default release layout is unchanged.
     #[cfg(any(test, feature = "profiling"))]
     counters: KivaGroundCounters,
+}
+
+impl Clone for GroundSystem {
+    fn clone(&self) -> Self {
+        Self {
+            domains: self.domains.clone(),
+            shared: Arc::clone(&self.shared),
+            face_flux_w: self.face_flux_w.clone(),
+            // Prepared tokens live only inside one synchronous advance and are
+            // always committed or discarded before returning, so a clone starts
+            // with no staged tokens rather than duplicating one-shot scratch.
+            prepared_advances: Vec::new(),
+            last_outcomes: self.last_outcomes.clone(),
+            has_cross_surface_sources: self.has_cross_surface_sources,
+            coupled_temperatures_buf: self.coupled_temperatures_buf.clone(),
+            coupled_rhs_buf: self.coupled_rhs_buf.clone(),
+            #[cfg(any(test, feature = "profiling"))]
+            counters: self.counters,
+        }
+    }
 }
 
 impl GroundSystem {
@@ -417,7 +430,11 @@ impl GroundSystem {
     }
 
     /// Whether any coupled refresh column differs bitwise between `current`
-    /// and the `reference` vector that produced the last refresh.
+    /// and the environment-half `reference` vector captured by the prepare
+    /// build (`env_u`, or the stored fresh environment vector on a non-capture
+    /// path). The reference may predate a later prepare-phase refresh, so a
+    /// change after that refresh is still detected against the environment
+    /// half's vector.
     pub(crate) fn coupled_refresh_inputs_changed(
         &self,
         current: &DVector<f64>,
@@ -1532,6 +1549,200 @@ mod tests {
             "{actual:?} != {expected:?}"
         );
     }
+
+    #[test]
+    fn coupled_refresh_filtering_masks_columns_and_fails_closed() {
+        let shared = GroundSystemShared {
+            coupled_refresh_column_mask: vec![false, true, false, true],
+            coupled_refresh_columns: vec![1, 3],
+            ..GroundSystemShared::default()
+        };
+        let system = GroundSystem {
+            shared: Arc::new(shared),
+            ..GroundSystem::default()
+        };
+        assert!(!system.coupled_refresh_uses_column(0));
+        assert!(system.coupled_refresh_uses_column(1));
+        assert!(system.coupled_refresh_uses_column(3));
+        assert!(
+            !system.coupled_refresh_uses_column(9),
+            "a missing mask entry must report false rather than panicking"
+        );
+
+        let reference = DVector::from_vec(vec![1.0, 2.0, 3.0, 4.0]);
+        let same = DVector::from_vec(vec![9.0, 2.0, 9.0, 4.0]);
+        let drifted = DVector::from_vec(vec![1.0, 2.0, 3.0, 4.5]);
+        assert!(!system.coupled_refresh_inputs_changed(&same, &reference));
+        assert!(system.coupled_refresh_inputs_changed(&drifted, &reference));
+        assert!(
+            system.coupled_refresh_inputs_changed(&DVector::from_vec(vec![1.0, 2.0]), &reference),
+            "a current vector missing a refresh column must fail closed"
+        );
+        assert!(
+            system.coupled_refresh_inputs_changed(&reference, &DVector::from_vec(vec![1.0])),
+            "a reference vector missing a refresh column must fail closed"
+        );
+
+        let background = DVector::from_vec(vec![10.0, 20.0, 30.0, 40.0]);
+        let previous = background.clone();
+        let mut current = background.clone();
+        assert!(!system.port_delta_changes_coupled_refresh(&current, &previous, &background));
+        current[1] += 0.5;
+        assert!(system.port_delta_changes_coupled_refresh(&current, &previous, &background));
+        let mut non_finite_current = background.clone();
+        non_finite_current[3] = f64::NAN;
+        assert!(
+            system.port_delta_changes_coupled_refresh(&non_finite_current, &previous, &background),
+            "a non-finite referenced current value must fail closed"
+        );
+        let mut non_finite_background = background.clone();
+        non_finite_background[1] = f64::INFINITY;
+        assert!(
+            system.port_delta_changes_coupled_refresh(&previous, &previous, &non_finite_background),
+            "a non-finite referenced background value must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &DVector::from_vec(vec![1.0]),
+                &previous,
+                &background
+            ),
+            "a short current vector must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &previous,
+                &DVector::from_vec(vec![1.0]),
+                &background
+            ),
+            "a short previous vector must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &previous,
+                &previous,
+                &DVector::from_vec(vec![1.0])
+            ),
+            "a short background vector must fail closed"
+        );
+
+        let mut late_background = DVector::from_vec(vec![0.0, 0.0, 0.0, 0.0]);
+        let unreferenced_delta = DVector::from_vec(vec![2.0, 0.0, 3.0, 0.0]);
+        assert!(
+            !system.apply_late_delta_tracking_coupled_refresh(
+                &mut late_background,
+                &unreferenced_delta
+            ),
+            "an unreferenced late delta must not request a refresh"
+        );
+        let referenced_delta = DVector::from_vec(vec![0.0, 1.0, 0.0, 0.0]);
+        assert!(
+            system
+                .apply_late_delta_tracking_coupled_refresh(&mut late_background, &referenced_delta),
+            "a referenced late delta must request a refresh"
+        );
+        let non_finite_delta = DVector::from_vec(vec![0.0, 0.0, 0.0, f64::NAN]);
+        assert!(
+            system
+                .apply_late_delta_tracking_coupled_refresh(&mut late_background, &non_finite_delta),
+            "a non-finite late delta on a referenced column must fail closed"
+        );
+    }
+
+    #[test]
+    fn coupled_driver_refresh_fails_closed_on_missing_and_out_of_range_inputs() {
+        let driver = GroundDriver::kiva_interface(0, FoundationFace::Floor);
+        let make_system = |reconstruction: Option<GroundInterfaceReconstruction>| {
+            let interfaces = vec![GroundInterfaceRuntime {
+                domain: 0,
+                driver_input_col: 1,
+                state_index: 0,
+                conductance_w_k: 2.0,
+                flux_slot: 0,
+                reconstruction,
+                variant_weights: Vec::new(),
+            }];
+            let inverse = build_coupled_driver_inverse(&[1], &[driver], &interfaces, &[0], &[20.0])
+                .expect("single-driver coupled system is invertible");
+            GroundSystem {
+                domains: vec![
+                    GroundDomain2D::new(&GroundDomain2DConfig::new(
+                        48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                    ))
+                    .expect("domain"),
+                ],
+                shared: Arc::new(GroundSystemShared {
+                    interfaces,
+                    domain_face_offsets: vec![0],
+                    face_flux_conductances_w_k: vec![20.0],
+                    face_interface_members: vec![vec![0]],
+                    kiva_driver_by_input_col: vec![None, Some(0)],
+                    kiva_drivers: vec![driver],
+                    kiva_driver_input_cols: vec![1],
+                    coupled_inverse: inverse,
+                    ..GroundSystemShared::default()
+                }),
+                coupled_temperatures_buf: vec![0.0; 1],
+                coupled_rhs_buf: vec![0.0; 1],
+                ..GroundSystem::default()
+            }
+        };
+        let state = DVector::from_vec(vec![20.0]);
+        let inputs = DVector::from_vec(vec![0.0, 0.0]);
+        let mut out = [0.0; 1];
+
+        let mut system = make_system(None);
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut [])
+            .expect_err("a mismatched output length must fail closed");
+        assert!(err.contains("output length"), "{err}");
+        let err = system
+            .refresh_coupled_driver_columns(&state, &mut DVector::from_vec(vec![0.0]), &mut out)
+            .expect_err("an out-of-range driver input column must fail closed");
+        assert!(err.to_string().contains("out of range"), "{err}");
+        let mut refreshed_inputs = inputs.clone();
+        system
+            .refresh_coupled_driver_columns(&state, &mut refreshed_inputs, &mut out)
+            .expect("the valid coupled refresh succeeds");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(5, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_sources: Vec::new(),
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range state row must fail closed");
+        assert!(err.contains("state row 5"), "{err}");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(0, 1.0)],
+            temp_from_ext: vec![(7, 0.5)],
+            cross_sources: Vec::new(),
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range temp_from_ext column must fail closed");
+        assert!(err.contains("input column 7"), "{err}");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(0, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_sources: vec![(7, 0.5)],
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range cross-source column must fail closed");
+        assert!(err.contains("input column 7"), "{err}");
+
+        let mut system = make_system(None);
+        system.domains.clear();
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("a missing driver domain must fail closed");
+        assert!(err.contains("missing domain 0"), "{err}");
+    }
+
     fn weather_history_config() -> GroundDomain2DConfig {
         let mut config = GroundDomain2DConfig::new(48.0, 28.0, 2.0, 1.5, 0.05, 0.0);
         config.insulation.vertical_edge_insulation = Some(SlabEdgeInsulation {

@@ -508,11 +508,21 @@ fn failed_prepare_advance_leaves_committed_state_and_boundaries_unchanged() {
         "absent wall face failure must leave the floor boundary unchanged"
     );
 
+    let footprint_before_discard = domain.memory_footprint_bytes();
     let discarded = domain
         .prepare_advance(900.0, Some(350.0), Some(-60.0), &forcing)
         .expect("discardable preparation");
+    assert!(
+        domain.memory_footprint_bytes() < footprint_before_discard,
+        "precondition: the prepared token moves the grade-scratch buffers out of the domain"
+    );
     domain.discard_advance(discarded);
     assert_unchanged(&domain, "discarded preparation");
+    assert_eq!(
+        domain.memory_footprint_bytes(),
+        footprint_before_discard,
+        "discarding a prepared advance must return its grade-scratch buffers to the domain"
+    );
 
     let mut reference = domain.clone();
     reference

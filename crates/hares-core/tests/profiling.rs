@@ -151,9 +151,8 @@ fn load_cz2a_fixture_with_parquet(path: &std::path::Path) -> Dwelling {
 }
 
 /// Through the real `Dwelling` entry point, the assembled two-slab fixture
-/// advances both Kiva domains each step, captures no rollback backups, and
-/// re-solves the coupled drivers only on steps whose referenced inputs
-/// changed.
+/// advances both Kiva domains each step and re-solves the coupled drivers only
+/// on steps whose referenced inputs changed.
 #[test]
 fn kiva_ground_counters_track_two_slab_dwelling_steps() {
     const STEPS: usize = 24;
@@ -176,15 +175,12 @@ fn kiva_ground_counters_track_two_slab_dwelling_steps() {
     }
 
     let counters = dwelling.thermal_solver().kiva_ground_counters();
-    // Both slabs advance every step and two-phase prepare/commit stepping
-    // captures no rollback backups. The environment-half solve is the only
+    // Both slabs advance every step. The environment-half solve is the only
     // coupled-driver re-solve on an unchanged step; port and buoyancy changes
     // that leave every referenced column bitwise unchanged skip the follow-up
     // refreshes, holding the assembled dwelling at one refresh per step.
     assert_eq!(counters.domain_advances, STEPS * 2);
     assert_eq!(counters.coupled_driver_refreshes, STEPS);
-    assert_eq!(counters.backup_captures, 0);
-    assert_eq!(counters.backup_domain_copies, 0);
 
     // The January fixture runs real heating loads and keeps the integrated
     // thermal balance closed at rounding scale.

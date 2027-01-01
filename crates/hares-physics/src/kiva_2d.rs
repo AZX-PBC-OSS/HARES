@@ -630,13 +630,18 @@ pub struct StepOutcome {
 
 /// A validated one-step advance ready to commit infallibly.
 ///
-/// Created by [`GroundDomain2D::prepare_advance`] and consumed by
-/// [`GroundDomain2D::commit_advance`] on the same domain. It owns the
-/// validated step size, staged face boundaries, and grade-boundary values
-/// computed during preparation, so preparing another step on the same domain
-/// cannot change the physics represented by this token.
-#[derive(Debug, Clone)]
-#[must_use = "a prepared step does nothing until it is committed"]
+/// Created by [`GroundDomain2D::prepare_advance`] and consumed by exactly one
+/// call to [`GroundDomain2D::commit_advance`] or
+/// [`GroundDomain2D::discard_advance`] on the same domain for the same step.
+/// It owns the validated step size, staged face boundaries, and grade-boundary
+/// values computed during preparation, so preparing another step on the same
+/// domain cannot change the physics represented by this token. Callers must
+/// commit or discard the token: dropping it without either loses the movable
+/// grade-scratch buffers it owns, so the next preparation allocates
+/// replacements. Committing or discarding returns those buffers to the
+/// domain's reusable scratch.
+#[derive(Debug)]
+#[must_use = "a prepared step does nothing until it is committed or discarded"]
 pub struct PreparedAdvance {
     dt_s: f64,
     face_boundaries: [FoundationFaceBoundary; 2],
@@ -1597,6 +1602,12 @@ impl GroundDomain2D {
     /// interface temperatures, and face boundaries stay untouched until
     /// [`Self::commit_advance`].
     ///
+    /// The token is a same-domain, one-step value: consume it with exactly one
+    /// [`Self::commit_advance`] or [`Self::discard_advance`] on this domain
+    /// for the step it was prepared for, before preparing another commit or
+    /// dropping it. Dropping the token without either loses its movable
+    /// grade-scratch buffers.
+    ///
     /// # Errors
     ///
     /// Returns [`Kiva2DError`] for a non-positive/non-finite `dt_s`, invalid
@@ -1623,10 +1634,13 @@ impl GroundDomain2D {
 
     /// Commit a step prepared by [`Self::prepare_advance`] on the same domain.
     ///
-    /// Publishes the staged face boundaries, runs the prepared ADI sweep using
-    /// the token's grade boundaries, returns those buffers to the domain's
-    /// reusable scratch when free, and refreshes the pending interface
-    /// temperatures. This phase is infallible.
+    /// Consumes the one-step token, publishes the staged face boundaries, runs
+    /// the prepared ADI sweep using the token's grade boundaries, returns those
+    /// buffers to the domain's reusable scratch when free, and refreshes the
+    /// pending interface temperatures. This phase is infallible. The token must
+    /// come from this domain and be committed or discarded exactly once; a
+    /// rejected preparation is discarded with [`Self::discard_advance`] so its
+    /// scratch buffers also return.
     pub fn commit_advance(&mut self, prepared: PreparedAdvance) -> StepOutcome {
         let PreparedAdvance {
             dt_s,
@@ -1641,9 +1655,12 @@ impl GroundDomain2D {
         outcome
     }
 
-    /// Discard a step prepared by [`Self::prepare_advance`] without committing
-    /// it, returning its reusable grade-boundary buffers to this domain.
+    /// Discard a step prepared by [`Self::prepare_advance`] on the same domain
+    /// without committing it, consuming the token and returning its reusable
+    /// grade-boundary buffers to this domain.
     ///
+    /// Discard is the failure path's counterpart to [`Self::commit_advance`]:
+    /// always commit or discard a prepared token so its scratch buffers return.
     /// Committed soil temperatures, pending interface temperatures, and face
     /// boundaries are unchanged.
     pub fn discard_advance(&mut self, prepared: PreparedAdvance) {
