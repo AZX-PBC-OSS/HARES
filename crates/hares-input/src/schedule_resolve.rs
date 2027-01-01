@@ -1151,6 +1151,22 @@ pub(crate) const COOLING_EQUIPMENT: &[&str] = &[
     "Room AC",
 ];
 
+/// Whether `name` consumes the canonical `heating_setpoint` schedule column:
+/// the heating equipment classes plus the both-axis `Ideal HVAC` unit, which
+/// `crates/hares-input/src/hpxml/zone_controls.rs` already treats as heating
+/// equipment. Kept apart from [`HEATING_EQUIPMENT`] so the OS-HPXML default
+/// setpoint injection and `check_hvac_setpoint_invariants` keep their
+/// one-sided contract.
+fn consumes_heating_setpoint_column(name: &str) -> bool {
+    HEATING_EQUIPMENT.contains(&name) || name == "Ideal HVAC"
+}
+
+/// Whether `name` consumes the canonical `cooling_setpoint` schedule column:
+/// the cooling equipment classes plus the both-axis `Ideal HVAC` unit.
+fn consumes_cooling_setpoint_column(name: &str) -> bool {
+    COOLING_EQUIPMENT.contains(&name) || name == "Ideal HVAC"
+}
+
 fn spec_has_setpoint_source(spec: &EquipmentSpec, prefix: &str) -> bool {
     let key = format!("{prefix}_setpoint_source");
     spec.typed_config
@@ -1380,7 +1396,7 @@ fn inject_setpoint_schedules(
     if let Some(col_idx) = heating_col
         && specs
             .iter()
-            .any(|spec| HEATING_EQUIPMENT.contains(&spec.name.as_str()))
+            .any(|spec| consumes_heating_setpoint_column(&spec.name))
     {
         validate_setpoint_column(
             schedule,
@@ -1392,7 +1408,7 @@ fn inject_setpoint_schedules(
     if let Some(col_idx) = cooling_col
         && specs
             .iter()
-            .any(|spec| COOLING_EQUIPMENT.contains(&spec.name.as_str()))
+            .any(|spec| consumes_cooling_setpoint_column(&spec.name))
     {
         validate_setpoint_column(
             schedule,
@@ -1409,12 +1425,12 @@ fn inject_setpoint_schedules(
     // input, so no choice is silent.
     let heating_overlap = heating_col.is_some()
         && specs.iter().any(|spec| {
-            HEATING_EQUIPMENT.contains(&spec.name.as_str())
+            consumes_heating_setpoint_column(&spec.name)
                 && spec_has_setpoint_source(spec, "heating")
         });
     let cooling_overlap = cooling_col.is_some()
         && specs.iter().any(|spec| {
-            COOLING_EQUIPMENT.contains(&spec.name.as_str())
+            consumes_cooling_setpoint_column(&spec.name)
                 && spec_has_setpoint_source(spec, "cooling")
         });
     if heating_overlap {
@@ -1478,7 +1494,7 @@ fn inject_live_setpoint_schedule(
     let cooling_col = csv_col_map.get("cooling_setpoint").copied();
 
     if let Some(col_idx) = heating_col
-        && HEATING_EQUIPMENT.contains(&spec.name.as_str())
+        && consumes_heating_setpoint_column(&spec.name)
     {
         validate_setpoint_column(
             schedule,
@@ -1497,7 +1513,7 @@ fn inject_live_setpoint_schedule(
         }
     }
     if let Some(col_idx) = cooling_col
-        && COOLING_EQUIPMENT.contains(&spec.name.as_str())
+        && consumes_cooling_setpoint_column(&spec.name)
     {
         validate_setpoint_column(
             schedule,
@@ -1875,7 +1891,7 @@ fn inject_setpoints_for_spec(
     cooling_col: Option<usize>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HaresError> {
-    if HEATING_EQUIPMENT.contains(&spec.name.as_str())
+    if consumes_heating_setpoint_column(&spec.name)
         && !matches!(
             spec.heating_setpoint_source,
             Some(SetpointSource::OverrideConstant { .. })
@@ -1896,45 +1912,51 @@ fn inject_setpoints_for_spec(
                 );
                 spec.heating_setpoint_source = Some(source);
             }
-            None => match hpxml_setpoint_profile(spec, "heating") {
-                Some((weekday_c, weekend_c)) => {
-                    validate_setpoint_profile("heating", &weekday_c)?;
-                    validate_setpoint_profile("heating", &weekend_c)?;
-                    let source = SetpointSource::Hpxml {
-                        weekday_c,
-                        weekend_c,
-                    };
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        side = "heating",
-                        source = %source.label(),
-                        "setpoint source chosen",
-                    );
-                    spec.heating_setpoint_source = Some(source);
+            // The non-column tiers stay with the standard heating classes:
+            // `Ideal HVAC` takes only the explicit schedule column here, so a
+            // one-sided `Ideal HVAC` fixture emits no default-profile warning.
+            None if HEATING_EQUIPMENT.contains(&spec.name.as_str()) => {
+                match hpxml_setpoint_profile(spec, "heating") {
+                    Some((weekday_c, weekend_c)) => {
+                        validate_setpoint_profile("heating", &weekday_c)?;
+                        validate_setpoint_profile("heating", &weekend_c)?;
+                        let source = SetpointSource::Hpxml {
+                            weekday_c,
+                            weekend_c,
+                        };
+                        tracing::debug!(
+                            equipment = %spec.name,
+                            side = "heating",
+                            source = %source.label(),
+                            "setpoint source chosen",
+                        );
+                        spec.heating_setpoint_source = Some(source);
+                    }
+                    None => {
+                        inject_default_setpoint(
+                            spec,
+                            "heating",
+                            OS_HPXML_DEFAULT_HEATING_SETPOINT_F,
+                            HEATING_DISABLED_SETPOINT_C,
+                            warnings,
+                        )?;
+                        let source = SetpointSource::DefaultProfile {
+                            profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
+                        };
+                        tracing::debug!(
+                            equipment = %spec.name,
+                            side = "heating",
+                            source = %source.label(),
+                            "setpoint source chosen",
+                        );
+                        spec.heating_setpoint_source = Some(source);
+                    }
                 }
-                None => {
-                    inject_default_setpoint(
-                        spec,
-                        "heating",
-                        OS_HPXML_DEFAULT_HEATING_SETPOINT_F,
-                        HEATING_DISABLED_SETPOINT_C,
-                        warnings,
-                    )?;
-                    let source = SetpointSource::DefaultProfile {
-                        profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
-                    };
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        side = "heating",
-                        source = %source.label(),
-                        "setpoint source chosen",
-                    );
-                    spec.heating_setpoint_source = Some(source);
-                }
-            },
+            }
+            None => {}
         }
     }
-    if COOLING_EQUIPMENT.contains(&spec.name.as_str())
+    if consumes_cooling_setpoint_column(&spec.name)
         && !matches!(
             spec.cooling_setpoint_source,
             Some(SetpointSource::OverrideConstant { .. })
@@ -1955,42 +1977,46 @@ fn inject_setpoints_for_spec(
                 );
                 spec.cooling_setpoint_source = Some(source);
             }
-            None => match hpxml_setpoint_profile(spec, "cooling") {
-                Some((weekday_c, weekend_c)) => {
-                    validate_setpoint_profile("cooling", &weekday_c)?;
-                    validate_setpoint_profile("cooling", &weekend_c)?;
-                    let source = SetpointSource::Hpxml {
-                        weekday_c,
-                        weekend_c,
-                    };
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        side = "cooling",
-                        source = %source.label(),
-                        "setpoint source chosen",
-                    );
-                    spec.cooling_setpoint_source = Some(source);
+            // The non-column tiers stay with the standard cooling classes.
+            None if COOLING_EQUIPMENT.contains(&spec.name.as_str()) => {
+                match hpxml_setpoint_profile(spec, "cooling") {
+                    Some((weekday_c, weekend_c)) => {
+                        validate_setpoint_profile("cooling", &weekday_c)?;
+                        validate_setpoint_profile("cooling", &weekend_c)?;
+                        let source = SetpointSource::Hpxml {
+                            weekday_c,
+                            weekend_c,
+                        };
+                        tracing::debug!(
+                            equipment = %spec.name,
+                            side = "cooling",
+                            source = %source.label(),
+                            "setpoint source chosen",
+                        );
+                        spec.cooling_setpoint_source = Some(source);
+                    }
+                    None => {
+                        inject_default_setpoint(
+                            spec,
+                            "cooling",
+                            OS_HPXML_DEFAULT_COOLING_SETPOINT_F,
+                            COOLING_DISABLED_SETPOINT_C,
+                            warnings,
+                        )?;
+                        let source = SetpointSource::DefaultProfile {
+                            profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
+                        };
+                        tracing::debug!(
+                            equipment = %spec.name,
+                            side = "cooling",
+                            source = %source.label(),
+                            "setpoint source chosen",
+                        );
+                        spec.cooling_setpoint_source = Some(source);
+                    }
                 }
-                None => {
-                    inject_default_setpoint(
-                        spec,
-                        "cooling",
-                        OS_HPXML_DEFAULT_COOLING_SETPOINT_F,
-                        COOLING_DISABLED_SETPOINT_C,
-                        warnings,
-                    )?;
-                    let source = SetpointSource::DefaultProfile {
-                        profile: SetpointSource::MANUAL_THERMOSTAT.to_string(),
-                    };
-                    tracing::debug!(
-                        equipment = %spec.name,
-                        side = "cooling",
-                        source = %source.label(),
-                        "setpoint source chosen",
-                    );
-                    spec.cooling_setpoint_source = Some(source);
-                }
-            },
+            }
+            None => {}
         }
     }
     Ok(())
@@ -2064,11 +2090,24 @@ fn set_typed_setpoint_source(
     let json = serde_json::to_value(source)
         .map_err(|err| cannot_apply(format!("the column source does not serialize: {err}")))?;
     let key = format!("{prefix}_setpoint_source");
-    if !insert_setpoint_into_obj(obj, &key, json) {
+    let Some(sp_obj) = obj.get_mut("setpoint").and_then(Value::as_object_mut) else {
         return Err(cannot_apply(format!(
             "the spec's typed config has no 'setpoint' block to hold the '{key}'",
         )));
+    };
+    // A resolver-seeded daily profile carries the side's hour-0 constant
+    // beside it, and the consuming init discounts that constant as a named
+    // deadband axis only while the source is still a DailyProfile. Replacing
+    // the profile with the column clears the companion so it cannot read as a
+    // user constant.
+    let replaces_daily_profile = sp_obj
+        .get(&key)
+        .and_then(|existing| serde_json::from_value::<ScheduleSourceConfig>(existing.clone()).ok())
+        .is_some_and(|existing| matches!(existing, ScheduleSourceConfig::DailyProfile { .. }));
+    if replaces_daily_profile {
+        sp_obj.remove(&format!("{prefix}_setpoint_c"));
     }
+    sp_obj.insert(key, json);
     Ok(())
 }
 
@@ -5407,6 +5446,252 @@ mod tests {
             hares_types::ScheduleSourceConfig::ColumnRef {
                 col_idx: 1,
                 boundary: BoundaryPolicy::Clamp
+            }
+        );
+    }
+
+    fn make_ideal_hvac_spec(setpoint: HvacSetpointConfig) -> EquipmentSpec {
+        make_typed_spec(
+            "Ideal HVAC",
+            "Ideal HVAC",
+            hares_equipment::IdealHvacConfig {
+                setpoint,
+                ..Default::default()
+            },
+        )
+    }
+
+    /// The both-axis `Ideal HVAC` unit consumes the canonical
+    /// `heating_setpoint` schedule column like a heater and drops the
+    /// resolver-seeded daily profile's hour-0 companion constant, so the
+    /// column is the active source and the constant cannot read as a
+    /// user-named deadband axis at init.
+    #[test]
+    fn ideal_hvac_consumes_the_heating_setpoint_column_and_clears_the_seeded_constant() {
+        use crate::SetpointSource;
+
+        let mut schedule = make_schedule_with_column("heating_setpoint", &[20.0, 19.5]);
+        let mut specs = vec![make_ideal_hvac_spec(HvacSetpointConfig {
+            heating_setpoint_c: Some(20.0),
+            heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
+            ..HvacSetpointConfig::default()
+        })];
+        let mut warnings = Vec::new();
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut warnings,
+        )
+        .expect("Ideal HVAC consumes the heating setpoint column");
+
+        assert_eq!(
+            specs[0].heating_setpoint_source,
+            Some(SetpointSource::ScheduleColumn {
+                column: "heating_setpoint".to_string()
+            }),
+            "the resolution must record the schedule column as Ideal HVAC's heating source"
+        );
+        let data = typed_data_of_spec(&specs[0]);
+        let source: hares_types::ScheduleSourceConfig = serde_json::from_value(
+            find_setpoint_in_json(data, "heating_setpoint_source")
+                .cloned()
+                .expect("Ideal HVAC heating_setpoint_source must be injected"),
+        )
+        .expect("source must deserialize");
+        assert_eq!(
+            source,
+            hares_types::ScheduleSourceConfig::ColumnRef {
+                col_idx: 0,
+                boundary: BoundaryPolicy::Clamp,
+            }
+        );
+        assert!(
+            find_setpoint_in_json(data, "heating_setpoint_c").is_none(),
+            "the stale daily-profile companion constant must be cleared"
+        );
+        assert!(
+            warnings.iter().any(|w| w
+                .message
+                .contains("both the 'heating_setpoint' schedule column")),
+            "a supplied profile beside the column is an overlap the caller must see: {warnings:?}"
+        );
+    }
+
+    /// The both-axis `Ideal HVAC` unit consumes the canonical
+    /// `cooling_setpoint` schedule column like a cooler and drops the
+    /// resolver-seeded daily profile's hour-0 companion constant, so the
+    /// column is the active source and the constant cannot read as a
+    /// user-named deadband axis at init.
+    #[test]
+    fn ideal_hvac_consumes_the_cooling_setpoint_column_and_clears_the_seeded_constant() {
+        use crate::SetpointSource;
+
+        let mut schedule = make_schedule_with_column("cooling_setpoint", &[24.0, 23.5]);
+        let mut specs = vec![make_ideal_hvac_spec(HvacSetpointConfig {
+            cooling_setpoint_c: Some(24.0),
+            cooling_setpoint_source: Some(flat_profile_setpoint_source(24.0)),
+            ..HvacSetpointConfig::default()
+        })];
+        let mut warnings = Vec::new();
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut warnings,
+        )
+        .expect("Ideal HVAC consumes the cooling setpoint column");
+
+        assert_eq!(
+            specs[0].cooling_setpoint_source,
+            Some(SetpointSource::ScheduleColumn {
+                column: "cooling_setpoint".to_string()
+            }),
+            "the resolution must record the schedule column as Ideal HVAC's cooling source"
+        );
+        let data = typed_data_of_spec(&specs[0]);
+        let source: hares_types::ScheduleSourceConfig = serde_json::from_value(
+            find_setpoint_in_json(data, "cooling_setpoint_source")
+                .cloned()
+                .expect("Ideal HVAC cooling_setpoint_source must be injected"),
+        )
+        .expect("source must deserialize");
+        assert_eq!(
+            source,
+            hares_types::ScheduleSourceConfig::ColumnRef {
+                col_idx: 0,
+                boundary: BoundaryPolicy::Clamp,
+            }
+        );
+        assert!(
+            find_setpoint_in_json(data, "cooling_setpoint_c").is_none(),
+            "the stale daily-profile companion constant must be cleared"
+        );
+        assert!(
+            warnings.iter().any(|w| w
+                .message
+                .contains("both the 'cooling_setpoint' schedule column")),
+            "a supplied profile beside the column is an overlap the caller must see: {warnings:?}"
+        );
+    }
+
+    /// A one-sided `Ideal HVAC` with no schedule column stays untouched and
+    /// is never implicated by the missing-setpoint invariant: the class only
+    /// takes the explicit column in this resolver, not the standard classes'
+    /// HPXML/default tiers.
+    #[test]
+    fn one_sided_ideal_hvac_without_a_column_keeps_its_sources_and_emits_no_warning() {
+        let mut schedule = make_schedule(24);
+        let mut specs = vec![make_ideal_hvac_spec(HvacSetpointConfig {
+            heating_setpoint_c: Some(20.0),
+            heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
+            ..HvacSetpointConfig::default()
+        })];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("injection succeeds without a column for a one-sided Ideal HVAC");
+
+        let data = typed_data_of_spec(&specs[0]);
+        assert!(
+            matches!(
+                find_setpoint_in_json(data, "heating_setpoint_source").and_then(|v| {
+                    serde_json::from_value::<hares_types::ScheduleSourceConfig>(v.clone()).ok()
+                }),
+                Some(hares_types::ScheduleSourceConfig::DailyProfile { .. })
+            ),
+            "Ideal HVAC's existing heating profile stays when no column exists"
+        );
+        assert!(
+            find_setpoint_in_json(data, "cooling_setpoint_source").is_none(),
+            "no cooling tier is injected for a one-sided Ideal HVAC"
+        );
+        assert!(
+            super::check_hvac_setpoint_invariants(&specs).is_empty(),
+            "a one-sided Ideal HVAC must emit no missing-source invariant warning"
+        );
+    }
+
+    /// The `Ideal HVAC` column passes the same plausibility gate as the
+    /// standard heating classes: a Celsius-written value outside the band
+    /// fails the construction naming the column.
+    #[test]
+    fn ideal_hvac_rejects_an_implausible_heating_setpoint_column() {
+        let mut schedule = make_schedule_with_column("heating_setpoint", &[500.0, 500.0]);
+        let mut specs = vec![make_ideal_hvac_spec(HvacSetpointConfig::default())];
+        let err = inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect_err("an implausible heating setpoint column must fail");
+        assert!(
+            err.to_string().contains("heating_setpoint"),
+            "the error names the column: {err}"
+        );
+    }
+
+    /// Replacing a standard heater's resolver-seeded daily profile with a
+    /// CSV column clears the profile's hour-0 companion constant, matching
+    /// the Ideal HVAC path through the same `set_typed_setpoint_source`.
+    #[test]
+    fn heater_column_replacing_a_daily_profile_clears_the_companion_constant() {
+        use hares_equipment::hvac::heat_pump_config::{HeatPumpCommonConfig, HeatPumpHeaterConfig};
+
+        let mut schedule = make_schedule_with_column("heating_setpoint", &[20.0, 19.5]);
+        let mut specs = vec![make_typed_spec(
+            "ASHP Heater",
+            "ASHP Heater",
+            HeatPumpHeaterConfig {
+                common: HeatPumpCommonConfig {
+                    zone_id: Some(1),
+                    setpoint: HvacSetpointConfig {
+                        heating_setpoint_c: Some(20.0),
+                        heating_setpoint_source: Some(flat_profile_setpoint_source(20.0)),
+                        ..HvacSetpointConfig::default()
+                    },
+                    ..HeatPumpCommonConfig::default()
+                },
+                ..HeatPumpHeaterConfig::default()
+            },
+        )];
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut Vec::new(),
+        )
+        .expect("the heater consumes the heating setpoint column");
+
+        let data = typed_data_of_spec(&specs[0]);
+        assert!(
+            find_setpoint_in_json(data, "heating_setpoint_c").is_none(),
+            "the daily profile's companion constant must be cleared when the column replaces it"
+        );
+        let source: hares_types::ScheduleSourceConfig = serde_json::from_value(
+            find_setpoint_in_json(data, "heating_setpoint_source")
+                .cloned()
+                .expect("heating_setpoint_source must be injected"),
+        )
+        .expect("source must deserialize");
+        assert_eq!(
+            source,
+            hares_types::ScheduleSourceConfig::ColumnRef {
+                col_idx: 0,
+                boundary: BoundaryPolicy::Clamp,
             }
         );
     }

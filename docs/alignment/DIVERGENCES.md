@@ -1604,9 +1604,9 @@ the references' differing scopes.
   face is in the same film class and was not probed) and do not
   establish it; the record's residual stays open with its cause
   unestablished. The BESTEST movement the geometric rule carries is
-  attributed in `tests/bestest/mod.rs`'s `drift_baseline` re-measurement
-  note (600 heating toward the band floor, 600FF peak and 900FF min
-  toward their ceilings).
+  recorded in the exact-T^4 interior-longwave measurement table in
+  `docs/PHYSICS_DECISIONS.md` (600 heating toward the band floor, 600FF
+  peak and 900FF min toward their ceilings).
 - **Pinning tests:**
   `crates/hares-physics/src/film_coefficients.rs`
   (`the_attic_floor_s_frozen_films_are_the_ashrae_simple_horizontal_values`
@@ -3808,7 +3808,7 @@ the references' differing scopes.
   (`infiltration_coupling_spreads_the_input_column_response_and_snapshots`),
   `tests/structural_envelope_oracle.rs`
   (`beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness`),
-  `tests/bestest/mod.rs` (`zero_ulp_pin` and `drift_baseline`), and
+  `tests/bestest/mod.rs` (`zero_ulp_pin`), and
   `frame_golden compare-all` (default and `-F dst`).
 
 ---
@@ -4302,6 +4302,12 @@ the references' differing scopes.
   evaluated A3 rows stay WITHIN and the default timestep sweep stays
   within 5 percent. All non-golden BESTEST pins, strict residual controls,
   and checkpoint capacity tiers are re-measured with the measured cause.
+- **Follow-up:** the Case 640 heating-energy residual named above was
+  subsequently resolved by the ASHRAE 140 Section 7.2.2.1.4 linear
+  07:00-08:00 setback recovery ramp at subhourly 900 s stepping (Case 640
+  annual heating energy 2676.354 kWh, inside the unchanged [2403, 2682] kWh
+  band), and the out-of-band `drift_baseline` bypass was retired; the
+  earlier measurement above stays as recorded.
 - **Pinning tests:** `crates/hares-physics/src/window_convection.rs`
   (ISO 15099 branches, humidity/pressure response, low-limit clamps),
   `crates/hares-envelope/src/thermal_solver/interior_exchange/`

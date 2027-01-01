@@ -32,8 +32,7 @@
 //!
 //! The bands are the target, not the tests' whole pass condition:
 //! every measured metric is bitwise locked at its measured baseline by
-//! `super::zero_ulp_pin` (with out-of-band baselines also recorded in
-//! `super::drift_baseline`), and the signed distance to the band prints on
+//! `super::zero_ulp_pin`, and the signed distance to the band prints on
 //! every run.
 
 use std::fmt;

@@ -2831,6 +2831,27 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2027-01-01: BESTEST Case 640 linear morning setback recovery. The new
+  synthetic `[setpoints].heating_ramp_hours` declaration resolves through the
+  canonical per-step `heating_setpoint` schedule column at 900 s, and
+  `Ideal HVAC` consumes the canonical heating and cooling setpoint columns.
+  Case 640 annual heating energy moves `2747.273725` to `2676.353785` kWh
+  inside the unchanged Annex B8 [2403, 2682] kWh band, annual cooling
+  `5702.961416` to `5706.376504` kWh, and peak/min zone temperature stays
+  `27.00/10.00` C. Case 640 February 1 r moves `0.9951` to `0.9965` and RMSE
+  `0.2584` to `0.2308` kWh, and the five Case 640 zero-ULP pins are
+  re-measured; no band, tolerance, golden manifest, schema, or checkpoint
+  version changed. The declared Fast profile-validation envelope was
+  re-measured through the full release run against the updated Corpus A
+  fixture: Corpus A SHA-256 moves to
+  `5203da80aeb46672f339bf11a5ffa2ea1a2f677bdd4beb2fb0b888beb3b4390f`, Case
+  640 accurate heating is `2676.353785` kWh and fast heating is `2858.657481`
+  kWh, the A/B delivered-energy active median observed maximum moves
+  `0.064112` to `0.067090`, Corpus C pooled temperature RMSE moves `0.175144`
+  to `0.175076` C, and its per-home RMSE p95 moves `0.273472` to `0.271823`
+  C. The envelope verdict stays `passed = false` on the same pre-registered
+  ceilings.
+
 - 2026-12-31: Window baseline emittance and experimental ScriptF interior-LWR
   split. The outdoor window site-baseline exterior film now uses the
   programmatically supplied Boundary emittance (defaulting to the 0.84 glass

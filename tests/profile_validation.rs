@@ -1136,7 +1136,10 @@ fn compute_a3_run(run: &ProfileRun) -> A3RunComputation {
             + i64::from(timestamp.minute()) * 60
             + i64::from(timestamp.second())
             + sample.duration_s.round() as i64;
-        let bucket = end_seconds / 3_600;
+        // A step's signed load lands in the hour it ends in: the hour-ending
+        // bucket 1..=24 the A3 representative curves use, with subhourly
+        // steps accumulating into the hour their end falls in.
+        let bucket = (end_seconds - 1) / 3_600 + 1;
         assert!(
             (1..=24).contains(&bucket),
             "A3 hourly bucket must be in 1..=24, got {bucket}"
@@ -1154,6 +1157,41 @@ fn compute_a3_run(run: &ProfileRun) -> A3RunComputation {
         cooling_kwh: summary.cooling_kwh,
         hourly,
     }
+}
+
+#[test]
+fn a3_run_accumulates_subhourly_steps_into_their_hour_ending_bucket() {
+    let start = DateTime::parse_from_rfc3339("2023-02-01T07:00:00Z")
+        .expect("the February recovery date parses")
+        .timestamp();
+    let samples = (0..4)
+        .map(|step| StepSample {
+            timestamp_s: start + step * 900,
+            duration_s: 900.0,
+            zone_temperatures_c: vec![20.0],
+            hvac_heating_power_w: 1_000.0,
+            hvac_cooling_power_w: 0.0,
+            total_electric_power_kw: 0.0,
+            pv_power_kw: 0.0,
+            gas_power_w: 0.0,
+        })
+        .collect();
+    let run = ProfileRun {
+        zones: vec!["Indoor".to_string()],
+        metering: Metering::ABSENT,
+        samples,
+        diagnostics: None,
+    };
+
+    let computed = compute_a3_run(&run);
+    let february = computed.hourly[0].expect("February 1 has hourly loads");
+    assert_eq!(february[7], 1.0, "07:00-08:00 is hour-ending bucket 8");
+    assert_eq!(
+        february.iter().sum::<f64>(),
+        1.0,
+        "the four 900 s steps land in that one bucket without duplication or loss"
+    );
+    assert!(computed.hourly[1].is_none(), "July 14 was not simulated");
 }
 
 fn a3_diagnostics(label: &str, runs: &BTreeMap<&str, A3RunComputation>) -> A3FastDistanceSummary {

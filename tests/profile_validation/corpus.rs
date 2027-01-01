@@ -914,6 +914,14 @@ mod tests {
         assert!(corpus_a.cases.iter().filter(|case| case.free_float).count() == 2);
         assert_eq!(corpus_a.fingerprint.len(), 64);
         assert!(corpus_a.weather.is_file());
+        let envelope = crate::envelope::Envelope::load(
+            &repo_root().join("tests/fixtures/profile-validation/fast-envelope.json"),
+        )
+        .expect("committed profile envelope loads");
+        assert_eq!(
+            corpus_a.fingerprint, envelope.corpus_fingerprints.corpus_a,
+            "the committed profile envelope must fingerprint the current Corpus A fixtures"
+        );
     }
 
     #[test]

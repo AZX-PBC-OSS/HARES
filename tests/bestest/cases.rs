@@ -73,7 +73,7 @@ pub fn core_cases() -> Vec<BestestCase> {
             description: "Setback thermostat heating energy",
             tier: BestestTier::Core,
             fixture_file: "640.toml",
-            timestep_seconds: 3600,
+            timestep_seconds: 900,
         },
         BestestCase {
             id: "650",
