@@ -60,8 +60,6 @@ pub use state_space::{
     coalesce_column_couplings, discretize_auto, discretize_zoh, eigenvalue_check, matrix_exp,
     van_loan_discretize,
 };
-#[cfg(feature = "profiling")]
-pub use thermal_solver::IdealCapacityCounters;
 pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
     DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
@@ -76,3 +74,5 @@ pub use thermal_solver::{
     WindowInteriorConvectionSurface, WindowSolarProperties, ZoneEnvelopeGains,
     ZoneSensibleBreakdown,
 };
+#[cfg(feature = "profiling")]
+pub use thermal_solver::{IdealCapacityCounters, KivaGroundCounters};

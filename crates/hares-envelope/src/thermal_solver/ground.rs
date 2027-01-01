@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hares_physics::kiva_2d::{
-    FoundationFace, FoundationFaceBoundary, GroundDomain2D, HarmonicWeather, InitializationMode,
+    FoundationFace, GroundDomain2D, HarmonicWeather, InitializationMode, PreparedAdvance,
     StepOutcome, WeatherHistory, WeatherHistoryInitialization,
 };
 use hares_types::{EnvironmentState, HaresError};
@@ -69,13 +69,18 @@ struct GroundInterfaceRuntime {
     variant_weights: Vec<InterfaceIntegralWeights>,
 }
 
-/// Preallocated rollback backup for one ground domain.
-#[derive(Debug, Clone)]
-struct GroundDomainBackup {
-    cell_temperatures_c: Vec<f64>,
-    pending_interface_temperatures_c: Vec<f64>,
-    face_boundaries: [FoundationFaceBoundary; 2],
-    outcome: StepOutcome,
+/// Work counters for the Kiva ground path, compiled only for unit tests and
+/// the `profiling` feature so the default release layout is unchanged.
+#[cfg(any(test, feature = "profiling"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct KivaGroundCounters {
+    /// Per-domain ADI advances committed by a stepped step (one per domain per
+    /// successful step; a failed step commits none).
+    pub domain_advances: usize,
+    /// Complete coupled Kiva driver temperature re-solves (each re-solves
+    /// every registered driver through the shared coupled system).
+    pub coupled_driver_refreshes: usize,
 }
 
 /// Immutable post-construction lookup and weight tables shared by clones of a
@@ -92,6 +97,13 @@ struct GroundSystemShared {
     face_interface_members: Vec<Vec<usize>>,
     /// Input-column to coupled-driver lookup; `None` for ordinary inputs.
     kiva_driver_by_input_col: Vec<Option<usize>>,
+    /// Dense membership mask of input columns whose contents can affect the
+    /// coupled Kiva driver RHS or carry a Kiva driver output. A refresh is
+    /// required whenever any of these columns changes.
+    coupled_refresh_column_mask: Vec<bool>,
+    /// Sorted input columns selected by `coupled_refresh_column_mask`, built
+    /// once at construction so change checks scan only relevant columns.
+    coupled_refresh_columns: Vec<usize>,
     kiva_drivers: Vec<GroundDriver>,
     /// Input columns of the Kiva drivers, parallel to `kiva_drivers`.
     kiva_driver_input_cols: Vec<usize>,
@@ -108,6 +120,8 @@ impl Default for GroundSystemShared {
             face_flux_conductances_w_k: Vec::new(),
             face_interface_members: Vec::new(),
             kiva_driver_by_input_col: Vec::new(),
+            coupled_refresh_column_mask: Vec::new(),
+            coupled_refresh_columns: Vec::new(),
             kiva_drivers: Vec::new(),
             kiva_driver_input_cols: Vec::new(),
             coupled_inverse: DMatrix::zeros(0, 0),
@@ -121,28 +135,54 @@ impl Default for GroundSystem {
             domains: Vec::new(),
             shared: Arc::new(GroundSystemShared::default()),
             face_flux_w: Vec::new(),
-            backups: Vec::new(),
+            prepared_advances: Vec::new(),
             last_outcomes: Vec::new(),
             has_cross_surface_sources: false,
             coupled_temperatures_buf: Vec::new(),
             coupled_rhs_buf: Vec::new(),
+            #[cfg(any(test, feature = "profiling"))]
+            counters: KivaGroundCounters::default(),
         }
     }
 }
 
 /// Solver-owned Kiva ground runtime: domains, interface weights, preallocated
-/// flux/backup buffers, and the last step's per-domain outcome.
-#[derive(Debug, Clone)]
+/// flux and prepared-step scratch, and the last step's per-domain outcome.
+#[derive(Debug)]
 pub(crate) struct GroundSystem {
     domains: Vec<GroundDomain2D>,
     /// Shared immutable tables; `Arc` clone instead of deep-copying them.
     shared: Arc<GroundSystemShared>,
     face_flux_w: Vec<f64>,
-    backups: Vec<GroundDomainBackup>,
+    prepared_advances: Vec<PreparedAdvance>,
     last_outcomes: Vec<StepOutcome>,
     has_cross_surface_sources: bool,
     coupled_temperatures_buf: Vec<f64>,
     coupled_rhs_buf: Vec<f64>,
+    /// Work counters, compiled only for unit tests and the `profiling`
+    /// feature so the default release layout is unchanged.
+    #[cfg(any(test, feature = "profiling"))]
+    counters: KivaGroundCounters,
+}
+
+impl Clone for GroundSystem {
+    fn clone(&self) -> Self {
+        Self {
+            domains: self.domains.clone(),
+            shared: Arc::clone(&self.shared),
+            face_flux_w: self.face_flux_w.clone(),
+            // Prepared tokens live only inside one synchronous advance and are
+            // always committed or discarded before returning, so a clone starts
+            // with no staged tokens rather than duplicating one-shot scratch.
+            prepared_advances: Vec::new(),
+            last_outcomes: self.last_outcomes.clone(),
+            has_cross_surface_sources: self.has_cross_surface_sources,
+            coupled_temperatures_buf: self.coupled_temperatures_buf.clone(),
+            coupled_rhs_buf: self.coupled_rhs_buf.clone(),
+            #[cfg(any(test, feature = "profiling"))]
+            counters: self.counters,
+        }
+    }
 }
 
 impl GroundSystem {
@@ -241,17 +281,7 @@ impl GroundSystem {
             });
         }
 
-        let mut backups = Vec::with_capacity(domains.len());
-        for domain in &domains {
-            backups.push(GroundDomainBackup {
-                cell_temperatures_c: vec![0.0; domain.active_cell_count()],
-                pending_interface_temperatures_c: vec![0.0; domain.face_count()],
-                face_boundaries: [FoundationFaceBoundary::default(); 2],
-                outcome: StepOutcome {
-                    net_boundary_energy_j: 0.0,
-                },
-            });
-        }
+        let prepared_advances = Vec::with_capacity(domains.len());
         let local_wind_factor = config
             .ground_domains
             .iter()
@@ -284,6 +314,32 @@ impl GroundSystem {
             kiva_driver_input_cols.push(input_col);
             kiva_driver_by_input_col[input_col] = Some(kiva_idx);
         }
+        let mut coupled_refresh_column_mask = vec![false; n_inputs];
+        for interface in &interfaces {
+            if let Some(reconstruction) = &interface.reconstruction {
+                for &(col, _) in &reconstruction.cross_sources {
+                    coupled_refresh_column_mask[col] = true;
+                }
+                for &(col, _) in &reconstruction.temp_from_ext {
+                    if kiva_driver_by_input_col
+                        .get(col)
+                        .copied()
+                        .flatten()
+                        .is_none()
+                    {
+                        coupled_refresh_column_mask[col] = true;
+                    }
+                }
+            }
+        }
+        for &col in &kiva_driver_input_cols {
+            coupled_refresh_column_mask[col] = true;
+        }
+        let coupled_refresh_columns: Vec<usize> = coupled_refresh_column_mask
+            .iter()
+            .enumerate()
+            .filter_map(|(col, &used)| used.then_some(col))
+            .collect();
         let coupled_inverse = build_coupled_driver_inverse(
             &kiva_driver_input_cols,
             &kiva_drivers,
@@ -315,15 +371,19 @@ impl GroundSystem {
                 face_flux_conductances_w_k,
                 face_interface_members,
                 kiva_driver_by_input_col,
+                coupled_refresh_column_mask,
+                coupled_refresh_columns,
                 kiva_drivers,
                 kiva_driver_input_cols,
                 coupled_inverse,
             }),
             face_flux_w: vec![0.0; total_faces],
-            backups,
+            prepared_advances,
             has_cross_surface_sources,
             coupled_temperatures_buf,
             coupled_rhs_buf,
+            #[cfg(any(test, feature = "profiling"))]
+            counters: KivaGroundCounters::default(),
         })
     }
 
@@ -353,6 +413,125 @@ impl GroundSystem {
 
     pub(crate) fn has_cross_surface_sources(&self) -> bool {
         self.has_cross_surface_sources
+    }
+
+    /// Whether any input column or Kiva driver output column participates in
+    /// the coupled driver refresh.
+    pub(crate) fn has_coupled_refresh_columns(&self) -> bool {
+        !self.shared.coupled_refresh_columns.is_empty()
+    }
+
+    pub(crate) fn coupled_refresh_uses_column(&self, input_col: usize) -> bool {
+        self.shared
+            .coupled_refresh_column_mask
+            .get(input_col)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Whether any coupled refresh column differs bitwise between `current`
+    /// and the environment-half `reference` vector captured by the prepare
+    /// build (`env_u`, or the stored fresh environment vector on a non-capture
+    /// path). The reference may predate a later prepare-phase refresh, so a
+    /// change after that refresh is still detected against the environment
+    /// half's vector.
+    pub(crate) fn coupled_refresh_inputs_changed(
+        &self,
+        current: &DVector<f64>,
+        reference: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&now), Some(&before)) = (current.get(col), reference.get(col)) else {
+                return true;
+            };
+            if now.to_bits() != before.to_bits() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Add a late-arrival delta onto `background` and report whether any
+    /// coupled refresh column changed bitwise or carries a non-finite value.
+    pub(crate) fn apply_late_delta_tracking_coupled_refresh(
+        &self,
+        background: &mut DVector<f64>,
+        delta: &DVector<f64>,
+    ) -> bool {
+        let mut changed = false;
+        for (col, (value, &late)) in background.iter_mut().zip(delta.iter()).enumerate() {
+            let before_bits = value.to_bits();
+            *value += late;
+            if self.coupled_refresh_uses_column(col)
+                && (value.to_bits() != before_bits || !value.is_finite())
+            {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Whether applying the port change from `previous` to `current` on top
+    /// of `background` changes any coupled refresh column. Bitwise changes,
+    /// non-finite inputs, and non-finite background columns force a refresh
+    /// so the coupled solve fails closed identically to an unconditional one.
+    pub(crate) fn port_delta_changes_coupled_refresh(
+        &self,
+        current: &DVector<f64>,
+        previous: &DVector<f64>,
+        background: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&new), Some(&old), Some(&base)) =
+                (current.get(col), previous.get(col), background.get(col))
+            else {
+                return true;
+            };
+            if !new.is_finite() || !old.is_finite() || !base.is_finite() {
+                return true;
+            }
+            let mut after = base;
+            after += new - old;
+            if after.to_bits() != base.to_bits() || !after.is_finite() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Whether the interior-exchange projection changed any coupled refresh
+    /// column bitwise, or produced a non-finite referenced value. Non-finite
+    /// inputs force the solve so the coupled path fails closed identically to
+    /// an unconditional refresh.
+    pub(crate) fn interior_projection_changes_coupled_refresh(
+        &self,
+        projected: &DVector<f64>,
+        pre_projection: &DVector<f64>,
+    ) -> bool {
+        for &col in &self.shared.coupled_refresh_columns {
+            let (Some(&after), Some(&before)) = (projected.get(col), pre_projection.get(col))
+            else {
+                return true;
+            };
+            if !after.is_finite() || !before.is_finite() || after.to_bits() != before.to_bits() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Accumulated Kiva ground work counters. Available only to unit tests
+    /// and `profiling` builds; the default release layout carries no counters.
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn kiva_ground_counters(&self) -> KivaGroundCounters {
+        self.counters
+    }
+
+    /// Zero every Kiva ground work counter after construction and from the
+    /// solver's assembly-time reference reset beside the ideal-capacity counters.
+    #[cfg(any(test, feature = "profiling"))]
+    pub(crate) fn reset_kiva_ground_counters(&mut self) {
+        self.counters = KivaGroundCounters::default();
     }
 
     /// Re-solve the coupled Kiva driver temperatures from `state` and the
@@ -402,76 +581,13 @@ impl GroundSystem {
         self.last_outcomes.get(index).copied()
     }
 
-    /// Copy every domain's committed state into the preallocated rollback
-    /// buffers without allocating.
-    pub(crate) fn capture_backup(&mut self) -> Result<(), HaresError> {
-        for (index, ((domain, backup), outcome)) in self
-            .domains
-            .iter()
-            .zip(self.backups.iter_mut())
-            .zip(self.last_outcomes.iter())
-            .enumerate()
-        {
-            domain
-                .write_state_into(
-                    &mut backup.cell_temperatures_c,
-                    &mut backup.pending_interface_temperatures_c,
-                )
-                .map_err(|err| {
-                    HaresError::Envelope(format!(
-                        "ground domain {index} state backup failed: {err}"
-                    ))
-                })?;
-            backup.face_boundaries[0] =
-                domain.face_boundary(FoundationFace::Floor).map_err(|err| {
-                    HaresError::Envelope(format!(
-                        "ground domain {index} floor boundary backup failed: {err}"
-                    ))
-                })?;
-            if domain.face_exists(FoundationFace::Wall) {
-                backup.face_boundaries[1] =
-                    domain.face_boundary(FoundationFace::Wall).map_err(|err| {
-                        HaresError::Envelope(format!(
-                            "ground domain {index} wall boundary backup failed: {err}"
-                        ))
-                    })?;
-            }
-            backup.outcome = *outcome;
-        }
-        Ok(())
-    }
-
-    /// Restore every domain from the rollback backup captured before the
-    /// failed step.
-    pub(crate) fn restore_backup(&mut self) {
-        for (index, ((domain, backup), outcome)) in self
+    fn discard_prepared_advances(&mut self) {
+        for (domain, prepared) in self
             .domains
             .iter_mut()
-            .zip(self.backups.iter())
-            .zip(self.last_outcomes.iter_mut())
-            .enumerate()
+            .zip(self.prepared_advances.drain(..))
         {
-            domain
-                .restore_state_slices(
-                    &backup.cell_temperatures_c,
-                    &backup.pending_interface_temperatures_c,
-                )
-                .unwrap_or_else(|err| {
-                    panic!("ground domain {index} rollback backup was invalid: {err}")
-                });
-            domain
-                .set_face_boundary(FoundationFace::Floor, backup.face_boundaries[0])
-                .unwrap_or_else(|err| {
-                    panic!("ground domain {index} floor rollback boundary was invalid: {err}")
-                });
-            if domain.face_exists(FoundationFace::Wall) {
-                domain
-                    .set_face_boundary(FoundationFace::Wall, backup.face_boundaries[1])
-                    .unwrap_or_else(|err| {
-                        panic!("ground domain {index} wall rollback boundary was invalid: {err}")
-                    });
-            }
-            *outcome = backup.outcome;
+            domain.discard_advance(prepared);
         }
     }
 
@@ -529,71 +645,26 @@ impl GroundSystem {
             self.face_flux_w[interface.flux_slot] += interface_flux_w;
         }
 
-        if self.domains.len() == 1 {
-            let domain = &self.domains[0];
-            let saved_floor = domain.face_boundary(FoundationFace::Floor).map_err(|err| {
-                HaresError::Envelope(format!(
-                    "ground domain 0: floor boundary backup failed: {err}"
-                ))
-            })?;
-            let saved_wall = if domain.face_exists(FoundationFace::Wall) {
-                Some(domain.face_boundary(FoundationFace::Wall).map_err(|err| {
-                    HaresError::Envelope(format!(
-                        "ground domain 0: wall boundary backup failed: {err}"
-                    ))
-                })?)
-            } else {
-                None
-            };
-            let saved_outcome = self.last_outcomes[0];
-            if let Err(err) = self.advance_domains(dt_s, env) {
-                let domain = &mut self.domains[0];
-                domain
-                    .set_face_boundary(FoundationFace::Floor, saved_floor)
-                    .unwrap_or_else(|restore_err| {
-                        panic!("ground domain 0 floor boundary restore was invalid: {restore_err}")
-                    });
-                if let Some(saved_wall) = saved_wall {
-                    domain
-                        .set_face_boundary(FoundationFace::Wall, saved_wall)
-                        .unwrap_or_else(|restore_err| {
-                            panic!(
-                                "ground domain 0 wall boundary restore was invalid: {restore_err}"
-                            )
-                        });
-                }
-                self.last_outcomes[0] = saved_outcome;
-                return Err(err);
-            }
-            Ok(())
-        } else {
-            self.advance_domains(dt_s, env)
-        }
+        self.advance_domains(dt_s, env)
     }
 
     /// Advance every domain against the interface fluxes computed by
-    /// [`Self::advance`], recording each outcome. Each domain validates its
-    /// forcing and grade boundaries before its own ADI mutation; the caller
-    /// owns rollback of earlier domains when a later domain fails.
+    /// [`Self::advance`], recording each outcome. Preparation validates every
+    /// domain's staged face fluxes, `dt_s`, forcing, and grade boundaries
+    /// before any domain's committed face boundaries, soil temperatures,
+    /// pending interface temperatures, or outcome are mutated; the commit
+    /// loop then runs infallibly so a failed step leaves every domain
+    /// unchanged.
     fn advance_domains(&mut self, dt_s: f64, env: &EnvironmentState) -> Result<(), HaresError> {
-        for (domain_idx, domain) in self.domains.iter_mut().enumerate() {
+        self.prepared_advances.clear();
+        for domain_idx in 0..self.domains.len() {
             let offset = self.shared.domain_face_offsets[domain_idx];
-            domain
-                .set_face_flux_w(FoundationFace::Floor, self.face_flux_w[offset])
-                .map_err(|err| {
-                    HaresError::Envelope(format!(
-                        "ground domain {domain_idx}: floor interface flux setup failed: {err}"
-                    ))
-                })?;
-            if domain.face_exists(FoundationFace::Wall) {
-                domain
-                    .set_face_flux_w(FoundationFace::Wall, self.face_flux_w[offset + 1])
-                    .map_err(|err| {
-                        HaresError::Envelope(format!(
-                            "ground domain {domain_idx}: wall interface flux setup failed: {err}"
-                        ))
-                    })?;
-            }
+            let floor_flux_w = self.face_flux_w[offset];
+            let wall_flux_w = if self.domains[domain_idx].face_exists(FoundationFace::Wall) {
+                Some(self.face_flux_w[offset + 1])
+            } else {
+                None
+            };
             let forcing = hares_physics::kiva_2d::GradeForcing {
                 outdoor_air_temp_c: env.weather.outdoor_temp_c,
                 sky_temp_c: env.weather.sky_temp_c,
@@ -601,12 +672,33 @@ impl GroundSystem {
                 local_wind_speed_m_s: env.weather.wind_speed_m_s
                     * self.shared.local_wind_factor[domain_idx],
             };
-            let outcome = domain.advance(dt_s, &forcing).map_err(|err| {
-                HaresError::Envelope(format!(
-                    "ground domain {domain_idx}: Kiva ADI advance failed: {err}"
-                ))
-            })?;
-            self.last_outcomes[domain_idx] = outcome;
+            let prepared = match self.domains[domain_idx].prepare_advance(
+                dt_s,
+                Some(floor_flux_w),
+                wall_flux_w,
+                &forcing,
+            ) {
+                Ok(prepared) => prepared,
+                Err(err) => {
+                    self.discard_prepared_advances();
+                    return Err(HaresError::Envelope(format!(
+                        "ground domain {domain_idx}: Kiva ADI advance failed: {err}"
+                    )));
+                }
+            };
+            self.prepared_advances.push(prepared);
+        }
+        for ((domain, prepared), outcome) in self
+            .domains
+            .iter_mut()
+            .zip(self.prepared_advances.drain(..))
+            .zip(self.last_outcomes.iter_mut())
+        {
+            *outcome = domain.commit_advance(prepared);
+            #[cfg(any(test, feature = "profiling"))]
+            {
+                self.counters.domain_advances += 1;
+            }
         }
         Ok(())
     }
@@ -677,6 +769,15 @@ impl GroundSystem {
             }
         }
         Ok(())
+    }
+
+    /// Reserve the per-step prepared-token capacity that cloning an empty
+    /// `Vec` drops, so the first advance after a restore does not grow it.
+    pub(crate) fn ensure_restore_scratch_capacities(&mut self) {
+        if self.prepared_advances.capacity() < self.domains.len() {
+            self.prepared_advances
+                .reserve_exact(self.domains.len() - self.prepared_advances.len());
+        }
     }
 
     /// Restore ground domain states from a snapshot already validated by
@@ -861,7 +962,12 @@ impl GroundSystem {
             Ok(())
         })();
         self.coupled_rhs_buf = rhs;
-        result
+        result?;
+        #[cfg(any(test, feature = "profiling"))]
+        if !self.shared.kiva_drivers.is_empty() {
+            self.counters.coupled_driver_refreshes += 1;
+        }
+        Ok(())
     }
 }
 
@@ -1443,6 +1549,200 @@ mod tests {
             "{actual:?} != {expected:?}"
         );
     }
+
+    #[test]
+    fn coupled_refresh_filtering_masks_columns_and_fails_closed() {
+        let shared = GroundSystemShared {
+            coupled_refresh_column_mask: vec![false, true, false, true],
+            coupled_refresh_columns: vec![1, 3],
+            ..GroundSystemShared::default()
+        };
+        let system = GroundSystem {
+            shared: Arc::new(shared),
+            ..GroundSystem::default()
+        };
+        assert!(!system.coupled_refresh_uses_column(0));
+        assert!(system.coupled_refresh_uses_column(1));
+        assert!(system.coupled_refresh_uses_column(3));
+        assert!(
+            !system.coupled_refresh_uses_column(9),
+            "a missing mask entry must report false rather than panicking"
+        );
+
+        let reference = DVector::from_vec(vec![1.0, 2.0, 3.0, 4.0]);
+        let same = DVector::from_vec(vec![9.0, 2.0, 9.0, 4.0]);
+        let drifted = DVector::from_vec(vec![1.0, 2.0, 3.0, 4.5]);
+        assert!(!system.coupled_refresh_inputs_changed(&same, &reference));
+        assert!(system.coupled_refresh_inputs_changed(&drifted, &reference));
+        assert!(
+            system.coupled_refresh_inputs_changed(&DVector::from_vec(vec![1.0, 2.0]), &reference),
+            "a current vector missing a refresh column must fail closed"
+        );
+        assert!(
+            system.coupled_refresh_inputs_changed(&reference, &DVector::from_vec(vec![1.0])),
+            "a reference vector missing a refresh column must fail closed"
+        );
+
+        let background = DVector::from_vec(vec![10.0, 20.0, 30.0, 40.0]);
+        let previous = background.clone();
+        let mut current = background.clone();
+        assert!(!system.port_delta_changes_coupled_refresh(&current, &previous, &background));
+        current[1] += 0.5;
+        assert!(system.port_delta_changes_coupled_refresh(&current, &previous, &background));
+        let mut non_finite_current = background.clone();
+        non_finite_current[3] = f64::NAN;
+        assert!(
+            system.port_delta_changes_coupled_refresh(&non_finite_current, &previous, &background),
+            "a non-finite referenced current value must fail closed"
+        );
+        let mut non_finite_background = background.clone();
+        non_finite_background[1] = f64::INFINITY;
+        assert!(
+            system.port_delta_changes_coupled_refresh(&previous, &previous, &non_finite_background),
+            "a non-finite referenced background value must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &DVector::from_vec(vec![1.0]),
+                &previous,
+                &background
+            ),
+            "a short current vector must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &previous,
+                &DVector::from_vec(vec![1.0]),
+                &background
+            ),
+            "a short previous vector must fail closed"
+        );
+        assert!(
+            system.port_delta_changes_coupled_refresh(
+                &previous,
+                &previous,
+                &DVector::from_vec(vec![1.0])
+            ),
+            "a short background vector must fail closed"
+        );
+
+        let mut late_background = DVector::from_vec(vec![0.0, 0.0, 0.0, 0.0]);
+        let unreferenced_delta = DVector::from_vec(vec![2.0, 0.0, 3.0, 0.0]);
+        assert!(
+            !system.apply_late_delta_tracking_coupled_refresh(
+                &mut late_background,
+                &unreferenced_delta
+            ),
+            "an unreferenced late delta must not request a refresh"
+        );
+        let referenced_delta = DVector::from_vec(vec![0.0, 1.0, 0.0, 0.0]);
+        assert!(
+            system
+                .apply_late_delta_tracking_coupled_refresh(&mut late_background, &referenced_delta),
+            "a referenced late delta must request a refresh"
+        );
+        let non_finite_delta = DVector::from_vec(vec![0.0, 0.0, 0.0, f64::NAN]);
+        assert!(
+            system
+                .apply_late_delta_tracking_coupled_refresh(&mut late_background, &non_finite_delta),
+            "a non-finite late delta on a referenced column must fail closed"
+        );
+    }
+
+    #[test]
+    fn coupled_driver_refresh_fails_closed_on_missing_and_out_of_range_inputs() {
+        let driver = GroundDriver::kiva_interface(0, FoundationFace::Floor);
+        let make_system = |reconstruction: Option<GroundInterfaceReconstruction>| {
+            let interfaces = vec![GroundInterfaceRuntime {
+                domain: 0,
+                driver_input_col: 1,
+                state_index: 0,
+                conductance_w_k: 2.0,
+                flux_slot: 0,
+                reconstruction,
+                variant_weights: Vec::new(),
+            }];
+            let inverse = build_coupled_driver_inverse(&[1], &[driver], &interfaces, &[0], &[20.0])
+                .expect("single-driver coupled system is invertible");
+            GroundSystem {
+                domains: vec![
+                    GroundDomain2D::new(&GroundDomain2DConfig::new(
+                        48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                    ))
+                    .expect("domain"),
+                ],
+                shared: Arc::new(GroundSystemShared {
+                    interfaces,
+                    domain_face_offsets: vec![0],
+                    face_flux_conductances_w_k: vec![20.0],
+                    face_interface_members: vec![vec![0]],
+                    kiva_driver_by_input_col: vec![None, Some(0)],
+                    kiva_drivers: vec![driver],
+                    kiva_driver_input_cols: vec![1],
+                    coupled_inverse: inverse,
+                    ..GroundSystemShared::default()
+                }),
+                coupled_temperatures_buf: vec![0.0; 1],
+                coupled_rhs_buf: vec![0.0; 1],
+                ..GroundSystem::default()
+            }
+        };
+        let state = DVector::from_vec(vec![20.0]);
+        let inputs = DVector::from_vec(vec![0.0, 0.0]);
+        let mut out = [0.0; 1];
+
+        let mut system = make_system(None);
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut [])
+            .expect_err("a mismatched output length must fail closed");
+        assert!(err.contains("output length"), "{err}");
+        let err = system
+            .refresh_coupled_driver_columns(&state, &mut DVector::from_vec(vec![0.0]), &mut out)
+            .expect_err("an out-of-range driver input column must fail closed");
+        assert!(err.to_string().contains("out of range"), "{err}");
+        let mut refreshed_inputs = inputs.clone();
+        system
+            .refresh_coupled_driver_columns(&state, &mut refreshed_inputs, &mut out)
+            .expect("the valid coupled refresh succeeds");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(5, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_sources: Vec::new(),
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range state row must fail closed");
+        assert!(err.contains("state row 5"), "{err}");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(0, 1.0)],
+            temp_from_ext: vec![(7, 0.5)],
+            cross_sources: Vec::new(),
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range temp_from_ext column must fail closed");
+        assert!(err.contains("input column 7"), "{err}");
+
+        let mut system = make_system(Some(GroundInterfaceReconstruction {
+            temp_from_state: vec![(0, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_sources: vec![(7, 0.5)],
+        }));
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("an out-of-range cross-source column must fail closed");
+        assert!(err.contains("input column 7"), "{err}");
+
+        let mut system = make_system(None);
+        system.domains.clear();
+        let err = system
+            .coupled_temperatures(&state, &inputs, &mut out)
+            .expect_err("a missing driver domain must fail closed");
+        assert!(err.contains("missing domain 0"), "{err}");
+    }
+
     fn weather_history_config() -> GroundDomain2DConfig {
         let mut config = GroundDomain2DConfig::new(48.0, 28.0, 2.0, 1.5, 0.05, 0.0);
         config.insulation.vertical_edge_insulation = Some(SlabEdgeInsulation {

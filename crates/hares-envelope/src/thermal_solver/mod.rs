@@ -90,6 +90,8 @@ use crate::state_space::{
     WoodburyScratch,
 };
 
+#[cfg(any(test, feature = "profiling"))]
+pub use ground::KivaGroundCounters;
 use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
 use infiltration::{
     InfiltrationCoupling, apply_infiltration_and_ventilation,
@@ -1368,12 +1370,18 @@ pub struct ThermalSolver {
     /// step and one unchanged evaluation state: the prepare phase's build
     /// sets it after the environment half completes, the integrate build
     /// consumes it (hit or miss), and `restore_state` clears it. The reuse
-    /// check re-verifies the three inputs the half reads before adopting:
-    /// the environment identity, the state vector, and the exterior warm
-    /// start the capture's fixed point ran from. A solar override, an
-    /// exterior-surface fixed-point update, a restore, a timestep change, or
-    /// any schedule/environment identity change between the phases therefore
-    /// rebuilds, never reuses.
+    /// check re-verifies the inputs the half reads before adopting: the
+    /// environment identity, the state vector, and the exterior warm start
+    /// the capture's fixed point ran from. The environment half also calls
+    /// `refresh_kiva_ground_temperatures`, whose coupled solve reads the
+    /// committed Kiva soil face temperatures; reuse is currently protected by
+    /// ordering and invalidation rather than a soil-state key: the capture is
+    /// staged and adopted before the step's ground advance commits, and
+    /// restore/reset paths clear this flag. Any future mutation of committed
+    /// soil state before the integrate build must also invalidate the cache.
+    /// A solar override, an exterior-surface fixed-point update, a restore, a
+    /// timestep change, or any schedule/environment identity change between
+    /// the phases therefore rebuilds, never reuses.
     env_cache_valid: bool,
     /// The instrument for the environment-half reuse: the number of times
     /// the build's environment half has evaluated (the outdoor, solar,
@@ -1544,7 +1552,9 @@ struct EnvInputSnapshot {
     /// update between the phases rebuilds.
     ext_temps_warm_start: Vec<f64>,
     /// The input vector after the environment half, before the interior
-    /// longwave (ScriptF) and port passes.
+    /// longwave (ScriptF) and port passes. Also holds the freshest
+    /// environment half on an invalidated cache miss so the post-port change
+    /// check can compare referenced columns against the same refresh point.
     env_u: DVector<f64>,
     /// The converged exterior skin temperatures the capture produced: the
     /// adopt path installs them instead of re-running the iteration, so the
@@ -1670,6 +1680,28 @@ fn directional_duct_loss_diagnostic_w(
     }
 }
 
+/// Copy the Kiva driver columns of `source` into the parallel
+/// `cached_ground_temps_c` registry without re-solving.
+fn sync_cached_kiva_ground_temperatures(
+    wiring: &StateSpaceWiring,
+    cached: &mut [f64],
+    source: &[f64],
+) {
+    for (driver_idx, driver) in wiring.ground_drivers.iter().enumerate() {
+        if matches!(
+            driver,
+            crate::boundary_rc::GroundDriver::KivaInterface { .. }
+        ) && let Some(&value) = wiring
+            .ground_temp_input_indices
+            .get(driver_idx)
+            .and_then(|&col| source.get(col))
+            && let Some(slot) = cached.get_mut(driver_idx)
+        {
+            *slot = value;
+        }
+    }
+}
+
 impl ThermalSolver {
     pub fn state_vector(&self) -> &[f64] {
         self.x.as_slice()
@@ -1682,9 +1714,10 @@ impl ThermalSolver {
     /// the live solver. Runtime-derived warm starts (exterior-skin and
     /// interior-surface temperatures, previous-zone telemetry), per-step
     /// buffers, coupling lists, Woodbury factorization, airflow/environment
-    /// caches, and ideal-capacity tracking reset to their construction-time
-    /// values, so design-day autosizing on the clone matches a freshly
-    /// assembled solver bitwise regardless of the live run's history.
+    /// caches, ideal-capacity tracking, and (when compiled in) the Kiva
+    /// ground work counters reset to their construction-time values, so
+    /// design-day autosizing on the clone matches a freshly assembled solver
+    /// bitwise regardless of the live run's history.
     pub fn clone_with_state(&self, state: &[f64]) -> Result<Self> {
         if state.len() != self.x.len() {
             return Err(ThermalSolverError::InvalidStateVector(format!(
@@ -1778,6 +1811,7 @@ impl ThermalSolver {
         #[cfg(any(test, feature = "profiling"))]
         {
             self.ideal_capacity_counters = IdealCapacityCounters::default();
+            self.ground_system.reset_kiva_ground_counters();
         }
         self.last_prepared_natural_vent_flow_m3_s = 0.0;
         self.last_prepared_duct_step_context =
@@ -2262,6 +2296,18 @@ impl ThermalSolver {
         self.ideal_capacity_counters
     }
 
+    /// Accumulated Kiva ground work counters: committed per-domain ADI
+    /// advances and coupled Kiva driver temperature re-solves. A failed step
+    /// commits no domain advances. Construction-time initialization solves are
+    /// excluded, and `clone_with_state` zeroes the counters through its
+    /// assembly-time reference reset. Available only to unit tests and
+    /// `profiling` builds; the default release layout carries no counters.
+    #[cfg(any(test, feature = "profiling"))]
+    #[must_use]
+    pub fn kiva_ground_counters(&self) -> KivaGroundCounters {
+        self.ground_system.kiva_ground_counters()
+    }
+
     /// Returns true when the zone's most recent `solve_ideal_capacity_for_target`
     /// call returned a degraded fallback (last-good capacity after consecutive
     /// solver failures exceeded the threshold). False otherwise.
@@ -2534,6 +2580,7 @@ impl ThermalSolver {
         self.apply_exterior_solar_inputs(&mut u, env);
         let after_ext_solar = u[z_idx];
         self.apply_exterior_longwave_inputs_iterative(&mut u, env)?;
+        self.refresh_kiva_ground_temperatures(&mut u)?;
         let after_ext_lwr = u[z_idx];
         // Interior LWR: ScriptF iterative injection only when not using
         // StarMesh (star-mesh bakes radiation conductances into the A-matrix
@@ -3867,6 +3914,11 @@ impl ThermalSolver {
             pressure_pa: interior_exchange_state.window_environment().0,
             window_humidity: interior_exchange_state.window_environment().1.to_vec(),
         };
+        // Interior-LWR initialization may solve the coupled Kiva drivers to
+        // seed surface temperatures. Those construction solves are not
+        // per-step work and must not offset the runtime counters.
+        #[cfg(any(test, feature = "profiling"))]
+        ground_system.reset_kiva_ground_counters();
         Ok(Self {
             aggregate_conditioned_zones,
             model,
@@ -4267,6 +4319,17 @@ impl ThermalSolver {
             .clone_from(&self.exterior_surface_temps);
     }
 
+    /// Store the environment-half input vector into `env_cache.env_u`, reusing
+    /// the preallocated vector.
+    fn store_env_input_vector(&mut self, u: &DVector<f64>) {
+        let cache = &mut self.env_cache;
+        if cache.env_u.len() == u.len() {
+            cache.env_u.copy_from_slice(u.as_slice());
+        } else {
+            cache.env_u = u.clone();
+        }
+    }
+
     /// Completes the reuse capture after the environment half ran: the
     /// half's contribution to `u`, the converged exterior fixed point, and
     /// the half's diagnostics. The `env_cache_valid` flag turns true only
@@ -4278,12 +4341,8 @@ impl ThermalSolver {
         opaque_solar_w: f64,
         exterior_lwr_w: f64,
     ) {
+        self.store_env_input_vector(u);
         let cache = &mut self.env_cache;
-        if cache.env_u.len() == u.len() {
-            cache.env_u.copy_from_slice(u.as_slice());
-        } else {
-            cache.env_u = u.clone();
-        }
         cache
             .ext_temps_fixed_point
             .clone_from(&self.exterior_surface_temps);
@@ -4311,10 +4370,16 @@ impl ThermalSolver {
         self.env_cache_valid = true;
     }
 
-    /// The reuse check: the three inputs the environment half reads must be
-    /// exactly the capture's. Exact equality on every field: the half is a
-    /// deterministic function of (env, x, warm start), so an identical input
-    /// state reproduces the captured work bitwise, and any change rebuilds.
+    /// The reuse check: the environment identity, state vector, and exterior
+    /// warm start the environment half reads must be exactly the capture's.
+    /// Exact equality on every compared field: the half is a deterministic
+    /// function of (env, x, warm start, committed Kiva soil face temperatures),
+    /// so an identical input state reproduces the captured work bitwise, and
+    /// any change rebuilds. The soil temperatures are not compared here; safe
+    /// reuse relies on the capture being staged and adopted before the step's
+    /// ground advance and on restore/reset clearing `env_cache_valid`. A future
+    /// mutation of committed soil state between the phases must clear that
+    /// flag.
     fn env_cache_reusable(&self, env: &EnvironmentState) -> bool {
         let cache = &self.env_cache;
         dvector_bits_eq(&self.x, &cache.x)
@@ -4528,6 +4593,7 @@ impl ThermalSolver {
             }
         }
         self.ensure_coupling_buffer_capacities();
+        self.ground_system.ensure_restore_scratch_capacities();
         let n_states = self.x.len();
         let n_inputs = self.last_u.len();
         let ideal_zone_count = self.zone_solve_indices.len();
@@ -4843,8 +4909,21 @@ impl ThermalSolver {
             // the rad_frac scale, and the non-iterative flux bypasses `u`
             // entirely (full-column Woodbury coupling).
             exterior_lwr_w = self.opaque_exterior_lwr_w;
+            // The coupled Kiva drivers read the environmental ground, outdoor,
+            // and sibling source columns. Solve them for the complete
+            // environment half before `env_u` captures it, so the capture's
+            // driver columns match its own referenced inputs and the integrate
+            // rebuild can adopt them without a second solve.
+            self.refresh_kiva_ground_temperatures(&mut u)?;
             if capture_env {
                 self.complete_env_cache(&u, window_solar, opaque_solar_w, exterior_lwr_w);
+            } else {
+                // A non-capture miss (for example a direct integrate without a
+                // prepare) still records the fresh environment-half input so
+                // the post-port change check has the same reference as the
+                // capture path. `env_cache_valid` was cleared above, so this
+                // never makes the stale capture reusable.
+                self.store_env_input_vector(&u);
             }
         }
         // Combined absorbed gross at the opaque exterior skins — OCHRE's
@@ -4900,12 +4979,24 @@ impl ThermalSolver {
         }
 
         // A massless StarMesh ground interface also depends on its siblings'
-        // solar/radiant source columns, which are written after the outdoor
-        // pass. When those terms exist, refresh the coupled drivers with the
-        // complete source vector so the HARES step and exact soil-energy
-        // integral use the same floating-surface temperature.
-        if self.ground_system.has_cross_surface_sources() {
-            self.refresh_kiva_ground_temperatures(&mut u)?;
+        // solar/radiant source columns and on any non-Kiva environmental
+        // columns written after the outdoor pass. Refresh the coupled drivers
+        // only when a referenced column changed since the environment half
+        // (or since the adopted `env_u` capture): an unchanged source vector
+        // reproduces the driver columns already present in `u` and `env_u`.
+        if self.ground_system.has_coupled_refresh_columns() {
+            if self
+                .ground_system
+                .coupled_refresh_inputs_changed(&u, &self.env_cache.env_u)
+            {
+                self.refresh_kiva_ground_temperatures(&mut u)?;
+            } else {
+                sync_cached_kiva_ground_temperatures(
+                    &self.wiring,
+                    &mut self.cached_ground_temps_c,
+                    u.as_slice(),
+                );
+            }
         }
 
         let indoor_zone = self.config.indoor_zone_id;
@@ -5435,11 +5526,18 @@ impl ThermalSolver {
         self.resolve_solar_windows(env);
     }
 
-    /// Recompute coupled Kiva drivers after every source vector is complete.
-    /// Legacy columns are seeded by `apply_outdoor_inputs` before this helper
-    /// runs; the preallocated cache keeps the same driver order as the wiring.
-    /// `refresh_coupled_driver_columns` owns the driver-column writes, while
-    /// this loop mirrors the resolved temperatures into `cached_ground_temps_c`.
+    /// Recompute coupled Kiva drivers from the current HARES state and input
+    /// vector, writing them into their driver input columns. Called at the end
+    /// of the environment half and at each later prepare or integrate site
+    /// whose referenced columns changed; callers skip it when filtering shows
+    /// every coupled refresh column is bitwise unchanged. The coupled solve
+    /// also reads committed Kiva soil face temperatures, so it must run before
+    /// the ground advance and after any input mutation that can move a
+    /// referenced column. Legacy columns are seeded by `apply_outdoor_inputs`
+    /// before this helper runs; the preallocated cache keeps the same driver
+    /// order as the wiring. `refresh_coupled_driver_columns` owns the
+    /// driver-column writes, while this loop mirrors the resolved temperatures
+    /// into `cached_ground_temps_c`.
     fn refresh_kiva_ground_temperatures(
         &mut self,
         u: &mut DVector<f64>,
@@ -5486,9 +5584,9 @@ impl ThermalSolver {
         // Ground driving temperatures: one temperature per registered ground
         // driver, written to its B-matrix ground column. Legacy Kusuda drivers
         // evaluate the depth-corrected undisturbed temperature from the flat
-        // construction-time registry; Kiva interface drivers use the
-        // conductance-weighted massless interface temperature between the
-        // current HARES state rows and the mapped Kiva soil face.
+        // construction-time registry; Kiva interface drivers are solved by
+        // `refresh_kiva_ground_temperatures` once the environment half (and
+        // any later configured refresh) is complete.
         //
         // Kusuda & Achenbach (1965) ASHRAE Trans. 71(1):61-74.
         // EnergyPlus Engineering Reference: Ground Heat Transfer chapter,
@@ -5509,7 +5607,6 @@ impl ThermalSolver {
                 self.cached_ground_temps_c[driver_idx] = temperature_c;
             }
         }
-        self.refresh_kiva_ground_temperatures(u)?;
         Ok(())
     }
 
@@ -19230,6 +19327,127 @@ mod tests {
             (prepared.last_u[1] - expected).abs() < 1.0e-9,
             "the coupled Kiva temperature must read the populated legacy input: got {}, expected {expected}",
             prepared.last_u[1]
+        );
+    }
+
+    /// A non-Kiva `temp_from_ext` column changed after the environment-half
+    /// refresh triggers a coupled Kiva driver re-solve, and Kiva driver output
+    /// columns are present in the coupled refresh mask.
+    #[test]
+    fn non_kiva_temp_from_ext_change_after_env_half_refreshes_coupled_driver() {
+        let env = env_for_temp(20.0, 15.0);
+        let model = StateSpaceModel::from_continuous(
+            &DMatrix::from_row_slice(1, 1, &[-10.0 / 200_000.0]),
+            &DMatrix::from_row_slice(1, 3, &[10.0 / 200_000.0, 1.0 / 200_000.0, 0.0]),
+            60.0,
+            &OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: Vec::new(),
+            },
+        )
+        .expect("non-Kiva reconstruction model");
+        let kiva_driver = crate::boundary_rc::GroundDriver::kiva_interface(
+            0,
+            hares_physics::kiva_2d::FoundationFace::Floor,
+        );
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            ground_temp_input_indices: vec![0],
+            ground_drivers: vec![kiva_driver],
+            c_zone_j_k: HashMap::from([(ZoneId(1), 200_000.0)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            ground_domains: vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0,
+            }],
+            ground_interfaces: vec![GroundInterface {
+                driver: kiva_driver,
+                state_index: 0,
+                conductance_w_k: 10.0,
+                reconstruction: Some(GroundInterfaceReconstruction {
+                    temp_from_state: vec![(0, 1.0)],
+                    temp_from_ext: vec![(1, 0.25)],
+                    cross_sources: Vec::new(),
+                }),
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+            .expect("non-Kiva temp_from_ext solver");
+        assert!(
+            solver.ground_system.coupled_refresh_uses_column(0),
+            "the Kiva driver output column must be in the refresh mask"
+        );
+        assert!(
+            solver.ground_system.coupled_refresh_uses_column(1),
+            "the non-Kiva temp_from_ext column must be in the refresh mask"
+        );
+        assert!(
+            !solver.ground_system.coupled_refresh_uses_column(2),
+            "an unreferenced input column must stay out of the refresh mask"
+        );
+
+        let empty_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&empty_ports, &env).expect("prepare");
+        let before = solver.snapshot_state();
+        let mut ports = empty_ports.clone();
+        ports.thermal[0].sensible_gain_w = 500.0;
+        assert!(
+            solver
+                .refresh_prepared_port_inputs(&ports, &env)
+                .expect("port refresh"),
+            "the changed port must update the prepared background"
+        );
+        let after = solver.snapshot_state();
+        assert!(
+            (after.last_u[1] - before.last_u[1]).abs() > 1.0,
+            "the port gain must reach the zone sensible column"
+        );
+        assert!(
+            (after.last_u[0] - before.last_u[0]).abs() > 1.0e-6,
+            "changing the non-Kiva temp_from_ext column after the environment half must re-solve the coupled driver"
+        );
+        let domain = solver.ground_domain(0).expect("Kiva domain");
+        let soil_conductance = domain
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .expect("soil conductance");
+        let soil_temperature = domain
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .expect("soil temperature");
+        let state_temperature = solver.state_vector()[0];
+        let base = state_temperature + 0.25 * after.last_u[1];
+        let expected =
+            (soil_conductance * soil_temperature + 10.0 * base) / (soil_conductance + 10.0);
+        assert!(
+            (after.last_u[0] - expected).abs() < 1.0e-9,
+            "the refreshed driver must match the non-Kiva temp_from_ext input: got {}, expected {expected}",
+            after.last_u[0]
+        );
+        #[cfg(feature = "profiling")]
+        assert_eq!(
+            solver.kiva_ground_counters().coupled_driver_refreshes,
+            2,
+            "the environment half and the post-port change each refresh the coupled driver"
         );
     }
 

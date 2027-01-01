@@ -4,9 +4,9 @@ use chrono::Datelike as _;
 use hares_types::{EnvironmentState, HaresError, PortSlots};
 
 use super::ThermalInputPhase;
-use super::ThermalSolver;
 use super::ports::non_hvac_sensible_radiant;
 use super::solar::resnet_is_winter;
+use super::{ThermalSolver, sync_cached_kiva_ground_temperatures};
 
 fn non_hvac_source_bits(thermal: &hares_types::ThermalAccumulator) -> (u64, u64, u64) {
     let (sensible, radiant) = non_hvac_sensible_radiant(thermal);
@@ -58,8 +58,8 @@ impl ThermalSolver {
     ///
     /// # Errors
     ///
-    /// Returns [`HaresError::Envelope`] when a cross-source coupled Kiva
-    /// driver cannot be re-solved from the updated background. The committed
+    /// Returns [`HaresError::Envelope`] when a coupled Kiva driver cannot be
+    /// re-solved from the updated background's referenced inputs. The committed
     /// prepared background, recorded port sources, late delta, and solve
     /// prefix are left unchanged so the caller can reject the ports and retry.
     pub fn refresh_prepared_port_inputs(
@@ -86,8 +86,8 @@ impl ThermalSolver {
     ///
     /// # Errors
     ///
-    /// Returns [`HaresError::Envelope`] under the same cross-source Kiva
-    /// driver solve failure as [`Self::refresh_prepared_port_inputs`], with
+    /// Returns [`HaresError::Envelope`] under the same coupled Kiva driver
+    /// solve failure as [`Self::refresh_prepared_port_inputs`], with
     /// the same unchanged-state guarantee.
     pub fn refresh_prepared_port_inputs_retaining_late_delta(
         &mut self,
@@ -190,10 +190,22 @@ impl ThermalSolver {
             return Ok(true);
         }
 
-        if self.ground_system.has_cross_surface_sources() {
+        let changes_coupled_refresh = {
+            let background = if !self.config.has_nonlinear_interior_exchange() {
+                &self.last_u
+            } else {
+                &self.interior_convection_pre_u
+            };
+            self.ground_system.port_delta_changes_coupled_refresh(
+                &self.non_hvac_port_input_buf,
+                &self.non_hvac_port_input_w,
+                background,
+            )
+        };
+        if changes_coupled_refresh {
             // Stage the port-updated background in the preallocated scratch
             // and re-solve the coupled Kiva driver columns before committing,
-            // so a rejected cross-source input leaves the committed background
+            // so a rejected referenced input leaves the committed background
             // and recorded sources untouched.
             if !self.config.has_nonlinear_interior_exchange() {
                 self.ideal_background_buf.copy_from(&self.last_u);
@@ -225,6 +237,19 @@ impl ThermalSolver {
                 self.interior_convection_pre_u[i] +=
                     self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }
+        }
+        if !self.config.has_nonlinear_interior_exchange() {
+            sync_cached_kiva_ground_temperatures(
+                &self.wiring,
+                &mut self.cached_ground_temps_c,
+                self.last_u.as_slice(),
+            );
+        } else {
+            sync_cached_kiva_ground_temperatures(
+                &self.wiring,
+                &mut self.cached_ground_temps_c,
+                self.interior_convection_pre_u.as_slice(),
+            );
         }
         self.non_hvac_port_input_w
             .copy_from(&self.non_hvac_port_input_buf);

@@ -503,7 +503,19 @@ distinct modelled zones keep separate domains while programmatic `Floor`
 boundaries and BESTEST keep the legacy Kusuda path. A massless StarMesh face
 uses its floating-surface Schur reconstruction to include the radiation star's
 exchange, with sibling solar and radiant source terms included after the
-complete source vector is assembled. The equal-and-opposite exterior-face
+complete source vector is assembled. On a fresh environment-half evaluation,
+the coupled driver temperatures are solved once for the complete environment
+half (outdoor, solar, and exterior longwave inputs) before the environment
+input capture, so the captured vector
+carries driver columns consistent with its referenced inputs. After interior
+longwave, port application, an interior-exchange projection, an incremental
+port refresh, or a late-arrival delta, the coupled drivers are re-solved only
+when a changed input column is referenced by an interface's `cross_sources` or
+non-Kiva `temp_from_ext` terms, or when a driver input column itself changed;
+a non-finite referenced value still forces the solve and its fail-closed
+check. Skipped input-build and prepared-port refreshes mirror the
+already-solved driver columns into the cached ground-temperature registry.
+The equal-and-opposite exterior-face
 flux advances the domain by the
 exact step `dt_s` only on a committed integrate.
 
@@ -907,8 +919,12 @@ opposite-mode demand from a neighboring zone does not become capacity for
 the active design day. Doorway mixing uses the assembly-resolved
 `DoorwayConfig::sizing_open_fraction` rather than the
 runtime schedule, and cooling adds each zone's own sensible internal gain.
-Floor buoyancy and Kiva ground refresh follow the same paths as the scalar
-design day.
+Interior exchange follows the same projection paths as the scalar design day.
+Each design-day timestep resets every ground input column to the design
+outdoor temperature before solving; the coupled Kiva driver refresh after the
+design-day interior projection is then that timestep's only coupled solve (not
+a duplicate of an earlier refresh), so it runs once per timestep when an
+interior projection and cross-surface sources are configured.
 
 ### EnvelopeComponentGains
 
@@ -958,7 +974,7 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
-| `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
+| `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, atomic two-phase prepare/commit stepping, and snapshot restore |
 | `hares-envelope/src/thermal_solver/snapshot.rs` | `ThermalSnapshot` schema 11 and `migrate_legacy_window_inputs` |
 | `hares-envelope/src/thermal_solver/interior_exchange/` | Exact-T^4 longwave and dynamic ISO 15099 window projection state/scratch |
 | `hares-envelope/src/flat_lu.rs` | Shared allocation-free pivoted and unpivoted LU kernels for coupling and interior-exchange solves |

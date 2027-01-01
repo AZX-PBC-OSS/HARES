@@ -628,6 +628,27 @@ pub struct StepOutcome {
     pub net_boundary_energy_j: f64,
 }
 
+/// A validated one-step advance ready to commit infallibly.
+///
+/// Created by [`GroundDomain2D::prepare_advance`] and consumed by exactly one
+/// call to [`GroundDomain2D::commit_advance`] or
+/// [`GroundDomain2D::discard_advance`] on the same domain for the same step.
+/// It owns the validated step size, staged face boundaries, and grade-boundary
+/// values computed during preparation, so preparing another step on the same
+/// domain cannot change the physics represented by this token. Callers must
+/// commit or discard the token: dropping it without either loses the movable
+/// grade-scratch buffers it owns, so the next preparation allocates
+/// replacements. Committing or discarding returns those buffers to the
+/// domain's reusable scratch.
+#[derive(Debug)]
+#[must_use = "a prepared step does nothing until it is committed or discarded"]
+pub struct PreparedAdvance {
+    dt_s: f64,
+    face_boundaries: [FoundationFaceBoundary; 2],
+    top_boundary_g: Vec<f64>,
+    top_boundary_teff: Vec<f64>,
+}
+
 /// Error returned by [`GroundDomain2D`] validation and operations.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
@@ -1554,23 +1575,134 @@ impl GroundDomain2D {
     /// Positive face heat flow enters the soil. The exterior grade surface
     /// balance is linearised at the start-of-step surface temperature and
     /// solved implicitly. The returned outcome reports the discrete net
-    /// boundary energy entering the soil during the step.
+    /// boundary energy entering the soil during the step. This composes
+    /// [`Self::prepare_advance`] with the current face boundaries and
+    /// [`Self::commit_advance`].
     ///
     /// # Errors
     ///
     /// Returns [`Kiva2DError`] for a non-positive/non-finite `dt_s` or invalid
-    /// forcing. Validation completes before any state mutation.
+    /// forcing. Validation completes before any committed state mutation.
     pub fn advance(
         &mut self,
         dt_s: f64,
         forcing: &GradeForcing,
     ) -> Result<StepOutcome, Kiva2DError> {
+        let prepared = self.prepare_advance(dt_s, None, None, forcing)?;
+        Ok(self.commit_advance(prepared))
+    }
+
+    /// Validate and prepare one ADI step without mutating committed state.
+    ///
+    /// Computes the grade-boundary values for the current soil temperatures
+    /// into the returned token and validates `dt_s`, `forcing`, and any staged
+    /// face fluxes. `floor_flux_w` and `wall_flux_w` replace the corresponding
+    /// face boundary with a prescribed heat flow on commit when `Some`; `None`
+    /// keeps the face's current boundary. Committed soil temperatures, pending
+    /// interface temperatures, and face boundaries stay untouched until
+    /// [`Self::commit_advance`].
+    ///
+    /// The token is a same-domain, one-step value: consume it with exactly one
+    /// [`Self::commit_advance`] or [`Self::discard_advance`] on this domain
+    /// for the step it was prepared for, before preparing another commit or
+    /// dropping it. Dropping the token without either loses its movable
+    /// grade-scratch buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Kiva2DError`] for a non-positive/non-finite `dt_s`, invalid
+    /// forcing, an absent wall face, or a non-finite staged heat flow.
+    pub fn prepare_advance(
+        &mut self,
+        dt_s: f64,
+        floor_flux_w: Option<f64>,
+        wall_flux_w: Option<f64>,
+        forcing: &GradeForcing,
+    ) -> Result<PreparedAdvance, Kiva2DError> {
         validate_dt(dt_s)?;
         validate_forcing(forcing)?;
+        let face_boundaries = self.staged_face_boundaries(floor_flux_w, wall_flux_w)?;
+        self.ensure_grade_scratch();
         self.compute_step_grade_boundaries(forcing)?;
-        let outcome = self.step_adi(dt_s);
+        Ok(PreparedAdvance {
+            dt_s,
+            face_boundaries,
+            top_boundary_g: std::mem::take(&mut self.state.top_boundary_g),
+            top_boundary_teff: std::mem::take(&mut self.state.top_boundary_teff),
+        })
+    }
+
+    /// Commit a step prepared by [`Self::prepare_advance`] on the same domain.
+    ///
+    /// Consumes the one-step token, publishes the staged face boundaries, runs
+    /// the prepared ADI sweep using the token's grade boundaries, returns those
+    /// buffers to the domain's reusable scratch when free, and refreshes the
+    /// pending interface temperatures. This phase is infallible. The token must
+    /// come from this domain and be committed or discarded exactly once; a
+    /// rejected preparation is discarded with [`Self::discard_advance`] so its
+    /// scratch buffers also return.
+    pub fn commit_advance(&mut self, prepared: PreparedAdvance) -> StepOutcome {
+        let PreparedAdvance {
+            dt_s,
+            face_boundaries,
+            top_boundary_g,
+            top_boundary_teff,
+        } = prepared;
+        self.state.face_boundaries = face_boundaries;
+        let outcome = self.step_adi(dt_s, &top_boundary_g, &top_boundary_teff);
+        self.recycle_grade_scratch(top_boundary_g, top_boundary_teff);
         self.update_interface_temperatures();
-        Ok(outcome)
+        outcome
+    }
+
+    /// Discard a step prepared by [`Self::prepare_advance`] on the same domain
+    /// without committing it, consuming the token and returning its reusable
+    /// grade-boundary buffers to this domain.
+    ///
+    /// Discard is the failure path's counterpart to [`Self::commit_advance`]:
+    /// always commit or discard a prepared token so its scratch buffers return.
+    /// Committed soil temperatures, pending interface temperatures, and face
+    /// boundaries are unchanged.
+    pub fn discard_advance(&mut self, prepared: PreparedAdvance) {
+        self.recycle_grade_scratch(prepared.top_boundary_g, prepared.top_boundary_teff);
+    }
+
+    fn ensure_grade_scratch(&mut self) {
+        let nx = self.geometry.nx;
+        if self.state.top_boundary_g.len() != nx {
+            self.state.top_boundary_g = vec![0.0; nx];
+        }
+        if self.state.top_boundary_teff.len() != nx {
+            self.state.top_boundary_teff = vec![0.0; nx];
+        }
+    }
+
+    fn recycle_grade_scratch(&mut self, top_boundary_g: Vec<f64>, top_boundary_teff: Vec<f64>) {
+        if self.state.top_boundary_g.is_empty() {
+            self.state.top_boundary_g = top_boundary_g;
+            self.state.top_boundary_teff = top_boundary_teff;
+        }
+    }
+
+    fn staged_face_boundaries(
+        &self,
+        floor_flux_w: Option<f64>,
+        wall_flux_w: Option<f64>,
+    ) -> Result<[FoundationFaceBoundary; 2], Kiva2DError> {
+        let mut boundaries = self.state.face_boundaries;
+        if let Some(heat_flow_w) = floor_flux_w {
+            let index = self.face_index(FoundationFace::Floor)?;
+            let boundary = FoundationFaceBoundary::Flux { heat_flow_w };
+            validate_face_boundary(boundary)?;
+            boundaries[index] = boundary;
+        }
+        if let Some(heat_flow_w) = wall_flux_w {
+            let index = self.face_index(FoundationFace::Wall)?;
+            let boundary = FoundationFaceBoundary::Flux { heat_flow_w };
+            validate_face_boundary(boundary)?;
+            boundaries[index] = boundary;
+        }
+        Ok(boundaries)
     }
 
     /// Initialise the domain from one annual weather history: an annual-mean
@@ -1867,7 +1999,12 @@ impl GroundDomain2D {
         weighted_sum / area_sum
     }
 
-    fn step_adi(&mut self, dt_s: f64) -> StepOutcome {
+    fn step_adi(
+        &mut self,
+        dt_s: f64,
+        top_boundary_g: &[f64],
+        top_boundary_teff: &[f64],
+    ) -> StepOutcome {
         let geometry = &self.geometry;
         let state = &mut self.state;
         let floor_boundary = state.face_boundaries[0];
@@ -1882,18 +2019,14 @@ impl GroundDomain2D {
         let State {
             temperatures,
             scratch_star,
-            top_boundary_g,
-            top_boundary_teff,
             step_factors,
             ..
         } = state;
-        let top_g: &[f64] = top_boundary_g;
-        let top_teff: &[f64] = top_boundary_teff;
         let factors: &StepFactors = step_factors;
         let ctx = SweepContext {
             geometry,
-            top_boundary_g: top_g,
-            top_boundary_teff: top_teff,
+            top_boundary_g,
+            top_boundary_teff,
             factors,
             boundaries,
         };
@@ -2272,6 +2405,7 @@ impl GroundDomain2D {
         forcing: &GradeForcing,
         scratch: &mut BandedScratch,
     ) -> Result<usize, Kiva2DError> {
+        self.ensure_grade_scratch();
         let iterations = {
             let geometry = &self.geometry;
             let state = &mut self.state;
