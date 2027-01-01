@@ -282,6 +282,14 @@ fn active_fixtures_resolve_the_normative_site_metadata() {
 #[test]
 fn case_640_ramps_heating_setpoint_linearly_across_morning_recovery_hour() {
     let mut dwelling = load("640");
+    let construction_warnings = dwelling.take_warnings();
+    assert!(
+        !construction_warnings.iter().any(|warning| warning
+            .message
+            .contains("both the 'heating_setpoint' schedule column")),
+        "Case 640's synthetic heating ramp must not report a false \
+         heating_setpoint schedule-column/HPXML overlap warning: {construction_warnings:?}"
+    );
     let dt_s = dwelling.clock.time_res.num_seconds();
     assert!(
         dt_s > 0 && dt_s < 3600 && 3600 % dt_s == 0,

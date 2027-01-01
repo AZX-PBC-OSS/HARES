@@ -5520,6 +5520,65 @@ mod tests {
         );
     }
 
+    /// The both-axis `Ideal HVAC` unit consumes the canonical
+    /// `cooling_setpoint` schedule column like a cooler and drops the
+    /// resolver-seeded daily profile's hour-0 companion constant, so the
+    /// column is the active source and the constant cannot read as a
+    /// user-named deadband axis at init.
+    #[test]
+    fn ideal_hvac_consumes_the_cooling_setpoint_column_and_clears_the_seeded_constant() {
+        use crate::SetpointSource;
+
+        let mut schedule = make_schedule_with_column("cooling_setpoint", &[24.0, 23.5]);
+        let mut specs = vec![make_ideal_hvac_spec(HvacSetpointConfig {
+            cooling_setpoint_c: Some(24.0),
+            cooling_setpoint_source: Some(flat_profile_setpoint_source(24.0)),
+            ..HvacSetpointConfig::default()
+        })];
+        let mut warnings = Vec::new();
+
+        inject_schedule_into_specs(
+            &mut specs,
+            &mut schedule,
+            None,
+            &DefaultsStore::empty(),
+            &mut warnings,
+        )
+        .expect("Ideal HVAC consumes the cooling setpoint column");
+
+        assert_eq!(
+            specs[0].cooling_setpoint_source,
+            Some(SetpointSource::ScheduleColumn {
+                column: "cooling_setpoint".to_string()
+            }),
+            "the resolution must record the schedule column as Ideal HVAC's cooling source"
+        );
+        let data = typed_data_of_spec(&specs[0]);
+        let source: hares_types::ScheduleSourceConfig = serde_json::from_value(
+            find_setpoint_in_json(data, "cooling_setpoint_source")
+                .cloned()
+                .expect("Ideal HVAC cooling_setpoint_source must be injected"),
+        )
+        .expect("source must deserialize");
+        assert_eq!(
+            source,
+            hares_types::ScheduleSourceConfig::ColumnRef {
+                col_idx: 0,
+                boundary: BoundaryPolicy::Clamp,
+            }
+        );
+        assert!(
+            find_setpoint_in_json(data, "cooling_setpoint_c").is_none(),
+            "the stale daily-profile companion constant must be cleared"
+        );
+        assert!(
+            warnings.iter().any(|w| w
+                .message
+                .contains("both the 'cooling_setpoint' schedule column")),
+            "a supplied profile beside the column is an overlap the caller must see: {warnings:?}"
+        );
+    }
+
     /// A one-sided `Ideal HVAC` with no schedule column stays untouched and
     /// is never implicated by the missing-setpoint invariant: the class only
     /// takes the explicit column in this resolver, not the standard classes'

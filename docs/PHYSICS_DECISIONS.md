@@ -8165,8 +8165,8 @@ unchanged Annex B8 band, so `tests/bestest/mod.rs`'s out-of-band
 `drift_baseline` table and bypass are retired and Case 640's five zero-ULP
 pins are re-measured. The committed profile-validation envelope was
 re-measured on the same tree so its Corpus A fingerprint and Case 640
-diagnostics cover the updated fixture. The prior commit-time measurement table
-above (Case 640 2747.274 kWh, +65.27 over 2682) and its "heating disposition
-remains open" note are superseded by this entry and stay as historical
-records. No band, tolerance, fixture U/SHGC, golden manifest, fenced solver
-file, or schema/checkpoint version changed.
+diagnostics cover the updated fixture. The earlier measurement table above
+(Case 640 2747.274 kWh, +65.27 over 2682) and its "heating disposition
+remains open" note are superseded by this entry. No band, tolerance, fixture
+U/SHGC, golden manifest, fenced solver file, or schema/checkpoint version
+changed.

@@ -2749,13 +2749,13 @@ fn civil_second_of_day(
 }
 
 /// Expand the hourly heating schedule to per-step values, ramping linearly
-/// across any declared ramp hour at that step's resolution. A step ending in
-/// ramp hour `h` reads the line from the previous hour's endpoint at `h:00`
-/// to `h`'s endpoint at `h+1:00`, evaluated at the step's end, including when
-/// an arbitrarily phased step crosses `h:00`. A step leaving a ramp hour holds
-/// that hour's target endpoint (`time_res = 3600` evaluates at the endpoint,
-/// the discontinuity the schedule has without a ramp). Steps outside ramp
-/// hours hold their start hour's value.
+/// across any declared ramp hour at that step's resolution. The target is
+/// evaluated at the step's actual end: the end time selects the hour the step
+/// ends in (a step ending exactly on an hour boundary belongs to the hour it
+/// completes), a ramp hour `h` reads the line from the previous hour's
+/// endpoint at `h:00` to `h`'s endpoint at `h+1:00`, and a non-ramp end hour
+/// holds its endpoint. Steps wholly outside ramp hours still hold their start
+/// hour's value.
 fn expand_heating_setpoint(
     hourly: &[f64],
     ramp_hours: &[u8],
@@ -2772,18 +2772,15 @@ fn expand_heating_setpoint(
         .map(|&second| {
             let start_hour = (second / 3600) as usize;
             let end = u64::from(second) + step;
-            if is_ramp_hour[start_hour] {
-                let from = hourly[(start_hour + 23) % 24];
-                let to = hourly[start_hour];
-                let fraction = (u64::from(second % 3600) + step).min(3600) as f64 / 3600.0;
-                return from + (to - from) * fraction;
-            }
-            let end_hour = ((end / 3600) % 24) as usize;
+            let end_hour = (((end - 1) / 3600) % 24) as usize;
             if is_ramp_hour[end_hour] {
                 let from = hourly[(end_hour + 23) % 24];
                 let to = hourly[end_hour];
-                let fraction = (end % 3600) as f64 / 3600.0;
+                let fraction = ((end - 1) % 3600 + 1) as f64 / 3600.0;
                 return from + (to - from) * fraction;
+            }
+            if is_ramp_hour[start_hour] {
+                return hourly[end_hour];
             }
             hourly[start_hour]
         })
@@ -4366,6 +4363,84 @@ heating_ramp_hours = {ramp_hours}
             (column[28] - (10.0 + 10.0 * 1200.0 / 3600.0)).abs() < 1e-12,
             "the following 07:05-07:20 step keeps its step-end target"
         );
+    }
+
+    /// A step that starts inside a ramp hour and ends in the next ramp hour
+    /// targets the linear ramp at its actual end, including the end hour,
+    /// instead of clamping to the old hour's endpoint.
+    #[test]
+    fn ramp_step_leaving_a_ramp_hour_targets_the_end_hour_value() {
+        let mut config = ramped_setpoint_config(1800, "2024-01-01T07:45:00Z", "[7, 8]");
+        config
+            .setpoints
+            .as_mut()
+            .expect("setpoints exist")
+            .heating_schedule_c = Some(vec![
+            10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 15.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0,
+            20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 10.0,
+        ]);
+        let column = ramped_heating_column(&config);
+        assert_eq!(column.len(), 48);
+        // The civil 07:45 row is row 15 on the 1800 s grid.
+        assert!(
+            (column[15] - 16.25).abs() < 1e-12,
+            "the 07:45-08:15 step must target the 08:15 ramp value 16.25 C, got {} C",
+            column[15]
+        );
+        assert!(
+            (column[16] - 18.75).abs() < 1e-12,
+            "the following 08:15-08:45 step must continue hour 8's ramp to 18.75 C, got {} C",
+            column[16]
+        );
+    }
+
+    /// A mid-ramp civil start patches both building heating profiles at the
+    /// start hour to the ramp's fractional value while leaving every other
+    /// hourly endpoint unchanged.
+    #[test]
+    fn ramp_start_setpoint_interpolates_fractionally_and_leaves_other_hours() {
+        let config = ramped_setpoint_config(900, "2024-01-01T07:30:00Z", "[7]");
+        let mut building = build_synthetic_building(&config, None, None, None, None)
+            .expect("the synthetic building builds");
+        let start = chrono::DateTime::parse_from_rfc3339("2024-01-01T07:30:00Z")
+            .expect("the start time parses");
+
+        let weekday_before = building
+            .heating_weekday_setpoints_c
+            .clone()
+            .expect("the weekday profile exists");
+        let mut weekend_before = building
+            .heating_weekend_setpoints_c
+            .clone()
+            .expect("the weekend profile exists");
+        // Make the weekend profile differ at the ramp hour so updating only
+        // one profile cannot pass.
+        weekend_before[7] = 12.0;
+        building.heating_weekend_setpoints_c = Some(weekend_before.clone());
+
+        apply_synthetic_heating_ramp_start_setpoint(&config, start, &mut building)
+            .expect("the ramp start patch applies");
+
+        let weekday = building
+            .heating_weekday_setpoints_c
+            .as_ref()
+            .expect("the weekday profile stays");
+        let weekend = building
+            .heating_weekend_setpoints_c
+            .as_ref()
+            .expect("the weekend profile stays");
+        for (label, profile, before) in [
+            ("weekday", weekday, &weekday_before),
+            ("weekend", weekend, &weekend_before),
+        ] {
+            for (hour, (&actual, &previous)) in profile.iter().zip(before.iter()).enumerate() {
+                let expected = if hour == 7 { 15.0 } else { previous };
+                assert_eq!(
+                    actual, expected,
+                    "{label} profile hour {hour} must be {expected} C"
+                );
+            }
+        }
     }
 
     /// A timestep coarser than the declared one-hour ramp cannot resolve its

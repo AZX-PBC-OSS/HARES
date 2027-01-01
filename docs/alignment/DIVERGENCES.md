@@ -4307,7 +4307,7 @@ the references' differing scopes.
   07:00-08:00 setback recovery ramp at subhourly 900 s stepping (Case 640
   annual heating energy 2676.354 kWh, inside the unchanged [2403, 2682] kWh
   band), and the out-of-band `drift_baseline` bypass was retired; the
-  commit-time measurement above stays as recorded.
+  earlier measurement above stays as recorded.
 - **Pinning tests:** `crates/hares-physics/src/window_convection.rs`
   (ISO 15099 branches, humidity/pressure response, low-limit clamps),
   `crates/hares-envelope/src/thermal_solver/interior_exchange/`
