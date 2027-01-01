@@ -593,8 +593,11 @@ early-certification companion to `safeguarded_newton`):
    presence cannot change the certified result, so a fresh checkpoint restore
    reproduces the continuous trajectory bitwise. Local Newton attempts, with
    a second refinement when the first tolerance bracket misses, certify nearby
-   roots with tolerance-width brackets of exact Kelvin width `<= 1e-10 K`;
-   when they cannot certify promptly, the allocation-free
+   roots with tolerance-width brackets of exact Kelvin width `<= 1e-10 K`.
+   When they cannot certify promptly, an early-certified Newton continuation
+   reuses those evaluated points and mirrors the full-bracket iteration
+   sequence, evaluating only the lower wide-bracket endpoint to establish
+   bracket orientation. If the continuation cannot certify, the allocation-free
    `safeguarded_newton_with_stats_early_certification` kernel solves the
    `[-100, 200] C` bracket
    with `x_tol = 1e-10 K` and `max_iter = 128`, analytic residual and

@@ -5926,9 +5926,12 @@ recomputation when the environment bits, RC node temperature bits, and
 persisted warm surface temperature all repeat; its presence cannot change the
 certified result. Local certified Newton attempts, with a second Newton
 refinement when the first tolerance bracket misses, certify nearby roots with
-tolerance-width brackets of exact Kelvin width `<= 1e-10 K`, falling back
-promptly to the allocation-free
-`safeguarded_newton_with_stats_early_certification` kernel on the
+tolerance-width brackets of exact Kelvin width `<= 1e-10 K`. When they cannot
+certify promptly, an early-certified Newton continuation reuses those evaluated
+points and mirrors the full-bracket iteration sequence, evaluating only the
+lower wide-bracket endpoint to establish bracket orientation. If the
+continuation cannot certify, the allocation-free
+`safeguarded_newton_with_stats_early_certification` kernel solves the
 `[-100, 200] C` bracket with `x_tol = 1e-10 K` and `max_iter = 128`, analytic
 residual and derivative with the dynamic-convection derivative, bisection
 fallback at the zero-difference cube-root derivative singularity, and

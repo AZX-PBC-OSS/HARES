@@ -953,11 +953,8 @@ let warm_surface_temp_c = self.exterior_surface_temps[i];
 let y_guess = libm::cbrt(warm_surface_temp_c - air_temp_c);
 let outcome = solve_exterior_skin(
     &balance,
-    skin_y_lo,
-    skin_y_hi,
+    &skin_step_env,
     y_guess,
-    skin_x_tol_y,
-    skin_max_slope,
     cached_guess_point,
 )?;
 ```
@@ -967,15 +964,18 @@ environment bits, node temperature bits, and persisted warm surface temperature
 bits all repeat. Its presence cannot change the certified result, so a
 fresh-process checkpoint restore reproduces the continuous trajectory bitwise.
 Local Newton attempts, with a second refinement when the first tolerance
-bracket misses, certify nearby roots with tolerance-width brackets; when they
-cannot certify promptly, the certified `[-100, 200] C` bracket is solved with
-the analytic residual and derivative including live DOE-2 convection,
-`x_tol = 1e-10 K`, and a bisection fallback at the zero-difference cube-root
-singularity. Solves fail closed with surface and context on unbracketable or
-non-converged inputs. Direct-node surfaces bypass the root solve, evaluate the
-live coefficient with pinned deterministic `libm::cbrt`, and add the live
-convection delta explicitly to their node input. The hot loop performs zero
-heap allocations and never rebuilds the A-matrix.
+bracket misses, certify nearby roots with tolerance-width brackets. When they
+cannot certify promptly, an early-certified Newton continuation reuses those
+evaluated points and mirrors the full-bracket iteration sequence, evaluating
+only the lower wide-bracket endpoint to establish bracket orientation; if it
+cannot certify, the certified `[-100, 200] C` bracket is solved with the
+analytic residual and derivative including live DOE-2 convection,
+`x_tol = 1e-10 K`, and a bisection fallback at
+the zero-difference cube-root singularity. Solves fail closed with surface and
+context on unbracketable or non-converged inputs. Direct-node surfaces bypass
+the root solve, evaluate the live coefficient with pinned deterministic
+`libm::cbrt`, and add the live convection delta explicitly to their node input.
+The hot loop performs zero heap allocations and never rebuilds the A-matrix.
 
 ### Allocation Summary
 
