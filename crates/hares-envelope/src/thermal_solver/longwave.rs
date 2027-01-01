@@ -6728,10 +6728,11 @@ mod tests {
                 // fast path recorded it and the continuation looked it up
                 // instead of recomputing the balance point.
                 let mut poisoned_samples = local_samples;
-                for slot in [&mut poisoned_samples.first, &mut poisoned_samples.second] {
-                    if let Some((_, point)) = slot {
-                        point.residual = f64::NAN;
-                    }
+                for (_, point) in [&mut poisoned_samples.first, &mut poisoned_samples.second]
+                    .into_iter()
+                    .flatten()
+                {
+                    point.residual = f64::NAN;
                 }
                 assert!(
                     try_local_bracketed_newton::<false>(
