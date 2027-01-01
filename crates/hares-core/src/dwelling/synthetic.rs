@@ -503,6 +503,16 @@ pub(crate) struct SyntheticSetpointConfig {
     /// When present, overrides `heating_c` with an hourly schedule.
     #[serde(default)]
     pub(crate) heating_schedule_c: Option<Vec<f64>>,
+    /// Hours of day whose heating setpoint ramps linearly from the previous
+    /// hour's endpoint to this hour's endpoint instead of stepping at the
+    /// hour boundary, the form ASHRAE 140 Section 7.2.2.1.4's Case 640
+    /// morning setback recovery (07:00-08:00, 10 °C to 20 °C) takes. Each
+    /// step inside a declared hour targets the ramp's value at the step's
+    /// end, so the ramp resolves at any `time_res` up to one hour; coarser
+    /// steps are rejected. Requires `heating_schedule_c`, which owns the
+    /// endpoints.
+    #[serde(default)]
+    pub(crate) heating_ramp_hours: Vec<u8>,
     /// Optional 24-element hourly cooling setpoint profile (°C).
     /// When present, overrides `cooling_c` with an hourly schedule. An
     /// hour whose value is the engine's cooling-disabled setpoint
@@ -665,6 +675,55 @@ fn parse_surface_roughness(raw: &str, boundary_id: &str) -> Result<SurfaceRoughn
     }
 }
 
+/// The synthetic `[setpoints]` linear ramp declaration: the hourly heating
+/// schedule that owns its endpoints and the hours that ramp. `None` when no
+/// ramp hour is declared. Fail-closed on every shape the ramp expansion
+/// cannot evaluate: a ramp without the hourly schedule, an hour outside
+/// `0..24`, a duplicated hour, or an endpoint that is the heating-disabled
+/// sentinel (an off-state has no value to interpolate from or to).
+fn synthetic_heating_ramp(config: &SyntheticTomlConfig) -> Result<Option<(&[f64], &[u8])>> {
+    let Some(sp) = config.setpoints.as_ref() else {
+        return Ok(None);
+    };
+    if sp.heating_ramp_hours.is_empty() {
+        return Ok(None);
+    }
+    let Some(hourly) = sp.heating_schedule_c.as_deref() else {
+        return Err(HaresError::Dwelling(
+            "setpoints.heating_ramp_hours requires setpoints.heating_schedule_c: a linear \
+             ramp interpolates between the hourly schedule's endpoints"
+                .to_string(),
+        ));
+    };
+    let mut seen = [false; 24];
+    for &hour in &sp.heating_ramp_hours {
+        let index = usize::from(hour);
+        if index >= 24 {
+            return Err(HaresError::Dwelling(format!(
+                "setpoints.heating_ramp_hours carries hour {hour}, outside the 0..24 \
+                 hours of day"
+            )));
+        }
+        if std::mem::replace(&mut seen[index], true) {
+            return Err(HaresError::Dwelling(format!(
+                "setpoints.heating_ramp_hours lists hour {hour} more than once"
+            )));
+        }
+        let from = hourly[(index + 23) % 24];
+        let to = hourly[index];
+        if from == hares_physics::constants::HEATING_DISABLED_SETPOINT_C
+            || to == hares_physics::constants::HEATING_DISABLED_SETPOINT_C
+        {
+            return Err(HaresError::Dwelling(format!(
+                "setpoints.heating_ramp_hours hour {hour} ramps between {from} and {to}: a \
+                 ramp endpoint cannot be the heating-disabled setpoint {}",
+                hares_physics::constants::HEATING_DISABLED_SETPOINT_C
+            )));
+        }
+    }
+    Ok(Some((hourly, &sp.heating_ramp_hours)))
+}
+
 /// The synthetic fixture's validated hour-of-day tables: the two setpoint
 /// profiles, the mechanical-ventilation flow schedule and the operable-window
 /// opening-fraction schedule. Each carries exactly 24 elements (one per hour
@@ -741,6 +800,9 @@ fn validate_hourly_schedules(config: &SyntheticTomlConfig) -> Result<()> {
             )));
         }
     }
+    // The ramp declaration reads the hourly heating schedule's endpoints, so
+    // it validates after the 24-element, finite shape check above.
+    synthetic_heating_ramp(config)?;
     Ok(())
 }
 
@@ -2632,6 +2694,9 @@ pub(crate) struct SyntheticScheduleResult {
     /// per-step columns, if `[natural_ventilation] open_fraction_schedule`
     /// was provided.
     pub(crate) natural_ventilation_schedule_col: Option<usize>,
+    /// Column index for the per-step heating setpoint in the schedule
+    /// columns, if `setpoints.heating_ramp_hours` was provided.
+    pub(crate) heating_setpoint_schedule_col: Option<usize>,
 }
 
 /// The number of timestep rows after which both the civil-day calendar and
@@ -2647,20 +2712,22 @@ fn civil_hour_cycle_rows(step_secs: u64) -> usize {
     (86_400 / a) as usize
 }
 
-/// Map every materialised row to its civil hour for `SyntheticAnnual`
-/// addressing. Whole cycles bound the table's span; assigning every
-/// materialised step handles the configured start phase and calendar ordinals.
-fn civil_hour_indices(
+/// Map every materialised row to its civil second of day for
+/// `SyntheticAnnual` addressing. Whole cycles bound the table's span;
+/// assigning every materialised step handles the configured start phase and
+/// calendar ordinals. Hour-of-day columns read `second / 3600`, the ramped
+/// heating column also reads the subhourly phase `second % 3600`.
+fn civil_second_of_day(
     start: chrono::DateTime<chrono::FixedOffset>,
     step_secs: u32,
     total_steps: usize,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<u32>> {
     use chrono::Timelike as _;
 
     let step = u64::from(step_secs);
     let table_span = step * total_steps as u64;
-    let mut hours: Vec<usize> = (0..total_steps)
-        .map(|row| (((row as u64 * step) % 86_400) / 3600) as usize)
+    let mut seconds: Vec<u32> = (0..total_steps)
+        .map(|row| ((row as u64 * step) % 86_400) as u32)
         .collect();
     for index in 0..total_steps {
         let time = start
@@ -2676,9 +2743,87 @@ fn civil_hour_indices(
             + u64::from(time.minute()) * 60
             + u64::from(time.second());
         let row = ((calendar_secs % table_span) / step) as usize;
-        hours[row] = time.hour() as usize;
+        seconds[row] = time.hour() * 3600 + time.minute() * 60 + time.second();
     }
-    Ok(hours)
+    Ok(seconds)
+}
+
+/// Expand the hourly heating schedule to per-step values, ramping linearly
+/// across any declared ramp hour at that step's resolution. A step ending in
+/// ramp hour `h` reads the line from the previous hour's endpoint at `h:00`
+/// to `h`'s endpoint at `h+1:00`, evaluated at the step's end, including when
+/// an arbitrarily phased step crosses `h:00`. A step leaving a ramp hour holds
+/// that hour's target endpoint (`time_res = 3600` evaluates at the endpoint,
+/// the discontinuity the schedule has without a ramp). Steps outside ramp
+/// hours hold their start hour's value.
+fn expand_heating_setpoint(
+    hourly: &[f64],
+    ramp_hours: &[u8],
+    seconds_of_day: &[u32],
+    step_secs: u32,
+) -> Vec<f64> {
+    let mut is_ramp_hour = [false; 24];
+    for &hour in ramp_hours {
+        is_ramp_hour[usize::from(hour)] = true;
+    }
+    let step = u64::from(step_secs);
+    seconds_of_day
+        .iter()
+        .map(|&second| {
+            let start_hour = (second / 3600) as usize;
+            let end = u64::from(second) + step;
+            if is_ramp_hour[start_hour] {
+                let from = hourly[(start_hour + 23) % 24];
+                let to = hourly[start_hour];
+                let fraction = (u64::from(second % 3600) + step).min(3600) as f64 / 3600.0;
+                return from + (to - from) * fraction;
+            }
+            let end_hour = ((end / 3600) % 24) as usize;
+            if is_ramp_hour[end_hour] {
+                let from = hourly[(end_hour + 23) % 24];
+                let to = hourly[end_hour];
+                let fraction = (end % 3600) as f64 / 3600.0;
+                return from + (to - from) * fraction;
+            }
+            hourly[start_hour]
+        })
+        .collect()
+}
+
+/// Set the building profile's start-hour value to the ramp's instantaneous
+/// setpoint at the resolved civil start. Environment initialization reads this
+/// profile at the same civil hour; without the correction, a run beginning
+/// during recovery starts at the hour's target endpoint instead of the ramp's
+/// current value. The expanded schedule column still owns every runtime step,
+/// and the other 23 hourly endpoints remain unchanged for design-day sizing.
+pub(crate) fn apply_synthetic_heating_ramp_start_setpoint(
+    config: &SyntheticTomlConfig,
+    start: chrono::DateTime<chrono::FixedOffset>,
+    building: &mut hares_input::Building,
+) -> Result<()> {
+    use chrono::Timelike as _;
+
+    let Some((hourly, ramp_hours)) = synthetic_heating_ramp(config)? else {
+        return Ok(());
+    };
+    let hour = start.hour() as usize;
+    if !ramp_hours.contains(&(hour as u8)) {
+        return Ok(());
+    }
+    let from = hourly[(hour + 23) % 24];
+    let to = hourly[hour];
+    let fraction = f64::from(start.num_seconds_from_midnight() % 3600) / 3600.0;
+    let setpoint = from + (to - from) * fraction;
+    for values in [
+        &mut building.heating_weekday_setpoints_c,
+        &mut building.heating_weekend_setpoints_c,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        values[hour] = setpoint;
+    }
+    Ok(())
 }
 
 pub(crate) fn build_synthetic_schedule(
@@ -2695,6 +2840,13 @@ pub(crate) fn build_synthetic_schedule(
     let mut total_steps = (config.simulation.duration.num_seconds()
         / config.simulation.time_res.num_seconds())
     .max(1) as usize;
+    let heating_ramp = synthetic_heating_ramp(config)?;
+    if heating_ramp.is_some() && step_secs > 3600 {
+        return Err(HaresError::Dwelling(format!(
+            "setpoints.heating_ramp_hours requires simulation.time_res <= 3600 s so a step \
+             cannot skip the declared one-hour ramp, got {step_secs} s"
+        )));
+    }
     let has_hourly_column = config.ventilation.is_some()
         || config.event_load.as_ref().is_some_and(|event| {
             event.event_window_schedule.is_some() || event.event_probability_schedule.is_some()
@@ -2703,19 +2855,21 @@ pub(crate) fn build_synthetic_schedule(
             .natural_ventilation
             .as_ref()
             .and_then(|nv| nv.open_fraction_schedule.as_ref())
-            .is_some();
+            .is_some()
+        || heating_ramp.is_some();
     let start = config.simulation.start_time;
-    let civil_hours = if has_hourly_column {
+    let civil_seconds = if has_hourly_column {
         // SyntheticAnnual rows are addressed by civil date and time. Whole
         // cycles prevent short or partial-day tables from wrapping onto a
         // different civil hour, including when a timestep does not divide a
         // day or the run starts between absolute timestep rows.
         let cycle_rows = civil_hour_cycle_rows(u64::from(step_secs));
         total_steps = total_steps.div_ceil(cycle_rows).max(1) * cycle_rows;
-        civil_hour_indices(start, step_secs, total_steps)?
+        civil_second_of_day(start, step_secs, total_steps)?
     } else {
         Vec::new()
     };
+    let civil_hour = |row: usize| (civil_seconds[row] / 3600) as usize;
 
     let mut timestamps = Vec::with_capacity(total_steps);
     for i in 0..total_steps {
@@ -2749,9 +2903,8 @@ pub(crate) fn build_synthetic_schedule(
         // provided.  Each step's hour-of-day index selects the corresponding
         // schedule fraction.
         if let Some(ref window_sched) = el.event_window_schedule {
-            let expanded: Vec<f64> = civil_hours
-                .iter()
-                .map(|&hour_of_day| window_sched[hour_of_day])
+            let expanded: Vec<f64> = (0..total_steps)
+                .map(|row| window_sched[civil_hour(row)])
                 .collect();
             let col_idx = columns.len();
             column_names.push("event_load_window".to_string());
@@ -2764,9 +2917,8 @@ pub(crate) fn build_synthetic_schedule(
         }
 
         if let Some(ref prob_sched) = el.event_probability_schedule {
-            let expanded: Vec<f64> = civil_hours
-                .iter()
-                .map(|&hour_of_day| prob_sched[hour_of_day])
+            let expanded: Vec<f64> = (0..total_steps)
+                .map(|row| prob_sched[civil_hour(row)])
                 .collect();
             let col_idx = columns.len();
             column_names.push("event_load_probability".to_string());
@@ -2788,9 +2940,8 @@ pub(crate) fn build_synthetic_schedule(
     // fan's rate is the hour's value held across the hour's steps at any
     // timestep.
     if let Some(vent) = &config.ventilation {
-        let expanded: Vec<f64> = civil_hours
-            .iter()
-            .map(|&hour_of_day| vent.flow_schedule_m3_s[hour_of_day])
+        let expanded: Vec<f64> = (0..total_steps)
+            .map(|row| vent.flow_schedule_m3_s[civil_hour(row)])
             .collect();
         let col_idx = columns.len();
         column_names.push("ventilation_flow_m3_s".to_string());
@@ -2809,9 +2960,8 @@ pub(crate) fn build_synthetic_schedule(
         .as_ref()
         .and_then(|nv| nv.open_fraction_schedule.as_ref())
     {
-        let expanded: Vec<f64> = civil_hours
-            .iter()
-            .map(|&hour_of_day| schedule[hour_of_day])
+        let expanded: Vec<f64> = (0..total_steps)
+            .map(|row| schedule[civil_hour(row)])
             .collect();
         let col_idx = columns.len();
         column_names.push("natural_ventilation_open_fraction".to_string());
@@ -2822,6 +2972,21 @@ pub(crate) fn build_synthetic_schedule(
     } else {
         natural_ventilation_schedule_col = None;
     }
+
+    // The morning-recovery ramp's per-step heating setpoint travels as the
+    // canonical `heating_setpoint` schedule column, so the equipment reads it
+    // through the same `ScheduleSource::ColumnRef` chain a CSV column uses.
+    let heating_setpoint_schedule_col = if let Some((hourly, ramp_hours)) = heating_ramp {
+        let expanded = expand_heating_setpoint(hourly, ramp_hours, &civil_seconds, step_secs);
+        let col_idx = columns.len();
+        column_names.push("heating_setpoint".to_string());
+        column_index.insert("heating_setpoint".to_string(), col_idx);
+        columns.push(expanded);
+        column_aggregations.push(ColumnAggregation::Mean);
+        Some(col_idx)
+    } else {
+        None
+    };
 
     Ok(SyntheticScheduleResult {
         schedule: ScheduleTimeSeries {
@@ -2841,6 +3006,7 @@ pub(crate) fn build_synthetic_schedule(
         event_probability_schedule_col,
         ventilation_flow_schedule_col,
         natural_ventilation_schedule_col,
+        heating_setpoint_schedule_col,
     })
 }
 
@@ -4094,6 +4260,221 @@ flow_schedule_m3_s = {schedule}
         let long_expanded = &long_result.schedule.columns[col];
         assert_eq!(long_expanded.len(), 48, "the table covers whole days");
         assert_eq!(long_expanded.get(35), 11.0, "day two keeps its civil hour");
+    }
+
+    /// A one-day synthetic config at `time_res` with Case 640's heating
+    /// schedule and a declared set of linear ramp hours.
+    fn ramped_setpoint_config(
+        time_res: u32,
+        start_time: &str,
+        ramp_hours: &str,
+    ) -> SyntheticTomlConfig {
+        let toml = format!(
+            r#"
+[simulation]
+start_time = "{start_time}"
+time_res = {time_res}
+duration = 86400
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "None"
+
+[setpoints]
+cooling_c = 27.0
+heating_schedule_c = [10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 20.0, 10.0]
+heating_ramp_hours = {ramp_hours}
+"#
+        );
+        toml::from_str(&toml).expect("the ramped setpoint config parses")
+    }
+
+    fn ramped_heating_column(config: &SyntheticTomlConfig) -> Vec<f64> {
+        let result = build_synthetic_schedule(config).expect("the ramped schedule builds");
+        let col = result
+            .heating_setpoint_schedule_col
+            .expect("the ramp emits a heating_setpoint column");
+        assert_eq!(result.schedule.column_names[col], "heating_setpoint");
+        result.schedule.columns[col].iter().collect()
+    }
+
+    /// The declared ramp hour expands to the step-end linear ramp at the run's
+    /// subhourly resolution: 900 s and 600 s both track 10 C at 07:00 to 20 C
+    /// at 08:00, while a 3600 s step evaluates at the hour's endpoint (the
+    /// step the schedule took before the ramp existed).
+    #[test]
+    fn ramp_hour_expands_to_the_step_end_linear_ramp_at_any_timestep() {
+        let column_900 =
+            ramped_heating_column(&ramped_setpoint_config(900, "2024-01-01T00:00:00Z", "[7]"));
+        assert_eq!(column_900.len(), 96);
+        assert_eq!(column_900[27], 10.0, "06:45 still holds the setback");
+        for (offset, expected) in [12.5, 15.0, 17.5, 20.0].iter().enumerate() {
+            assert_eq!(
+                column_900[28 + offset],
+                *expected,
+                "900 s ramp step {offset} at 07:{:02}",
+                offset * 15
+            );
+        }
+        assert_eq!(column_900[32], 20.0, "08:00 holds the recovered setpoint");
+        assert_eq!(column_900[23], 10.0, "23:00 drops back to the setback");
+
+        let column_600 =
+            ramped_heating_column(&ramped_setpoint_config(600, "2024-01-01T00:00:00Z", "[7]"));
+        assert_eq!(column_600.len(), 144);
+        for step in 1..=6 {
+            let expected = 10.0 + 10.0 * step as f64 / 6.0;
+            assert!(
+                (column_600[42 + step - 1] - expected).abs() < 1e-12,
+                "600 s ramp step {step} must read {expected}, got {}",
+                column_600[42 + step - 1]
+            );
+        }
+
+        let column_3600 =
+            ramped_heating_column(&ramped_setpoint_config(3600, "2024-01-01T00:00:00Z", "[7]"));
+        assert_eq!(column_3600.len(), 24);
+        assert_eq!(column_3600[6], 10.0);
+        assert_eq!(
+            column_3600[7], 20.0,
+            "an hourly step evaluates the ramp at the hour's endpoint"
+        );
+        assert_eq!(column_3600[23], 10.0);
+    }
+
+    /// A step that starts before a ramp but ends inside it still targets the
+    /// ramp at its end. Arbitrary civil start times need not align the step
+    /// grid with the ramp's hour boundary.
+    #[test]
+    fn ramp_applies_when_a_step_ends_inside_the_ramp_hour() {
+        let column =
+            ramped_heating_column(&ramped_setpoint_config(900, "2024-01-01T06:50:00Z", "[7]"));
+        let expected = 10.0 + 10.0 * 300.0 / 3600.0;
+        assert!(
+            (column[27] - expected).abs() < 1e-12,
+            "the 06:50-07:05 step must end at {expected} C, got {} C",
+            column[27]
+        );
+        assert!(
+            (column[28] - (10.0 + 10.0 * 1200.0 / 3600.0)).abs() < 1e-12,
+            "the following 07:05-07:20 step keeps its step-end target"
+        );
+    }
+
+    /// A timestep coarser than the declared one-hour ramp cannot resolve its
+    /// step-end targets and must fail rather than silently skipping recovery.
+    #[test]
+    fn ramp_rejects_steps_coarser_than_the_ramp_hour() {
+        let err =
+            build_synthetic_schedule(&ramped_setpoint_config(7200, "2024-01-01T00:00:00Z", "[7]"))
+                .err()
+                .expect("a two-hour step cannot resolve the one-hour recovery ramp");
+        assert!(
+            err.to_string().contains("time_res") && err.to_string().contains("3600"),
+            "the error names the supported timestep bound: {err}"
+        );
+    }
+
+    /// A run starting between midnight and the next hour still covers whole
+    /// civil day cycles and addresses the ramp by the civil clock: rows
+    /// anchor at midnight, so 07:00 is the 28th 15-minute row whatever hour
+    /// the run starts.
+    #[test]
+    fn ramp_column_aligns_to_civil_time_when_the_run_starts_mid_day() {
+        let column =
+            ramped_heating_column(&ramped_setpoint_config(900, "2024-01-01T05:00:00Z", "[7]"));
+        assert_eq!(column.len(), 96, "the table covers full civil-day cycles");
+        assert_eq!(column[0], 10.0, "midnight is the setback hour");
+        assert_eq!(column[28], 12.5, "07:00 is the first ramp step");
+        assert_eq!(column[31], 20.0, "07:45 is the last ramp step");
+        assert_eq!(column[32], 20.0, "08:00 holds the recovered setpoint");
+        assert_eq!(column[92], 10.0, "23:00 drops back to the setback");
+    }
+
+    /// The ramp declaration fails closed on every shape a linear expansion
+    /// cannot evaluate: no hourly schedule, an hour outside 0..24, a
+    /// duplicated hour, or an endpoint that is the heating-disabled sentinel.
+    #[test]
+    fn ramp_declaration_fails_closed_on_malformed_shapes() {
+        let no_schedule: SyntheticTomlConfig = toml::from_str(
+            r#"
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 900
+duration = 86400
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "None"
+
+[setpoints]
+cooling_c = 27.0
+heating_ramp_hours = [7]
+"#,
+        )
+        .expect("the config parses");
+        let err = build_synthetic_schedule(&no_schedule)
+            .err()
+            .expect("a ramp without heating_schedule_c must fail");
+        assert!(
+            err.to_string().contains("heating_ramp_hours")
+                && err.to_string().contains("heating_schedule_c"),
+            "the error names both fields: {err}"
+        );
+
+        let err =
+            build_synthetic_schedule(&ramped_setpoint_config(900, "2024-01-01T00:00:00Z", "[24]"))
+                .err()
+                .expect("hour 24 is outside the day");
+        assert!(
+            err.to_string().contains("heating_ramp_hours") && err.to_string().contains("24"),
+            "the error names the out-of-range hour: {err}"
+        );
+
+        let err = build_synthetic_schedule(&ramped_setpoint_config(
+            900,
+            "2024-01-01T00:00:00Z",
+            "[7, 7]",
+        ))
+        .err()
+        .expect("a duplicated hour must fail");
+        assert!(
+            err.to_string().contains("more than once"),
+            "the error names the duplicate: {err}"
+        );
+
+        let disabled = hares_physics::constants::HEATING_DISABLED_SETPOINT_C;
+        for (index, label) in [(7, "target"), (6, "previous")] {
+            let mut config = ramped_setpoint_config(900, "2024-01-01T00:00:00Z", "[7]");
+            config
+                .setpoints
+                .as_mut()
+                .expect("setpoints exist")
+                .heating_schedule_c
+                .as_mut()
+                .expect("the schedule exists")[index] = disabled;
+            let err = build_synthetic_schedule(&config)
+                .err()
+                .unwrap_or_else(|| panic!("a {label} endpoint at the disabled setpoint must fail"));
+            assert!(
+                err.to_string().contains("heating_ramp_hours"),
+                "the error names the ramp declaration: {err}"
+            );
+        }
     }
 
     /// The production ordering builds the schedule before the building (the

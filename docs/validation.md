@@ -68,10 +68,10 @@ the pre-registered validation gates pass.
 
 `accurate` is EnergyPlus-aligned interior exchange, not complete EnergyPlus
 parity: the detailed double-pane cavity, glass-absorbed shortwave warming,
-and the absorbed-zone shortwave split remain named model limitations, and the
-BESTEST Case 640 heating-energy residual recorded in
-[`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md) stays open on its
-unchanged measured baseline.
+and the absorbed-zone shortwave split remain named model limitations. Every
+active BESTEST metric sits inside its unchanged Annex B8 band, with Case 640
+at 2676.354 kWh after the ASHRAE 140 Section 7.2.2.1.4 linear morning setback
+recovery ramp ([`docs/PHYSICS_DECISIONS.md`](PHYSICS_DECISIONS.md)).
 
 ### Pre-registered Fast-vs-Accurate validation plan
 
@@ -161,22 +161,18 @@ verification and requires an explicit decision/docs update.
 
 The committed declared envelope
 `tests/fixtures/profile-validation/fast-envelope.json` (schema version 1)
-records the frozen-corpus two-profile run from 2026-12-31 under profile
+records the frozen-corpus two-profile run from 2027-01-01 under profile
 contract `hares-profile-contract-1`, release build `0.1.0` at commit
-`0ffa82aab8b89398747e0045b4aad7e7c4e9244a` with `rustc 1.99.0
+`d0670928c16a452c53b50f3941dd8afbe15c3e62` with `rustc 1.99.0
 (b940084d7 2026-09-28)`. The envelope records `build_identity.dirty: true`:
-the measured build carried uncommitted validation-harness changes in
-`tests/profile_validation.rs`, `tests/profile_validation/envelope.rs`,
-`tests/profile_validation/metrics.rs`, and `scripts/bench_physics_profiles.py`
-that add the per-fixture non-blocking diagnostics reporting, correct the
-Corpus C near-zero end-use diagnostic floor, use present BESTEST meter
-columns for gross site energy, and add the fleet child's configured-profile
-check; the engine library sources match the recorded commit. The frozen corpus
-SHA-256 fingerprints are:
+the measured build carried the uncommitted Case 640 linear morning setback
+recovery ramp, synthetic setpoint-column consumption, and validation-harness
+changes on top of the recorded commit. The frozen corpus SHA-256 fingerprints
+are:
 
 | Corpus | SHA-256 |
 |--------|---------|
-| Corpus A | `ec20b3ac7c3b7ab031ffb29fef153bd7b3f0c653aaa7a845149cecdf20700ad0` |
+| Corpus A | `5203da80aeb46672f339bf11a5ffa2ea1a2f677bdd4beb2fb0b888beb3b4390f` |
 | Corpus B | `f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab` |
 | Corpus C | `c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd` |
 
@@ -196,17 +192,17 @@ Pre-registered Fast-vs-Accurate ceilings against the observed maxima:
 | A/B free-float peak delta | `<= 1.5 K` | `0.520856 K` | pass |
 | A/B free-float minimum delta | `<= 1.5 K` | `0.285003 K` | pass |
 | A/B per-channel delivered-energy ratio | `<= 0.10` | `0.361204` | FAIL: Case 395 cooling; Case 195 cooling `0.195886`; Case 950 cooling `0.158894` |
-| A/B delivered-energy active median | `<= 0.05` | `0.064112` | FAIL |
+| A/B delivered-energy active median | `<= 0.05` | `0.067090` | FAIL |
 | Corpus C delivered-energy median | `<= 0.10` | `0.071501` | pass |
 | Corpus C delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
 | Corpus C site-energy median | `<= 0.05` | `0.037730` | pass |
-| Corpus C pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+| Corpus C pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175076 C` | pass |
 
 The envelope records `passed = false` with the complete failing-case list:
 Case 395 cooling hourly load MBE and delivered-energy ratio `0.361204`, Case
 195 cooling hourly load MBE and delivered-energy ratio `0.195886`, Case 950
 cooling hourly load MBE and delivered-energy ratio `0.158894`, and the Corpus
-A/B delivered-energy active median `0.064112`. No ceiling was widened
+A/B delivered-energy active median `0.067090`. No ceiling was widened
 after measurement. Fast is therefore not accepted publicly and remains
 provisional and unadvertised, with no BESTEST, A3, EnergyPlus-parity, or
 performance claim.
@@ -214,8 +210,9 @@ performance claim.
 #### Corpus A: BESTEST, A3, and ETNA
 
 The ten active BESTEST cases ran against the unchanged B8 bands. Accurate is
-inside every band except the open Case 640 heating-energy residual (`65.274`
-kWh above the 2682 kWh bound, unchanged from its recorded baseline). Fast
+inside every band, with Case 640 annual heating energy at `2676.354` kWh after
+the ASHRAE 140 Section 7.2.2.1.4 linear setback recovery ramp (see
+`docs/PHYSICS_DECISIONS.md`). Fast
 stays inside the B8 bands for 395 heating and cooling, 600 cooling, 600FF peak
 and minimum, 650 heating and cooling, 900 cooling, 900FF peak, 920 cooling,
 and 950 heating; its outside-band distances (negative means below the lower
@@ -226,7 +223,7 @@ bound) are:
 | 195 | annual heating load (kWh) | 4406.890 | 3951 to 4217 | +189.890 |
 | 195 | annual cooling load (kWh) | 717.629 | 592 to 712 | +5.629 |
 | 600 | annual heating load (kWh) | 4690.368 | 3993 to 4504 | +186.368 |
-| 640 | annual heating energy (kWh) | 2918.048 | 2403 to 2682 | +236.048 |
+| 640 | annual heating energy (kWh) | 2858.657 | 2403 to 2682 | +176.657 |
 | 900 | annual heating load (kWh) | 1922.952 | 1379 to 1814 | +108.952 |
 | 920 | annual heating load (kWh) | 3680.512 | 2956 to 3607 | +73.512 |
 | 950 | annual cooling load (kWh) | 807.305 | 586 to 707 | +100.305 |
@@ -312,9 +309,9 @@ channel's 20-probe RMSE and CV(RMSE)/NMBE for both masks.
 | Per-home delivered-energy median | `<= 0.10` | `0.071501` | pass |
 | Per-home delivered-energy nearest-rank p95 | `<= 0.25` | `0.128666` | pass |
 | Per-home site-energy median | `<= 0.05` | `0.037730` | pass |
-| Pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175144 C` | pass |
+| Pooled indoor-temperature RMSE | `<= 1.0 C` | `0.175076 C` | pass |
 
-The per-home indoor-temperature RMSE p95 is `0.273472 C`, and the envelope
+The per-home indoor-temperature RMSE p95 is `0.271823 C`, and the envelope
 carries the full 42-home per-home distribution, hourly load MBE/RMSE
 diagnostics, and site/delivered energy totals. Those per-home hourly
 diagnostics remain non-blocking.
@@ -351,7 +348,7 @@ Peak electric power and comfort/unmet hours:
 | `395` | 0.000 | 0.000 | 6435.0 | 7295.0 | 2325.0 | 1465.0 |
 | `600` | 0.200 | 0.200 | 4935.0 | 7003.0 | 3825.0 | 1757.0 |
 | `600ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
-| `640` | 0.200 | 0.200 | 5362.0 | 7253.0 | 3398.0 | 1507.0 |
+| `640` | 0.200 | 0.200 | 5185.5 | 7364.75 | 3574.5 | 1395.25 |
 | `650` | 0.200 | 0.200 | 2234.0 | 3212.0 | 1781.0 | 803.0 |
 | `900` | 0.200 | 0.200 | 6309.0 | 7395.0 | 2451.0 | 1365.0 |
 | `900ff` | 0.200 | 0.200 | n/a | n/a | n/a | n/a |
@@ -374,7 +371,7 @@ Component loads (accurate, kWh):
 | `395` | 0.000 | 0.000 | -4626.672 | 0.000 | 0.000 | 0.000 | 4637.335 | 10.730 | 0.000 | 0.000 | 0.000 |
 | `600` | 9716.488 | -3056.539 | 3274.084 | 0.000 | -2031.539 | 0.000 | 4434.272 | 5940.353 | 1752.000 | 0.000 | 0.000 |
 | `600ff` | 9716.488 | -3241.834 | 2064.804 | 0.000 | -2244.564 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
-| `640` | 9716.488 | -2562.260 | 4191.956 | 0.000 | -1710.004 | 0.000 | 2747.274 | 5702.961 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9752.513 | -2552.457 | 4246.282 | 0.000 | -1702.724 | 0.000 | 2676.354 | 5706.377 | 1752.000 | 0.000 | 0.000 |
 | `650` | 9716.488 | -955.339 | 7011.691 | 0.000 | -599.879 | -2479.972 | 0.000 | 4858.870 | 1752.000 | 0.000 | 0.000 |
 | `900` | 9716.488 | -3274.776 | 2609.458 | 0.000 | -2173.529 | 0.000 | 1768.077 | 2439.532 | 1752.000 | 0.000 | 0.000 |
 | `900ff` | 9716.488 | -3407.249 | 2106.041 | 0.000 | -2289.294 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
@@ -391,7 +388,7 @@ Component loads (fast, kWh):
 | `395` | 0.000 | 0.000 | -2754.962 | 0.000 | 0.000 | 0.000 | 4960.194 | 14.605 | 0.000 | 0.000 | 0.000 |
 | `600` | 9716.488 | -3301.977 | 4837.239 | 0.000 | -2037.681 | 0.000 | 4690.368 | 5997.492 | 1752.000 | 0.000 | 0.000 |
 | `600ff` | 9716.488 | -3801.050 | 2631.692 | 0.000 | -2244.837 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
-| `640` | 9716.488 | -2787.359 | 5278.186 | 0.000 | -1717.841 | 0.000 | 2918.048 | 5747.303 | 1752.000 | 0.000 | 0.000 |
+| `640` | 9752.513 | -2780.486 | 5314.356 | 0.000 | -1711.528 | 0.000 | 2858.657 | 5757.842 | 1752.000 | 0.000 | 0.000 |
 | `650` | 9716.488 | -1000.337 | 7206.244 | 0.000 | -604.709 | -2659.074 | 0.000 | 4872.323 | 1752.000 | 0.000 | 0.000 |
 | `900` | 9716.488 | -3533.968 | 2675.391 | 0.000 | -2173.075 | 0.000 | 1922.952 | 2566.476 | 1752.000 | 0.000 | 0.000 |
 | `900ff` | 9716.488 | -3778.695 | 2321.388 | 0.000 | -2274.925 | 0.000 | 0.000 | 0.000 | 1752.000 | 0.000 | 0.000 |
@@ -793,7 +790,7 @@ Location: `tests/bestest/`
 | 900 | Low solar gain | Annual heating and cooling loads |
 | 600FF | Free-float (no HVAC, high solar) | Peak and minimum zone temperature |
 | 900FF | Free-float (no HVAC, low solar) | Peak and minimum zone temperature |
-| 640 | Heating-only with supplemental resistance | Annual heating energy |
+| 640 | Setback thermostat with linear morning recovery ramp | Annual heating energy |
 | 650 | Night ventilation (a 1703.16 m³/h fan, 1800-0700) | Annual heating and cooling loads |
 | 950 | Night ventilation, high mass | Annual heating and cooling loads |
 
@@ -830,10 +827,11 @@ capacitance; the heavyweight fixtures keep their concrete floor mass and the
 same `0/0` underfloor layer. All ten active fixtures
 declare the ASHRAE 140 Section 7 conformance contract: a raised floor
 exposed to outdoor air with zero underside solar and wind and `Rough`
-texture, a non-leap 2023 8760-step year, and the Table A1-1 site metadata
-(1650 m, 39.833 N, -104.6509 W). Current measured rows and the remaining
-out-of-band residuals are recorded in `docs/PHYSICS_DECISIONS.md`. No band
-was widened.
+texture, a non-leap 2023 typical year (8760 hourly steps; 35040 steps for
+Case 640 at 900 s for its linear recovery ramp), and the Table A1-1 site
+metadata (1650 m, 39.833 N, -104.6509 W). Current measured rows are recorded
+in `docs/PHYSICS_DECISIONS.md`, and every active metric sits inside its
+unchanged band. No band was widened.
 
 These bands represent the range of results from validated simulation
 engines (the report's example-results programs: BSIMAC, CSE, DeST,
@@ -917,7 +915,9 @@ every range case with its value and verdict. The verdicts are records,
 never tuning targets: an A3 failure is a finding with numbers, and no
 B8 result substitutes for an A3 one or vice versa.
 
-The conformant Section 7 record (non-leap 2023 8760-step year, raised
+The conformant Section 7 record (non-leap 2023 typical year at each fixture's
+registered timestep: 8760 hourly steps, and 35040 steps for Case 640 at 900 s
+for its linear recovery ramp; raised
 floor, `0/0` underfloor insulation, Rough exterior textures, Table A1-1
 site metadata, unified two-sided StarMesh TARP interior convection; HARES
 carries annual fixtures for 600, 640, 650, 900, 920, 950, so each group's
@@ -936,8 +936,8 @@ the B8 example bands beside them:
 |------------|-------------|----------|-----------------|
 | Case 600 heating | +4,434.272 kWh | [3,750, 4,980] | [3,993, 4,504] |
 | Case 600 cooling | +5,940.353 kWh | [5,000, 6,830] | [5,432, 6,162] |
-| Case 640 - Case 600 heating | -1,686.998 kWh | [-2,170, -1,220] | - |
-| Case 640 - Case 600 cooling | -237.392 kWh | [-560, 30] | - |
+| Case 640 - Case 600 heating | -1,757.918 kWh | [-2,170, -1,220] | - |
+| Case 640 - Case 600 cooling | -233.977 kWh | [-560, 30] | - |
 | Case 650 - Case 600 cooling | -1,081.483 kWh | [-1,540, -950] | - |
 | Case 900 heating | +1,768.077 kWh | [1,040, 2,280] | [1,379, 1,814] |
 | Case 900 cooling | +2,439.532 kWh | [2,350, 2,600] | [2,267, 2,714] |
@@ -946,7 +946,7 @@ the B8 example bands beside them:
 | Case 950 - Case 900 cooling | -1,742.915 kWh | [-2,000, -1,560] | - |
 | Case 600 February 1 | r 0.9994, RMSE 0.1400 kWh | r > 0.879, RMSE < 0.4194 | - |
 | Case 600 July 14 | r 0.9970, RMSE 0.0797 kWh | r > 0.879, RMSE < 0.1921 | - |
-| Case 640 February 1 | r 0.9951, RMSE 0.2584 kWh | r > 0.879, RMSE < 0.6559 | - |
+| Case 640 February 1 | r 0.9965, RMSE 0.2308 kWh | r > 0.879, RMSE < 0.6559 | - |
 | Case 900 February 1 | r 0.9906, RMSE 0.1014 kWh | r > 0.879, RMSE < 0.3716 | - |
 | Case 900 July 14 | r 0.9905, RMSE 0.0760 kWh | r > 0.879, RMSE < 0.0967 | - |
 
@@ -959,11 +959,12 @@ annual cooling is 696.616 kWh, inside its Annex B8 band [586, 707]
 900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit), with Case 900 cooling
 2,439.532 kWh inside the A3 [2,350, 2,600] range. The five
 heating rows are: Case 600 4,434.272 kWh (inside [3,993, 4,504]), Case 640
-2,747.274 kWh energy (over 2,682 by +65.274), Case 900 1,768.077 kWh (inside
+2,676.354 kWh energy (inside [2,403, 2,682]), Case 900 1,768.077 kWh (inside
 [1,379, 1,814]), Case 920 3,411.801 kWh (inside [2,956, 3,607]), and Case
-195 4,069.213 kWh (inside [3,951, 4,217]). Case 640 remains outside B8, so
-the heating disposition stays open with these measurements and no constant
-is tuned.
+195 4,069.213 kWh (inside [3,951, 4,217]). Case 640 heating energy sits inside
+its unchanged B8 band after the ASHRAE 140 Section 7.2.2.1.4 linear morning
+setback recovery ramp (07:00-08:00, 10 C to 20 C, resolved at 900 s), so every
+active BESTEST metric is inside its band with no band or constant tuned.
 
 The annual 3,600/900/300 s sweep converges on the tree with the
 exact-T^4 interior longwave and dynamic ISO 15099 window convection
@@ -997,8 +998,9 @@ refusal pins stay honest until then.
 
 The ten active fixtures (`tests/bestest/conformance.rs` and
 `tests/bestest/material_check.rs`) pin the Section 7 contract at the
-assembled solver boundary: `clock.total_steps() == 8760` on the non-leap
-2023 typical year; raised-floor `Outdoor` boundary with zero underside solar,
+assembled solver boundary: the full non-leap 2023 typical year (31,536,000 s)
+at each fixture's registered timestep (8760 hourly steps; 35040 steps for
+Case 640 at 900 s); raised-floor `Outdoor` boundary with zero underside solar,
 zero local wind factor in both the live and static exterior films, `Rough`
 exterior texture, and tilt-180 longwave exchange to ground at ambient air
 temperature; separate interior floor absorptance `0.6`; `0/0` underfloor
@@ -1008,15 +1010,18 @@ enclosure and unified 0.84 dynamic ISO 15099 window interior convection
 metadata (general 1.2192 m window height default; solved zone humidity and
 site pressure at evaluation). Case
 195 annual cooling sits inside its Annex B8 band and is a passing strict
-witness; Case 640 heating energy remains outside its unchanged band on its
-measured drift baseline (`docs/PHYSICS_DECISIONS.md`); Case 600 heating,
-Case 900 heating, and Case 900FF minimum have moved inside their bands.
+witness; Case 640 heating energy sits inside its unchanged band at
+2676.354 kWh after the Section 7.2.2.1.4 linear recovery ramp, and the
+drift-lock baseline bypass is retired so every active metric must pass its
+band; Case 600 heating, Case 900 heating, and Case 900FF minimum sit inside
+their bands.
 `ground_temp_c` combined with an EPW path now replaces the EPW ground
 series instead of being ignored.
 
 ### Running BESTEST
 
-The active fixtures run hourly annual simulations. Run the complete BESTEST
+The active fixtures run annual simulations at their registered timesteps
+(hourly, and 900 s for Case 640's linear recovery ramp). Run the complete BESTEST
 target:
 
 ```bash

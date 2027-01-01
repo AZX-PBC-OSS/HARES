@@ -96,44 +96,17 @@ fn run_single_case(case: &BestestCase) {
             status, check.metric, check.value, check.min, check.max, band_distance
         );
         if !check.passed {
-            // Drift lock: out-of-band metrics must sit on their measured
-            // baseline (±1%): a drift-LOCK, not a conformance claim. Any
-            // physics change moves these numbers deliberately and
-            // reviewably; silent drift is what the lock exists to prevent.
-            match drift_baseline(check.case_id, check.metric) {
-                Some(base) => {
-                    let tol = 0.01 * base.abs().max(1e-9);
-                    if (check.value - base).abs() <= tol {
-                        eprintln!("       DRIFT-LOCK-OK baseline={base:.6} (±1%)");
-                    } else {
-                        failures.push(format!(
-                            "case={} metric={} value={:.6} drifted from baseline {:.6} \
-                             (tol {:.6}); ASHRAE band [{:.6}, {:.6}]. Deliberate physics \
-                             change? Re-measure and update `drift_baseline` with the \
-                             measured cause in the comment.",
-                            check.case_id,
-                            check.metric,
-                            check.value,
-                            base,
-                            tol,
-                            check.min,
-                            check.max
-                        ));
-                    }
-                }
-                None => failures.push(format!(
-                    "case={} metric={} value={:.6} outside [{:.6}, {:.6}] and has no \
-                     drift baseline",
-                    check.case_id, check.metric, check.value, check.min, check.max
-                )),
-            }
+            failures.push(format!(
+                "case={} metric={} value={:.6} outside its ASHRAE 140-2023 Annex B8 \
+                 band [{:.6}, {:.6}] by {:+.4}",
+                check.case_id, check.metric, check.value, check.min, check.max, band_distance
+            ));
         }
     }
 
     assert!(
         failures.is_empty(),
-        "BESTEST drift-lock or zero-ULP violations (drift beyond baseline \
-         +/-1%; bands remain the target - see distances above):\n{}",
+        "BESTEST zero-ULP pin or Annex B8 band violations:\n{}",
         failures.join("\n")
     );
 }
@@ -145,11 +118,13 @@ fn run_single_case(case: &BestestCase) {
 /// unified two-sided StarMesh Schur/Norton interior TARP convection
 /// projection, the Section 7 BESTEST conformance corrections (raised floor
 /// exposed to outdoor air with zero underside solar and wind, non-leap 2023
-/// 8760-step year, underfloor insulation 0/0, Rough roof/wall/floor texture,
+/// typical year, underfloor insulation 0/0, Rough roof/wall/floor texture,
 /// and Table A1-1 site metadata 1650 m / 39.833 / -104.6509), and the
 /// exact-T^4 interior longwave with dynamic ISO 15099 window interior
-/// convection projection and cache-independent replay-miss solves.
-/// Re-measure a pin only with a measured cause.
+/// convection projection and cache-independent replay-miss solves. Case 640's
+/// pins are re-measured after the ASHRAE 140 Section 7.2.2.1.4 subhourly
+/// linear morning setback recovery ramp (900 s timestep). Re-measure a pin
+/// only with a measured cause.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -178,11 +153,11 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
         ("900FF", PeakZoneTempC) => 0x4046696a12750667,
         ("900FF", MinZoneTempC) => 0x3fe8bd4dbb35c6b7,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a5768c25a1a316,
-        ("640", AnnualCoolingLoadKwh) => 0x40b646f61f612d4f,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a5768c25a1a316,
-        ("640", PeakZoneTempC) => 0x403b000000008c97,
-        ("640", MinZoneTempC) => 0x4023ffffffffb253,
+        ("640", AnnualHeatingLoadKwh) => 0x40a4e8b5235c088c,
+        ("640", AnnualCoolingLoadKwh) => 0x40b64a606294431f,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a4e8b5235c088c,
+        ("640", PeakZoneTempC) => 0x403b000000007e93,
+        ("640", MinZoneTempC) => 0x4023fffffffdc0b4,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("650", AnnualCoolingLoadKwh) => 0x40b2faded26a2aec,
@@ -217,36 +192,15 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     })
 }
 
-/// Drift-lock baselines: every out-of-band metric of every case is listed
-/// here and locked to its measured value within +/-1 percent; in-band metrics
-/// are enforced strictly by their ASHRAE 140 bands.
-///
-/// Re-measured after the exact-T^4 interior longwave with dynamic ISO 15099
-/// window interior convection projection: only Case 640 heating energy
-/// 2747.27 sits above the 2682 ceiling; Case 600 heating 4434.27 and Case
-/// 900 heating 1768.08 moved inside their B8 bands, and Case 900FF minimum
-/// 0.77311 moved inside [0.6, 2.2]. No band, tolerance, or assertion was
-/// widened.
-fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
-    use BestestMetric::*;
-    Some(match (case_id, metric) {
-        // 640: heating energy 2747.27 vs band [2403, 2682], over the ceiling;
-        // cooling 5702.96 has no B8 cooling band.
-        ("640", AnnualHeatingEnergyKwh) => 2747.2737246047573,
-        _ => return None,
-    })
-}
-
 /// The validation contracts the harness offers. Selection is explicit:
 /// a contract names its own comparison surface and never substitutes
-/// for another. The B8 example bands are the regression harness's mode
-/// (the drift-locked comparison above); the A3 acceptance criteria are
-/// their own mode beside it.
+/// for another. The B8 example bands are the regression harness's mode;
+/// the A3 acceptance criteria are their own mode beside it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValidationContract {
     /// ANSI/ASHRAE 140-2023 Informative Annex B8 example-result bands:
-    /// the regression harness's comparison, drift-locked at measured
-    /// baselines, never a conformance claim.
+    /// the regression harness's comparison, every metric inside its band,
+    /// never a conformance claim.
     AnnexB8ExampleBands,
     /// ANSI/ASHRAE 140-2023 Normative Annex A3 software acceptance
     /// criteria: the single-value ranges, the February 1 and July 14
@@ -391,11 +345,10 @@ fn bestest_case_900ff() {
 // response during recovery. Metric: annual heating energy [2403, 2682] kWh
 // (ASHRAE 140-2023 Annex B8 Table B8-1).
 //
-// Drift lock: the exact-T^4 longwave and dynamic window convection projection
-// lowered annual heating energy to 2747.27 kWh, still above the 2682 ceiling;
-// see `drift_baseline`.
+// The ASHRAE 140 Section 7.2.2.1.4 linear 07:00-08:00 recovery ramp
+// (subhourly 900 s steps) brings annual heating energy to 2676.35 kWh,
+// inside the unchanged Annex B8 [2403, 2682] kWh band.
 #[test]
-// Drift lock: see `drift_baseline`.
 fn bestest_case_640() {
     let case = core_cases().into_iter().find(|c| c.id == "640").unwrap();
     run_single_case(&case);
@@ -774,9 +727,8 @@ fn bestest_case_950() {
 }
 
 // Cases 195, 395 and 920: the annual band tests, un-stopped. The bands
-// are the standard's Annex B8 rows, pinned un-widened; the drift-lock
-// harness below engages for a metric still outside its band (Case 395's
-// heating: the modeling-choice aggregate the comment above records).
+// are the standard's Annex B8 rows, pinned un-widened, and every active
+// metric must sit inside its band.
 #[test]
 fn bestest_case_195() {
     let case = in_depth_cases()

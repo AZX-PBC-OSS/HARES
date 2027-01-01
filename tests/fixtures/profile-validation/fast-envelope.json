@@ -3,15 +3,15 @@
   "profile_contract_version": "hares-profile-contract-1",
   "build_identity": {
     "version": "0.1.0",
-    "commit": "0ffa82aab8b89398747e0045b4aad7e7c4e9244a",
+    "commit": "d0670928c16a452c53b50f3941dd8afbe15c3e62",
     "dirty": true,
     "profile": "release",
     "features": [],
     "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
   },
-  "date": "2026-12-31",
+  "date": "2027-01-01",
   "corpus_fingerprints": {
-    "corpus_a": "ec20b3ac7c3b7ab031ffb29fef153bd7b3f0c653aaa7a845149cecdf20700ad0",
+    "corpus_a": "5203da80aeb46672f339bf11a5ffa2ea1a2f677bdd4beb2fb0b888beb3b4390f",
     "corpus_b": "f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab",
     "corpus_c": "c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd",
     "nist_measured": {
@@ -35,10 +35,10 @@
       "395: cooling delivered energy ratio 0.361204 exceeds 0.10",
       "950: cooling hourly load MBE 0.158894 exceeds |0.10|",
       "950: cooling delivered energy ratio 0.158894 exceeds 0.10",
-      "Corpus A/B delivered-energy active median 0.064112 exceeds 0.05",
+      "Corpus A/B delivered-energy active median 0.067090 exceeds 0.05",
       "hourly_load_mbe_abs 0.3612039080424237 exceeds pre-registered ceiling 0.1",
       "delivered_energy_ratio 0.36120390804242286 exceeds pre-registered ceiling 0.1",
-      "delivered_energy_active_median 0.06411224567276744 exceeds pre-registered ceiling 0.05"
+      "delivered_energy_active_median 0.06708979008603229 exceeds pre-registered ceiling 0.05"
     ]
   },
   "observed_max_abs_error": {
@@ -47,11 +47,11 @@
     "free_float_peak_delta_k": 0.5208563732618927,
     "free_float_min_delta_k": 0.28500292286888573,
     "delivered_energy_ratio": 0.36120390804242286,
-    "delivered_energy_active_median": 0.06411224567276744,
+    "delivered_energy_active_median": 0.06708979008603229,
     "corpus_c_delivered_median": 0.0715006291606017,
     "corpus_c_delivered_p95": 0.1286659907427675,
     "corpus_c_site_median": 0.037730326422628364,
-    "corpus_c_pooled_temp_rmse_c": 0.17514390308169273
+    "corpus_c_pooled_temp_rmse_c": 0.17507574995635192
   },
   "nzertf_measured_baseline": {
     "years": [
@@ -840,12 +840,12 @@
       {
         "case_id": "640",
         "metric": "annual_heating_energy_kwh",
-        "accurate_value": 2747.2737246047573,
-        "fast_value": 2918.0479751781227,
+        "accurate_value": 2676.3537853966036,
+        "fast_value": 2858.657481148589,
         "band_min": 2403.0,
         "band_max": 2682.0,
-        "accurate_distance": 65.27372460475726,
-        "fast_distance": 236.04797517812267
+        "accurate_distance": 0.0,
+        "fast_distance": 176.6574811485889
       },
       {
         "case_id": "650",
@@ -973,7 +973,7 @@
         {
           "range_case": "Case 640 - Case 600",
           "metric": "annual_heating_kwh",
-          "value_kwh": -1772.3203608264243,
+          "value_kwh": -1831.7108548559581,
           "min_kwh": -2170.0,
           "max_kwh": -1220.0,
           "distance_kwh": 0.0
@@ -981,7 +981,7 @@
         {
           "range_case": "Case 640 - Case 600",
           "metric": "annual_cooling_kwh",
-          "value_kwh": -250.18958329099496,
+          "value_kwh": -239.65081316714623,
           "min_kwh": -560.0,
           "max_kwh": 30.0,
           "distance_kwh": 0.0
@@ -1057,9 +1057,9 @@
         {
           "case_id": "640",
           "date": "February 1",
-          "pearson": 0.9915725510518747,
+          "pearson": 0.9968271132422687,
           "min_pearson": 0.879,
-          "rmse_kwh": 0.2781960181733833,
+          "rmse_kwh": 0.17028190842741114,
           "max_rmse_kwh": 0.6559,
           "inside": true
         },
@@ -1329,48 +1329,48 @@
             0.20000000000000004
           ],
           "comfort_hours": [
-            5362.0,
-            7253.0
+            5185.5,
+            7364.75
           ],
           "unmet_load_hours": [
-            3398.0,
-            1507.0
+            3574.5,
+            1395.25
           ],
           "component_loads_kwh": [
             {
               "duct_loss_kwh": 0.0,
-              "hvac_cooling_kwh": 5702.9614163146425,
-              "hvac_heating_kwh": 2747.273724604749,
-              "infiltration_kwh": -1710.0036204680441,
+              "hvac_cooling_kwh": 5706.3765041984625,
+              "hvac_heating_kwh": 2676.353785396603,
+              "infiltration_kwh": -1702.723906256536,
               "interior_lwr_kwh": 0.0,
               "internal_gains_kwh": 1752.0000000000002,
               "internal_mass_kwh": 0.0,
-              "opaque_conduction_kwh": 4191.956247281887,
+              "opaque_conduction_kwh": 4246.2816447563355,
               "ventilation_kwh": 0.0,
-              "window_conduction_kwh": -2562.2598421494986,
-              "window_solar_kwh": 9716.487935984056
+              "window_conduction_kwh": -2552.4566849535745,
+              "window_solar_kwh": 9752.513425406536
             },
             {
               "duct_loss_kwh": 0.0,
-              "hvac_cooling_kwh": 5747.302794489113,
-              "hvac_heating_kwh": 2918.047975178115,
-              "infiltration_kwh": -1717.8410103560366,
+              "hvac_cooling_kwh": 5757.841564612948,
+              "hvac_heating_kwh": 2858.6574811485984,
+              "infiltration_kwh": -1711.5276426117173,
               "interior_lwr_kwh": 0.0,
               "internal_gains_kwh": 1752.0000000000002,
               "internal_mass_kwh": 0.0,
-              "opaque_conduction_kwh": 5278.185536177922,
+              "opaque_conduction_kwh": 5314.35605788465,
               "ventilation_kwh": 0.0,
-              "window_conduction_kwh": -2787.359408548847,
-              "window_solar_kwh": 9716.487935984056
+              "window_conduction_kwh": -2780.4862483748016,
+              "window_solar_kwh": 9752.513425406536
             }
           ],
           "delivered_kwh": [
-            8450.235140919418,
-            8665.35076966724
+            8382.730289595056,
+            8616.499045761557
           ],
           "site_energy_kwh": [
-            1752.0000000002613,
-            1752.0000000002613
+            1751.9999999989543,
+            1751.9999999989543
           ]
         }
       },
@@ -1728,7 +1728,7 @@
           "monthly_gl14": {
             "months": 12,
             "monthly_nmbe_pct": -1.553433857950973,
-            "monthly_cv_rmse_pct": 1.8280495716299117
+            "monthly_cv_rmse_pct": 1.8280495716299119
           },
           "peak_electric_power_kw": [
             8.065293441527627,
@@ -1786,8 +1786,8 @@
       "delivered_median": 0.0715006291606017,
       "delivered_p95": 0.1286659907427675,
       "site_median": 0.037730326422628364,
-      "pooled_temp_rmse_c": 0.17514390308169273,
-      "per_home_rmse_p95_c": 0.27347155699912684,
+      "pooled_temp_rmse_c": 0.17507574995635192,
+      "per_home_rmse_p95_c": 0.27182281590570095,
       "per_home": [
         {
           "bldg_id": 49,
@@ -2457,20 +2457,20 @@
         },
         {
           "bldg_id": 54372,
-          "pooled_rmse_c": 0.27347155699912684,
-          "delivered_ratio": 0.09272985294041679,
-          "site_ratio": 0.07741867031572822,
-          "site_energy_accurate_kwh": 20418.195526999007,
-          "site_energy_fast_kwh": 21998.94507494582,
-          "delivered_energy_accurate_kwh": 17560.24008269464,
-          "delivered_energy_fast_kwh": 19188.598563161326,
+          "pooled_rmse_c": 0.27182281590570095,
+          "delivered_ratio": 0.0923859312847444,
+          "site_ratio": 0.0773716367392257,
+          "site_energy_accurate_kwh": 20417.93455625021,
+          "site_energy_fast_kwh": 21997.703571701684,
+          "delivered_energy_accurate_kwh": 17557.77404236041,
+          "delivered_energy_fast_kwh": 19179.865348550986,
           "hourly_load_mbe": [
-            0.21632482790666285,
-            0.0684679096287303
+            0.21664254727098328,
+            0.06798689447753661
           ],
           "hourly_load_rmse_kwh": [
-            0.1623857800736732,
-            0.2502858428387256
+            0.16259284185588338,
+            0.2445942649951408
           ]
         },
         {

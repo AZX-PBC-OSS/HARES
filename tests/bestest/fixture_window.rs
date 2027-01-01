@@ -42,13 +42,21 @@ fn rewrite_window(template: &str, start_time: &str, duration_s: u64, time_res_s:
         "the template's start_time line must be present to be rewritten"
     );
     let rewritten = template.replacen(template_start, &format!("start_time = \"{start_time}\""), 1);
-    let rewritten = rewritten
-        .replacen("time_res = 3600", &format!("time_res = {time_res_s}"), 1)
-        .replacen(
-            "duration = 31536000",
-            &format!("duration = {duration_s}"),
-            1,
-        );
+    let lines: Vec<String> = rewritten
+        .lines()
+        .map(|line| {
+            if line.trim_start().starts_with("time_res =") {
+                format!("time_res = {time_res_s}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    let rewritten = lines.join("\n").replacen(
+        "duration = 31536000",
+        &format!("duration = {duration_s}"),
+        1,
+    );
     assert!(
         rewritten.contains(&format!("start_time = \"{start_time}\""))
             && rewritten.contains(&format!("time_res = {time_res_s}"))

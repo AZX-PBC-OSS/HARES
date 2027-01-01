@@ -184,8 +184,9 @@ use solver_builder::build_default_solvers;
 #[cfg(feature = "profiling")]
 use synthetic::current_process_hwm_kb;
 use synthetic::{
-    SyntheticTomlConfig, build_synthetic_building, build_synthetic_schedule,
-    build_synthetic_weather, synthetic_natural_ventilation_control, synthetic_zone_manifest,
+    SyntheticTomlConfig, apply_synthetic_heating_ramp_start_setpoint, build_synthetic_building,
+    build_synthetic_schedule, build_synthetic_weather, synthetic_natural_ventilation_control,
+    synthetic_zone_manifest,
 };
 
 /// The admitted grid-frequency override band, in Hz.
@@ -2673,6 +2674,47 @@ pub struct HpxmlInputs<'a> {
     pub weather_path: &'a Path,
 }
 
+/// Clear the resolver-seeded `DailyProfile` heating setpoint source a
+/// synthetic `[setpoints]` fixture leaves on its equipment specs when the
+/// fixture also declares a subhourly ramp (`setpoints.heating_ramp_hours`).
+/// The ramped per-step `heating_setpoint` schedule column is the active
+/// heating source there, so the hourly profile must not remain beside it and
+/// raise a false schedule-column/HPXML overlap warning. The building's
+/// `heating_weekday_setpoints_c` stays intact for the initial zone
+/// temperature and autosize inputs the resolver reads from it.
+fn clear_synthetic_heating_setpoint_profile(specs: &mut [EquipmentSpec]) {
+    for spec in specs {
+        let Some(typed) = spec.typed_config.as_mut() else {
+            continue;
+        };
+        let ConfigPayload::Typed { data, .. } = &mut typed.payload else {
+            continue;
+        };
+        let Some(setpoint) = data
+            .as_object_mut()
+            .and_then(|obj| obj.get_mut("setpoint"))
+            .and_then(Value::as_object_mut)
+        else {
+            continue;
+        };
+        let is_daily_profile = setpoint
+            .get("heating_setpoint_source")
+            .and_then(|existing| {
+                serde_json::from_value::<hares_types::ScheduleSourceConfig>(existing.clone()).ok()
+            })
+            .is_some_and(|existing| {
+                matches!(
+                    existing,
+                    hares_types::ScheduleSourceConfig::DailyProfile { .. }
+                )
+            });
+        if is_daily_profile {
+            setpoint.remove("heating_setpoint_source");
+            setpoint.remove("heating_setpoint_c");
+        }
+    }
+}
+
 impl Dwelling {
     /// Builds a dwelling from HPXML + schedule/weather paths and simulation config.
     ///
@@ -3000,7 +3042,16 @@ impl Dwelling {
             effective_zone,
         );
         inputs.zone_manifest = zone_manifest.map(Arc::new);
-        let builder = DwellingBlueprintBuilder::new(inputs, dwelling_config.settings.clone())?;
+        let mut builder = DwellingBlueprintBuilder::new(inputs, dwelling_config.settings.clone())?;
+        if schedule_result.heating_setpoint_schedule_col.is_some() {
+            // Environment initialization and schedule addressing share the
+            // blueprint's resolved site clock, including its DST rule.
+            let civil_start = builder.dst_rule.civil_time(builder.local_start);
+            let mut building = (*builder.building).clone();
+            apply_synthetic_heating_ramp_start_setpoint(&config, civil_start, &mut building)?;
+            builder.building = Arc::new(building);
+            clear_synthetic_heating_setpoint_profile(&mut builder.equipment_specs);
+        }
         // The method override exists only behind the study's feature; the
         // production path freezes the builder's StarMesh default (the
         // solver-builder's selection, untouched).

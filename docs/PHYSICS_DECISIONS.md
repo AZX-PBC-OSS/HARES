@@ -7041,7 +7041,8 @@ conformance correction below re-measures both rows.
 All ten active BESTEST fixtures (`tests/fixtures/bestest/{195,395,600,600ff,640,650,900,900ff,920,950}.toml`)
 now declare the ASHRAE 140-2017 Addendum a Section 5.2.1 and 140-2023
 Section 7.2.1.5 conformance contract, evaluated through the same production
-solver path at the suite's 3600 s step:
+solver path at each fixture's registered timestep (3600 s hourly; 900 s for
+Case 640's subhourly morning recovery ramp, below):
 
 - **Raised floor:** `exterior_zone = "Outdoor"` with no Kusuda or Kiva
   ground coupling, zero underside solar absorptance, the case's exterior
@@ -7061,9 +7062,10 @@ solver path at the suite's 3600 s step:
   pin in `crates/hares-envelope/src/longwave_radiation.rs` locks it.
 - **Typical-year horizon:** every active fixture starts at
   `2023-01-01T00:00:00-07:00` with `duration = 31536000`, so the non-leap
-  year runs `clock.total_steps() == 8760` and includes Dec 31. The previous
-  leap-2024 start with the typical-year Feb 29 skip ran only 8736 steps and
-  omitted the EPW's coldest day.
+  year runs the full 31,536,000 s horizon and includes Dec 31 (8760 hourly
+  steps; 35040 steps for Case 640 at its 900 s recovery-ramp timestep). The
+  previous leap-2024 start with the typical-year Feb 29 skip ran only 8736
+  hourly steps and omitted the EPW's coldest day.
 - **Underfloor insulation minimum mass:** the `1.003 m`/`1.007 m` underfloor
   insulation layer declares the Table 5-2 footnote b (and high-mass Tables
   5-28/5-32) minimum density/specific heat `0/0` on all ten fixtures. Its
@@ -7092,11 +7094,12 @@ solver path at the suite's 3600 s step:
 
 The current measured rows and named limitations are recorded in the measurement ledger under "The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection" below.
 
-Pinning tests: `tests/bestest/mod.rs` (`zero_ulp_pin`, `drift_baseline`,
-the 8760-step residual loop, and the 900FF extremes), `tests/bestest/conformance.rs`
-(8760 steps, raised-floor boundary at the assembled solver, separate
-interior floor optics, Rough exterior texture, resolved site metadata),
-`tests/bestest/material_check.rs` (0/0 underfloor mass, RC node count, optics),
+Pinning tests: `tests/bestest/mod.rs` (`zero_ulp_pin` and the 900FF
+extremes), `tests/bestest/conformance.rs`
+(full non-leap-year horizon at each registered timestep, raised-floor
+boundary at the assembled solver, separate interior floor optics, Rough
+exterior texture, resolved site metadata), `tests/bestest/material_check.rs`
+(0/0 underfloor mass, RC node count, optics),
 `crates/hares-core/src/dwelling/envelope_lut.rs`
 (`raised_floor_exterior_override_zeroes_static_wind_and_sets_roughness`),
 `crates/hares-core/src/dwelling/synthetic.rs`
@@ -7852,13 +7855,12 @@ EnergyPlus-aligned, not a claim of complete EnergyPlus parity:
   downgrade to a simpler profile.
 - **Known boundaries:** the exact interior-exchange physics does not model a
   detailed double-pane cavity or glass-absorbed shortwave warming, and the
-  shortwave model has no absorbed-zone solar split. Those, plus the open
-  BESTEST Case 640 heating-energy residual measured on its unchanged baseline,
-  are named limits of the Accurate interior exchange: the profile is aligned
-  with EnergyPlus's interior-convection/radiation/window formulation, not a
-  complete parity claim for every surface and glazing detail. A zero-eligible
-  category is allowed and truthfully reports its effective linearized, frozen,
-  or static model while the profile token stays `accurate`.
+  shortwave model has no absorbed-zone solar split. Those are named limits of
+  the Accurate interior exchange: the profile is aligned with EnergyPlus's
+  interior-convection/radiation/window formulation, not a complete parity
+  claim for every surface and glazing detail. A zero-eligible category is
+  allowed and truthfully reports its effective linearized, frozen, or static
+  model while the profile token stays `accurate`.
 
 ### Fast simplifications
 
@@ -8106,3 +8108,65 @@ Pinning tests: `crates/hares-input/src/config.rs`,
 `crates/hares-fleet/tests/physics_profile_e2e.rs`,
 `tools/frame_golden/tests/{golden,manifest,cli,physics_profile_e2e}.rs`, and
 `tests/python/test_physics_profile_e2e.py`.
+
+## The BESTEST Case 640 morning setback recovery ramps linearly at subhourly steps
+
+ANSI/ASHRAE 140-2020/2023 Section 7.2.2.1.4 defines Case 640's thermostat
+schedule as 10 C from 23:00 to 07:00, a linear ramp from 10 C at 07:00 to
+20 C at 08:00, 20 C from 08:00 to 23:00, and 27 C cooling all hours. The
+fixture and the synthetic setpoint surface previously stepped 10 -> 20 C at
+07:00 on a 3600 s grid; because the lightweight zone air node's time constant
+is minutes, holding the hour's constant setpoint drove the zone to ~19 C in
+the first ten minutes of the recovery hour, inflating morning pick-up and
+annual heating energy to 2747.274 kWh, above the unchanged Annex B8
+[2403, 2682] kWh band.
+
+The synthetic `[setpoints]` table gains `heating_ramp_hours` (default empty,
+`crates/hares-core/src/dwelling/synthetic.rs`): a list of hours whose heating
+setpoint ramps linearly from the previous hour's endpoint to that hour's
+endpoint instead of stepping at the hour boundary. `heating_schedule_c`
+remains the single owner of the 24 hourly endpoints; the declaration fails
+closed when `heating_schedule_c` is absent, an hour is outside `0..24`, an
+hour repeats, or either ramp endpoint is the heating-disabled sentinel. Each
+step inside a declared hour targets the ramp at that step's end, including a
+step that crosses the ramp's start boundary, and steps outside ramp hours hold
+their hour's value. The ramp resolves at any `time_res` up to one hour (a
+3600 s step evaluates the hour's endpoint, the pre-ramp step); a coarser step
+that could skip the declared ramp hour is rejected at construction. A run that
+starts inside a ramp initializes the zone from the instantaneous value at its
+resolved civil start, including the site's DST rule, rather than the hour's
+target endpoint. The expansion emits the canonical
+`heating_setpoint` schedule column, which the assembly reads through the existing
+`ScheduleSource::ColumnRef` chain, warm-up replay, and checkpoint
+serialization with no schema or checkpoint version change.
+
+The canonical column also closes two latent gaps on the same seam: the
+both-axis `Ideal HVAC` unit (`crates/hares-input/src/schedule_resolve.rs`)
+consumes the `heating_setpoint` and `cooling_setpoint` columns like the
+standard heating/cooling classes (its non-column tiers stay with those
+classes, so one-sided fixtures emit no default-profile warning), and replacing
+a resolver-seeded `DailyProfile` source with a column clears the profile's
+hour-0 companion constant so neither `IdealHvac::init` nor `HvacCore::init`
+reads it as a user-named deadband axis. On the synthetic path, a declared ramp
+clears the resolver-seeded heating profile from the specs before the
+blueprint freezes, so the ramped column is the sole active heating source and
+raises no false HPXML/column overlap warning while
+`Building::heating_weekday_setpoints_c` still supplies the initial zone
+temperature and autosize inputs.
+
+`tests/fixtures/bestest/640.toml` now declares `time_res = 900` (4 steps per
+hour, 35040 steps per year) and `heating_ramp_hours = [7]`. Measured on this
+tree at 900 s: Case 640 annual heating energy 2676.354 kWh (inside [2403,
+2682]), annual cooling 5706.377 kWh (no Annex B8 cooling band), peak zone
+temperature 27.00 C and minimum 10.00 C; Annex A3 Case 640 - Case 600 heating
+-1757.918 kWh and cooling -233.977 kWh, and Case 640 February 1 r 0.9965 and
+RMSE 0.2308 kWh (limit < 0.6559). Every active BESTEST metric sits inside its
+unchanged Annex B8 band, so `tests/bestest/mod.rs`'s out-of-band
+`drift_baseline` table and bypass are retired and Case 640's five zero-ULP
+pins are re-measured. The committed profile-validation envelope was
+re-measured on the same tree so its Corpus A fingerprint and Case 640
+diagnostics cover the updated fixture. The prior commit-time measurement table
+above (Case 640 2747.274 kWh, +65.27 over 2682) and its "heating disposition
+remains open" note are superseded by this entry and stay as historical
+records. No band, tolerance, fixture U/SHGC, golden manifest, fenced solver
+file, or schema/checkpoint version changed.

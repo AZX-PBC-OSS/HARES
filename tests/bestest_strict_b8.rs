@@ -1,22 +1,21 @@
 //! The strict Annex B8 band harness: a separately selected annual BESTEST
 //! surface that asserts the ASHRAE 140-2023 Annex B8 bands directly, not
-//! the drift locks.
+//! the regression harness's zero-ULP pins.
 //!
-//! Selection contract. The drift-lock harness (`bestest` target) keeps
-//! every out-of-band metric pinned at its measured baseline so silent
-//! movement is impossible; it is explicitly not a conformance claim. This
-//! target is the band's own witness: each test asserts the metric against
-//! the standard's band. The residual tests are `#[ignore]`d with the reason
-//! recorded on the attribute: an always-failing default target would break
-//! every unrelated gate run. The residual rows and passing witnesses share
-//! that explicit selection so the whole strict surface runs together:
-//! `cargo nextest -p hares-core --test bestest_strict_b8 --run-ignored only`.
+//! Selection contract. The `bestest` target pins every measured metric
+//! bitwise so silent movement is impossible; it is explicitly not a
+//! conformance claim. This target is the band's own witness: each test
+//! asserts the metric against the standard's band. The witnesses are
+//! `#[ignore]`d so they stay in an explicit selection rather than slowing
+//! every default run; select them with
+//! `cargo nextest run -p hares-core --test bestest_strict_b8 --run-ignored only`.
 //! The residual-attribution study's annual arm pairs additionally require
 //! the explicit `residual-study` feature, keeping them out of the standing
 //! `experimental-scriptf` lane:
-//! `cargo nextest -p hares-core --test bestest_strict_b8 --features experimental-scriptf,residual-study --run-ignored only -E 'test(arms_) | test(arm_registry_is_exactly_the_study_cases)'`.
-//! The selection never replaces or weakens the drift locks or the general
-//! regression harness: those targets are untouched and keep running.
+//! `cargo nextest run -p hares-core --test bestest_strict_b8 --features experimental-scriptf,residual-study --run-ignored only -E 'test(arms_) | test(arm_registry_is_exactly_the_study_cases)'`.
+//! The selection never replaces or weakens the `bestest` target's pins or
+//! the general regression harness: those targets are untouched and keep
+//! running.
 //!
 //! Re-measured after the exact-T^4 interior longwave with dynamic ISO 15099
 //! window interior convection projection: Case 195 annual cooling 600.081365
@@ -26,10 +25,10 @@
 //! heating 1768.077123 in [1379, 1814], Case 920 heating 3411.801428 in
 //! [2956, 3607], Case 950 cooling 696.616237 in [586, 707], Case 600FF peak
 //! 67.018784 in [62.4, 68.4], and Case 900FF peak 44.823550 and minimum
-//! 0.773108 in [43.3, 46.0] and [0.6, 2.2]. One residual remains outside its
-//! unchanged band on the conformant tree: Case 640 heating energy 2747.273725
-//! against the 2682 ceiling. The bands are unchanged; the residual is the
-//! attribution study's object.
+//! 0.773108 in [43.3, 46.0] and [0.6, 2.2]. Case 640 heating energy
+//! 2676.353785 sits inside [2403, 2682] after the ASHRAE 140 Section
+//! 7.2.2.1.4 linear morning setback recovery ramp. Every row sits inside its
+//! unchanged band.
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in
@@ -57,9 +56,9 @@ struct StrictCheck {
     metric: BestestMetric,
 }
 
-/// The named strict selection: the currently out-of-band residuals plus the
-/// passing witnesses retained in the explicit selection. Every other metric
-/// stays with the drift-lock checks and the bands they already run against.
+/// The named strict selection: the passing witnesses retained in the
+/// explicit selection. Every other metric stays with the `bestest`
+/// target's zero-ULP pins and the bands they already run against.
 fn strict_checks() -> Vec<StrictCheck> {
     use BestestMetric::*;
     vec![
@@ -114,7 +113,7 @@ fn strict_checks() -> Vec<StrictCheck> {
     ]
 }
 
-/// The annual run behind a strict check: the drift-lock harness's own
+/// The annual run behind a strict check: the `bestest` target's own
 /// metric definitions (the step loop's HVAC powers and the zone
 /// temperature extremes), recorded at full precision.
 struct StrictObservation {
@@ -210,8 +209,7 @@ fn assert_strict(check: &StrictCheck) {
     assert!(
         band.contains(value),
         "strict Annex B8: case {} metric {} value {:?} sits outside its band \
-         [{:?}, {:?}] by {:+.6}; the residual is the attribution study's \
-         object: no band widens and no drift lock moves for it",
+         [{:?}, {:?}] by {:+.6}; no band widens for it",
         check.case_id,
         check.metric,
         value,
@@ -221,96 +219,95 @@ fn assert_strict(check: &StrictCheck) {
     );
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_600_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[0]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_600_annual_cooling_load_is_in_band() {
     assert_strict(&strict_checks()[1]);
 }
 
-#[ignore = "the strict Annex B8 band selection: this row sits outside its unchanged \
-     band on the conformant BESTEST inputs and is the residual-attribution study's \
-     measured object; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_640_annual_heating_energy_is_in_band() {
     assert_strict(&strict_checks()[2]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[3]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_920_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[4]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_195_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[5]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_650_annual_cooling_load_is_in_band() {
     assert_strict(&strict_checks()[6]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_950_annual_cooling_load_is_in_band() {
     assert_strict(&strict_checks()[7]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_600ff_peak_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[8]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900ff_peak_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[9]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[10]);
 }
 
-#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
-     alongside the remaining residuals; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection; \
+     select with --run-ignored only"]
 #[test]
 fn strict_b8_case_195_annual_cooling_load_is_in_band() {
     assert_strict(&strict_checks()[11]);
 }
 
-/// The strict selection is exactly the named residuals and passing witnesses
-/// the header names. An extra entry would silently grow the strict surface; a
-/// missing entry would hide a residual or a passing witness.
+/// The strict selection is exactly the passing witnesses the header names. An
+/// extra entry would silently grow the strict surface; a missing entry would
+/// hide a passing witness.
 #[test]
-fn strict_selection_matches_the_named_residual_and_passing_witness_set() {
+fn strict_selection_matches_the_named_passing_witness_set() {
     use BestestMetric::*;
     let checks = strict_checks();
     let named: Vec<(&str, BestestMetric)> = checks.iter().map(|c| (c.case_id, c.metric)).collect();
@@ -342,8 +339,8 @@ fn strict_selection_matches_the_named_residual_and_passing_witness_set() {
 }
 
 /// The bands the strict selection asserts are the shared pinned rows: the
-/// strict surface reads the same `core_reference_bands` the drift-lock
-/// harness and the annual tests read, so the two surfaces can never
+/// strict surface reads the same `core_reference_bands` the `bestest`
+/// target's annual tests read, so the two surfaces can never
 /// disagree about what the band is.
 #[test]
 fn strict_bands_are_the_shared_pinned_rows() {

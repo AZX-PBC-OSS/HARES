@@ -65,9 +65,12 @@ struct A3Run {
     /// The 24 hour-ending buckets for each date, `None` when the run
     /// did not simulate that date.
     hourly: [Option<[f64; 24]>; 2],
-    /// The steps matched to each date: 24 at the fixtures' hourly
-    /// timestep, one per hour-ending bucket.
+    /// The steps matched to each date: the day's step count at the
+    /// fixture's timestep, accumulated into the 24 hour-ending buckets.
     hourly_steps: [usize; 2],
+    /// The steps one 24-hour day holds at the fixture's timestep: 24 at
+    /// the hourly fixtures, 96 for the subhourly Case 640 at 900 s.
+    expected_daily_steps: usize,
 }
 
 impl A3Run {
@@ -90,9 +93,9 @@ impl A3Run {
 /// label is also the representative curves' own: Hour 1 is the interval
 /// midnight to 01:00 local standard time, and the curves' Case 640
 /// morning pick-up spike (3.06 kWh at Hour 8) is the 07:00-08:00
-/// interval the case's 23:00-07:00 setback schedule recovers into. At
-/// the fixtures' 3600 s timestep starting on the hour, each bucket
-/// holds exactly one step.
+/// interval the case's setback schedule recovers into. At the hourly
+/// fixtures each bucket holds one step; a subhourly fixture accumulates
+/// its steps into the bucket of the hour each step ends in.
 fn run_a3_case(case: &BestestCase) -> A3Run {
     let mut dwelling =
         Dwelling::from_toml_config_with_reports(&case.fixture_path(), Some(Vec::new()))
@@ -105,6 +108,7 @@ fn run_a3_case(case: &BestestCase) -> A3Run {
         cooling_kwh: 0.0,
         hourly: [None, None],
         hourly_steps: [0; 2],
+        expected_daily_steps: (86_400 / case.timestep_seconds) as usize,
     };
     for _ in 0..total_steps {
         let step = dwelling
@@ -117,13 +121,14 @@ fn run_a3_case(case: &BestestCase) -> A3Run {
         // stamp at the step's interval start. The end-of-step second
         // within the day selects the hour-ending bucket: ending on the
         // hour H gives bucket H, and a step ending at midnight ends
-        // into bucket 24 of the step's own date.
+        // into bucket 24 of the step's own date. A subhourly step ending
+        // inside hour H (before H:00:00) belongs to bucket H.
         let ts = &step.timestamp;
         let end_secs = i64::from(ts.hour()) * 3600
             + i64::from(ts.minute()) * 60
             + i64::from(ts.second())
             + case.timestep_seconds;
-        let bucket = end_secs / 3600;
+        let bucket = (end_secs - 1) / 3600 + 1;
         assert!(
             (1..=24).contains(&bucket),
             "case {}: the timestep {} s spans more than the hourly sampling \
@@ -587,9 +592,9 @@ fn annex_a3_section7_group_verdicts_are_records() {
 
     for verdict in [&low, &high] {
         // The calendar contract: for every curve column whose case ran,
-        // the date's extraction resolves exactly 24 hourly loads from
-        // exactly 24 steps (the fixtures' hourly timestep, one step per
-        // bucket).
+        // the date's extraction accumulates the day's steps into exactly
+        // 24 hourly loads at the fixture's timestep (one step per bucket
+        // for the hourly fixtures, 96 for the subhourly Case 640).
         for record in &verdict.time_series {
             if runs.contains_key(record.limits.case_id) {
                 let run = &runs[record.limits.case_id];
@@ -598,11 +603,12 @@ fn annex_a3_section7_group_verdicts_are_records() {
                     A3Date::July14 => (&run.hourly[1], run.hourly_steps[1]),
                 };
                 assert!(
-                    slot.is_some() && steps == 24,
+                    slot.is_some() && steps == run.expected_daily_steps,
                     "case {}: the {} hourly extraction must resolve 24 hourly \
-                     loads from 24 steps for the standard's date contract",
+                     loads from the day's {} steps for the standard's date contract",
                     record.limits.case_id,
-                    record.date.name()
+                    record.date.name(),
+                    run.expected_daily_steps
                 );
             }
         }
@@ -942,6 +948,7 @@ mod tests {
                 cooling_kwh: 6000.0,
                 hourly: [None, None],
                 hourly_steps: [0; 2],
+                expected_daily_steps: 24,
             },
         )]
         .into_iter()
@@ -993,6 +1000,7 @@ mod tests {
                 cooling_kwh: 2414.0,
                 hourly: [None, None],
                 hourly_steps: [0; 2],
+                expected_daily_steps: 24,
             },
         )]
         .into_iter()
