@@ -6722,6 +6722,64 @@ mod tests {
                     full.point.qd_total_w.to_bits()
                 );
                 assert_eq!(continued.iterations, full.iterations);
+
+                // Poisoning every recorded local sample must make the
+                // continuation reject the cached iterate, proving the local
+                // fast path recorded it and the continuation looked it up
+                // instead of recomputing the balance point.
+                let mut poisoned_samples = local_samples;
+                for slot in [&mut poisoned_samples.first, &mut poisoned_samples.second] {
+                    if let Some((_, point)) = slot {
+                        point.residual = f64::NAN;
+                    }
+                }
+                assert!(
+                    try_local_bracketed_newton::<false>(
+                        &balance,
+                        &step,
+                        y_guess,
+                        guess_sample,
+                        &poisoned_samples,
+                    )
+                    .is_none(),
+                    "the continuation must consume a recorded local sample"
+                );
+
+                // An upper endpoint whose residual is non-finite defeats the
+                // full-bracket kernel but not the continuation, which never
+                // evaluates the upper endpoint.
+                let mut broken_upper_step = step;
+                broken_upper_step.skin_y_hi = 1e200;
+                assert!(
+                    full_bracket_skin_solve::<false>(
+                        &balance,
+                        &broken_upper_step,
+                        y_guess,
+                        guess_sample,
+                        local_iterations,
+                    )
+                    .is_err(),
+                    "the full-bracket kernel must evaluate the upper endpoint"
+                );
+                let continued_entry =
+                    solve_exterior_skin(&balance, &broken_upper_step, y_guess, None)
+                        .expect("the entry point must certify through the continuation");
+                assert_eq!(continued_entry.root.to_bits(), full.root.to_bits());
+                assert_eq!(
+                    continued_entry.bracket_width_k.to_bits(),
+                    full.bracket_width_k.to_bits()
+                );
+                assert_eq!(continued_entry.residual.to_bits(), full.residual.to_bits());
+                assert_eq!(
+                    continued_entry.t_surface_c.to_bits(),
+                    full.t_surface_c.to_bits()
+                );
+                assert_eq!(
+                    continued_entry.injected_w.to_bits(),
+                    full.injected_w.to_bits()
+                );
+                assert_eq!(continued_entry.q_lw_w.to_bits(), full.q_lw_w.to_bits());
+                assert_eq!(continued_entry.iterations, full.iterations);
                 compared += 1;
             }
 
