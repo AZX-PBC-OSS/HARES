@@ -1293,6 +1293,10 @@ impl Generator {
 }
 
 impl Equipment for Generator {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![hares_types::ResolvedParameter::new(
             "rated_power_w",

@@ -3709,6 +3709,10 @@ impl Battery {
 }
 
 impl Equipment for Battery {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![
             hares_types::ResolvedParameter::new(

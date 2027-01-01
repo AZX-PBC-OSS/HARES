@@ -210,6 +210,12 @@ pub(super) struct RosterCaches {
     /// target caches key on it so a mid-run roster change invalidates any
     /// expanded equipment-group membership.
     pub(super) roster_epoch: u64,
+    /// Per equipment (index-aligned with `equipment`), the cached step
+    /// metadata: its resolved declared-port scope (or full-table fallback) and
+    /// its applicable thermal validation checks. Rebuilt on every roster
+    /// install, live duct-sealing port change, checkpoint restore, and test
+    /// roster swap.
+    pub(super) equipment_step_caches: Vec<super::step_scope::EquipmentStepCache>,
     /// Per equipment index: for a crankcase-active heater with an explicit
     /// overlapping paired cooler, that cooler's index; `None` otherwise.
     /// Rebuilt on every roster freeze. The step path reads the reverse map
@@ -249,6 +255,7 @@ impl Default for RosterCaches {
             has_sub_buses: false,
             sequential_hvac: super::sequential_hvac::SequentialHvacPlan::default(),
             roster_epoch: 0,
+            equipment_step_caches: Vec::new(),
             paired_hp_cooler_for_heater: Vec::new(),
             paired_hp_heater_for_cooler: Vec::new(),
             frozen_catalogue_digest: None,
@@ -345,6 +352,10 @@ pub(super) struct RosterPlan {
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
     port_plan: RosterPortPlan,
+    /// Per equipment (index-aligned with the prospective `equipment` slice),
+    /// the step scopes and validation flags resolved against the prospective
+    /// port-slot layout.
+    equipment_step_caches: Vec<super::step_scope::EquipmentStepCache>,
     equipment_execution_order: Vec<usize>,
     /// Per equipment (index-aligned with the prospective `equipment` slice),
     /// whether the unit is an indoor space-conditioning HVAC unit serving the
@@ -2888,15 +2899,20 @@ impl Dwelling {
                 declarations.push(PortDeclaration::humidity(zone.id));
             }
         }
-        let port_plan = if self.clock.current_step == 0 {
+        let (port_plan, equipment_step_caches) = if self.clock.current_step == 0 {
             let fluid_loop_types = hares_envelope::fluid_solver::plan_loop_types(
                 &hares_types::ports::fluid_loop_declarations(&declarations),
             )?;
-            RosterPortPlan::Rebuild(Box::new(RebuildPortTables {
+            let tables = RebuildPortTables {
                 ports: Self::rebuild_port_slots(&declarations, &self.ports),
                 rollback_ports: Self::rebuild_port_slots(&declarations, &self.rollback_ports),
                 fluid_loop_types,
-            }))
+            };
+            let step_caches = super::step_scope::build_equipment_step_caches(
+                equipment.iter().copied(),
+                &tables.ports,
+            );
+            (RosterPortPlan::Rebuild(Box::new(tables)), step_caches)
         } else {
             let env_zone_ids: HashSet<ZoneId> =
                 self.latest_env.zones.iter().map(|zone| zone.id).collect();
@@ -2912,10 +2928,17 @@ impl Dwelling {
                 self.fluid_solver.loop_types(),
             )?;
             let fluid_loop_types = extension.merged_loop_types(self.fluid_solver.loop_types());
-            RosterPortPlan::Extend {
-                extension,
-                fluid_loop_types,
-            }
+            let step_caches = super::step_scope::build_equipment_step_caches(
+                equipment.iter().copied(),
+                &staged_ports,
+            );
+            (
+                RosterPortPlan::Extend {
+                    extension,
+                    fluid_loop_types,
+                },
+                step_caches,
+            )
         };
         // An actor whose telemetry is not built from its declarations, or
         // whose telemetry holds a key the declarations omit, is rejected at
@@ -3036,6 +3059,7 @@ impl Dwelling {
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
             port_plan,
+            equipment_step_caches,
             equipment_execution_order,
             is_indoor_hvac: equipment
                 .iter()
@@ -3565,6 +3589,7 @@ impl Dwelling {
         self.step_failed = vec![false; plan.equipment_ids.len()];
         self.roster.equipment_ids = plan.equipment_ids;
         self.roster.invariant_reads = plan.invariant_reads;
+        self.roster.equipment_step_caches = plan.equipment_step_caches;
         // The environment snapshot follows the roster at once: removed
         // equipment leaves it, and joining equipment is seeded with its own
         // current core output (identical to what the end-of-step snapshot

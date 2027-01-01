@@ -397,6 +397,10 @@ impl IndirectTank {
 }
 
 impl Equipment for IndirectTank {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn schedule_column_indices(&self) -> Vec<usize> {
         crate::schedule_helpers::schedule_source_column_indices(&[
             self.draw_l_per_min_source.as_ref(),

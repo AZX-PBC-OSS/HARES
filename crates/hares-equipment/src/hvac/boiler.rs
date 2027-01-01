@@ -346,6 +346,10 @@ impl ElectricBoiler {
 }
 
 impl Equipment for ElectricBoiler {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }
@@ -1226,6 +1230,10 @@ impl GasBoiler {
 }
 
 impl Equipment for GasBoiler {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }

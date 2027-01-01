@@ -26,10 +26,10 @@ use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingConfig, DwellingSet
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
 use hares_types::{
-    ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, ElectricalService, EndUse,
-    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
-    OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry, TelemetryField,
-    Warning, ZoneId,
+    BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, ElectricalService,
+    EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType,
+    HaresError, OperatingMode, PortContribution, PortDeclaration, PortSlots, Telemetry,
+    TelemetryField, ThermalCategory, Warning, ZoneId,
 };
 
 mod common;
@@ -74,6 +74,9 @@ struct HostEquipment {
     uses_rng: bool,
     /// Electrical power to deposit before returning the configured step error.
     step_electrical_write_w: Option<f64>,
+    /// Additional port contributions deposited (in order, after the
+    /// electrical write) before returning the configured step error.
+    step_extra_writes: Vec<PortContribution>,
     /// Counts this equipment's `step` calls, so a test can assert a later
     /// equipment never stepped after an earlier one failed.
     step_calls: Arc<AtomicUsize>,
@@ -119,6 +122,7 @@ impl HostEquipment {
             violate_core_contract: false,
             uses_rng: false,
             step_electrical_write_w: None,
+            step_extra_writes: Vec::new(),
             step_calls: Arc::new(AtomicUsize::new(0)),
             pending: None,
             warnings: Vec::new(),
@@ -189,6 +193,11 @@ impl HostEquipment {
     fn writing_electrical_before_error(mut self, power_w: f64) -> Self {
         self.ports.push(PortDeclaration::electrical());
         self.step_electrical_write_w = Some(power_w);
+        self
+    }
+
+    fn writing_additional_contribution(mut self, contribution: PortContribution) -> Self {
+        self.step_extra_writes.push(contribution);
         self
     }
 
@@ -289,6 +298,9 @@ impl Equipment for HostEquipment {
                 bus_id: hares_types::BusId::MAIN,
                 switchover_unserved_w: 0.0,
             })?;
+        }
+        for contribution in &self.step_extra_writes {
+            ports.accumulate(contribution)?;
         }
         if let Some(message) = &self.step_error {
             return Err(self.host_error("step", message));
@@ -1349,6 +1361,82 @@ fn host_equipment_step_failure_rolls_back_partial_port_writes() {
         dwelling.health().port_rollbacks,
         1,
         "the failed host contribution is rolled back and accounted for"
+    );
+}
+
+/// A host equipment's failure after writing to another equipment's
+/// pre-existing shared slot restores both its declared electrical slot and
+/// the out-of-scope thermal slot, preserves the earlier equipment's
+/// contributions, reports the exact discarded totals, and surfaces the exact
+/// fail-closed error.
+#[test]
+fn host_equipment_step_failure_rolls_back_out_of_scope_shared_slot() {
+    use tracing_capture::CapturedFieldValue;
+    let mut dwelling = synthetic_dwelling(4118, 3600);
+    common::add_scheduled_load(&mut dwelling, "Base Load", 300.0, BusId::MAIN, "Lighting");
+    dwelling
+        .add_uninitialized_equipment(Box::new(
+            HostEquipment::new("Host Out Of Scope")
+                .with_step_error("failed after out-of-scope write")
+                .writing_electrical_before_error(750.0)
+                .writing_additional_contribution(PortContribution::Thermal {
+                    zone: ZoneId(1),
+                    sensible_gain_w: 250.0,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    category: ThermalCategory::InternalGain,
+                }),
+        ))
+        .expect("the host equipment joins");
+    let capture = tracing_capture::WarningCapture::new("rolled back port contributions");
+    let _guard = capture.install();
+
+    let err = dwelling.step().expect_err("the host failure ends the run");
+    match &err {
+        HaresError::HostEquipment {
+            equipment,
+            operation,
+            message,
+        } => {
+            assert_eq!(equipment, "Host Out Of Scope");
+            assert_eq!(operation, "step");
+            assert_eq!(message, "failed after out-of-scope write");
+        }
+        other => panic!("expected the exact HostEquipment variant, got {other:?}"),
+    }
+    assert_eq!(
+        dwelling.ports.electrical.load_power_w, 300.0,
+        "the earlier load's electrical contribution survives the host rollback"
+    );
+    let thermal = dwelling
+        .ports
+        .thermal
+        .iter()
+        .find(|acc| acc.zone == ZoneId(1))
+        .expect("the earlier load's zone-1 thermal accumulator exists");
+    assert_eq!(
+        thermal.sensible_gain_w, 150.0,
+        "the earlier load's thermal contribution survives the host rollback"
+    );
+    assert_eq!(dwelling.health().port_rollbacks, 1);
+    let events = capture.events();
+    assert_eq!(events.len(), 1, "one rollback warning is emitted");
+    let fields = &events[0].fields;
+    assert_eq!(
+        fields.get("discarded_thermal_w"),
+        Some(&CapturedFieldValue::F64(250.0))
+    );
+    assert_eq!(
+        fields.get("discarded_electrical_w"),
+        Some(&CapturedFieldValue::F64(750.0))
+    );
+    assert_eq!(
+        fields.get("discarded_electrical_kvar"),
+        Some(&CapturedFieldValue::F64(0.0))
+    );
+    assert_eq!(
+        fields.get("discarded_fuel_w"),
+        Some(&CapturedFieldValue::F64(0.0))
     );
 }
 

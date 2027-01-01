@@ -195,12 +195,18 @@ it.
 ### The Per-Equipment Enforcement Block and Its Cost
 
 Beside the whole-run checks above, each equipment's own step carries an
-enforcement block: the pipeline captures the pre-step rollback ports
-(`rollback_ports.copy_into`) and, on the step's success, validates the
-equipment's core-output contract (`validate_core_contract`, warnings landing
-in the run's log stamped with the step) and the port/core electrical
-consistency (`validate_port_core_electrical_consistency`). The block runs
-unconditionally in every build profile.
+enforcement block. Before the step, the pipeline captures the pre-step
+rollback ports from cached per-equipment metadata: audited built-in equipment
+that opts into `Equipment::writes_only_declared_ports` captures only its
+resolved declared slots, while external, host, Python, and arbitrary custom
+equipment keeps the full-table `rollback_ports.copy_into` capture by default.
+On success, every equipment validates its core-output contract
+(`validate_core_contract`, warnings landing in the run's log stamped with the
+step) and port/core electrical consistency
+(`validate_port_core_electrical_consistency`). HVAC equipment also runs the
+aggregate and applicable per-zone thermal consistency checks, using resolved
+thermal indices for declared-scope equipment and the full table otherwise.
+The block runs unconditionally in every build profile.
 
 The block's share of a step is measured, not assumed: the `invariant_cost`
 bench (`benches/invariant_cost.rs`, gated by the CI bench job like every

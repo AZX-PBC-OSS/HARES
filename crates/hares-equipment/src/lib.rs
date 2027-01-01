@@ -689,6 +689,26 @@ pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
 
+    /// Whether every port write this equipment's [`Self::step`] can perform
+    /// lands in a slot resolved from its own [`Self::ports`] declarations,
+    /// its descriptor capabilities, and its [`Self::zone_bindings`].
+    ///
+    /// The default is `false`, which keeps the dwelling's exact full-table
+    /// pre-step snapshot, swap rollback, and full-table thermal validation
+    /// around the step: the fail-safe boundary for external, host, Python,
+    /// and arbitrary custom equipment that may write to any pre-existing
+    /// shared slot. Returning `true` opts into declared-port-scoped
+    /// snapshots, restores, and thermal validation, and is only correct for
+    /// an equipment that can never write outside that derived scope.
+    ///
+    /// The answer is read once when the roster registers the equipment and
+    /// cached with it, so an implementation must keep it stable for the
+    /// registered lifetime. Live port changes (duct sealing, restore) are
+    /// refreshed by the dwelling from the updated declarations.
+    fn writes_only_declared_ports(&self) -> bool {
+        false
+    }
+
     /// The reserved action-group this equipment belongs to, if any.
     ///
     /// Used to expand reserved group targets into concrete equipment
@@ -4624,6 +4644,36 @@ mod tests {
             Box::new(()),
         );
         assert_new_seams_reach_eq(&detached, &env);
+        assert!(
+            !detached.writes_only_declared_ports(),
+            "delegate_equipment_body! must forward the declared-write opt-in (the mock defaults false)"
+        );
+        assert!(
+            !wrapper.writes_only_declared_ports(),
+            "delegate_equipment! must forward the declared-write opt-in (the mock defaults false)"
+        );
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_the_declared_write_boundary_opt_in() {
+        let cfg = ideal_hvac_config_with_mode("on");
+        let env = sample_env();
+        let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
+        inner.init(&cfg, &env).expect("init IdealHvac");
+        assert!(
+            inner.writes_only_declared_ports(),
+            "the audited built-in IdealHvac opts into the declared-write boundary"
+        );
+        let wrapper = WrappedIdealHvac { inner };
+        assert!(
+            wrapper.writes_only_declared_ports(),
+            "delegate_equipment! must forward the wrapped equipment's opt-in"
+        );
+        let detached = DetachedEquipment::new(Box::new(wrapper), Box::new(()));
+        assert!(
+            detached.writes_only_declared_ports(),
+            "DetachedEquipment must forward the wrapped equipment's opt-in"
+        );
     }
 
     #[test]

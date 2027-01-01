@@ -164,6 +164,10 @@ impl ElectricBaseboard {
 }
 
 impl Equipment for ElectricBaseboard {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }

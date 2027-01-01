@@ -26,8 +26,8 @@ use std::time::Duration;
 use hares_equipment::{
     BatteryConfig, CentralAirConditionerConfig, ConfigPayload, DefrostConfig, DehumidifierConfig,
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig, Equipment,
-    EquipmentConfig, EquipmentRegistry, EquipmentTypedConfig, EvConfig, GasBoilerConfig,
-    GasFurnaceConfig, GeneratorConfig, HeatPumpCommonConfig, HeatPumpCoolerConfig,
+    EquipmentConfig, EquipmentRegistry, EquipmentTypedConfig, EquipmentZoneBindings, EvConfig,
+    GasBoilerConfig, GasFurnaceConfig, GeneratorConfig, HeatPumpCommonConfig, HeatPumpCoolerConfig,
     HeatPumpHeaterConfig, HvacSetpointConfig, IdealHvacConfig, IndirectTankConfig,
     ProtocolBridgeConfig, PvConfig, RejectUnknownKeys, RoomAcConfig, VentilationConfig,
     config::ConfigValue,
@@ -38,10 +38,11 @@ use hares_equipment::{
 };
 use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
-    BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DRLevel,
-    EnvironmentState, EquipmentDescriptor, FuelType, IslandTransfer, OperatingMode, PortSlots,
-    SurfaceIrradiance, ThermostatAxes, ThermostatAxis, ThermostatBandClass, ZoneId,
-    telemetry_keys as tk, validate_core_contract,
+    ALL_FUEL_TYPES, BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput,
+    DRLevel, DomainId, EnvironmentState, EquipmentDescriptor, FluidType, FuelType,
+    HeatTransferDirection, IslandTransfer, LoopId, OperatingMode, PortDeclaration,
+    PortScopeClasses, PortSlotScope, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
+    ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
 };
 
 use common::{default_env, env_builder, env_with_zone_temp};
@@ -55,6 +56,301 @@ use common::{default_env, env_builder, env_with_zone_temp};
 /// Called after `init()` so that ports() reflects the post-init declaration.
 fn ports_for(equipment: &dyn Equipment) -> PortSlots {
     PortSlots::from_declarations(equipment.ports())
+}
+
+const SENTINEL_ZONE_A: ZoneId = ZoneId(9001);
+const SENTINEL_ZONE_B: ZoneId = ZoneId(9002);
+const SENTINEL_BUS_A: BusId = BusId(9001);
+const SENTINEL_BUS_B: BusId = BusId(9002);
+const SENTINEL_LOOP_A: LoopId = LoopId(9001);
+const SENTINEL_LOOP_B: LoopId = LoopId(9002);
+const SENTINEL_DOMAIN_A: DomainId = DomainId(9001);
+const SENTINEL_DOMAIN_B: DomainId = DomainId(9002);
+
+/// A populated multi-zone/multi-bus/multi-fuel/multi-fluid/multi-humidity/
+/// multi-custom layout: the equipment's declarations plus unscoped sentinel
+/// slots of every class.
+fn sentinel_layout(equipment: &dyn Equipment) -> PortSlots {
+    let mut declarations: Vec<PortDeclaration> = equipment.ports().to_vec();
+    declarations.extend([
+        PortDeclaration::thermal(SENTINEL_ZONE_A),
+        PortDeclaration::thermal(SENTINEL_ZONE_B),
+        PortDeclaration::humidity(SENTINEL_ZONE_A),
+        PortDeclaration::humidity(SENTINEL_ZONE_B),
+        PortDeclaration::electrical_on_bus(SENTINEL_BUS_A),
+        PortDeclaration::electrical_on_bus(SENTINEL_BUS_B),
+        PortDeclaration::fluid(SENTINEL_LOOP_A, FluidType::Water),
+        PortDeclaration::fluid(SENTINEL_LOOP_B, FluidType::Water),
+        PortDeclaration::custom(SENTINEL_DOMAIN_A),
+        PortDeclaration::custom(SENTINEL_DOMAIN_B),
+    ]);
+    PortSlots::from_declarations(&declarations)
+}
+
+fn set_electrical_sentinel(acc: &mut hares_types::ElectricalAccumulator, seed: f64) {
+    acc.reactive_power_var = seed + 0.25;
+    acc.load_power_w = seed + 10.5;
+    acc.generation_power_w = -(seed + 2.75);
+    acc.switchover_unserved_w = seed + 0.125;
+}
+
+/// Fills every slot outside `scope` with non-zero sentinels, returning how
+/// many accumulator slots were populated.
+fn fill_unscoped_sentinels(layout: &mut PortSlots, scope: &PortSlotScope) -> usize {
+    let mut count = 0;
+    for (index, acc) in layout.thermal.iter_mut().enumerate() {
+        if scope.thermal_indices().contains(&index) {
+            continue;
+        }
+        acc.sensible_gain_w = 101.25;
+        acc.radiant_gain_w = 12.5;
+        acc.latent_gain_w = 3.75;
+        acc.shortwave_gain_w = 7.5;
+        acc.sensible_by_category = std::array::from_fn(|i| 0.5 + i as f64);
+        acc.radiant_by_category = std::array::from_fn(|i| 1.5 + i as f64);
+        acc.latent_by_category = std::array::from_fn(|i| 2.5 + i as f64);
+        count += 1;
+    }
+    for (index, acc) in layout.humidity.iter_mut().enumerate() {
+        if scope.humidity_indices().contains(&index) {
+            continue;
+        }
+        acc.moisture_mass_flow_kg_s = 0.00125;
+        acc.paired_latent_gain_w = 42.5;
+        count += 1;
+    }
+    for (index, acc) in layout.fluid.iter_mut().enumerate() {
+        if scope.fluid_indices().contains(&index) {
+            continue;
+        }
+        acc.total_flow_kg_s = 0.75;
+        acc.mean_supply_temp_c = 55.5;
+        acc.mean_return_temp_c = 44.25;
+        acc.total_thermal_power_w = 1234.5;
+        acc.direction = Some(HeatTransferDirection::Source);
+        count += 1;
+    }
+    for (index, acc) in layout.custom.iter_mut().enumerate() {
+        if scope.custom_indices().contains(&index) {
+            continue;
+        }
+        acc.payload = std::array::from_fn(|i| 0.25 + i as f64);
+        count += 1;
+    }
+    for (index, acc) in layout.electrical_sub_buses.iter_mut().enumerate() {
+        if scope.electrical_sub_bus_indices().contains(&index) {
+            continue;
+        }
+        set_electrical_sentinel(&mut acc.electrical, 100.0 + index as f64);
+        count += 1;
+    }
+    if !scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN) {
+        set_electrical_sentinel(&mut layout.electrical, 200.0);
+        count += 1;
+    }
+    if !scope.classes().contains(PortScopeClasses::FUEL) {
+        for (index, fuel_type) in ALL_FUEL_TYPES.iter().enumerate() {
+            layout
+                .fuel
+                .add(*fuel_type, 20.0 + index as f64)
+                .expect("a real fuel type accumulates");
+        }
+        count += 1;
+    }
+    count
+}
+
+fn assert_f64_bits_eq(actual: f64, expected: f64, what: &str) {
+    assert_eq!(
+        actual.to_bits(),
+        expected.to_bits(),
+        "{what} changed: expected bits {:#x} ({expected}), got {:#x} ({actual})",
+        expected.to_bits(),
+        actual.to_bits(),
+    );
+}
+
+fn assert_electrical_bits_eq(
+    actual: &hares_types::ElectricalAccumulator,
+    expected: &hares_types::ElectricalAccumulator,
+    what: &str,
+) {
+    assert_f64_bits_eq(
+        actual.reactive_power_var,
+        expected.reactive_power_var,
+        &format!("{what}.reactive_power_var"),
+    );
+    assert_f64_bits_eq(
+        actual.load_power_w,
+        expected.load_power_w,
+        &format!("{what}.load_power_w"),
+    );
+    assert_f64_bits_eq(
+        actual.generation_power_w,
+        expected.generation_power_w,
+        &format!("{what}.generation_power_w"),
+    );
+    assert_f64_bits_eq(
+        actual.switchover_unserved_w,
+        expected.switchover_unserved_w,
+        &format!("{what}.switchover_unserved_w"),
+    );
+    #[cfg(feature = "observe")]
+    assert_eq!(
+        actual.electrical_contribution_count, expected.electrical_contribution_count,
+        "{what}.electrical_contribution_count changed"
+    );
+}
+
+/// Asserts every unscoped slot stayed bit-for-bit identical between `before`
+/// and `after`; a write outside the declared scope fails here.
+fn assert_unscoped_preserved(before: &PortSlots, after: &PortSlots, scope: &PortSlotScope) {
+    for (index, (before_acc, after_acc)) in before.thermal.iter().zip(&after.thermal).enumerate() {
+        if scope.thermal_indices().contains(&index) {
+            continue;
+        }
+        assert_eq!(after_acc.zone, before_acc.zone);
+        assert_f64_bits_eq(
+            after_acc.sensible_gain_w,
+            before_acc.sensible_gain_w,
+            "unscoped thermal sensible_gain_w",
+        );
+        assert_f64_bits_eq(
+            after_acc.radiant_gain_w,
+            before_acc.radiant_gain_w,
+            "unscoped thermal radiant_gain_w",
+        );
+        assert_f64_bits_eq(
+            after_acc.latent_gain_w,
+            before_acc.latent_gain_w,
+            "unscoped thermal latent_gain_w",
+        );
+        assert_f64_bits_eq(
+            after_acc.shortwave_gain_w,
+            before_acc.shortwave_gain_w,
+            "unscoped thermal shortwave_gain_w",
+        );
+        for (before_value, after_value) in before_acc
+            .sensible_by_category
+            .iter()
+            .zip(&after_acc.sensible_by_category)
+        {
+            assert_f64_bits_eq(
+                *after_value,
+                *before_value,
+                "unscoped thermal sensible_by_category",
+            );
+        }
+        for (before_value, after_value) in before_acc
+            .radiant_by_category
+            .iter()
+            .zip(&after_acc.radiant_by_category)
+        {
+            assert_f64_bits_eq(
+                *after_value,
+                *before_value,
+                "unscoped thermal radiant_by_category",
+            );
+        }
+        for (before_value, after_value) in before_acc
+            .latent_by_category
+            .iter()
+            .zip(&after_acc.latent_by_category)
+        {
+            assert_f64_bits_eq(
+                *after_value,
+                *before_value,
+                "unscoped thermal latent_by_category",
+            );
+        }
+    }
+    for (index, (before_acc, after_acc)) in before.humidity.iter().zip(&after.humidity).enumerate()
+    {
+        if scope.humidity_indices().contains(&index) {
+            continue;
+        }
+        assert_eq!(after_acc.zone, before_acc.zone);
+        assert_f64_bits_eq(
+            after_acc.moisture_mass_flow_kg_s,
+            before_acc.moisture_mass_flow_kg_s,
+            "unscoped humidity moisture_mass_flow_kg_s",
+        );
+        assert_f64_bits_eq(
+            after_acc.paired_latent_gain_w,
+            before_acc.paired_latent_gain_w,
+            "unscoped humidity paired_latent_gain_w",
+        );
+    }
+    for (index, (before_acc, after_acc)) in before.fluid.iter().zip(&after.fluid).enumerate() {
+        if scope.fluid_indices().contains(&index) {
+            continue;
+        }
+        assert_eq!(after_acc.loop_id, before_acc.loop_id);
+        assert_eq!(after_acc.fluid_type, before_acc.fluid_type);
+        assert_eq!(after_acc.node_id, before_acc.node_id);
+        assert_eq!(after_acc.direction, before_acc.direction);
+        assert_f64_bits_eq(
+            after_acc.total_flow_kg_s,
+            before_acc.total_flow_kg_s,
+            "unscoped fluid total_flow_kg_s",
+        );
+        assert_f64_bits_eq(
+            after_acc.mean_supply_temp_c,
+            before_acc.mean_supply_temp_c,
+            "unscoped fluid mean_supply_temp_c",
+        );
+        assert_f64_bits_eq(
+            after_acc.mean_return_temp_c,
+            before_acc.mean_return_temp_c,
+            "unscoped fluid mean_return_temp_c",
+        );
+        assert_f64_bits_eq(
+            after_acc.total_thermal_power_w,
+            before_acc.total_thermal_power_w,
+            "unscoped fluid total_thermal_power_w",
+        );
+    }
+    for (index, (before_acc, after_acc)) in before.custom.iter().zip(&after.custom).enumerate() {
+        if scope.custom_indices().contains(&index) {
+            continue;
+        }
+        assert_eq!(after_acc.domain_id, before_acc.domain_id);
+        for (before_value, after_value) in before_acc.payload.iter().zip(&after_acc.payload) {
+            assert_f64_bits_eq(*after_value, *before_value, "unscoped custom payload");
+        }
+    }
+    for (index, (before_acc, after_acc)) in before
+        .electrical_sub_buses
+        .iter()
+        .zip(&after.electrical_sub_buses)
+        .enumerate()
+    {
+        if scope.electrical_sub_bus_indices().contains(&index) {
+            continue;
+        }
+        assert_eq!(after_acc.bus_id, before_acc.bus_id);
+        assert_electrical_bits_eq(
+            &after_acc.electrical,
+            &before_acc.electrical,
+            "unscoped electrical sub-bus",
+        );
+    }
+    if !scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN) {
+        assert_electrical_bits_eq(
+            &after.electrical,
+            &before.electrical,
+            "unscoped main electrical",
+        );
+    }
+    if !scope.classes().contains(PortScopeClasses::FUEL) {
+        for fuel_type in ALL_FUEL_TYPES {
+            assert_f64_bits_eq(
+                after.fuel.get(fuel_type),
+                before.fuel.get(fuel_type),
+                &format!("unscoped fuel {fuel_type:?}"),
+            );
+        }
+    }
 }
 
 /// Verifies the full Equipment lifecycle contract for any implementor.
@@ -1793,6 +2089,88 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
             }
         }
     }
+}
+
+/// Steps one opted-in built-in against the populated sentinel layout and
+/// asserts every unscoped slot stayed bit-for-bit unchanged.
+fn assert_declared_scope_step(eq: &mut Box<dyn Equipment>, env: &EnvironmentState, label: &str) {
+    assert!(
+        eq.writes_only_declared_ports(),
+        "'{label}' must opt into the declared-write boundary"
+    );
+    let single_zone = match eq.zone_bindings() {
+        EquipmentZoneBindings::Single(zone) => Some(zone),
+        _ => None,
+    };
+    let bound_zones: &[ZoneId] = match eq.zone_bindings() {
+        EquipmentZoneBindings::Many(zones) => zones,
+        EquipmentZoneBindings::Single(_) => single_zone.as_slice(),
+        EquipmentZoneBindings::None => &[],
+    };
+    let mut layout = sentinel_layout(eq.as_ref());
+    let scope = PortSlotScope::resolve(
+        &layout,
+        eq.ports(),
+        eq.descriptor().core_capabilities,
+        &eq.descriptor().end_use,
+        bound_zones,
+    )
+    .unwrap_or_else(|| panic!("'{label}' declared slots did not resolve against the layout"));
+    let sentinel_count = fill_unscoped_sentinels(&mut layout, &scope);
+    assert!(
+        sentinel_count > 0,
+        "'{label}': the populated layout must carry unscoped sentinel slots"
+    );
+    let before = layout.clone();
+
+    eq.update_control(env);
+    eq.step(env, Duration::from_secs(60), &mut layout)
+        .unwrap_or_else(|e| panic!("step failed for '{label}' on the populated layout: {e}"));
+
+    assert_unscoped_preserved(&before, &layout, &scope);
+}
+
+/// Every registered built-in equipment opts into the declared-write boundary
+/// and, when stepped against a populated multi-zone/multi-bus/multi-fuel/
+/// multi-fluid/multi-humidity/multi-custom layout, leaves every unscoped
+/// sentinel slot bit-for-bit untouched. Electrical classes run on both the
+/// main bus and a declared sub-bus, so the scoped sub-bus path leaves the
+/// unscoped main accumulator untouched too.
+#[test]
+fn every_opted_in_built_in_equipment_writes_only_its_declared_port_scope() {
+    let registry = EquipmentRegistry::new();
+    let mut opted_in_classes = 0;
+    for class in registry.known_names() {
+        let cfg = config_for_class(class);
+        let env = env_for_class(class);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
+        assert_declared_scope_step(&mut eq, &env, class);
+        opted_in_classes += 1;
+
+        if eq
+            .ports()
+            .iter()
+            .any(|decl| decl.port_type == hares_types::PortType::Electrical)
+        {
+            let mut sub_cfg = config_for_class(class);
+            sub_cfg.electrical_bus_id = BusId(7);
+            let mut sub_eq = registry
+                .create(class, sub_cfg.clone())
+                .unwrap_or_else(|e| panic!("sub-bus create failed for '{class}': {e}"));
+            sub_eq
+                .init(&sub_cfg, &env)
+                .unwrap_or_else(|e| panic!("sub-bus init failed for '{class}': {e}"));
+            assert_declared_scope_step(&mut sub_eq, &env, &format!("{class} (sub-bus)"));
+        }
+    }
+    assert!(
+        opted_in_classes >= 20,
+        "the registry-wide check must exercise the built-in equipment population"
+    );
 }
 
 /// The common bus sidecar reaches every registered electrical declaration,

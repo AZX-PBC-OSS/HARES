@@ -126,6 +126,10 @@ pub struct PreparedDwellingRestore {
     /// port slots the pre-restore layout lacked; `None` when the layout is
     /// already complete.
     port_extension: Option<PreparedPortExtension>,
+    /// Per-equipment step scopes and validation metadata rebuilt from the
+    /// restored equipment and prospective port layout, installed in Phase 2
+    /// by move so the commit allocates nothing.
+    equipment_step_caches: Vec<super::step_scope::EquipmentStepCache>,
 }
 
 type Result<T> = std::result::Result<T, HaresError>;
@@ -828,6 +832,20 @@ impl Dwelling {
                 return Err(err);
             }
         };
+        // The restored equipment state may newly declare ports whose slots
+        // already existed in the live layout (leaving `port_extension` empty),
+        // so the per-equipment step scopes are always rebuilt here in Phase 1
+        // against the prospective layout and moved into the roster in Phase 2.
+        let equipment_step_caches = {
+            let layout = match &port_extension {
+                Some(extension) => &extension.ports,
+                None => &self.ports,
+            };
+            super::step_scope::build_equipment_step_caches(
+                self.equipment.iter().map(|eq| eq.as_ref()),
+                layout,
+            )
+        };
         Ok(PreparedDwellingRestore {
             env,
             thermal_solver,
@@ -860,6 +878,7 @@ impl Dwelling {
             saved_rng,
             resolved_equipment_live,
             port_extension,
+            equipment_step_caches,
         })
     }
 
@@ -902,6 +921,7 @@ impl Dwelling {
             saved_rng: _,
             resolved_equipment_live,
             port_extension,
+            equipment_step_caches,
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
@@ -973,6 +993,7 @@ impl Dwelling {
                 self.port_snapshot_buf = port_extension.port_snapshot_buf;
             }
         }
+        self.roster.equipment_step_caches = equipment_step_caches;
         // Clear partial ports only after installing the staged layout so an
         // extension cannot reintroduce values from the failed attempt.
         if self.terminal_error.take().is_some() {

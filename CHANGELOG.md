@@ -13,6 +13,14 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: per-equipment rollback snapshots and HVAC thermal validation use
+  cached declared-port scopes for audited built-in equipment instead of
+  copying and scanning unrelated accumulators. The additive Rust
+  `Equipment::writes_only_declared_ports` boundary defaults to `false`,
+  preserving full-table capture, swap rollback, and thermal validation for
+  external, host, Python, and arbitrary custom equipment. `PortSlots` fields
+  and serialization, physics outputs, error behavior, and checkpoint schemas
+  are unchanged.
 - Changed: distributed wheels now declare PEP 639 `license = "BSD-3-Clause"`
   and `license-files`, and ship `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
   `THIRD_PARTY_RUST_NOTICES.txt` under `dist-info/licenses/`.

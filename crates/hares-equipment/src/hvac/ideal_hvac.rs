@@ -1022,6 +1022,10 @@ impl IdealHvac {
 }
 
 impl Equipment for IdealHvac {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         Some(self.space_fraction)
     }

@@ -310,6 +310,10 @@ impl PortableHeater {
 }
 
 impl Equipment for PortableHeater {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

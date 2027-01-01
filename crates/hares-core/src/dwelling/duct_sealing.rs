@@ -277,19 +277,24 @@ impl Dwelling {
     /// Applies a planned live port extension identically to `ports`,
     /// `rollback_ports`, and the observe build's `port_snapshot_buf`, and
     /// merges any new fluid loop types into the live solver map.
+    ///
+    /// Refreshes the per-equipment step scopes unconditionally: a duct-sealing
+    /// update can add thermal or humidity declarations to an existing unit for
+    /// zones whose slots already existed in `ports`, leaving `extension`
+    /// empty while the unit's `ports()` changed.
     pub(super) fn extend_ports_from_live_equipment(
         &mut self,
         extension: &PortSlotExtension,
         merged_loop_types: HashMap<LoopId, FluidType>,
     ) {
-        if extension.is_empty() {
-            return;
+        if !extension.is_empty() {
+            extension.apply_to(&mut self.ports);
+            extension.apply_to(&mut self.rollback_ports);
+            #[cfg(feature = "observe")]
+            extension.apply_to(&mut self.port_snapshot_buf);
+            self.fluid_solver.install_loop_types(merged_loop_types);
         }
-        extension.apply_to(&mut self.ports);
-        extension.apply_to(&mut self.rollback_ports);
-        #[cfg(feature = "observe")]
-        extension.apply_to(&mut self.port_snapshot_buf);
-        self.fluid_solver.install_loop_types(merged_loop_types);
+        self.refresh_equipment_step_caches();
     }
 }
 
@@ -317,8 +322,9 @@ mod tests {
         ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, DuctDistributionMode,
         DuctSealingUpdate, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId,
         ExecutionStage, FluidNode, FluidNodeId, FluidNodeRole, FluidType, FuelType, HaresError,
-        LoopId, LoopTopology, OperatingMode, PortDeclaration, PortSlots, ReplayBlocker,
-        ResolvedDuctDistribution, SplitterBranch, SplitterNode, Telemetry, ZoneId,
+        LoopId, LoopTopology, OperatingMode, PortContribution, PortDeclaration, PortSlots,
+        ReplayBlocker, ResolvedDuctDistribution, SplitterBranch, SplitterNode, Telemetry,
+        ThermalCategory, ZoneId,
     };
     use serde::{Deserialize, Serialize};
 
@@ -350,6 +356,11 @@ mod tests {
         fail_preparation: bool,
         fail_apply_after_mutation: bool,
         rollback: StubRollback,
+        declared_only: bool,
+        step_write_zone: Option<ZoneId>,
+        step_thermal_w: f64,
+        step_humidity_kg_s: f64,
+        fail_after_step_write: bool,
     }
 
     impl DuctStub {
@@ -389,7 +400,25 @@ mod tests {
                 fail_preparation: false,
                 fail_apply_after_mutation: false,
                 rollback: StubRollback::Restored,
+                declared_only: false,
+                step_write_zone: None,
+                step_thermal_w: 0.0,
+                step_humidity_kg_s: 0.0,
+                fail_after_step_write: false,
             }
+        }
+
+        fn declared_only(mut self) -> Self {
+            self.declared_only = true;
+            self
+        }
+
+        fn writing_and_failing(mut self, zone: ZoneId, thermal_w: f64, humidity_kg_s: f64) -> Self {
+            self.step_write_zone = Some(zone);
+            self.step_thermal_w = thermal_w;
+            self.step_humidity_kg_s = humidity_kg_s;
+            self.fail_after_step_write = true;
+            self
         }
 
         fn non_ducted(name: &str) -> Self {
@@ -423,6 +452,10 @@ mod tests {
     }
 
     impl Equipment for DuctStub {
+        fn writes_only_declared_ports(&self) -> bool {
+            self.declared_only
+        }
+
         fn descriptor(&self) -> &EquipmentDescriptor {
             &self.descriptor
         }
@@ -452,8 +485,31 @@ mod tests {
             &mut self,
             _env: &EnvironmentState,
             _dt: Duration,
-            _ports: &mut PortSlots,
+            ports: &mut PortSlots,
         ) -> Result<()> {
+            if let Some(zone) = self.step_write_zone
+                && self.ports.iter().any(|decl| {
+                    decl.port_type == hares_types::PortType::Thermal && decl.zone == Some(zone)
+                })
+            {
+                ports.accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: self.step_thermal_w,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    category: ThermalCategory::InternalGain,
+                })?;
+                if self.step_humidity_kg_s != 0.0 {
+                    ports.accumulate(&PortContribution::Humidity {
+                        zone,
+                        moisture_mass_flow_kg_s: self.step_humidity_kg_s,
+                        paired_latent_gain_w: 0.0,
+                    })?;
+                }
+                if self.fail_after_step_write {
+                    return Err(HaresError::Equipment("injected step failure".to_string()));
+                }
+            }
             Ok(())
         }
 
@@ -1147,5 +1203,146 @@ occupancy = 0.0
             restored.ports.electrical.load_power_w, 0.0,
             "installing the extended layout must not reintroduce the failed step's partial ports"
         );
+    }
+
+    fn scoped_failing_stub() -> DuctStub {
+        let mut stub = DuctStub::ducted("Ducted", 0.9)
+            .declared_only()
+            .writing_and_failing(ZoneId(1), 1_000.0, 0.001);
+        stub.activate_ports_zone = Some(ZoneId(1));
+        stub
+    }
+
+    fn slot_provider() -> DuctStub {
+        let mut provider = DuctStub::non_ducted("SlotProvider");
+        provider.ports = vec![
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::humidity(ZoneId(1)),
+        ];
+        provider
+    }
+
+    fn assert_zone_ports_rolled_back(dwelling: &Dwelling, zone: ZoneId) {
+        let thermal = dwelling
+            .ports
+            .thermal
+            .iter()
+            .find(|acc| acc.zone == zone)
+            .unwrap_or_else(|| panic!("the extended layout must carry thermal {zone:?}"));
+        assert_eq!(
+            thermal.total_gain_w(),
+            0.0,
+            "the scoped failure's thermal write must be rolled back"
+        );
+        let humidity = dwelling
+            .ports
+            .humidity
+            .iter()
+            .find(|acc| acc.zone == zone)
+            .unwrap_or_else(|| panic!("the extended layout must carry humidity {zone:?}"));
+        assert_eq!(
+            humidity.moisture_mass_flow_kg_s, 0.0,
+            "the scoped failure's humidity write must be rolled back"
+        );
+    }
+
+    #[test]
+    fn duct_sealing_extension_refreshes_scoped_ports_for_rollback() {
+        let mut dwelling = minimal_dwelling();
+        add(&mut dwelling, scoped_failing_stub());
+        dwelling
+            .step()
+            .expect("the pre-update step succeeds before the unit declares ports");
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        dwelling
+            .update_duct_sealing(
+                "Ducted",
+                DuctSealingUpdate {
+                    dse: Some(0.8),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the update activates the unit's thermal and humidity ports");
+        dwelling
+            .step()
+            .expect_err("the scoped failing step surfaces the zero failure budget");
+        assert_zone_ports_rolled_back(&dwelling, ZoneId(1));
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+    }
+
+    #[test]
+    fn duct_sealing_reusing_existing_slots_refreshes_scoped_ports_for_rollback() {
+        let mut dwelling = minimal_dwelling();
+        add(&mut dwelling, slot_provider());
+        add(&mut dwelling, scoped_failing_stub());
+        dwelling.step().expect("the pre-update step succeeds");
+        let layout_before = (dwelling.ports.thermal.len(), dwelling.ports.humidity.len());
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        dwelling
+            .update_duct_sealing(
+                "Ducted",
+                DuctSealingUpdate {
+                    dse: Some(0.8),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the update declares the unit's ports on the existing slots");
+        assert_eq!(
+            (dwelling.ports.thermal.len(), dwelling.ports.humidity.len(),),
+            layout_before,
+            "the update reuses the slot provider's existing zone slots"
+        );
+        dwelling
+            .step()
+            .expect_err("the scoped failing step surfaces the zero failure budget");
+        assert_zone_ports_rolled_back(&dwelling, ZoneId(1));
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+    }
+
+    fn assert_checkpoint_restore_refreshes_scoped_ports(preexisting_slots: bool) {
+        let mut source = minimal_dwelling();
+        if preexisting_slots {
+            add(&mut source, slot_provider());
+        }
+        add(&mut source, scoped_failing_stub());
+        source.step().expect("the source pre-update step");
+        source
+            .update_duct_sealing(
+                "Ducted",
+                DuctSealingUpdate {
+                    dse: Some(0.8),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the source activates the unit's ports");
+        let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+        let mut restored = minimal_dwelling();
+        if preexisting_slots {
+            add(&mut restored, slot_provider());
+        }
+        add(&mut restored, scoped_failing_stub());
+        let runtime = restored.save_runtime_state();
+        let prepared = restored
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the checkpoint restore prepares");
+        restored.commit_prepared_restore(prepared);
+        restored.sim_config.max_consecutive_step_failures = 0;
+
+        restored
+            .step()
+            .expect_err("the restored scoped failing step surfaces the zero failure budget");
+        assert_zone_ports_rolled_back(&restored, ZoneId(1));
+        assert_eq!(restored.health().port_rollbacks, 1);
+    }
+
+    #[test]
+    fn checkpoint_restore_refreshes_scoped_ports_when_layout_extends() {
+        assert_checkpoint_restore_refreshes_scoped_ports(false);
+    }
+
+    #[test]
+    fn checkpoint_restore_refreshes_scoped_ports_when_slot_preexists() {
+        assert_checkpoint_restore_refreshes_scoped_ports(true);
     }
 }

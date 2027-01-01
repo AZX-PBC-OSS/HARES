@@ -2216,19 +2216,20 @@ fn the_three_head_multi_head_step_allocates_nothing_after_step_one() {
 
 /// Exact allocation counts for a live ventilation roster mutation: the
 /// rebuilt solver zone-flow map, the roster name/id/dispatch maps, the
-/// rebuilt catalogue (including its declared-end-use metadata view) and the
-/// output cache planning. The live update moves its declaration in place and
-/// applies it by reference, so no extra roster map clone is part of the
-/// count. Debug builds also run the project's `debug_assertions`-gated
-/// checks, which account for the small debug/release delta.
+/// rebuilt catalogue (including its declared-end-use metadata view), the
+/// rebuilt per-equipment step scope/validation caches, and the output cache
+/// planning. The live update moves its declaration in place and applies it by
+/// reference, so no extra roster map clone is part of the count. Debug builds
+/// also run the project's `debug_assertions`-gated checks, which account for
+/// the small debug/release delta.
 #[cfg(debug_assertions)]
-const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 7278;
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 7309;
 #[cfg(not(debug_assertions))]
-const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 6930;
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 6961;
 #[cfg(debug_assertions)]
-const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7485;
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7517;
 #[cfg(not(debug_assertions))]
-const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7125;
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7157;
 
 #[test]
 fn the_first_step_after_a_live_ventilation_roster_change_allocates_nothing() {

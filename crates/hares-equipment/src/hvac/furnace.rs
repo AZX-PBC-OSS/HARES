@@ -268,6 +268,10 @@ impl ElectricFurnace {
 }
 
 impl Equipment for ElectricFurnace {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         Some(self.hvac.config.design_airflow_m3_s)
     }
@@ -1332,6 +1336,10 @@ impl GasFurnace {
 }
 
 impl Equipment for GasFurnace {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         Some(self.hvac.config.design_airflow_m3_s)
     }

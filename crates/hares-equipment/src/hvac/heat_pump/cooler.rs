@@ -227,6 +227,10 @@ impl HpCooler {
 }
 
 impl Equipment for HpCooler {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }
@@ -725,6 +729,10 @@ impl GshpCooler {
 }
 
 impl Equipment for GshpCooler {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         self.inner.shared_design_airflow_m3_s()
     }
@@ -1380,6 +1388,10 @@ impl WshpCooler {
 }
 
 impl Equipment for WshpCooler {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         self.inner.shared_design_airflow_m3_s()
     }
