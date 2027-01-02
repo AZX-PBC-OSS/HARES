@@ -37,7 +37,7 @@ pub(crate) fn check_mode_flow_consistency(
 
     // Rules 1 and 2 share one flow-presence test. Reactive power counts as
     // flow: an inverter exchanging vars at zero real power is genuinely active
-    // (standby var support — IEEE 1547-2018 smart-inverter mode), the same
+    // (standby var support, IEEE 1547-2018 smart-inverter mode), the same
     // term Rule 2 already counts.
     if mode.is_active() || mode == OperatingMode::Off {
         let has_flow = co.flows.electric_w.as_ref().is_some_and(|p| !p.is_zero())

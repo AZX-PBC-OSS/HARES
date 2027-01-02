@@ -118,7 +118,8 @@ use hares_types::{
     ElectricalService, ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage,
     GridState, HaresError, HealthEvent, OccupancyAssignment, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning,
-    ZoneId, ZoneMap, ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
+    ZoneId, ZoneMap, ZoneRole, ZoneState, hvac_thermal_slot_delta, telemetry_keys as tk,
+    validate_core_contract,
 };
 use hares_types::{
     ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency,
@@ -8984,24 +8985,6 @@ fn discarded_thermal_w(rolled_back: &PortSlots, restored: &PortSlots) -> f64 {
             .sum::<f64>()
     };
     total(rolled_back) - total(restored)
-}
-
-/// One thermal slot's HVAC heating/cooling delta between `after` and
-/// `before`: the per-zone consistency check's slot contribution.
-#[inline]
-fn hvac_thermal_slot_delta(after: &ThermalAccumulator, before: &ThermalAccumulator) -> f64 {
-    [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
-        .into_iter()
-        .map(|category| {
-            let after = after.sensible_for_category(category)
-                + after.radiant_for_category(category)
-                + after.latent_for_category(category);
-            let before = before.sensible_for_category(category)
-                + before.radiant_for_category(category)
-                + before.latent_for_category(category);
-            after - before
-        })
-        .sum()
 }
 
 /// Guards against EV driver RNG stream collisions during actor construction.

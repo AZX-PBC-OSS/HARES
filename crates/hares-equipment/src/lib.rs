@@ -699,12 +699,31 @@ pub trait Equipment: Send + Sync {
     /// and arbitrary custom equipment that may write to any pre-existing
     /// shared slot. Returning `true` opts into declared-port-scoped
     /// snapshots, restores, and thermal validation, and is only correct for
-    /// an equipment that can never write outside that derived scope.
+    /// an equipment that can never write outside the scope resolved by
+    /// [`hares_types::PortSlotScope::resolve`].
     ///
-    /// The answer is read once when the roster registers the equipment and
-    /// cached with it, so an implementation must keep it stable for the
-    /// registered lifetime. Live port changes (duct sealing, restore) are
-    /// refreshed by the dwelling from the updated declarations.
+    /// That resolver takes the live [`hares_types::PortSlots`] layout, this
+    /// equipment's [`Self::ports`] declarations, the descriptor's
+    /// `core_capabilities` and `end_use`, and its `zone_bindings()` zones.
+    /// Each declaration must resolve to an existing slot: `Thermal` and
+    /// `Humidity` by zone, `Fluid` by loop, fluid type, and node
+    /// (`FluidNodeId(0)` when no node is declared), `Custom` by domain, and
+    /// non-main `Electrical` by bus id; `Electrical` defaults to the main
+    /// bus and `Fuel` selects the shared fuel accumulator.
+    /// `CoreCapabilities::ELECTRIC` or `CoreCapabilities::REACTIVE` adds the
+    /// main electrical bus when no electrical port is declared,
+    /// `CoreCapabilities::FUEL` adds the fuel accumulator, and
+    /// `EndUse::HVAC_HEATING` or `EndUse::HVAC_COOLING` adds every bound
+    /// zone's thermal slot. A declaration with a missing required zone,
+    /// loop id, domain, or fluid type, a bound zone absent from the layout, or
+    /// any required slot absent from the layout makes the resolver return
+    /// `None`. A `false` answer to this method and a `None` resolution both
+    /// select the full-table snapshot, rollback, and thermal validation.
+    ///
+    /// The answer is read whenever the dwelling rebuilds its per-equipment
+    /// step cache: roster re-planning, duct-sealing refresh, and checkpoint
+    /// restore. An implementation must keep it stable for the registered
+    /// lifetime.
     fn writes_only_declared_ports(&self) -> bool {
         false
     }

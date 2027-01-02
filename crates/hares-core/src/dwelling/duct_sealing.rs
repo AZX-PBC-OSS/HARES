@@ -1246,6 +1246,20 @@ occupancy = 0.0
         );
     }
 
+    fn assert_declared_port_scope_cached(dwelling: &Dwelling, name: &str) {
+        let index = dwelling
+            .equipment
+            .iter()
+            .position(|eq| eq.descriptor().name == name)
+            .unwrap_or_else(|| panic!("equipment '{name}' is in the roster"));
+        assert!(
+            dwelling.roster.equipment_step_caches[index]
+                .port_scope()
+                .is_some(),
+            "'{name}' must use its declared-port scope rather than the full-table fallback"
+        );
+    }
+
     #[test]
     fn duct_sealing_extension_refreshes_scoped_ports_for_rollback() {
         let mut dwelling = minimal_dwelling();
@@ -1263,6 +1277,7 @@ occupancy = 0.0
                 },
             )
             .expect("the update activates the unit's thermal and humidity ports");
+        assert_declared_port_scope_cached(&dwelling, "Ducted");
         dwelling
             .step()
             .expect_err("the scoped failing step surfaces the zero failure budget");
@@ -1292,6 +1307,7 @@ occupancy = 0.0
             layout_before,
             "the update reuses the slot provider's existing zone slots"
         );
+        assert_declared_port_scope_cached(&dwelling, "Ducted");
         dwelling
             .step()
             .expect_err("the scoped failing step surfaces the zero failure budget");
@@ -1328,6 +1344,7 @@ occupancy = 0.0
             .expect("the checkpoint restore prepares");
         restored.commit_prepared_restore(prepared);
         restored.sim_config.max_consecutive_step_failures = 0;
+        assert_declared_port_scope_cached(&restored, "Ducted");
 
         restored
             .step()

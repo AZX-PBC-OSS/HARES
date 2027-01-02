@@ -40,9 +40,9 @@ use hares_types::rng::{RngStream, dwelling_seed};
 use hares_types::{
     ALL_FUEL_TYPES, BusId, ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput,
     DRLevel, DomainId, EnvironmentState, EquipmentDescriptor, FluidType, FuelType,
-    HeatTransferDirection, IslandTransfer, LoopId, OperatingMode, PortDeclaration,
-    PortScopeClasses, PortSlotScope, PortSlots, SurfaceIrradiance, ThermostatAxes, ThermostatAxis,
-    ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
+    HeatTransferDirection, IdealZoneCapacity, IslandTransfer, LoopId, OperatingMode,
+    PortDeclaration, PortScopeClasses, PortSlotScope, PortSlots, SurfaceIrradiance, ThermostatAxes,
+    ThermostatAxis, ThermostatBandClass, ZoneId, telemetry_keys as tk, validate_core_contract,
 };
 
 use common::{default_env, env_builder, env_with_zone_temp};
@@ -1853,12 +1853,20 @@ fn env_for_class(class: &str) -> EnvironmentState {
             | "Heat Pump Heater"
             | "ASHP Heater"
             | "MSHP Heater"
+            | "GSHP Heater"
+            | "WSHP Heater"
+            | "Portable Heater"
             | "Ideal HVAC"
     ) {
         env_with_zone_temp(18.0)
     } else if matches!(
         class,
-        "Air Conditioner" | "Room AC" | "ASHP Cooler" | "MSHP Cooler"
+        "Air Conditioner"
+            | "Room AC"
+            | "ASHP Cooler"
+            | "MSHP Cooler"
+            | "GSHP Cooler"
+            | "WSHP Cooler"
     ) {
         env_with_zone_temp(30.0)
     } else if class == "Dehumidifier" {
@@ -2091,11 +2099,112 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
     }
 }
 
+/// Fixtures that genuinely perform no port writes in this default control
+/// state: the protocol bridge only forwards host signals and declares no
+/// ports, so its complete step leaves the layout untouched.
+fn fixture_writes_no_ports(class: &str) -> bool {
+    matches!(class, "Protocol Bridge")
+}
+
+/// Asserts at least one slot selected by `scope` changed across the step.
+fn assert_scoped_activity(
+    before: &PortSlots,
+    after: &PortSlots,
+    scope: &PortSlotScope,
+    label: &str,
+) {
+    let classes = scope.classes();
+    let thermal_changed = classes.contains(PortScopeClasses::THERMAL)
+        && scope
+            .thermal_indices()
+            .iter()
+            .any(|&index| after.thermal[index] != before.thermal[index]);
+    let electrical_main_changed = classes.contains(PortScopeClasses::ELECTRICAL_MAIN)
+        && after.electrical != before.electrical;
+    let electrical_sub_bus_changed = classes.contains(PortScopeClasses::ELECTRICAL_SUB_BUS)
+        && scope
+            .electrical_sub_bus_indices()
+            .iter()
+            .any(|&index| after.electrical_sub_buses[index] != before.electrical_sub_buses[index]);
+    let fuel_changed = classes.contains(PortScopeClasses::FUEL)
+        && ALL_FUEL_TYPES
+            .iter()
+            .any(|&fuel| after.fuel.get(fuel) != before.fuel.get(fuel));
+    let fluid_changed = classes.contains(PortScopeClasses::FLUID)
+        && scope
+            .fluid_indices()
+            .iter()
+            .any(|&index| after.fluid[index] != before.fluid[index]);
+    let custom_changed = classes.contains(PortScopeClasses::CUSTOM)
+        && scope
+            .custom_indices()
+            .iter()
+            .any(|&index| after.custom[index] != before.custom[index]);
+    let humidity_changed = classes.contains(PortScopeClasses::HUMIDITY)
+        && scope
+            .humidity_indices()
+            .iter()
+            .any(|&index| after.humidity[index] != before.humidity[index]);
+    assert!(
+        thermal_changed
+            || electrical_main_changed
+            || electrical_sub_bus_changed
+            || fuel_changed
+            || fluid_changed
+            || custom_changed
+            || humidity_changed,
+        "'{label}': the step wrote no port contribution inside its declared scope"
+    );
+}
+
+/// Control commands that activate an otherwise-idle fixture in this
+/// registry-wide test; unlisted classes run from their default configuration.
+fn fixture_controls(eq: &dyn Equipment, class: &str) -> Vec<ControlSignal> {
+    match class {
+        "Gas Generator" | "Gas Fuel Cell" => vec![ControlSignal::PowerSetpoint {
+            active_power_w: 1_000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        }],
+        "Portable Heater" => vec![ControlSignal::PowerSetpoint {
+            active_power_w: 1_500.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        }],
+        "Multi Head Mini Split" => match eq.zone_bindings() {
+            EquipmentZoneBindings::Many(zones) => zones
+                .iter()
+                .flat_map(|&zone| {
+                    [
+                        ControlSignal::ZoneThermalSetpoint {
+                            zone,
+                            heating_setpoint_c: Some(25.0),
+                            cooling_setpoint_c: Some(28.0),
+                            deadband_c: Some(1.0),
+                        },
+                        ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                            zone,
+                            capacity_w: 1_000.0,
+                            degraded: false,
+                        }),
+                    ]
+                })
+                .collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
 /// Steps one opted-in built-in against the populated sentinel layout and
-/// asserts every unscoped slot stayed bit-for-bit unchanged.
+/// asserts every unscoped slot stayed bit-for-bit unchanged, plus at least one
+/// in-scope slot changed unless the fixture genuinely writes no ports.
 fn assert_declared_scope_step(
     eq: &mut Box<dyn Equipment>,
     env: &EnvironmentState,
+    class: &str,
     label: &str,
 ) -> PortSlots {
     assert!(
@@ -2127,11 +2236,18 @@ fn assert_declared_scope_step(
     );
     let before = layout.clone();
 
+    for signal in fixture_controls(eq.as_ref(), class) {
+        eq.apply_control(&signal)
+            .unwrap_or_else(|err| panic!("'{label}': fixture control rejected: {err}"));
+    }
     eq.update_control(env);
     eq.step(env, Duration::from_secs(60), &mut layout)
         .unwrap_or_else(|e| panic!("step failed for '{label}' on the populated layout: {e}"));
 
     assert_unscoped_preserved(&before, &layout, &scope);
+    if !fixture_writes_no_ports(class) {
+        assert_scoped_activity(&before, &layout, &scope, label);
+    }
     layout
 }
 
@@ -2153,7 +2269,7 @@ fn every_opted_in_built_in_equipment_writes_only_its_declared_port_scope() {
             .unwrap_or_else(|e| panic!("create failed for '{class}': {e}"));
         eq.init(&cfg, &env)
             .unwrap_or_else(|e| panic!("init failed for '{class}': {e}"));
-        assert_declared_scope_step(&mut eq, &env, class);
+        assert_declared_scope_step(&mut eq, &env, class, class);
         opted_in_classes += 1;
 
         if eq
@@ -2163,13 +2279,17 @@ fn every_opted_in_built_in_equipment_writes_only_its_declared_port_scope() {
         {
             let mut sub_cfg = config_for_class(class);
             sub_cfg.electrical_bus_id = BusId(7);
+            let mut sub_env = env.clone();
+            sub_env
+                .grid
+                .set_sub_bus(hares_types::SubBusGridState::new(BusId(7)));
             let mut sub_eq = registry
                 .create(class, sub_cfg.clone())
                 .unwrap_or_else(|e| panic!("sub-bus create failed for '{class}': {e}"));
             sub_eq
-                .init(&sub_cfg, &env)
+                .init(&sub_cfg, &sub_env)
                 .unwrap_or_else(|e| panic!("sub-bus init failed for '{class}': {e}"));
-            assert_declared_scope_step(&mut sub_eq, &env, &format!("{class} (sub-bus)"));
+            assert_declared_scope_step(&mut sub_eq, &sub_env, class, &format!("{class} (sub-bus)"));
         }
     }
     assert!(
@@ -2206,7 +2326,8 @@ fn main_backed_battery_on_a_sub_bus_declares_its_outage_write_scope() {
     })
     .expect("command battery discharge");
 
-    let ports = assert_declared_scope_step(&mut eq, &env, "MAIN-backed battery on sub-bus");
+    let ports =
+        assert_declared_scope_step(&mut eq, &env, "Battery", "MAIN-backed battery on sub-bus");
     assert!(
         ports.electrical.generation_power_w < 0.0,
         "the outage step must actually discharge onto MAIN"

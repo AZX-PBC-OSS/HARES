@@ -236,27 +236,32 @@ equipment deposits 1 kW and whose second fails after depositing, the
 default state's rollback restores the deposit and the step completes,
 while the off state's rollback swaps in the snapshot the skipped capture
 never wrote, and the step's always-on electrical consistency check names
-the lost contribution. The paired delta the bench records is therefore
-the block's own cost. The same witness runs at suite cost in the
-bench_construction suite.
+the lost contribution. The difference between the on and off arms is
+therefore the block's own cost estimate. The same witness runs at suite cost
+in the bench_construction suite.
 
-The change's effect was measured on the same host and toolchain, comparing
-base commit `4f87fc77d` with the declared-port-scope build in three alternating
-base/head runs of `cargo bench -p hares-core --bench invariant_cost --locked`
-(Criterion `bench` profile at its 10-sample minimum; median estimate per timed
-iteration of 480 steps on `small` and 96 steps on `large`, in milliseconds):
+The on and off arms are separate Criterion benchmarks at the group's
+10-sample minimum; Criterion reports a median point estimate for each arm,
+not paired samples, so the `on - off` values below are arithmetic
+differences between those two medians. The following descriptive medians
+were recorded on the same host and toolchain (neither the host nor the
+toolchain is recorded with these numbers), comparing the full-table build at
+commit `4f87fc77d` with the declared-port-scope build in three alternating
+runs of `cargo bench -p hares-core --bench invariant_cost --locked`
+(Criterion `bench` profile, 10-sample minimum; median estimate in
+milliseconds per timed iteration of 480 steps on `small` and 96 steps on
+`large`):
 
-| Physics profile | Roster | Before `on` | Before `off` | Before `on - off` | After `on` | After `off` | After `on - off` |
+| Physics profile | Roster | Full-table `on` | Full-table `off` | Full-table `on - off` | Declared-scope `on` | Declared-scope `off` | Declared-scope `on - off` |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `fast` | `small` | 1.540 | 1.504 | 0.037 | 1.530 | 1.518 | 0.012 |
 | `fast` | `large` | 1.218 | 1.136 | 0.082 | 1.199 | 1.142 | 0.057 |
 | `accurate` | `small` | 2.919 | 2.842 | 0.077 | 2.939 | 2.893 | 0.046 |
 | `accurate` | `large` | 1.967 | 1.920 | 0.047 | 1.983 | 1.932 | 0.051 |
 
-Per-arm before/after differences sit within the bench's run-to-run spread, so
-the paired `on - off` delta is the meaningful comparison: it narrows for three
-of the four arms and stays within noise for `accurate`/`large`. The benchmark
-fixtures, witness, and CI bench gate are unchanged.
+The published table records one median per arm without per-run spread or
+sample distribution, so these numbers are descriptive and the between-build
+differences are not a noise bound or a significance claim.
 
 ### Ordering Contract
 

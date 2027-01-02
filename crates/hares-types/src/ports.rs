@@ -822,9 +822,13 @@ impl PortSlotScope {
     /// - HVAC heating/cooling equipment includes every zone in `bound_zones`
     ///   (its `zone_bindings()`) in its thermal scope.
     ///
-    /// Returns `None` when a declared slot does not exist in `layout`, which
-    /// callers treat as a full-table fallback so an unrecognized layout can
-    /// never narrow the write boundary silently.
+    /// Returns `None` when a declaration is missing a required identifier
+    /// (zone for thermal or humidity, loop id or fluid type for fluid, domain
+    /// id for custom), when a malformed declaration cannot be resolved to a
+    /// specific slot, or when a declared slot is absent from `layout`
+    /// (including a bound HVAC zone's thermal slot). Callers treat `None` as
+    /// a full-table fallback so an unrecognized layout can never narrow the
+    /// write boundary silently.
     #[must_use]
     pub fn resolve(
         layout: &PortSlots,
@@ -1398,7 +1402,9 @@ impl PortSlots {
     /// rollback totals, summing thermal slots in live table order and the
     /// scoped electrical buses in [`Self::electrical_totals`] order so the
     /// floating-point association matches the full-table calculation when the
-    /// scope spans the table.
+    /// scope spans the table. Like [`Self::copy_scope_from`] and
+    /// [`Self::restore_scope_from`], `self` and `restored` must carry the same
+    /// layout `scope` was resolved against.
     #[must_use]
     pub fn discarded_totals_scoped(
         &self,

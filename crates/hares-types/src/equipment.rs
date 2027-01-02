@@ -2024,6 +2024,16 @@ pub fn validate_port_core_thermal_consistency_for_indices(
     indices: &[usize],
     step_index: Option<u64>,
 ) -> Result<(), HaresError> {
+    if desc.end_use == EndUse::HVAC_HEATING || desc.end_use == EndUse::HVAC_COOLING {
+        debug_assert!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "HVAC thermal scope indices must be unique and in live thermal-table order"
+        );
+        debug_assert!(
+            indices.iter().all(|&index| index < post.thermal.len()),
+            "HVAC thermal scope index is out of bounds"
+        );
+    }
     validate_hvac_thermal_consistency(
         desc,
         co,
@@ -2040,9 +2050,14 @@ enum ThermalSlotScope<'a> {
     Indices(&'a [usize]),
 }
 
-/// One thermal slot's delta across the HVAC heating and cooling categories.
+/// One thermal slot's HVAC heating and cooling delta between `after` and
+/// `before`: the sensible, radiant, and latent contributions of
+/// [`ThermalCategory::HvacHeating`] and [`ThermalCategory::HvacCooling`].
+/// Other thermal categories have separate accounting contracts and do not
+/// participate.
+#[must_use]
 #[inline]
-fn hvac_thermal_slot_delta(after: &ThermalAccumulator, before: &ThermalAccumulator) -> f64 {
+pub fn hvac_thermal_slot_delta(after: &ThermalAccumulator, before: &ThermalAccumulator) -> f64 {
     [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
         .into_iter()
         .map(|cat| {
@@ -2076,20 +2091,10 @@ fn validate_hvac_thermal_consistency(
             .zip(&pre.thermal)
             .map(|(after, before)| hvac_thermal_slot_delta(after, before))
             .sum(),
-        ThermalSlotScope::Indices(indices) => {
-            debug_assert!(
-                indices.windows(2).all(|pair| pair[0] < pair[1]),
-                "HVAC thermal scope indices must be unique and in live thermal-table order"
-            );
-            debug_assert!(
-                indices.iter().all(|&index| index < post.thermal.len()),
-                "HVAC thermal scope index is out of bounds"
-            );
-            indices
-                .iter()
-                .map(|&index| hvac_thermal_slot_delta(&post.thermal[index], &pre.thermal[index]))
-                .sum()
-        }
+        ThermalSlotScope::Indices(indices) => indices
+            .iter()
+            .map(|&index| hvac_thermal_slot_delta(&post.thermal[index], &pre.thermal[index]))
+            .sum(),
     };
     let equip_total = co.flows.thermal_output_w.unwrap_or(0.0);
     let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
