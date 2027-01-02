@@ -8141,7 +8141,7 @@ impl Dwelling {
             (
                 totals.thermal_w,
                 totals.electrical_w,
-                totals.electrical_kvar,
+                totals.electrical_var,
                 totals.fuel_w,
             )
         } else {

@@ -979,7 +979,9 @@ impl PortSlotScope {
 pub struct PortDeltaTotals {
     pub thermal_w: f64,
     pub electrical_w: f64,
-    pub electrical_kvar: f64,
+    /// Discarded reactive power in `var`, matching
+    /// [`ElectricalAccumulator::reactive_power_var`].
+    pub electrical_var: f64,
     pub fuel_w: f64,
 }
 
@@ -1419,7 +1421,7 @@ impl PortSlots {
         } else {
             0.0
         };
-        let (electrical_w, electrical_kvar) = if classes
+        let (electrical_w, electrical_var) = if classes
             .intersects(PortScopeClasses::ELECTRICAL_MAIN | PortScopeClasses::ELECTRICAL_SUB_BUS)
         {
             let rolled_back = scope.electrical_totals(self);
@@ -1447,7 +1449,7 @@ impl PortSlots {
         PortDeltaTotals {
             thermal_w,
             electrical_w,
-            electrical_kvar,
+            electrical_var,
             fuel_w,
         }
     }
@@ -3479,7 +3481,7 @@ mod tests {
         let totals = polluted.discarded_totals_scoped(&restored, &scope);
         assert_eq!(totals.thermal_w, 15.0);
         assert_eq!(totals.electrical_w, 20.0);
-        assert_eq!(totals.electrical_kvar, 6.0);
+        assert_eq!(totals.electrical_var, 6.0);
         assert_eq!(totals.fuel_w, 11.0);
 
         let sub_bus_scope = PortSlotScope::resolve(
@@ -3498,7 +3500,7 @@ mod tests {
         let sub_bus_totals = polluted.discarded_totals_scoped(&restored, &sub_bus_scope);
         assert_eq!(sub_bus_totals.thermal_w, 0.0);
         assert_eq!(sub_bus_totals.electrical_w, -4.0);
-        assert_eq!(sub_bus_totals.electrical_kvar, 2.0);
+        assert_eq!(sub_bus_totals.electrical_var, 2.0);
         assert_eq!(sub_bus_totals.fuel_w, 0.0);
     }
 }
