@@ -2849,6 +2849,89 @@ mod tests {
         }
     }
 
+    /// The corrected NZERTF aggregate PV declaration: one 10,240 W DC roof
+    /// array of standard fixed modules attached to one inverter declared
+    /// 0.955 efficient, optionally carrying its explicit 10,000 W
+    /// `MaxPowerOutput`.
+    fn resolve_nzertf_pv(
+        inverter_max_power_output: Option<&str>,
+    ) -> (
+        std::result::Result<Vec<EquipmentSpec>, HpxmlError>,
+        Vec<Warning>,
+    ) {
+        let inverter_rating = inverter_max_power_output
+            .map(|value| format!("<MaxPowerOutput>{value}</MaxPowerOutput>"))
+            .unwrap_or_default();
+        let xml = format!(
+            "<HPXML><Building><BuildingDetails><Systems><Photovoltaics>\
+             <PVSystem>\
+               <SystemIdentifier id=\"PVSystem1\"/>\
+               <Location>roof</Location>\
+               <ModuleType>standard</ModuleType>\
+               <Tracking>fixed</Tracking>\
+               <ArrayAzimuth>180.0</ArrayAzimuth>\
+               <ArrayTilt>18.4</ArrayTilt>\
+               <MaxPowerOutput>10240.0</MaxPowerOutput>\
+               <AttachedToInverter idref=\"Inverter1\"/>\
+             </PVSystem>\
+             <Inverter>\
+               <SystemIdentifier id=\"Inverter1\"/>\
+               {inverter_rating}\
+               <InverterEfficiency>0.955</InverterEfficiency>\
+             </Inverter>\
+             </Photovoltaics></Systems></BuildingDetails></Building></HPXML>"
+        );
+        let root = parse_xml_document(&xml).expect("XML must parse");
+        let details = root
+            .path(&[&BUILDING, &BUILDING_DETAILS])
+            .expect("details must exist");
+        let mut specs = Vec::new();
+        let mut warnings = Vec::new();
+        let result = resolve_pv(details, &DefaultsStore::empty(), &mut specs, &mut warnings);
+        (result.map(|()| specs), warnings)
+    }
+
+    /// The corrected NZERTF PV declaration resolves its explicit inverter
+    /// rating and efficiency through the PVWatts part-load model: the
+    /// 10,240 W DC array keeps its nameplate, the inverter's 10,000 W
+    /// `MaxPowerOutput` is the effective AC capacity rather than the derived
+    /// 10240/1.10 value, the 0.955 efficiency rides the PVWatts curve below
+    /// its part-load limit, and the roof-mounted standard module thermal
+    /// defaults apply, all with zero warnings. Dropping the inverter's
+    /// `MaxPowerOutput` derives the rating from the array instead, so the
+    /// explicit AC-capacity assertion is deletion-sensitive.
+    #[test]
+    fn nzertf_aggregate_pv_resolves_explicit_inverter_rating_and_efficiency() {
+        let (specs, warnings) = resolve_nzertf_pv(Some("10000"));
+        let cfg = resolved_pv_config(&specs.expect("the NZERTF PV declaration resolves"));
+        assert_eq!(cfg.capacity_w, 10240.0);
+        assert_eq!(cfg.inverter_capacity_w, Some(10000.0));
+        assert_eq!(cfg.inverter_efficiency, None);
+        assert_eq!(
+            cfg.inverter_model,
+            Some(PvInverterModelConfig::PvWatts {
+                nominal_efficiency: 0.955,
+                dc_ac_ratio: 1.10,
+            })
+        );
+        assert_eq!(cfg.effective_inverter_capacity_w(), 10000.0);
+        assert_eq!(cfg.array_type.as_deref(), Some("RoofMounted"));
+        assert_eq!(cfg.module_type.as_deref(), Some("standard"));
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        let (specs, warnings) = resolve_nzertf_pv(None);
+        let cfg = resolved_pv_config(&specs.expect("the rating-less NZERTF PV resolves"));
+        assert_eq!(cfg.capacity_w, 10240.0);
+        assert_eq!(cfg.inverter_capacity_w, None);
+        assert!(
+            (cfg.effective_inverter_capacity_w() - 10240.0 / 1.10).abs() < 1e-9,
+            "an omitted inverter rating must derive from the array through the \
+             PVWatts DC:AC ratio, got {}",
+            cfg.effective_inverter_capacity_w()
+        );
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
     /// A synthetic HPXML inverter efficiency in `(0.995, 1.0]` cannot feed the
     /// First-Law-bounded PVWatts curve, so the resolver falls back to the flat
     /// scalar efficiency with a structured warning.

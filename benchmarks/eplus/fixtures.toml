@@ -203,7 +203,7 @@ output_mode = "annual_and_timestep"
 weather_provenance = "reconstructed_nzertf_hybrid_epw"
 
 [fixtures.files]
-hpxml = { root = "calibration", path = "data/real_homes/nzertf_y1.xml", sha256 = "7daf89f5bbb63d1a8f8f5f6e5305474bf683ab1400528b89067e9a29d3a32ff6" }
+hpxml = { root = "calibration", path = "data/real_homes/nzertf_y1.xml", sha256 = "4c55ddc84b7a17c07950a5aef7762aa93a1b7be4eb8f8d2504f9ef8698944b30" }
 schedule = { root = "calibration", path = "data/real_homes/nzertf_y1_sched.csv", sha256 = "061751215b093c6fc92a038d528936a3280d3ec5df4eb0f0f044229553c63074" }
 weather = { root = "real_homes_cache", path = "year1/nzertf_y1_weather_hybrid.csv", sha256 = "31fd8fa5aee55bda23a78c956ea784cc47b56024c828e8a68a9aac7514fca7aa" }
 

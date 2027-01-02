@@ -161,19 +161,20 @@ verification and requires an explicit decision/docs update.
 
 The committed declared envelope
 `tests/fixtures/profile-validation/fast-envelope.json` (schema version 1)
-records the frozen-corpus two-profile run from 2027-01-01 under profile
+records the profile-keyed validation capture from 2027-01-02 under profile
 contract `hares-profile-contract-1`, release build `0.1.0` at commit
-`d0670928c16a452c53b50f3941dd8afbe15c3e62` with `rustc 1.99.0
-(b940084d7 2026-09-28)`. The envelope records `build_identity.dirty: true`:
-the measured build carried the uncommitted Case 640 linear morning setback
-recovery ramp, synthetic setpoint-column consumption, and validation-harness
-changes on top of the recorded commit. The frozen corpus SHA-256 fingerprints
-are:
+`8add5581200d918c8b3230d13dc476cff5161e84` with `dirty: false`, `features: []`,
+and `rustc 1.99.0 (b940084d7 2026-09-28)`. The recapture after the NZERTF
+fixture correction updates the Corpus B fingerprint and the NZERTF measured
+baselines from the prior frozen-corpus capture; the observed maxima, the
+pre-registered ceiling verdict, and the non-blocking diagnostics carry forward
+unchanged from that prior capture. The frozen
+corpus SHA-256 fingerprints are:
 
 | Corpus | SHA-256 |
 |--------|---------|
 | Corpus A | `5203da80aeb46672f339bf11a5ffa2ea1a2f677bdd4beb2fb0b888beb3b4390f` |
-| Corpus B | `f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab` |
+| Corpus B | `8bd4265b420ef4e578253a616641e8d14b97f6b579c06bec87dbf462f002f0bd` |
 | Corpus C | `c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd` |
 
 The four NIST measured-baseline files carry their own SHA-256 fingerprints in
@@ -254,9 +255,9 @@ their declared workspace and calibration roots, logs the extension's
 `build_info()` identity, asserts that each run's resolved-model readback
 matches the requested profile, and delegates NIST probe mapping, fixed-EST
 alignment, masks, channel reduction, and scoring to the established
-calibration evaluator offline; Accurate is not re-baselined. The committed
-envelope records the profile-keyed results, NIST file hashes, and both masks
-for Year 1 and Year 2.
+calibration evaluator offline; it emits measurements without rewriting the
+committed envelope. The committed envelope records the profile-keyed results,
+NIST file hashes, and both masks for Year 1 and Year 2.
 
 The adapter requires `HARES_CALIBRATION_SYSTEM` and resolves its cache from
 `HARES_CACHE_DIR` or `$HOME/.cache/hares`; it writes `--output` atomically so a
@@ -283,47 +284,93 @@ sensor-clean mask:
 
 | Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
 |------|---------|--------------------|------------------|------|-----|------|----|
-| 1 | accurate | 31.70 / 24.99 | 1177.14 / 637.34 | 11.91 | 51.67 | 63.47 | 26.98 |
-| 1 | fast | 29.94 / 23.39 | 1143.01 / 595.85 | 11.91 | 51.79 | 59.91 | 26.98 |
-| 2 | accurate | 22.71 / 17.52 | 314.19 / 111.81 | 15.26 | 45.86 | 44.08 | 28.53 |
-| 2 | fast | 21.62 / 16.43 | 305.69 / 103.11 | 15.26 | 45.69 | 41.94 | 28.53 |
+| 1 | accurate | 31.70 / 24.99 | 1176.39 / 635.44 | 11.91 | 51.67 | 63.47 | 27.00 |
+| 1 | fast | 29.94 / 23.39 | 1142.30 / 593.95 | 11.91 | 51.79 | 59.91 | 27.00 |
+| 2 | accurate | 22.71 / 17.52 | 314.01 / 111.12 | 15.26 | 45.86 | 44.08 | 28.55 |
+| 2 | fast | 21.62 / 16.43 | 305.53 / 102.43 | 15.26 | 45.69 | 41.94 | 28.55 |
 
 Whole-home daily CV(RMSE) / NMBE (%) and sub-meter daily CV(RMSE) (%),
 anomaly-excluded mask:
 
 | Year | Profile | Gross elec CV/NMBE | Net elec CV/NMBE | Base | DHW | HVAC | PV |
 |------|---------|--------------------|------------------|------|-----|------|----|
-| 1 | accurate | 31.63 / 24.60 | 891.01 / 468.33 | 12.11 | 51.71 | 64.31 | 27.39 |
-| 1 | fast | 29.86 / 23.00 | 865.71 / 437.65 | 12.11 | 51.85 | 60.72 | 27.39 |
-| 2 | accurate | 22.49 / 17.19 | 179.65 / 56.15 | 15.50 | 48.76 | 45.16 | 23.48 |
-| 2 | fast | 21.48 / 16.20 | 174.78 / 50.78 | 15.50 | 48.57 | 43.11 | 23.48 |
+| 1 | accurate | 31.63 / 24.60 | 890.48 / 466.91 | 12.11 | 51.71 | 64.31 | 27.41 |
+| 1 | fast | 29.86 / 23.00 | 865.22 / 436.23 | 12.11 | 51.85 | 60.72 | 27.41 |
+| 2 | accurate | 22.49 / 17.19 | 179.51 / 55.66 | 15.50 | 48.76 | 45.16 | 23.50 |
+| 2 | fast | 21.48 / 16.20 | 174.66 / 50.29 | 15.50 | 48.57 | 43.11 | 23.50 |
 
 The envelope also records hourly and 15-minute NMBE/CV(RMSE) and daily NMBE
 for every whole-home and sub-meter channel, plus the indoor-temperature
 channel's 20-probe RMSE and CV(RMSE)/NMBE for both masks.
 
-The committed baseline tables above are unchanged by the clean-base
-measurement below; the clean NZERTF envelope comparison matched the committed
-envelope value by value.
+The baseline tables above reflect the clean-base measurement below; the
+Corpus B fixture correction changed the reported `pv` and `net_elec` series
+and left the observed values, probe aggregates, DHW splits, masks, and
+backfill counts unchanged at recorded precision.
+
+##### Fixture boundaries and disclosures
+
+Both canonical fixtures represent NIST's SunPower SPR-320E-WHT-U array as one
+aggregate 10,240 W DC `PVSystem` and one `Inverter` with `MaxPowerOutput`
+`10000` W and `InverterEfficiency` `0.955`. NIST's physical topology is two
+5 kW inverters for 10,000 W AC at 0.955 weighted efficiency. HARES PVWatts
+scaling makes two balanced 5,120 W DC / 5,000 W AC systems and the single
+aggregate 10,240 W DC / 10,000 W AC system identical in aggregate under
+uniform plane-of-array irradiance, and no NIST crosswalk channel resolves
+per-inverter output.
+
+The fixture headers and the `pv_module_thermal_boundary` record in
+`calibration.real_homes.UNSUPPORTED_PHYSICS` disclose the module thermal
+boundary: HARES resolves the Standard coefficient `-0.0047/C` and RoofMounted
+NOCT `49 C`, while the available WHT-D datasheet gives `-0.38%/K` and NOCT
+`45 C` and the exact WHT-U datasheet is unavailable, so no explicit module
+thermal override is declared.
+
+Both fixtures place all supply and return ducts in conditioned space (`living
+space`, `FractionDuctArea` `1.0`), matching NIST's conditioned-space design
+and the NZERTF commissioning record. The declared `0.06` supply and `0.04`
+return to-outside leakage fractions are retained as unverified declarations:
+NIST's commissioning target is total duct leakage below 5 percent of rated
+airflow at 25 Pa, no primary NIST source publishes this per-side to-outside
+split, and HARES resolves conditioned-space ducts to unity distribution
+efficiency with zero modeled leakage, so the declarations do not enter the
+simulated heat balance. The `duct_leakage_representation` record in
+`calibration.real_homes.UNSUPPORTED_PHYSICS` carries the same disclosure.
+
+Fixture headers ground configuration in NIST TN 1817, TN 1847, TN 1854, TN
+1767, SP 1166, SP 1182, TN 1918, Healy et al. (2017), and Fanney et al.
+(2017), and retain TN 2101 only as a supporting side-by-side heat-pump
+reference, not as configuration provenance. `WaterFixturesUsageMultiplier`
+stays `0.9414411` and is reported, never retuned. Supported modeled mechanisms
+include the aggregate PVWatts array with its explicit inverter efficiency and
+nameplate, the single-zone building envelope, conditioned-space ducts, and
+the HPWH-only DHW model. Year 1 dedicated dehumidification and hot-gas
+reheat, the 40-minute resistance timer, solar thermal preheat and SHW pumps,
+and multi-zone spatial modeling remain disclosed unmodeled mechanisms.
 
 ##### Clean-base measurement provenance
 
 The both-year Arm 1 measurement was taken with a clean build of HARES commit
-`4f87fc77d931baa4dd6883f506ee37687a9ff5c5`: `dirty=false`, release profile,
+`8add5581200d918c8b3230d13dc476cff5161e84`: `dirty=false`, release profile,
 `version=0.1.0`, `features=[]`, `rustc 1.99.0 (b940084d7 2026-09-28)`, and
 rebuilt extension SHA-256
-`bfe00993c3f8b58c103e098b374b5369d29360ff79eb5cbeca2600b2f1b6d5fa`. The
-calibration harness commit is
-`08869ebc2184f56c34405e7075fa3f5ec08b7dec`, landed as calibration commit
-`35e9fc7d8c7c899db5f83c1730a630ad719b370b`. The harness schema, commands, and
+`fda133badfcf40381f3ce5ef13960d8474ff83668bfc416568add901a91fd802`. The
+measurement-time calibration commit is
+`66e74bf04e0df02fca4c9cd292c11bf8c00db64d`, landed as calibration commit
+`8ea2c09799fe01d32925a8d8bcccff568dff4a22`. The harness schema, commands, and
 result index live in the calibration harness document
 (`docs/NZERTF_Validation_Harness.md` in the calibration checkout).
 
-The clean `4f87fc77d` NZERTF envelope comparison matched the committed dirty
-`d0670928c16a452c53b50f3941dd8afbe15c3e62` envelope across all 514 numeric
-leaves with zero deltas and no structural deltas. No corpus manifest,
-fingerprint, or envelope file was changed, and no silent rebaseline occurred.
-Fast remains provisional context for this measurement.
+The fresh clean measurement compared all 514 numeric leaves of the NZERTF
+measured baseline against the previous committed envelope: 382 leaves
+unchanged, 132 leaves changed, zero structural or non-numeric deltas, and a
+maximum absolute delta of `1.900821`. The changed leaves are the `pv` and
+`net_elec` scores plus floating-point round-off on otherwise unchanged `base`
+and `gross_elec` leaves. The committed Corpus B fixture pins, `corpus_b`
+fingerprint, and envelope were recaptured explicitly after the fixture
+correction rather than silently re-baselined: every other corpus fingerprint
+and NIST digest is unchanged, and no pinned observed maximum or pre-registered
+ceiling was widened. Fast remains provisional context for this measurement.
 
 ##### Both-year Arm 1 methodology
 
@@ -414,39 +461,39 @@ document.
 
 | Year | Mask | Channel | Obs kWh | Sim kWh | Diff kWh | Diff % | NMBE % | R2 | RMSE kW | n_days/n_steps |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | sensor_clean | net_elec | -487.94 | -3588.87 | -3100.93 | -635.52 | 635.59 | 0.748 | 1.381 | 349/8376 |
+| 1 | sensor_clean | net_elec | -487.94 | -3579.62 | -3091.68 | -633.62 | 633.70 | 0.748 | 1.381 | 349/8376 |
 | 1 | sensor_clean | gross_elec | 12635.66 | 9487.09 | -3148.57 | -24.92 | 24.92 | 0.160 | 1.010 | 349/8376 |
 | 1 | sensor_clean | hvac | 5982.08 | 3038.12 | -2943.96 | -49.21 | 49.22 | 0.189 | 0.824 | 349/8376 |
 | 1 | sensor_clean | dhw | 1388.77 | 1534.11 | 145.34 | 10.47 | -10.47 | -2.972 | 0.493 | 349/8376 |
 | 1 | sensor_clean | base | 4760.96 | 4414.62 | -346.34 | -7.27 | 7.28 | 0.827 | 0.217 | 349/8376 |
-| 1 | sensor_clean | pv | -13123.60 | -13075.95 | 47.64 | 0.36 | -0.36 | 0.859 | 0.930 | 349/8376 |
+| 1 | sensor_clean | pv | -13123.60 | -13066.71 | 56.89 | 0.43 | -0.43 | 0.859 | 0.930 | 349/8376 |
 | 1 | sensor_clean | vent | 503.85 | 500.24 | -3.61 | -0.72 | 0.72 | -0.172 | 0.006 | 349/8376 |
 | 1 | sensor_clean | dhw_hpwh | 1078.78 | 1534.11 | 455.34 | 42.21 | -42.21 | -3.017 | 0.490 | 349/8376 |
 | 1 | sensor_clean | dhw_shw_pumps | 309.99 | n/a | n/a | n/a | n/a | n/a | n/a | 349/8376 |
-| 1 | anomaly_excluded | net_elec | -610.89 | -3463.13 | -2852.23 | -466.89 | 466.95 | 0.745 | 1.393 | 327/7848 |
+| 1 | anomaly_excluded | net_elec | -610.89 | -3454.50 | -2843.60 | -465.48 | 465.54 | 0.745 | 1.393 | 327/7848 |
 | 1 | anomaly_excluded | gross_elec | 11740.14 | 8860.82 | -2879.31 | -24.53 | 24.53 | 0.169 | 1.009 | 327/7848 |
 | 1 | anomaly_excluded | hvac | 5558.64 | 2806.18 | -2752.46 | -49.52 | 49.52 | 0.204 | 0.830 | 327/7848 |
 | 1 | anomaly_excluded | dhw | 1240.50 | 1446.89 | 206.39 | 16.64 | -16.64 | -3.764 | 0.485 | 327/7848 |
 | 1 | anomaly_excluded | base | 4468.77 | 4139.18 | -329.59 | -7.38 | 7.38 | 0.826 | 0.218 | 327/7848 |
-| 1 | anomaly_excluded | pv | -12351.03 | -12323.95 | 27.08 | 0.22 | -0.22 | 0.855 | 0.946 | 327/7848 |
+| 1 | anomaly_excluded | pv | -12351.03 | -12315.32 | 35.71 | 0.29 | -0.29 | 0.855 | 0.947 | 327/7848 |
 | 1 | anomaly_excluded | vent | 472.24 | 468.57 | -3.66 | -0.78 | 0.78 | -0.175 | 0.006 | 327/7848 |
 | 1 | anomaly_excluded | dhw_hpwh | 948.67 | 1446.89 | 498.21 | 52.52 | -52.52 | -3.870 | 0.483 | 327/7848 |
 | 1 | anomaly_excluded | dhw_shw_pumps | 291.82 | n/a | n/a | n/a | n/a | n/a | n/a | 327/7848 |
-| 2 | sensor_clean | net_elec | -1428.68 | -3021.41 | -1592.73 | -111.48 | 111.50 | 0.780 | 1.188 | 342/8208 |
+| 2 | sensor_clean | net_elec | -1428.68 | -3011.63 | -1582.95 | -110.80 | 110.81 | 0.780 | 1.188 | 342/8208 |
 | 2 | sensor_clean | gross_elec | 11409.67 | 9416.58 | -1993.09 | -17.47 | 17.47 | 0.263 | 0.702 | 342/8208 |
 | 2 | sensor_clean | hvac | 4828.50 | 3417.49 | -1411.02 | -29.22 | 29.23 | 0.361 | 0.422 | 342/8208 |
 | 2 | sensor_clean | dhw | 1350.93 | 1395.44 | 44.52 | 3.30 | -3.30 | -3.200 | 0.457 | 342/8208 |
 | 2 | sensor_clean | base | 4843.02 | 4252.55 | -590.47 | -12.19 | 12.19 | 0.821 | 0.217 | 342/8208 |
-| 2 | sensor_clean | pv | -12838.34 | -12437.99 | 400.35 | 3.12 | -3.12 | 0.853 | 0.946 | 342/8208 |
+| 2 | sensor_clean | pv | -12838.34 | -12428.21 | 410.14 | 3.19 | -3.20 | 0.853 | 0.947 | 342/8208 |
 | 2 | sensor_clean | vent | 387.22 | 351.10 | -36.12 | -9.33 | 9.33 | -2.003 | 0.006 | 342/8208 |
 | 2 | sensor_clean | dhw_hpwh | 1041.14 | 1395.44 | 354.30 | 34.03 | -34.03 | -3.233 | 0.453 | 342/8208 |
 | 2 | sensor_clean | dhw_shw_pumps | 309.79 | n/a | n/a | n/a | n/a | n/a | n/a | 342/8208 |
-| 2 | anomaly_excluded | net_elec | -1879.88 | -2932.01 | -1052.14 | -55.97 | 55.98 | 0.819 | 1.062 | 314/7536 |
+| 2 | anomaly_excluded | net_elec | -1879.88 | -2922.80 | -1042.93 | -55.48 | 55.49 | 0.819 | 1.062 | 314/7536 |
 | 2 | anomaly_excluded | gross_elec | 10113.82 | 8380.45 | -1733.37 | -17.14 | 17.14 | 0.265 | 0.677 | 314/7536 |
 | 2 | anomaly_excluded | hvac | 4143.23 | 2928.93 | -1214.30 | -29.31 | 29.31 | 0.320 | 0.406 | 314/7536 |
 | 2 | anomaly_excluded | dhw | 1179.63 | 1236.84 | 57.21 | 4.85 | -4.85 | -3.378 | 0.447 | 314/7536 |
 | 2 | anomaly_excluded | base | 4437.36 | 3891.72 | -545.64 | -12.30 | 12.30 | 0.827 | 0.213 | 314/7536 |
-| 2 | anomaly_excluded | pv | -11993.69 | -11312.46 | 681.23 | 5.68 | -5.68 | 0.882 | 0.849 | 314/7536 |
+| 2 | anomaly_excluded | pv | -11993.69 | -11303.25 | 690.44 | 5.76 | -5.76 | 0.882 | 0.849 | 314/7536 |
 | 2 | anomaly_excluded | vent | 353.59 | 322.95 | -30.64 | -8.66 | 8.67 | -1.717 | 0.005 | 314/7536 |
 | 2 | anomaly_excluded | dhw_hpwh | 896.15 | 1236.84 | 340.69 | 38.02 | -38.02 | -3.429 | 0.444 | 314/7536 |
 | 2 | anomaly_excluded | dhw_shw_pumps | 283.48 | n/a | n/a | n/a | n/a | n/a | n/a | 314/7536 |
@@ -597,22 +644,26 @@ because dedicated dehumidification and hot-gas reheat plus the 40-minute
 resistance timer are unmodeled; DHW high by `10.47 %` in Year 1 and `3.30 %`
 in Year 2 on the clean mask because the HPWH-only twin omits solar thermal
 and its pumps; and PV slightly low generation in both years (signed differences
-`+47.64` kWh in Year 1 and `+400.35` kWh in Year 2, `0.36 %` and `3.12 %` of
+`+56.89` kWh in Year 1 and `+410.14` kWh in Year 2, `0.43 %` and `3.19 %` of
 observed generation, not consumption errors). The twin is single-zone, so the
 basement and attic probes stay observed-only and the living-room diagnostic is
 not a zone-level closure claim.
 
 ##### Reproduction
 
-Run the canonical accurate Arm 1 command from the calibration checkout with
-the clean `4f87fc77d` release extension importable in the active environment
-(for example with `PYTHONPATH` and `HARES_REPO` pointing at the HARES
-checkout) and the cached NIST inputs provisioned offline by
-`uv run python tools/provision_data.py --nzertf`:
+Set `HARES_WORKTREE` to a clean `8add55812` HARES worktree with its release
+extension built, and set `HARES_CACHE_DIR` to the cache root (defaulting to
+`${XDG_CACHE_HOME:-$HOME/.cache}/hares`). Provision the cached NIST inputs for
+offline use with `uv run python tools/provision_data.py --nzertf`, then run the
+canonical accurate Arm 1 command from the calibration checkout:
 
 ```bash
-uv run python -m calibration.real_homes --arm1-only \
-  --out results/real_homes/nzertf_validation_clean_4f87fc77d.json
+export HARES_WORKTREE=/path/to/clean-8add55812-HARES
+export HARES_CACHE_DIR="${HARES_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/hares}"
+HARES_REPO="$HARES_WORKTREE" PYTHONPATH="$HARES_WORKTREE/python" \
+  uv run python -m calibration.real_homes --arm1-only --physics-profile accurate \
+  --cache-dir "$HARES_CACHE_DIR/real_homes" \
+  --out results/real_homes/nzertf_validation_clean_8add55812.json
 ```
 
 The calibration harness document holds the harness schema, provenance, fast
@@ -625,7 +676,11 @@ baseline values.
 The cited operational anomaly windows come from the NIST NZERTF Year 1 and
 Year 2 data known-gaps records, Healy et al. (2017), and Fanney et al. (2017),
 published through https://pages.nist.gov/netzero/; the fixture schedule and
-water-fixture baseline follow NIST TN 1817 (Omar and Bushby, 2013).
+water-fixture baseline follow NIST TN 1817 (Omar and Bushby, 2013). Fixture
+configuration sources are grounded in NIST TN 1817, TN 1847, TN 1854, TN 1767,
+SP 1166, SP 1182, TN 1918, Healy et al. (2017), and Fanney et al. (2017); TN
+2101 is retained only as a supporting side-by-side heat-pump reference, not as
+configuration provenance.
 
 #### Corpus C: 42-home ResStock Tier 1B
 

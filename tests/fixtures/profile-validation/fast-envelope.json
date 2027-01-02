@@ -3,16 +3,16 @@
   "profile_contract_version": "hares-profile-contract-1",
   "build_identity": {
     "version": "0.1.0",
-    "commit": "d0670928c16a452c53b50f3941dd8afbe15c3e62",
-    "dirty": true,
+    "commit": "8add5581200d918c8b3230d13dc476cff5161e84",
+    "dirty": false,
     "profile": "release",
     "features": [],
     "rustc": "rustc 1.99.0 (b940084d7 2026-09-28)"
   },
-  "date": "2027-01-01",
+  "date": "2027-01-02",
   "corpus_fingerprints": {
     "corpus_a": "5203da80aeb46672f339bf11a5ffa2ea1a2f677bdd4beb2fb0b888beb3b4390f",
-    "corpus_b": "f5bd606745da033e7edf1e052abdcef4ab4d133bd16c9af8daab66af96e21cab",
+    "corpus_b": "8bd4265b420ef4e578253a616641e8d14b97f6b579c06bec87dbf462f002f0bd",
     "corpus_c": "c19c0d3308255860dd9e90a0ea736db98523c76827dd22cb07205198c2fcaabd",
     "nist_measured": {
       "year1/All-Subsystems-hour.csv": "101a6ea26862254a30f2643d177fe2b346990f0f9d2514a7be0be30e19841b68",
@@ -78,13 +78,13 @@
                   "n_days": 349
                 },
                 "net_elec": {
-                  "rmse": 1.3808694905182248,
-                  "cvrmse_15min_pct": 2370.4103476200517,
-                  "nmbe_15min_pct": 635.5909095345941,
-                  "cvrmse_hourly_pct": 2370.4103476200517,
-                  "nmbe_hourly_pct": 635.5909095345941,
-                  "cvrmse_daily_energy_pct": 1177.14337643019,
-                  "nmbe_daily_energy_pct": 637.3412197500267,
+                  "rmse": 1.3807713924664664,
+                  "cvrmse_15min_pct": 2370.2419518096103,
+                  "nmbe_15min_pct": 633.6953087784993,
+                  "cvrmse_hourly_pct": 2370.2419518096103,
+                  "nmbe_hourly_pct": 633.6953087784993,
+                  "cvrmse_daily_energy_pct": 1176.3903156583344,
+                  "nmbe_daily_energy_pct": 635.4403988290146,
                   "n_steps": 8376,
                   "n_days": 349
                 }
@@ -97,7 +97,7 @@
                   "cvrmse_hourly_pct": 38.15941540541287,
                   "nmbe_hourly_pct": 7.275412671456305,
                   "cvrmse_daily_energy_pct": 11.906133660733545,
-                  "nmbe_daily_energy_pct": 7.295447931447142,
+                  "nmbe_daily_energy_pct": 7.295447931447144,
                   "n_steps": 8376,
                   "n_days": 349
                 },
@@ -135,13 +135,13 @@
                   "n_days": 349
                 },
                 "pv": {
-                  "rmse": 0.9300980504966121,
-                  "cvrmse_15min_pct": 59.36254838743378,
-                  "nmbe_15min_pct": -0.3630651717258036,
-                  "cvrmse_hourly_pct": 59.36254838743378,
-                  "nmbe_hourly_pct": -0.3630651717258036,
-                  "cvrmse_daily_energy_pct": 26.984858351294207,
-                  "nmbe_daily_energy_pct": -0.36406499200234754,
+                  "rmse": 0.9303523743385799,
+                  "cvrmse_15min_pct": 59.378780344233206,
+                  "nmbe_15min_pct": -0.4335441785874061,
+                  "cvrmse_hourly_pct": 59.378780344233206,
+                  "nmbe_hourly_pct": -0.4335441785874061,
+                  "cvrmse_daily_energy_pct": 26.999807878593845,
+                  "nmbe_daily_energy_pct": -0.4347380861673289,
                   "n_steps": 8376,
                   "n_days": 349
                 }
@@ -162,13 +162,13 @@
                   "n_days": 327
                 },
                 "net_elec": {
-                  "rmse": 1.3932961387342029,
-                  "cvrmse_15min_pct": 1789.931053584154,
-                  "nmbe_15min_pct": 466.95405992224113,
-                  "cvrmse_hourly_pct": 1789.931053584154,
-                  "nmbe_hourly_pct": 466.95405992224113,
-                  "cvrmse_daily_energy_pct": 891.008071098564,
-                  "nmbe_daily_energy_pct": 468.326752071808,
+                  "rmse": 1.3932243101000277,
+                  "cvrmse_15min_pct": 1789.8387772193003,
+                  "nmbe_15min_pct": 465.54143100738924,
+                  "cvrmse_hourly_pct": 1789.8387772193003,
+                  "nmbe_hourly_pct": 465.54143100738924,
+                  "cvrmse_daily_energy_pct": 890.484276832408,
+                  "nmbe_daily_energy_pct": 466.90997049015647,
                   "n_steps": 7848,
                   "n_days": 327
                 }
@@ -219,13 +219,13 @@
                   "n_days": 327
                 },
                 "pv": {
-                  "rmse": 0.9462488803891501,
-                  "cvrmse_15min_pct": 60.12584407502115,
-                  "nmbe_15min_pct": -0.21928567750870273,
-                  "cvrmse_hourly_pct": 60.12584407502115,
-                  "nmbe_hourly_pct": -0.21928567750870273,
-                  "cvrmse_daily_energy_pct": 27.389906038226204,
-                  "nmbe_daily_energy_pct": -0.2199303056506634,
+                  "rmse": 0.946521053194192,
+                  "cvrmse_15min_pct": 60.14313827739915,
+                  "nmbe_15min_pct": -0.2891557236342159,
+                  "cvrmse_hourly_pct": 60.14313827739915,
+                  "nmbe_hourly_pct": -0.2891557236342159,
+                  "cvrmse_daily_energy_pct": 27.405204926245244,
+                  "nmbe_daily_energy_pct": -0.2900057468504208,
                   "n_steps": 7848,
                   "n_days": 327
                 }
@@ -248,13 +248,13 @@
                   "n_days": 349
                 },
                 "net_elec": {
-                  "rmse": 1.3788471978714922,
-                  "cvrmse_15min_pct": 2366.9388657395075,
-                  "nmbe_15min_pct": 594.217643562422,
-                  "cvrmse_hourly_pct": 2366.9388657395075,
-                  "nmbe_hourly_pct": 594.217643562422,
-                  "cvrmse_daily_energy_pct": 1143.0075373693335,
-                  "nmbe_daily_energy_pct": 595.8540187781709,
+                  "rmse": 1.3787692702860808,
+                  "cvrmse_15min_pct": 2366.805094694457,
+                  "nmbe_15min_pct": 592.3220428063274,
+                  "cvrmse_hourly_pct": 2366.805094694457,
+                  "nmbe_hourly_pct": 592.3220428063274,
+                  "cvrmse_daily_energy_pct": 1142.2987921662818,
+                  "nmbe_daily_energy_pct": 593.9531978571588,
                   "n_steps": 8376,
                   "n_days": 349
                 }
@@ -263,11 +263,11 @@
                 "base": {
                   "rmse": 0.2168998159730786,
                   "cvrmse_15min_pct": 38.15941540541287,
-                  "nmbe_15min_pct": 7.275412671456302,
+                  "nmbe_15min_pct": 7.275412671456305,
                   "cvrmse_hourly_pct": 38.15941540541287,
-                  "nmbe_hourly_pct": 7.275412671456302,
+                  "nmbe_hourly_pct": 7.275412671456305,
                   "cvrmse_daily_energy_pct": 11.906133660733545,
-                  "nmbe_daily_energy_pct": 7.29544793144714,
+                  "nmbe_daily_energy_pct": 7.295447931447142,
                   "n_steps": 8376,
                   "n_days": 349
                 },
@@ -305,13 +305,13 @@
                   "n_days": 349
                 },
                 "pv": {
-                  "rmse": 0.9300980504966121,
-                  "cvrmse_15min_pct": 59.36254838743378,
-                  "nmbe_15min_pct": -0.3630651717258036,
-                  "cvrmse_hourly_pct": 59.36254838743378,
-                  "nmbe_hourly_pct": -0.3630651717258036,
-                  "cvrmse_daily_energy_pct": 26.984858351294207,
-                  "nmbe_daily_energy_pct": -0.36406499200234754,
+                  "rmse": 0.9303523743385799,
+                  "cvrmse_15min_pct": 59.378780344233206,
+                  "nmbe_15min_pct": -0.4335441785874061,
+                  "cvrmse_hourly_pct": 59.378780344233206,
+                  "nmbe_hourly_pct": -0.4335441785874061,
+                  "cvrmse_daily_energy_pct": 26.999807878593845,
+                  "nmbe_daily_energy_pct": -0.4347380861673289,
                   "n_steps": 8376,
                   "n_days": 349
                 }
@@ -332,25 +332,25 @@
                   "n_days": 327
                 },
                 "net_elec": {
-                  "rmse": 1.3911124741443721,
-                  "cvrmse_15min_pct": 1787.1257568842711,
-                  "nmbe_15min_pct": 436.36744708396344,
-                  "cvrmse_hourly_pct": 1787.1257568842711,
-                  "nmbe_hourly_pct": 436.36744708396344,
-                  "cvrmse_daily_energy_pct": 865.7068081992697,
-                  "nmbe_daily_energy_pct": 437.6502245996755,
+                  "rmse": 1.3910594156580662,
+                  "cvrmse_15min_pct": 1787.0575940367225,
+                  "nmbe_15min_pct": 434.9548181691115,
+                  "cvrmse_hourly_pct": 1787.0575940367225,
+                  "nmbe_hourly_pct": 434.9548181691115,
+                  "cvrmse_daily_energy_pct": 865.2161192991373,
+                  "nmbe_daily_energy_pct": 436.2334430180239,
                   "n_steps": 7848,
                   "n_days": 327
                 }
               },
               "sub_meters": {
                 "base": {
-                  "rmse": 0.21788052744877842,
-                  "cvrmse_15min_pct": 38.263946588308585,
+                  "rmse": 0.21788052744877845,
+                  "cvrmse_15min_pct": 38.26394658830859,
                   "nmbe_15min_pct": 7.376248784801069,
-                  "cvrmse_hourly_pct": 38.263946588308585,
+                  "cvrmse_hourly_pct": 38.26394658830859,
                   "nmbe_hourly_pct": 7.376248784801069,
-                  "cvrmse_daily_energy_pct": 12.112430433289349,
+                  "cvrmse_daily_energy_pct": 12.11243043328935,
                   "nmbe_daily_energy_pct": 7.39793254273185,
                   "n_steps": 7848,
                   "n_days": 327
@@ -389,13 +389,13 @@
                   "n_days": 327
                 },
                 "pv": {
-                  "rmse": 0.9462488803891501,
-                  "cvrmse_15min_pct": 60.12584407502115,
-                  "nmbe_15min_pct": -0.21928567750870273,
-                  "cvrmse_hourly_pct": 60.12584407502115,
-                  "nmbe_hourly_pct": -0.21928567750870273,
-                  "cvrmse_daily_energy_pct": 27.389906038226204,
-                  "nmbe_daily_energy_pct": -0.2199303056506634,
+                  "rmse": 0.946521053194192,
+                  "cvrmse_15min_pct": 60.14313827739915,
+                  "nmbe_15min_pct": -0.2891557236342159,
+                  "cvrmse_hourly_pct": 60.14313827739915,
+                  "nmbe_hourly_pct": -0.2891557236342159,
+                  "cvrmse_daily_energy_pct": 27.405204926245244,
+                  "nmbe_daily_energy_pct": -0.2900057468504208,
                   "n_steps": 7848,
                   "n_days": 327
                 }
@@ -422,18 +422,18 @@
                   "cvrmse_hourly_pct": 50.53521699788529,
                   "nmbe_hourly_pct": 17.470531640796803,
                   "cvrmse_daily_energy_pct": 22.71108962689232,
-                  "nmbe_daily_energy_pct": 17.519630153472555,
+                  "nmbe_daily_energy_pct": 17.51963015347255,
                   "n_steps": 8208,
                   "n_days": 342
                 },
                 "net_elec": {
-                  "rmse": 1.187913854032328,
-                  "cvrmse_15min_pct": 682.477551923001,
-                  "nmbe_15min_pct": 111.49659927906653,
-                  "cvrmse_hourly_pct": 682.477551923001,
-                  "nmbe_hourly_pct": 111.49659927906653,
-                  "cvrmse_daily_energy_pct": 314.19464086615244,
-                  "nmbe_daily_energy_pct": 111.80994504927895,
+                  "rmse": 1.1877569702596795,
+                  "cvrmse_15min_pct": 682.3874194165653,
+                  "nmbe_15min_pct": 110.81178158044781,
+                  "cvrmse_hourly_pct": 682.3874194165653,
+                  "nmbe_hourly_pct": 110.81178158044781,
+                  "cvrmse_daily_energy_pct": 314.0134899236407,
+                  "nmbe_daily_energy_pct": 111.12320276524137,
                   "n_steps": 8208,
                   "n_days": 342
                 }
@@ -442,9 +442,9 @@
                 "base": {
                   "rmse": 0.21745017614440523,
                   "cvrmse_15min_pct": 36.85371206871095,
-                  "nmbe_15min_pct": 12.193603873242646,
+                  "nmbe_15min_pct": 12.193603873242644,
                   "cvrmse_hourly_pct": 36.85371206871095,
-                  "nmbe_hourly_pct": 12.193603873242646,
+                  "nmbe_hourly_pct": 12.193603873242644,
                   "cvrmse_daily_energy_pct": 15.257271192350688,
                   "nmbe_daily_energy_pct": 12.227872310325314,
                   "n_steps": 8208,
@@ -484,13 +484,13 @@
                   "n_days": 342
                 },
                 "pv": {
-                  "rmse": 0.9464056915959812,
-                  "cvrmse_15min_pct": 60.507011490746265,
-                  "nmbe_15min_pct": -3.1188109288796064,
-                  "cvrmse_hourly_pct": 60.507011490746265,
-                  "nmbe_hourly_pct": -3.1188109288796064,
-                  "cvrmse_daily_energy_pct": 28.53129502072434,
-                  "nmbe_daily_energy_pct": -3.1275759156054392,
+                  "rmse": 0.9465562201028622,
+                  "cvrmse_15min_pct": 60.516635302369984,
+                  "nmbe_15min_pct": -3.1950188144009206,
+                  "cvrmse_hourly_pct": 60.516635302369984,
+                  "nmbe_hourly_pct": -3.1950188144009206,
+                  "cvrmse_daily_energy_pct": 28.545542961542576,
+                  "nmbe_daily_energy_pct": -3.203997972848042,
                   "n_steps": 8208,
                   "n_days": 342
                 }
@@ -506,18 +506,18 @@
                   "cvrmse_hourly_pct": 50.46116433055011,
                   "nmbe_hourly_pct": 17.140908746268632,
                   "cvrmse_daily_energy_pct": 22.4945950646493,
-                  "nmbe_daily_energy_pct": 17.193390229384214,
+                  "nmbe_daily_energy_pct": 17.19339022938421,
                   "n_steps": 7536,
                   "n_days": 314
                 },
                 "net_elec": {
-                  "rmse": 1.0621568464533535,
-                  "cvrmse_15min_pct": 425.7948895671085,
-                  "nmbe_15min_pct": 55.97580504870769,
-                  "cvrmse_hourly_pct": 425.7948895671085,
-                  "nmbe_hourly_pct": 55.97580504870769,
-                  "cvrmse_daily_energy_pct": 179.6463245396209,
-                  "nmbe_daily_energy_pct": 56.147189968319005,
+                  "rmse": 1.0619711169279815,
+                  "cvrmse_15min_pct": 425.72043476035446,
+                  "nmbe_15min_pct": 55.48586405780133,
+                  "cvrmse_hourly_pct": 425.72043476035446,
+                  "nmbe_hourly_pct": 55.48586405780133,
+                  "cvrmse_daily_energy_pct": 179.51309117496479,
+                  "nmbe_daily_energy_pct": 55.655748891844105,
                   "n_steps": 7536,
                   "n_days": 314
                 }
@@ -529,7 +529,7 @@
                   "nmbe_15min_pct": 12.298180222160259,
                   "cvrmse_hourly_pct": 36.132078267399216,
                   "nmbe_hourly_pct": 12.298180222160259,
-                  "cvrmse_daily_energy_pct": 15.504050012701336,
+                  "cvrmse_daily_energy_pct": 15.504050012701331,
                   "nmbe_daily_energy_pct": 12.335834394831938,
                   "n_steps": 7536,
                   "n_days": 314
@@ -568,13 +568,13 @@
                   "n_days": 314
                 },
                 "pv": {
-                  "rmse": 0.848707561386093,
-                  "cvrmse_15min_pct": 53.32687226236949,
-                  "nmbe_15min_pct": -5.680689855719643,
-                  "cvrmse_hourly_pct": 53.32687226236949,
-                  "nmbe_hourly_pct": -5.680689855719643,
-                  "cvrmse_daily_energy_pct": 23.479511309971606,
-                  "nmbe_daily_energy_pct": -5.698082809218251,
+                  "rmse": 0.848867645743279,
+                  "cvrmse_15min_pct": 53.336930848454095,
+                  "nmbe_15min_pct": -5.757482571198949,
+                  "cvrmse_hourly_pct": 53.336930848454095,
+                  "nmbe_hourly_pct": -5.757482571198949,
+                  "cvrmse_daily_energy_pct": 23.499565186762776,
+                  "nmbe_daily_energy_pct": -5.775110646164016,
                   "n_steps": 7536,
                   "n_days": 314
                 }
@@ -588,22 +588,22 @@
                 "gross_elec": {
                   "rmse": 0.6987763333950877,
                   "cvrmse_15min_pct": 50.26926931499668,
-                  "nmbe_15min_pct": 16.384580988450594,
+                  "nmbe_15min_pct": 16.38458098845059,
                   "cvrmse_hourly_pct": 50.26926931499668,
-                  "nmbe_hourly_pct": 16.384580988450594,
+                  "nmbe_hourly_pct": 16.38458098845059,
                   "cvrmse_daily_energy_pct": 21.623428297161546,
-                  "nmbe_daily_energy_pct": 16.430627587025167,
+                  "nmbe_daily_energy_pct": 16.43062758702517,
                   "n_steps": 8208,
                   "n_days": 342
                 },
                 "net_elec": {
-                  "rmse": 1.1893744020364792,
-                  "cvrmse_15min_pct": 683.3166626236258,
-                  "nmbe_15min_pct": 102.82400301115737,
-                  "cvrmse_hourly_pct": 683.3166626236258,
-                  "nmbe_hourly_pct": 102.82400301115737,
-                  "cvrmse_daily_energy_pct": 305.6945755496567,
-                  "nmbe_daily_energy_pct": 103.11297564914084,
+                  "rmse": 1.1892429876734856,
+                  "cvrmse_15min_pct": 683.2411627442037,
+                  "nmbe_15min_pct": 102.13918531253869,
+                  "cvrmse_hourly_pct": 683.2411627442037,
+                  "nmbe_hourly_pct": 102.13918531253869,
+                  "cvrmse_daily_energy_pct": 305.5251958495766,
+                  "nmbe_daily_energy_pct": 102.42623336510323,
                   "n_steps": 8208,
                   "n_days": 342
                 }
@@ -615,8 +615,8 @@
                   "nmbe_15min_pct": 12.193603873242646,
                   "cvrmse_hourly_pct": 36.85371206871095,
                   "nmbe_hourly_pct": 12.193603873242646,
-                  "cvrmse_daily_energy_pct": 15.257271192350691,
-                  "nmbe_daily_energy_pct": 12.227872310325315,
+                  "cvrmse_daily_energy_pct": 15.257271192350688,
+                  "nmbe_daily_energy_pct": 12.227872310325314,
                   "n_steps": 8208,
                   "n_days": 342
                 },
@@ -654,13 +654,13 @@
                   "n_days": 342
                 },
                 "pv": {
-                  "rmse": 0.9464056915959812,
-                  "cvrmse_15min_pct": 60.507011490746265,
-                  "nmbe_15min_pct": -3.1188109288796064,
-                  "cvrmse_hourly_pct": 60.507011490746265,
-                  "nmbe_hourly_pct": -3.1188109288796064,
-                  "cvrmse_daily_energy_pct": 28.53129502072434,
-                  "nmbe_daily_energy_pct": -3.1275759156054392,
+                  "rmse": 0.9465562201028622,
+                  "cvrmse_15min_pct": 60.516635302369984,
+                  "nmbe_15min_pct": -3.1950188144009206,
+                  "cvrmse_hourly_pct": 60.516635302369984,
+                  "nmbe_hourly_pct": -3.1950188144009206,
+                  "cvrmse_daily_energy_pct": 28.545542961542576,
+                  "nmbe_daily_energy_pct": -3.203997972848042,
                   "n_steps": 8208,
                   "n_days": 342
                 }
@@ -681,13 +681,13 @@
                   "n_days": 314
                 },
                 "net_elec": {
-                  "rmse": 1.0646102885448625,
-                  "cvrmse_15min_pct": 426.77841954942846,
-                  "nmbe_15min_pct": 50.62858097652031,
-                  "cvrmse_hourly_pct": 426.77841954942846,
-                  "nmbe_hourly_pct": 50.62858097652031,
-                  "cvrmse_daily_energy_pct": 174.78244810267074,
-                  "nmbe_daily_energy_pct": 50.78359393744417,
+                  "rmse": 1.0644526847987363,
+                  "cvrmse_15min_pct": 426.7152397376133,
+                  "nmbe_15min_pct": 50.13863998561395,
+                  "cvrmse_hourly_pct": 426.7152397376133,
+                  "nmbe_hourly_pct": 50.13863998561395,
+                  "cvrmse_daily_energy_pct": 174.65904268110236,
+                  "nmbe_daily_energy_pct": 50.292152860969246,
                   "n_steps": 7536,
                   "n_days": 314
                 }
@@ -699,8 +699,8 @@
                   "nmbe_15min_pct": 12.298180222160259,
                   "cvrmse_hourly_pct": 36.132078267399216,
                   "nmbe_hourly_pct": 12.298180222160259,
-                  "cvrmse_daily_energy_pct": 15.504050012701336,
-                  "nmbe_daily_energy_pct": 12.335834394831942,
+                  "cvrmse_daily_energy_pct": 15.504050012701331,
+                  "nmbe_daily_energy_pct": 12.335834394831938,
                   "n_steps": 7536,
                   "n_days": 314
                 },
@@ -738,13 +738,13 @@
                   "n_days": 314
                 },
                 "pv": {
-                  "rmse": 0.848707561386093,
-                  "cvrmse_15min_pct": 53.32687226236949,
-                  "nmbe_15min_pct": -5.680689855719643,
-                  "cvrmse_hourly_pct": 53.32687226236949,
-                  "nmbe_hourly_pct": -5.680689855719643,
-                  "cvrmse_daily_energy_pct": 23.479511309971606,
-                  "nmbe_daily_energy_pct": -5.698082809218251,
+                  "rmse": 0.848867645743279,
+                  "cvrmse_15min_pct": 53.336930848454095,
+                  "nmbe_15min_pct": -5.757482571198949,
+                  "cvrmse_hourly_pct": 53.336930848454095,
+                  "nmbe_hourly_pct": -5.757482571198949,
+                  "cvrmse_daily_energy_pct": 23.499565186762776,
+                  "nmbe_daily_energy_pct": -5.775110646164016,
                   "n_steps": 7536,
                   "n_days": 314
                 }

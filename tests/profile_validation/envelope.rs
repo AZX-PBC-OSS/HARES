@@ -528,7 +528,7 @@ fn validate_nzertf_baseline(
                 ));
             };
             check_sha256(&format!("{year_field}.nist_files.{file}"), actual)?;
-            let fingerprint_key = format!("year{}/{}", year.study_year, file);
+            let fingerprint_key = crate::corpus::nist_measured_key(year.study_year, file);
             let Some(expected) = nist_measured.get(&fingerprint_key) else {
                 return Err(invalid(
                     &format!("corpus_fingerprints.nist_measured.{fingerprint_key}"),

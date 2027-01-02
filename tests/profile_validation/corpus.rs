@@ -30,6 +30,10 @@ pub const CORPUS_C_TIER2_PREMISE_COUNT: usize = 12;
 pub const CORPUS_A_ACTIVE_CASE_COUNT: usize = 10;
 pub const NIST_MEASURED_FILE_NAMES: [&str; 2] = ["All-Subsystems-hour.csv", "Metadata-hour.csv"];
 
+pub(crate) fn nist_measured_key(study_year: u8, name: &str) -> String {
+    format!("year{study_year}/{name}")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CorpusError(String);
 
@@ -604,12 +608,8 @@ pub struct CorpusB {
     pub fingerprint: String,
 }
 
-pub fn discover_corpus_b(
-    manifest: &CorpusManifest,
-    roots: &CorpusRoots,
-) -> Result<CorpusB, CorpusError> {
-    manifest.validate()?;
-    let mut refs: Vec<(String, FileRef)> = Vec::new();
+fn corpus_b_refs(manifest: &CorpusManifest) -> Vec<(String, FileRef)> {
+    let mut refs = Vec::new();
     for year in &manifest.corpus_b.years {
         let prefix = format!("corpus_b/year{}", year.study_year);
         refs.push((format!("{prefix}/hpxml"), year.hpxml.clone()));
@@ -622,6 +622,15 @@ pub fn discover_corpus_b(
             ));
         }
     }
+    refs
+}
+
+pub fn discover_corpus_b(
+    manifest: &CorpusManifest,
+    roots: &CorpusRoots,
+) -> Result<CorpusB, CorpusError> {
+    manifest.validate()?;
+    let refs = corpus_b_refs(manifest);
     let ref_slices: Vec<(&str, &FileRef)> = refs
         .iter()
         .map(|(label, file_ref)| (label.as_str(), file_ref))
@@ -652,7 +661,7 @@ pub fn discover_corpus_b(
             measured_files.insert(measured.name.clone(), path.clone());
             measured_hashes.insert(measured.name.clone(), hash.clone());
             nist_measured_hashes.insert(
-                format!("year{}/{}", year.study_year, measured.name),
+                nist_measured_key(year.study_year, &measured.name),
                 hash.clone(),
             );
         }
@@ -921,6 +930,41 @@ mod tests {
         assert_eq!(
             corpus_a.fingerprint, envelope.corpus_fingerprints.corpus_a,
             "the committed profile envelope must fingerprint the current Corpus A fixtures"
+        );
+    }
+
+    #[test]
+    fn committed_corpus_b_manifest_fingerprints_match_committed_envelope() {
+        let manifest = load_manifest().expect("manifest");
+        let entries: Vec<(String, String)> = corpus_b_refs(&manifest)
+            .into_iter()
+            .map(|(label, file_ref)| (label, file_ref.sha256))
+            .collect();
+        let expected_fingerprint = fingerprint_from_hashes(&entries);
+        let expected_nist: BTreeMap<String, String> = manifest
+            .corpus_b
+            .years
+            .iter()
+            .flat_map(|year| {
+                year.measured_baseline_files.iter().map(move |file| {
+                    (
+                        nist_measured_key(year.study_year, &file.name),
+                        file.file.sha256.clone(),
+                    )
+                })
+            })
+            .collect();
+        let envelope = crate::envelope::Envelope::load(
+            &repo_root().join("tests/fixtures/profile-validation/fast-envelope.json"),
+        )
+        .expect("committed profile envelope loads");
+        assert_eq!(
+            expected_fingerprint, envelope.corpus_fingerprints.corpus_b,
+            "the committed profile envelope must fingerprint the current Corpus B fixtures"
+        );
+        assert_eq!(
+            expected_nist, envelope.corpus_fingerprints.nist_measured,
+            "the committed profile envelope must pin the current Corpus B NIST measured hashes"
         );
     }
 
