@@ -18,7 +18,10 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAnyMethods, PyDict, PyString};
 
 use hares_core::DwellingSettings;
-use hares_fleet::{DwellingBuildError, PreparedDwelling, SteppableFleet};
+use hares_fleet::{
+    DwellingBuildError, FleetError, MemoryBudget, PreparedDwelling, SteppableFleet,
+    SteppableFleetOptions,
+};
 use hares_input::{
     ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedInputsCache, ParsedSchedule, ParsedWeather,
     SimulationConfig, ZipOverride,
@@ -26,7 +29,6 @@ use hares_input::{
 use hares_types::HaresError;
 
 use crate::py_config::{MAX_CHRONO_SECONDS, PySimulationConfig};
-use crate::py_dwelling::to_py_err_display;
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedSchedule, PyParsedWeather, ScheduleArg, WeatherArg,
     defaults_arg_or_packaged, hpxml_arg, schedule_arg, weather_arg,
@@ -86,6 +88,20 @@ pub(crate) fn resolve_batch_inputs(
     })
 }
 
+/// A batch construction failure before Python classification: an input
+/// resolution error carrying its display text, or a fleet construction error
+/// whose variant decides the Python class and structured attributes.
+enum BatchBuildError {
+    Message(String),
+    Fleet(FleetError),
+}
+
+impl From<HaresError> for BatchBuildError {
+    fn from(err: HaresError) -> Self {
+        Self::Message(err.to_string())
+    }
+}
+
 /// One zipped home's inputs passed into [`SteppableFleet::try_from_prepared`].
 struct BatchHomeInput {
     hpxml: HpxmlArg,
@@ -104,84 +120,106 @@ pub(crate) fn build_fleet(
     inputs: BatchInputs,
     enable_zip_voltage: bool,
     n_threads: usize,
+    memory_budget: Option<MemoryBudget>,
 ) -> PyResult<(SteppableFleet, Vec<DwellingBuildError>)> {
-    crate::py_dwelling::construct_detached(py, move || {
-        let BatchInputs {
-            hpxml,
-            weather,
-            schedule,
-            defaults,
-            sim_config,
-            bldg_ids,
-            overrides,
-        } = inputs;
-        let cache = ParsedInputsCache::new();
-        let defaults =
-            resolve_defaults(defaults, enable_zip_voltage, &cache).map_err(to_py_err_display)?;
-        let shared_generated: Option<Result<Arc<ParsedSchedule>, HaresError>> =
-            schedule.iter().any(Option::is_none).then(|| {
-                let settings = DwellingSettings::new(sim_config.clone(), None, 0, None);
-                let generation = settings.schedule_generation()?;
-                ParsedSchedule::generate(
-                    generation.start,
-                    generation.duration,
-                    generation.interval,
-                    &defaults.profiles(),
-                )
-                .map(Arc::new)
-            });
-        let homes: Vec<BatchHomeInput> = hpxml
-            .into_iter()
-            .zip(weather)
-            .zip(schedule)
-            .zip(bldg_ids)
-            .zip(overrides)
-            .map(
-                |((((hpxml, weather), schedule), bldg_id), overrides)| BatchHomeInput {
-                    hpxml,
-                    weather,
-                    schedule,
-                    bldg_id,
-                    overrides,
-                },
-            )
-            .collect();
-
-        SteppableFleet::try_from_prepared(
-            &homes,
-            n_threads,
-            |home| home.bldg_id,
-            |home| {
-                let settings = DwellingSettings::new(
-                    sim_config.clone(),
-                    home.overrides.clone(),
-                    home.bldg_id,
-                    None,
-                );
-                let weather = weather_handle(&home.weather, &cache)?;
-                let hpxml = hpxml_handle(&home.hpxml, &cache)?;
-                let schedule = match &home.schedule {
-                    Some(schedule) => schedule_handle(schedule, &weather, &cache)?,
-                    None => match shared_generated.as_ref() {
-                        Some(Ok(generated)) => Arc::clone(generated),
-                        Some(Err(err)) => return Err(err.clone()),
-                        None => unreachable!(
-                            "shared_generated is populated whenever any home omits a schedule"
-                        ),
+    let built =
+        crate::py_dwelling::construct_detached(py, move || -> Result<_, BatchBuildError> {
+            let BatchInputs {
+                hpxml,
+                weather,
+                schedule,
+                defaults,
+                sim_config,
+                bldg_ids,
+                overrides,
+            } = inputs;
+            let needs_generated_schedule = schedule.iter().any(Option::is_none);
+            let homes: Vec<BatchHomeInput> = hpxml
+                .into_iter()
+                .zip(weather)
+                .zip(schedule)
+                .zip(bldg_ids)
+                .zip(overrides)
+                .map(
+                    |((((hpxml, weather), schedule), bldg_id), overrides)| BatchHomeInput {
+                        hpxml,
+                        weather,
+                        schedule,
+                        bldg_id,
+                        overrides,
                     },
-                };
-                let inputs = ParsedInputs::from_handles(
-                    hpxml,
-                    Some(schedule),
-                    weather,
-                    Arc::clone(&defaults),
-                    None,
-                )?;
-                Ok(PreparedDwelling { inputs, settings })
-            },
-        )
-        .map_err(to_py_err_display)
-    })
+                )
+                .collect();
+            if let Some(budget) = memory_budget {
+                hares_fleet::fleet::admit_roster_before_io_without_shared(
+                    budget,
+                    homes.len(),
+                    |index| homes[index].bldg_id,
+                )
+                .map_err(BatchBuildError::Fleet)?;
+            }
+
+            let cache = ParsedInputsCache::new();
+            let defaults = resolve_defaults(defaults, enable_zip_voltage, &cache)
+                .map_err(|err| BatchBuildError::Message(err.to_string()))?;
+            let shared_generated: Option<Result<Arc<ParsedSchedule>, HaresError>> =
+                needs_generated_schedule.then(|| {
+                    let settings = DwellingSettings::new(sim_config.clone(), None, 0, None);
+                    let generation = settings.schedule_generation()?;
+                    ParsedSchedule::generate(
+                        generation.start,
+                        generation.duration,
+                        generation.interval,
+                        &defaults.profiles(),
+                    )
+                    .map(Arc::new)
+                });
+
+            let mut options = SteppableFleetOptions::new().with_threads(n_threads);
+            if let Some(budget) = memory_budget {
+                options = options.with_memory_budget(budget);
+            }
+            SteppableFleet::try_from_prepared_with_options_and_shared_cache(
+                &homes,
+                options,
+                |home| home.bldg_id,
+                |home| {
+                    let settings = DwellingSettings::new(
+                        sim_config.clone(),
+                        home.overrides.clone(),
+                        home.bldg_id,
+                        None,
+                    );
+                    let weather = weather_handle(&home.weather, &cache)?;
+                    let hpxml = hpxml_handle(&home.hpxml, &cache)?;
+                    let schedule = match &home.schedule {
+                        Some(schedule) => schedule_handle(schedule, &weather, &cache)?,
+                        None => match shared_generated.as_ref() {
+                            Some(Ok(generated)) => Arc::clone(generated),
+                            Some(Err(err)) => return Err(err.clone()),
+                            None => unreachable!(
+                                "shared_generated is populated whenever any home omits a schedule"
+                            ),
+                        },
+                    };
+                    let inputs = ParsedInputs::from_handles(
+                        hpxml,
+                        Some(schedule),
+                        weather,
+                        Arc::clone(&defaults),
+                        None,
+                    )?;
+                    Ok(PreparedDwelling { inputs, settings })
+                },
+                Some(&cache),
+            )
+            .map_err(BatchBuildError::Fleet)
+        });
+    match built {
+        Ok(fleet) => Ok(fleet),
+        Err(BatchBuildError::Message(message)) => Err(PyValueError::new_err(message)),
+        Err(BatchBuildError::Fleet(err)) => Err(crate::py_fleet::steppable_error_to_py_err(err)),
+    }
 }
 
 /// One home's HPXML handle: a parsed handle is shared as is, a path parses

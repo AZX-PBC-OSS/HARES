@@ -3,6 +3,7 @@
 //! streaming fold over the homes.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::num::NonZeroUsize;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::Path;
@@ -26,14 +27,27 @@ use rayon::prelude::*;
 
 use crate::fold::{
     Alignment, Coverage, FleetFold, FleetReport, FleetResult, FoldRows, HomeClosureTelemetry,
-    HomeFoldAlignment, HomeFoldState, HomeResult, ReducerFeed, homes_batch,
+    HomeFoldAlignment, HomeFoldState, HomeResult, ReducerFeed, fields_retained_bytes,
+    home_result_row_heap_bytes, homes_batch, reduced_table_retained_bytes, run_health_heap_bytes,
+    run_metrics_heap_bytes,
 };
+use crate::memory::{MemoryBudget, MemoryComponent, max_admitted_homes, refuse_memory_budget};
 
 use super::resstock::{
     matches_filter, path_is_readable_weather_file, resolve_weather_path_for_building,
     resstock_sim_config, resstock_weather_year, validate_fleet_building_zone,
 };
-use super::time_grid::{check_time_grid, decide_fold_rows, home_fold_alignment};
+use super::shard::{
+    FleetMergeOptions, FleetMergedResult, FleetShardPlan, FleetShardSpec, FragmentPath,
+};
+use super::sim_budget::{SharedInputObserver, SimulationBudget};
+use super::sink::{
+    ArrowIpcFleetSink, FleetHomeRecord, FleetResultSink, FleetRunSummary, FragmentManifestMetadata,
+};
+use super::time_grid::{
+    check_time_grid, decide_fold_rows, describe_time_grid, home_fold_alignment,
+    resolved_offsets_sorted,
+};
 use super::{
     DwellingBuildError, FLEET_REPORT_NAME, FleetBuildReport, FleetError, HomeStatus, Result,
     cached_fleet_pool, check_physics_profile_homogeneity, home_status,
@@ -51,6 +65,80 @@ type PrePassOutcome = std::result::Result<SiteOffsetResolution, Box<dyn std::any
 pub(super) struct FleetEntry {
     pub(super) config: DwellingConfig,
     pub(super) sample_weight: f64,
+}
+
+/// Options for [`Fleet::simulate_with_options`].
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct FleetSimulateOptions {
+    /// Worker thread count; nonzero values reuse the process-global cached pool
+    /// for that count, while `0` uses the global Rayon pool.
+    pub n_threads: usize,
+    /// Requested homes per streaming chunk; the budgeted path clamps it to
+    /// the maximum homes the memory budget admits.
+    pub chunk_size: NonZeroUsize,
+    /// Optional caller-declared accounted-memory ceiling; `None` keeps the
+    /// unbudgeted streaming path with no new refusal or accounting.
+    pub memory_budget: Option<MemoryBudget>,
+    /// The global home index of the fleet's first entry; `None` is zero.
+    pub home_index_offset: Option<usize>,
+    /// Whether failed homes make the run return [`FleetError::FleetRunFailures`].
+    pub raise_on_failure: bool,
+}
+
+impl Default for FleetSimulateOptions {
+    fn default() -> Self {
+        Self {
+            n_threads: 0,
+            chunk_size: NonZeroUsize::new(64).expect("the default chunk size is non-zero"),
+            memory_budget: None,
+            home_index_offset: None,
+            raise_on_failure: false,
+        }
+    }
+}
+
+impl FleetSimulateOptions {
+    /// Default options: the global Rayon pool, chunk size 64, no budget.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the worker thread count, reusing the cached pool for nonzero values.
+    #[must_use]
+    pub fn with_threads(mut self, n_threads: usize) -> Self {
+        self.n_threads = n_threads;
+        self
+    }
+
+    /// Sets the requested streaming chunk size.
+    #[must_use]
+    pub fn with_chunk_size(mut self, chunk_size: NonZeroUsize) -> Self {
+        self.chunk_size = chunk_size;
+        self
+    }
+
+    /// Sets the accounted-memory budget.
+    #[must_use]
+    pub fn with_memory_budget(mut self, budget: MemoryBudget) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
+
+    /// Sets the global home index of the fleet's first entry.
+    #[must_use]
+    pub fn with_home_index_offset(mut self, offset: usize) -> Self {
+        self.home_index_offset = Some(offset);
+        self
+    }
+
+    /// Sets whether failed homes make the run return [`FleetError::FleetRunFailures`].
+    #[must_use]
+    pub fn with_raise_on_failure(mut self, raise: bool) -> Self {
+        self.raise_on_failure = raise;
+        self
+    }
 }
 
 /// Fleet runner for parallel dwelling simulation.
@@ -379,9 +467,15 @@ impl Fleet {
     /// the rows by the period's start instant and labels them at the
     /// offset, so homes at different site offsets reduce onto the same
     /// reference periods; `LocalClock` aligns the rows by the naive local
-    /// period start the homes share. A fleet with no declared alignment
-    /// keeps the homes' own local calendars and fails when the homes span
-    /// more than one UTC offset.
+    /// period start the homes share. Under `Instant` at a non-`RunPeriod`
+    /// frequency, every resolved home's start must fall on the declared
+    /// offset's step grid and the fleet-wide common window across all
+    /// resolved homes must contain at least one whole reference period;
+    /// common-window failures name the fleet's first resolved reference
+    /// home. `RunPeriod` requires every home to match the reference home's
+    /// whole run window. A fleet with no declared alignment keeps the
+    /// homes' own local calendars and fails when the homes span more than
+    /// one UTC offset.
     #[must_use]
     pub fn with_alignment(mut self, alignment: Alignment) -> Self {
         self.alignment = Some(alignment);
@@ -526,9 +620,12 @@ impl Fleet {
     /// zero (every home failed, degraded, or carried no positive
     /// weight), [`FleetError::AlignmentRequired`] when the
     /// homes span more than one UTC offset and the fleet declares no
-    /// alignment, [`FleetError::HeterogeneousTimeGrid`] when a home
-    /// breaks the declared alignment's time grid, the last two raised in
-    /// the pre-pass before any home runs, and
+    /// alignment, [`FleetError::HeterogeneousTimeGrid`] when the runs do not
+    /// share the declared alignment's time grid (the offending home for a
+    /// duration/resolution, start, step-grid or `RunPeriod` mismatch; the
+    /// fleet's first resolved reference home for an `Instant` non-`RunPeriod`
+    /// fleet-wide common-window failure or checked intersection overflow),
+    /// the last two raised in the pre-pass before any home runs, and
     /// [`FleetError::ExternalWeatherUnsupported`] naming the first premise
     /// configured with `WeatherInput::External`: this batch entry point
     /// runs file-backed horizons and cannot supply the per-step
@@ -540,12 +637,271 @@ impl Fleet {
         n_threads: usize,
         chunk_size: NonZeroUsize,
     ) -> Result<FleetResult> {
+        self.simulate_with_options(
+            report,
+            FleetSimulateOptions::new()
+                .with_threads(n_threads)
+                .with_chunk_size(chunk_size),
+        )
+    }
+
+    /// [`Self::simulate`] with explicit [`FleetSimulateOptions`].
+    ///
+    /// With `memory_budget = None` this is the existing streaming run with
+    /// no new refusal or accounting. With a budget, the effective chunk size
+    /// is clamped to the maximum homes the budget admits at its per-dwelling
+    /// charge; before each chunk the running projection (shared inputs, the
+    /// chunk's live charge, retained results and fold cells) is checked,
+    /// after the chunk's outcomes exist their actual tables and fields are
+    /// checked, every `FleetFold` mutation is checked for cell and enum
+    /// count-vector growth before it happens, and the final Arrow table
+    /// growth is checked before the fold closes. A refusal returns no
+    /// `FleetResult`, emits one structured `tracing::warn!` carrying the
+    /// refusal fields, and leaves pool and fleet state unchanged.
+    ///
+    /// With `raise_on_failure = true` and non-zero covered weight, failed
+    /// homes return [`FleetError::FleetRunFailures`] instead of a result;
+    /// degraded homes are not failures. `home_index_offset` names the global
+    /// index of the fleet's first entry.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::simulate`] plus [`FleetError::MemoryBudgetExceeded`] for a
+    /// budgeted refusal, [`FleetError::FleetRunFailures`] when
+    /// `raise_on_failure` sees a failed home, and
+    /// [`FleetError::InvalidShardPlan`] when a home index overflows.
+    pub fn simulate_with_options(
+        &self,
+        report: &FleetReport,
+        options: FleetSimulateOptions,
+    ) -> Result<FleetResult> {
         self.check_file_backed_weather()?;
-        if n_threads == 0 {
-            return self.simulate_folded(report, chunk_size);
+        let pool = if options.n_threads == 0 {
+            None
+        } else {
+            Some(cached_fleet_pool(options.n_threads)?)
+        };
+        let outcome =
+            self.simulate_into(report, &options, RunKind::Legacy, false, pool.as_deref())?;
+        Ok(outcome
+            .legacy_result
+            .expect("the legacy run carries its FleetResult"))
+    }
+
+    /// Slices the fleet's entries to `spec.home_range()`, preserving the
+    /// declared alignment and progress callback and clearing the full-fleet
+    /// ResStock construction report rather than misattributing it to the
+    /// shard.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::InvalidShardPlan`] when the range is reversed or extends
+    /// past the fleet's entries.
+    pub fn shard(&self, spec: &FleetShardSpec) -> Result<Self> {
+        let range = spec.home_range();
+        if range.start > range.end || range.end > self.entries.len() {
+            return Err(FleetError::InvalidShardPlan {
+                message: format!(
+                    "shard {} range {:?} is outside the fleet's {} home(s)",
+                    spec.shard_index(),
+                    range,
+                    self.entries.len()
+                ),
+            });
         }
-        let pool = cached_fleet_pool(n_threads)?;
-        pool.install(|| self.simulate_folded(report, chunk_size))
+        Ok(Self {
+            entries: self.entries[range.clone()].to_vec(),
+            progress: self.progress.clone(),
+            alignment: self.alignment,
+            build_report: None,
+        })
+    }
+
+    /// Runs the fleet into a streaming [`FleetResultSink`]: each home's
+    /// outcome calls `on_home` once in global home-index order (including
+    /// degraded and failed homes), the fold closes into the shard-local
+    /// aggregate and covered weight delivered once to `on_aggregate`, and
+    /// `finish` completes the sink.
+    ///
+    /// When the fleet's ok weight is zero, the run returns
+    /// [`FleetError::NoCoveredWeightStream`] before `raise_on_failure`,
+    /// skipping `on_aggregate` and `finish`. Otherwise `raise_on_failure`
+    /// returns [`FleetError::FleetRunFailures`] before `on_aggregate` and
+    /// `finish`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::simulate`] plus [`FleetError::NoCoveredWeightStream`],
+    /// [`FleetError::FleetRunFailures`], [`FleetError::FleetSink`] from the
+    /// sink, and [`FleetError::MemoryBudgetExceeded`] for a budgeted refusal.
+    pub fn simulate_to_sink(
+        &self,
+        report: &FleetReport,
+        options: FleetSimulateOptions,
+        sink: &mut dyn FleetResultSink,
+    ) -> Result<FleetRunSummary> {
+        self.check_file_backed_weather()?;
+        let pool = if options.n_threads == 0 {
+            None
+        } else {
+            Some(cached_fleet_pool(options.n_threads)?)
+        };
+        let outcome = self.simulate_into(
+            report,
+            &options,
+            RunKind::Stream { sink },
+            false,
+            pool.as_deref(),
+        )?;
+        sink.finish()?;
+        let result_bytes = sink.accounted_bytes();
+        Ok(FleetRunSummary::new(
+            outcome.homes,
+            outcome.coverage,
+            outcome.ok_count,
+            outcome.degraded_count,
+            outcome.failed_count,
+            outcome.effective_chunk_size,
+            outcome.peak_live_home_results,
+            options.memory_budget,
+            result_bytes,
+        ))
+    }
+
+    /// Runs the fleet and publishes one canonical Arrow IPC fragment in a
+    /// newly created `directory` (failing closed when it already exists).
+    /// This is the built-in Arrow IPC fragment producer; callers that stream
+    /// to their own destination implement [`FleetResultSink`] directly and
+    /// call [`Self::simulate_to_sink`].
+    ///
+    /// `Some(spec)` requires a pre-sliced fleet (`self.len() ==
+    /// spec.home_range().len()`) and a `home_index_offset` of `None` or
+    /// `Some(spec.home_range().start)`; no ambiguous auto-slicing happens
+    /// here. Every run publishes a fragment at zero local weight when
+    /// `raise_on_failure` is false; `raise_on_failure` with failed homes
+    /// returns [`FleetError::FleetRunFailures`] before publication. Multi-shard
+    /// producers defer unmatched-selection validation to the coordinator and
+    /// record their match results in the manifest; unsharded and
+    /// single-shard runs enforce it locally.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::simulate`] plus [`FleetError::InvalidShardPlan`],
+    /// [`FleetError::FleetRunFailures`], [`FleetError::FleetSink`], and
+    /// [`FleetError::MemoryBudgetExceeded`].
+    pub fn simulate_to_fragment(
+        &self,
+        report: &FleetReport,
+        directory: &Path,
+        shard: Option<FleetShardSpec>,
+        options: FleetSimulateOptions,
+    ) -> Result<FleetRunSummary> {
+        let mut effective_options = options;
+        if let Some(spec) = &shard {
+            if self.len() != spec.home_range().len() {
+                return Err(FleetError::InvalidShardPlan {
+                    message: format!(
+                        "shard {} covers {} home(s) ({:?}) but the fleet holds {}: pass a \
+                         pre-sliced fleet with the shard's home count",
+                        spec.shard_index(),
+                        spec.home_range().len(),
+                        spec.home_range(),
+                        self.len()
+                    ),
+                });
+            }
+            if let Some(offset) = effective_options.home_index_offset
+                && offset != spec.home_range().start
+            {
+                return Err(FleetError::InvalidShardPlan {
+                    message: format!(
+                        "shard {} starts at global home {} but home_index_offset is {offset}: \
+                         omit the offset or pass the shard's start",
+                        spec.shard_index(),
+                        spec.home_range().start
+                    ),
+                });
+            }
+            if effective_options.home_index_offset.is_none() {
+                effective_options.home_index_offset = Some(spec.home_range().start);
+            }
+        }
+        self.check_file_backed_weather()?;
+        let pool = if effective_options.n_threads == 0 {
+            None
+        } else {
+            Some(cached_fleet_pool(effective_options.n_threads)?)
+        };
+        let (shard_index, shard_count, first_home, home_count) = match &shard {
+            Some(spec) => (
+                spec.shard_index(),
+                spec.shard_count(),
+                spec.home_range().start,
+                spec.home_range().len(),
+            ),
+            None => (
+                0,
+                1,
+                effective_options.home_index_offset.unwrap_or(0),
+                self.len(),
+            ),
+        };
+        let defer_unmatched = shard_count > 1;
+        let mut sink = ArrowIpcFleetSink::create(directory, shard)?;
+        let outcome = self.simulate_into(
+            report,
+            &effective_options,
+            RunKind::Fragment { sink: &mut sink },
+            defer_unmatched,
+            pool.as_deref(),
+        )?;
+        sink.configure_manifest(FragmentManifestMetadata {
+            report: report.clone(),
+            chunk_size: outcome.effective_chunk_size,
+            declared_alignment: self.alignment,
+            fold_rows: outcome.metadata.fold_rows,
+            time_grid: outcome.metadata.time_grid,
+            resolved_offsets_s: outcome.metadata.resolved_offsets_s,
+            selection_matched_names: outcome.metadata.selection_matched_names,
+            selection_pattern_matched: outcome.metadata.selection_pattern_matched,
+            shard_index,
+            shard_count,
+            first_home,
+            home_count,
+        })?;
+        sink.finish()?;
+        let result_bytes = sink.accounted_bytes();
+        Ok(FleetRunSummary::new(
+            outcome.homes,
+            outcome.coverage,
+            outcome.ok_count,
+            outcome.degraded_count,
+            outcome.failed_count,
+            outcome.effective_chunk_size,
+            outcome.peak_live_home_results,
+            effective_options.memory_budget,
+            result_bytes,
+        ))
+    }
+
+    /// Convenience coordinator merge: builds the balanced contiguous plan
+    /// over this fleet's homes and the fragment count, then delegates to
+    /// [`FleetShardPlan::merge_shards`]. No dwelling config is built or run;
+    /// coordinators that already own a plan call the plan directly.
+    ///
+    /// # Errors
+    ///
+    /// As [`FleetShardPlan::merge_shards`] plus
+    /// [`FleetError::InvalidShardPlan`] when zero fragments are supplied or
+    /// more fragments than homes.
+    pub fn merge_shards(
+        &self,
+        report: &FleetReport,
+        fragments: &[FragmentPath],
+        options: FleetMergeOptions,
+    ) -> Result<FleetMergedResult> {
+        let plan = FleetShardPlan::contiguous(self.len(), fragments.len())?;
+        plan.merge_shards(report, fragments, options)
     }
 
     /// Refuses a fleet carrying any `WeatherInput::External` premise before
@@ -563,11 +919,17 @@ impl Fleet {
         Ok(())
     }
 
-    fn simulate_folded(
+    /// The shared streaming run behind every batch entry point: the legacy
+    /// `FleetResult` collector, a custom sink, and the fragment producer all
+    /// use one prepass, ordered chunk loop, budget enforcement and fold.
+    fn simulate_into(
         &self,
         report: &FleetReport,
-        chunk_size: NonZeroUsize,
-    ) -> Result<FleetResult> {
+        options: &FleetSimulateOptions,
+        mut kind: RunKind<'_>,
+        defer_unmatched: bool,
+        pool: Option<&rayon::ThreadPool>,
+    ) -> Result<CoreOutcome> {
         let _guard = PanicHookGuard::new();
         #[cfg(debug_assertions)]
         #[cfg(feature = "profiling")]
@@ -579,34 +941,37 @@ impl Fleet {
         }
 
         let total = self.entries.len();
+        let home_index_offset = options.home_index_offset.unwrap_or(0);
+        if total > 0 && home_index_offset.checked_add(total - 1).is_none() {
+            return Err(FleetError::InvalidShardPlan {
+                message: format!(
+                    "home_index_offset {home_index_offset} plus {total} home(s) overflows the \
+                     home index"
+                ),
+            });
+        }
+        let chunk_size = options.chunk_size;
+        let memory_budget = options.memory_budget;
+        let is_legacy = matches!(kind, RunKind::Legacy);
         let completed = AtomicUsize::new(0);
         let progress = self.progress.clone();
 
-        // The alignment pre-pass, before any home runs: every home's site
-        // offset, read without parsing a schedule, a defaults tree or a
-        // weather row, and the declared alignment's time-grid check. A
-        // home whose site cannot be resolved declares no offset here; its
-        // run fails for the same cause, the way the selection's per-home
-        // restriction treats a home whose inputs fail to parse.
-        //
-        // The pre-pass runs on the pool's workers over one shared
-        // single-flight cache, so a fleet that shares a site or a weather
-        // header reads it once, not once per home. The cache is pre-pass
-        // scoped: it is dropped before the shared parses and the chunks.
-        let meta_cache = hares_input::SiteMetaCache::new();
-        let home_offsets = self.resolve_site_offsets(|entry| {
-            hares_core::dwelling::site_offset_cached_with_diagnostics(
-                &meta_cache,
-                &entry.config.hpxml,
-                &entry.config.weather,
-                &entry.config.settings.sim_config.site_location,
-            )
-        });
-        drop(meta_cache);
+        let resolve_offsets = || {
+            let meta_cache = hares_input::SiteMetaCache::new();
+            self.resolve_site_offsets(|entry| {
+                hares_core::dwelling::site_offset_cached_with_diagnostics(
+                    &meta_cache,
+                    &entry.config.hpxml,
+                    &entry.config.weather,
+                    &entry.config.settings.sim_config.site_location,
+                )
+            })
+        };
+        let home_offsets = match pool {
+            Some(pool) => pool.install(resolve_offsets),
+            None => resolve_offsets(),
+        };
         let fold_rows = decide_fold_rows(&home_offsets, self.alignment)?;
-        // The alignment and offset the labels carry, at debug: the
-        // declared alignment's, or the single-offset fleet's shared site
-        // offset (B-12's local labels).
         match fold_rows {
             FoldRows::Instant(offset) => tracing::debug!(
                 alignment = "instant",
@@ -626,16 +991,38 @@ impl Fleet {
             self.alignment,
             report.frequency,
         )?;
+        let resolved_offsets_s = resolved_offsets_sorted(&home_offsets);
+        let time_grid = describe_time_grid(&self.entries, &home_offsets, self.alignment)?;
 
-        // The selection's per-home restriction and the unmatched-name
-        // bookkeeping. A catalogue exists only once a home's inputs are
-        // parsed, so a Named or Pattern selection probes each home's
-        // catalogue as the home's chunk comes up; the check runs when the
-        // last home has been built and before its chunk runs.
+        let mut effective_chunk_size = chunk_size;
+        if let Some(budget) = memory_budget {
+            let max_homes_u64 = max_admitted_homes(budget, 0);
+            if max_homes_u64 == 0 {
+                let charge = budget.per_dwelling_bytes();
+                return Err(refuse_memory_budget(
+                    budget,
+                    MemoryComponent::LiveHomes,
+                    0,
+                    charge,
+                    Some(home_index_offset),
+                    self.entries
+                        .first()
+                        .map(|entry| entry.config.settings.bldg_id),
+                    0,
+                    format!(
+                        "the memory budget admits no live home at the {charge} B per-dwelling \
+                         charge after its {} B fixed reserve",
+                        budget.fixed_reserve_bytes()
+                    ),
+                ));
+            }
+            let max_homes = usize::try_from(max_homes_u64).unwrap_or(usize::MAX);
+            effective_chunk_size =
+                NonZeroUsize::new(chunk_size.get().min(max_homes)).expect("min is non-zero");
+        }
+        let mut simulation_budget = memory_budget.map(SimulationBudget::new);
+
         let mut matcher = SelectionMatcher::new(&report.selection);
-
-        // The per-home fold alignments, decided by the declared alignment
-        // and the pre-pass's offsets, before any home runs.
         let home_alignments: Vec<HomeFoldAlignment> = self
             .entries
             .iter()
@@ -646,125 +1033,397 @@ impl Fleet {
             .collect();
 
         let mut fold = FleetFold::new(fold_rows);
-        let mut homes: Vec<HomeResult> = Vec::with_capacity(total);
-        let mut folded_flags: Vec<bool> = Vec::with_capacity(total);
+        if is_legacy && let Some(simulation_budget) = &mut simulation_budget {
+            let row_bytes = u64::try_from(total).unwrap_or(u64::MAX).saturating_mul(
+                u64::try_from(std::mem::size_of::<HomeResult>()).unwrap_or(u64::MAX),
+            );
+            let flag_bytes = u64::try_from(total).unwrap_or(u64::MAX);
+            simulation_budget.add_result_bytes(row_bytes.saturating_add(flag_bytes));
+        }
+        let mut homes: Vec<HomeResult> = Vec::new();
+        let mut folded_flags: Vec<bool> = Vec::new();
+        let mut failures: Vec<String> = Vec::new();
+        if is_legacy && simulation_budget.is_none() {
+            homes.reserve_exact(total);
+            folded_flags.reserve_exact(total);
+        }
         let mut peak_live = 0usize;
         let mut chunk_start = 0usize;
-
-        // The construction's shared parses: one parse per unique input.
-        // The weather and the defaults are the fleet's (the homes share
-        // them), the HPXML and the schedule documents one chunk's.
-        let shared_parses = hares_input::ParsedInputsCache::new();
-
-        for chunk in self.entries.chunks(chunk_size.get()) {
-            let restrictions = matcher.restrictions(chunk, &shared_parses);
-            let is_last_chunk = chunk_start + chunk.len() >= total;
-            if is_last_chunk && let Some(names) = matcher.unmatched() {
-                return Err(FleetError::UnmatchedSelection { names });
-            }
-
-            let mut outcomes: Vec<HomeRun> = chunk
-                .par_iter()
-                .zip(restrictions)
-                .zip(&home_alignments[chunk_start..chunk_start + chunk.len()])
-                .map(|((entry, restriction), alignment)| {
-                    run_home(
-                        entry,
-                        report,
-                        &restriction,
-                        alignment,
-                        &shared_parses,
-                        &ProgressTracker {
-                            callback: progress.as_ref(),
-                            completed: &completed,
-                            total,
-                        },
-                    )
-                })
-                .collect();
-            shared_parses.evict_documents();
-
-            peak_live = peak_live.max(outcomes.len());
-            for (offset, outcome) in outcomes.drain(..).enumerate() {
-                let index = chunk_start + offset;
-                // A degraded home is never a success: it enters neither
-                // the aggregate nor the covered weight, whatever its
-                // reduced table holds.
-                let folds = outcome.status == HomeStatus::Ok && !outcome.table.is_empty();
-                if folds {
-                    fold.fold_home(index, outcome.weight, &outcome.fields, &outcome.table)?;
-                }
-                let status = outcome.status;
-                homes.push(HomeResult {
-                    bldg_id: outcome.bldg_id,
-                    weight: outcome.weight,
-                    reason: match &status {
-                        HomeStatus::Ok => None,
-                        HomeStatus::Degraded(reason) | HomeStatus::Failed(reason) => {
-                            Some(reason.clone())
-                        }
-                    },
-                    status,
-                    steps: outcome.steps,
-                    periods_folded: 0,
-                    metrics: outcome.metrics,
-                    closure: outcome.closure,
-                    health: outcome.health,
-                });
-                folded_flags.push(folds);
-            }
-            chunk_start += chunk.len();
-        }
-
         let mut coverage = Coverage::default();
         let mut ok_count = 0usize;
         let mut degraded_count = 0usize;
         let mut failed_count = 0usize;
-        for home in &homes {
-            coverage.weight_total += home.weight;
-            match home.status {
-                HomeStatus::Ok => {
-                    coverage.weight_ok += home.weight;
-                    ok_count += 1;
-                }
-                HomeStatus::Degraded(_) => {
-                    coverage.weight_degraded += home.weight;
-                    degraded_count += 1;
-                }
-                HomeStatus::Failed(_) => {
-                    coverage.weight_failed += home.weight;
-                    failed_count += 1;
-                }
+
+        let shared_parses = hares_input::ParsedInputsCache::new();
+
+        for chunk in self.entries.chunks(effective_chunk_size.get()) {
+            if let (Some(simulation_budget), Some(sink_bytes)) =
+                (&mut simulation_budget, current_sink_accounted(&kind))
+            {
+                simulation_budget.set_sink_bytes(sink_bytes);
             }
+            let shared_observer = simulation_budget.as_ref().map(SimulationBudget::shared);
+            let restrictions = matcher.restrictions(chunk, &shared_parses, shared_observer);
+            let is_last_chunk = chunk_start + chunk.len() >= total;
+            if is_last_chunk
+                && !defer_unmatched
+                && let Some(names) = matcher.unmatched()
+            {
+                return Err(FleetError::UnmatchedSelection { names });
+            }
+            if let Some(simulation_budget) = &simulation_budget {
+                simulation_budget.check_pre_chunk(
+                    chunk.len(),
+                    home_index_offset.saturating_add(chunk_start),
+                    chunk[0].config.settings.bldg_id,
+                    chunk_start,
+                )?;
+            }
+            if is_legacy && simulation_budget.is_some() && chunk_start == 0 {
+                homes.reserve_exact(total);
+                folded_flags.reserve_exact(total);
+            }
+
+            let run_chunk = || {
+                chunk
+                    .par_iter()
+                    .zip(restrictions)
+                    .zip(&home_alignments[chunk_start..chunk_start + chunk.len()])
+                    .map(|((entry, restriction), alignment)| {
+                        run_home(
+                            entry,
+                            report,
+                            &restriction,
+                            alignment,
+                            &shared_parses,
+                            shared_observer,
+                            &ProgressTracker {
+                                callback: progress.as_ref(),
+                                completed: &completed,
+                                total,
+                            },
+                        )
+                    })
+                    .collect::<Vec<HomeRun>>()
+            };
+            let mut outcomes: Vec<HomeRun> = match pool {
+                Some(pool) => pool.install(run_chunk),
+                None => run_chunk(),
+            };
+            shared_parses.evict_documents();
+
+            let (outcomes_vec_bytes, mut pending_outcomes_bytes) = if simulation_budget.is_some() {
+                let vec_bytes = u64::try_from(outcomes.capacity())
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(
+                        u64::try_from(std::mem::size_of::<HomeRun>()).unwrap_or(u64::MAX),
+                    );
+                let owned = outcomes.iter().fold(0u64, |total, outcome| {
+                    total.saturating_add(outcome.retained_bytes())
+                });
+                (vec_bytes, owned)
+            } else {
+                (0, 0)
+            };
+            if let Some(simulation_budget) = &mut simulation_budget {
+                simulation_budget.check_after_outcomes(
+                    outcomes_vec_bytes.saturating_add(pending_outcomes_bytes),
+                    home_index_offset.saturating_add(chunk_start),
+                    chunk[0].config.settings.bldg_id,
+                    chunk_start,
+                )?;
+            }
+
+            peak_live = peak_live.max(outcomes.len());
+            for (offset, outcome) in outcomes.drain(..).enumerate() {
+                let index = chunk_start + offset;
+                let home_index = home_index_offset
+                    .checked_add(index)
+                    .expect("the offset range was checked above");
+                let outcome_owned_bytes = if simulation_budget.is_some() {
+                    outcome.retained_bytes()
+                } else {
+                    0
+                };
+                let folds = outcome.status == HomeStatus::Ok && !outcome.table.is_empty();
+                if folds {
+                    let projected_growth = match &simulation_budget {
+                        Some(simulation_budget) => {
+                            let growth = fold.projected_growth_bytes(
+                                home_index,
+                                outcome.weight,
+                                &outcome.fields,
+                                &outcome.table,
+                            )?;
+                            simulation_budget.check_fold_growth(
+                                outcomes_vec_bytes.saturating_add(pending_outcomes_bytes),
+                                growth,
+                                home_index,
+                                outcome.bldg_id,
+                                index,
+                            )?;
+                            Some(growth)
+                        }
+                        None => None,
+                    };
+                    fold.fold_home(home_index, outcome.weight, &outcome.fields, &outcome.table)?;
+                    if let (Some(simulation_budget), Some(growth)) =
+                        (&mut simulation_budget, projected_growth)
+                    {
+                        simulation_budget.add_fold_bytes(growth);
+                    }
+                }
+                coverage.weight_total += outcome.weight;
+                match &outcome.status {
+                    HomeStatus::Ok => {
+                        coverage.weight_ok += outcome.weight;
+                        ok_count += 1;
+                    }
+                    HomeStatus::Degraded(_) => {
+                        coverage.weight_degraded += outcome.weight;
+                        degraded_count += 1;
+                    }
+                    HomeStatus::Failed(_) => {
+                        coverage.weight_failed += outcome.weight;
+                        failed_count += 1;
+                    }
+                }
+                match &mut kind {
+                    RunKind::Legacy => {}
+                    RunKind::Stream { sink } | RunKind::Fragment { sink } => {
+                        sink.on_home(FleetHomeRecord {
+                            home_index,
+                            bldg_id: outcome.bldg_id,
+                            weight: outcome.weight,
+                            status: &outcome.status,
+                            steps: outcome.steps,
+                            entered_fold: folds,
+                            metrics: outcome.metrics.as_ref(),
+                            closure: outcome.closure,
+                            health: outcome.health.as_ref(),
+                            fields: &outcome.fields,
+                            table: &outcome.table,
+                        })?;
+                    }
+                }
+                if options.raise_on_failure
+                    && let HomeStatus::Failed(reason) = &outcome.status
+                {
+                    let line_len = 5 + decimal_len_i64(outcome.bldg_id) + 2 + reason.len();
+                    let vector_growth = if failures.len() == failures.capacity() {
+                        u64::try_from(std::mem::size_of::<String>()).unwrap_or(u64::MAX)
+                    } else {
+                        0
+                    };
+                    let growth = u64::try_from(line_len)
+                        .unwrap_or(u64::MAX)
+                        .saturating_add(vector_growth);
+                    if let Some(simulation_budget) = &simulation_budget {
+                        simulation_budget.check_failure_string_growth(
+                            outcomes_vec_bytes.saturating_add(pending_outcomes_bytes),
+                            growth,
+                            home_index,
+                            outcome.bldg_id,
+                            index,
+                        )?;
+                    }
+                    if failures.len() == failures.capacity() {
+                        failures.reserve_exact(1);
+                    }
+                    let mut line = String::with_capacity(line_len);
+                    let _ = write!(&mut line, "home {}: {reason}", outcome.bldg_id);
+                    failures.push(line);
+                    if let Some(simulation_budget) = &mut simulation_budget {
+                        simulation_budget.add_result_bytes(growth);
+                    }
+                }
+                if is_legacy {
+                    let status = outcome.status;
+                    let old_capacity = homes.capacity();
+                    homes.push(HomeResult {
+                        bldg_id: outcome.bldg_id,
+                        weight: outcome.weight,
+                        reason: match &status {
+                            HomeStatus::Ok => None,
+                            HomeStatus::Degraded(reason) | HomeStatus::Failed(reason) => {
+                                Some(reason.clone())
+                            }
+                        },
+                        status,
+                        steps: outcome.steps,
+                        periods_folded: 0,
+                        metrics: outcome.metrics,
+                        closure: outcome.closure,
+                        health: outcome.health,
+                    });
+                    if let Some(simulation_budget) = &mut simulation_budget {
+                        let grown_bytes =
+                            u64::try_from(homes.capacity().saturating_sub(old_capacity))
+                                .unwrap_or(u64::MAX)
+                                .saturating_mul(
+                                    u64::try_from(std::mem::size_of::<HomeResult>())
+                                        .unwrap_or(u64::MAX),
+                                );
+                        simulation_budget.add_result_bytes(grown_bytes);
+                        if let Some(home) = homes.last() {
+                            simulation_budget.add_result_bytes(home_result_row_heap_bytes(home));
+                        }
+                    }
+                    folded_flags.push(folds);
+                }
+                pending_outcomes_bytes = pending_outcomes_bytes.saturating_sub(outcome_owned_bytes);
+            }
+            chunk_start += chunk.len();
         }
 
-        // A fleet whose ok weight is zero has nothing to fold: the
-        // counts per status and the full homes table survive the error.
+        // The in-loop check runs after probing the last chunk. An empty
+        // streaming roster has no last chunk, but its whole-fleet selection
+        // is still unmatched; keep the legacy empty-fleet result unchanged.
+        if total == 0
+            && !is_legacy
+            && !defer_unmatched
+            && let Some(names) = matcher.unmatched()
+        {
+            return Err(FleetError::UnmatchedSelection { names });
+        }
+
+        // The last home is also a chunk boundary. Read the sink before any
+        // zero-weight or failure-raising early return so final retention
+        // cannot bypass the budget.
+        if let (Some(simulation_budget), Some(sink_bytes)) =
+            (&mut simulation_budget, current_sink_accounted(&kind))
+        {
+            simulation_budget.check_sink_bytes(sink_bytes, total)?;
+        }
+
+        let metadata = RunMetadata {
+            fold_rows,
+            resolved_offsets_s,
+            time_grid,
+            selection_matched_names: matcher.matched_names(),
+            selection_pattern_matched: matcher.pattern_matched(),
+        };
+
         if coverage.weight_ok == 0.0 {
-            return Err(FleetError::NoCoveredWeight {
-                ok: ok_count,
-                degraded: degraded_count,
-                failed: failed_count,
-                homes: homes_batch(&homes),
-            });
-        }
-
-        let (aggregate, covered_weight, periods) = fold.finish();
-        for (home, folds) in homes.iter_mut().zip(folded_flags) {
-            if folds {
-                home.periods_folded = periods;
+            match &mut kind {
+                RunKind::Legacy => {
+                    if let Some(simulation_budget) = &simulation_budget {
+                        simulation_budget.check_no_covered_weight(
+                            crate::fold::projected_homes_batch_bytes(&homes),
+                            total,
+                        )?;
+                    }
+                    return Err(FleetError::NoCoveredWeight {
+                        ok: ok_count,
+                        degraded: degraded_count,
+                        failed: failed_count,
+                        homes: homes_batch(&homes),
+                    });
+                }
+                RunKind::Stream { .. } => {
+                    return Err(FleetError::NoCoveredWeightStream {
+                        ok: ok_count,
+                        degraded: degraded_count,
+                        failed: failed_count,
+                    });
+                }
+                RunKind::Fragment { .. } => {}
             }
         }
-        let n_succeeded = ok_count;
 
-        Ok(FleetResult {
-            aggregate,
-            covered_weight,
-            homes,
-            coverage,
-            n_succeeded,
-            peak_live_home_results: peak_live,
-        })
+        if options.raise_on_failure && !failures.is_empty() {
+            return Err(FleetError::FleetRunFailures { failures });
+        }
+
+        let effective_chunk_size = effective_chunk_size.get();
+        match &mut kind {
+            RunKind::Legacy => {
+                if let Some(simulation_budget) = &simulation_budget {
+                    let finish_growth = fold.projected_finish_tables_bytes();
+                    simulation_budget.check_finish(finish_growth, total)?;
+                }
+                let (aggregate, covered_weight, periods) = fold.finish();
+                for (home, folds) in homes.iter_mut().zip(folded_flags) {
+                    if folds {
+                        home.periods_folded = periods;
+                    }
+                }
+                let n_succeeded = ok_count;
+                Ok(CoreOutcome {
+                    homes: total,
+                    coverage,
+                    ok_count,
+                    degraded_count,
+                    failed_count,
+                    effective_chunk_size,
+                    peak_live_home_results: peak_live,
+                    metadata,
+                    legacy_result: Some(FleetResult {
+                        aggregate,
+                        covered_weight,
+                        homes,
+                        coverage,
+                        n_succeeded,
+                        peak_live_home_results: peak_live,
+                        memory_budget,
+                    }),
+                })
+            }
+            RunKind::Stream { sink } => {
+                if let Some(simulation_budget) = &simulation_budget {
+                    let finish_growth = fold.projected_finish_tables_bytes();
+                    simulation_budget.check_finish(finish_growth, total)?;
+                }
+                let (aggregate, covered_weight, _) = fold.finish();
+                sink.on_aggregate(&aggregate, &covered_weight)?;
+                if let Some(simulation_budget) = &mut simulation_budget {
+                    simulation_budget.check_sink_bytes(sink.accounted_bytes(), total)?;
+                }
+                Ok(CoreOutcome {
+                    homes: total,
+                    coverage,
+                    ok_count,
+                    degraded_count,
+                    failed_count,
+                    effective_chunk_size,
+                    peak_live_home_results: peak_live,
+                    metadata,
+                    legacy_result: None,
+                })
+            }
+            RunKind::Fragment { sink } => {
+                let zero_weight = coverage.weight_ok == 0.0;
+                if let Some(simulation_budget) = &simulation_budget {
+                    let finish_growth = if zero_weight {
+                        fold.projected_empty_finish_tables_bytes()
+                    } else {
+                        fold.projected_finish_tables_bytes()
+                    };
+                    simulation_budget.check_finish(finish_growth, total)?;
+                }
+                let (aggregate, covered_weight) = if zero_weight {
+                    fold.finish_empty_schema()
+                } else {
+                    let (aggregate, covered_weight, _) = fold.finish();
+                    (aggregate, covered_weight)
+                };
+                sink.on_aggregate(&aggregate, &covered_weight)?;
+                if let Some(simulation_budget) = &mut simulation_budget {
+                    simulation_budget.check_sink_bytes(sink.accounted_bytes(), total)?;
+                }
+                Ok(CoreOutcome {
+                    homes: total,
+                    coverage,
+                    ok_count,
+                    degraded_count,
+                    failed_count,
+                    effective_chunk_size,
+                    peak_live_home_results: peak_live,
+                    metadata,
+                    legacy_result: None,
+                })
+            }
+        }
     }
 
     /// The alignment pre-pass: resolves every home's site offset on the
@@ -809,6 +1468,53 @@ impl Fleet {
         }
         home_offsets
     }
+}
+
+/// Where the core run's outcomes go: the legacy `FleetResult` collector,
+/// a custom sink, or the Arrow IPC fragment producer.
+enum RunKind<'a> {
+    Legacy,
+    Stream { sink: &'a mut dyn FleetResultSink },
+    Fragment { sink: &'a mut dyn FleetResultSink },
+}
+
+/// The manifest-relevant facts the core run resolves.
+struct RunMetadata {
+    fold_rows: FoldRows,
+    resolved_offsets_s: Vec<i32>,
+    time_grid: Option<super::time_grid::TimeGridSpec>,
+    selection_matched_names: Vec<String>,
+    selection_pattern_matched: bool,
+}
+
+/// The core run's outcome shared by the legacy result and the summaries.
+struct CoreOutcome {
+    homes: usize,
+    coverage: Coverage,
+    ok_count: usize,
+    degraded_count: usize,
+    failed_count: usize,
+    effective_chunk_size: usize,
+    peak_live_home_results: usize,
+    metadata: RunMetadata,
+    legacy_result: Option<FleetResult>,
+}
+
+fn current_sink_accounted(kind: &RunKind<'_>) -> Option<u64> {
+    match kind {
+        RunKind::Legacy => None,
+        RunKind::Stream { sink } | RunKind::Fragment { sink } => Some(sink.accounted_bytes()),
+    }
+}
+
+pub(super) fn decimal_len_i64(value: i64) -> usize {
+    let mut magnitude = value.unsigned_abs();
+    let mut digits = 1usize;
+    while magnitude >= 10 {
+        magnitude /= 10;
+        digits += 1;
+    }
+    digits + usize::from(value < 0)
 }
 
 /// The restricted form of the fleet's selection for one home.
@@ -856,6 +1562,7 @@ impl SelectionMatcher {
         &mut self,
         chunk: &[FleetEntry],
         shared_parses: &hares_input::ParsedInputsCache,
+        shared_observer: Option<&SharedInputObserver>,
     ) -> Vec<Restricted> {
         match &self.selection {
             Selection::Verbosity(verbosity) => chunk
@@ -870,7 +1577,7 @@ impl SelectionMatcher {
                 .collect(),
             Selection::Named(_) | Selection::Pattern(_) => chunk
                 .iter()
-                .map(|entry| self.restrict_entry(entry, shared_parses))
+                .map(|entry| self.restrict_entry(entry, shared_parses, shared_observer))
                 .collect(),
         }
     }
@@ -882,8 +1589,13 @@ impl SelectionMatcher {
         &mut self,
         entry: &FleetEntry,
         shared_parses: &hares_input::ParsedInputsCache,
+        shared_observer: Option<&SharedInputObserver>,
     ) -> Restricted {
-        let dwelling = match build_dwelling(&entry.config, shared_parses) {
+        let dwelling = match build_dwelling_with_shared_observer(
+            &entry.config,
+            shared_parses,
+            shared_observer,
+        ) {
             Ok(dwelling) => dwelling,
             Err(_) => return Restricted::NotApplicable,
         };
@@ -915,6 +1627,30 @@ impl SelectionMatcher {
             // Handled by `restrictions`.
             Selection::Verbosity(_) | Selection::Diagnostics => Restricted::NotApplicable,
         }
+    }
+
+    /// The requested `Named` selection names that matched at least one
+    /// home, sorted and unique.
+    fn matched_names(&self) -> Vec<String> {
+        match &self.selection {
+            Selection::Named(names) => {
+                let mut matched: Vec<String> = names
+                    .iter()
+                    .zip(&self.named_matched)
+                    .filter(|(_, matched)| **matched)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                matched.sort();
+                matched.dedup();
+                matched
+            }
+            Selection::Verbosity(_) | Selection::Pattern(_) | Selection::Diagnostics => Vec::new(),
+        }
+    }
+
+    /// Whether a `Pattern` selection matched at least one home.
+    fn pattern_matched(&self) -> bool {
+        self.pattern_matched
     }
 
     /// The selection names that matched no home's catalogue, after the
@@ -1031,6 +1767,29 @@ struct HomeRun {
     fields: Vec<arrow::datatypes::Field>,
 }
 
+impl HomeRun {
+    /// The owned heap retained by this in-flight outcome beyond its inline
+    /// `HomeRun` slot: its reduced table, field list, status string, and
+    /// nested metric and health allocations.
+    fn retained_bytes(&self) -> u64 {
+        let mut bytes = reduced_table_retained_bytes(&self.table)
+            .saturating_add(fields_retained_bytes(&self.fields, self.fields.capacity()));
+        match &self.status {
+            HomeStatus::Ok => {}
+            HomeStatus::Degraded(reason) | HomeStatus::Failed(reason) => {
+                bytes = bytes.saturating_add(u64::try_from(reason.capacity()).unwrap_or(u64::MAX));
+            }
+        }
+        if let Some(metrics) = &self.metrics {
+            bytes = bytes.saturating_add(run_metrics_heap_bytes(metrics));
+        }
+        if let Some(health) = &self.health {
+            bytes = bytes.saturating_add(run_health_heap_bytes(health));
+        }
+        bytes
+    }
+}
+
 /// Runs one home: its own reports plus the fleet's appended `fleet`
 /// report, whose batches the home's period reducer reduces and drops. A
 /// construction failure, a run error or a panic is that home's `Failed`
@@ -1065,6 +1824,7 @@ fn run_home(
     restriction: &Restricted,
     fold_alignment: &HomeFoldAlignment,
     shared_parses: &hares_input::ParsedInputsCache,
+    shared_observer: Option<&SharedInputObserver>,
     progress: &ProgressTracker<'_>,
 ) -> HomeRun {
     let caught = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -1074,6 +1834,7 @@ fn run_home(
             restriction,
             fold_alignment,
             shared_parses,
+            shared_observer,
             progress,
         )
     }));
@@ -1134,9 +1895,17 @@ fn run_home_inner(
     restriction: &Restricted,
     fold_alignment: &HomeFoldAlignment,
     shared_parses: &hares_input::ParsedInputsCache,
+    shared_observer: Option<&SharedInputObserver>,
     progress: &ProgressTracker<'_>,
 ) -> HomeRun {
-    let run = run_home_body(entry, report, restriction, fold_alignment, shared_parses);
+    let run = run_home_body(
+        entry,
+        report,
+        restriction,
+        fold_alignment,
+        shared_parses,
+        shared_observer,
+    );
     progress.record_one();
     run
 }
@@ -1209,7 +1978,24 @@ fn build_dwelling(
     config: &DwellingConfig,
     shared_parses: &hares_input::ParsedInputsCache,
 ) -> std::result::Result<Dwelling, HaresError> {
+    build_dwelling_with_shared_observer(config, shared_parses, None)
+}
+
+/// Builds one home while recording each persistent input immediately after
+/// its cache admission, so a later parse or build failure cannot hide retained
+/// weather or defaults from the streaming budget.
+fn build_dwelling_with_shared_observer(
+    config: &DwellingConfig,
+    shared_parses: &hares_input::ParsedInputsCache,
+    shared_observer: Option<&SharedInputObserver>,
+) -> std::result::Result<Dwelling, HaresError> {
     let generation = config.settings.schedule_generation()?;
+    if let Some(observer) = shared_observer {
+        let weather = shared_parses.parsed_weather(&config.weather)?;
+        observer.record_weather(&weather);
+        let defaults = shared_parses.parsed_defaults(&config.defaults)?;
+        observer.record_defaults(&defaults);
+    }
     let inputs = shared_parses.parsed_inputs(
         &config.hpxml,
         config.schedule.as_ref(),
@@ -1224,7 +2010,12 @@ fn build_dwelling(
         }
         None => inputs,
     };
-    build_blueprint(inputs, &config.settings)
+    let inputs_for_observer = shared_observer.map(|_| inputs.clone());
+    let result = build_blueprint(inputs, &config.settings);
+    if let (Some(observer), Some(inputs)) = (shared_observer, inputs_for_observer) {
+        observer.record_inputs(&inputs);
+    }
+    result
 }
 
 /// The dwelling one parsed home builds: the frozen blueprint from the shared
@@ -1249,6 +2040,7 @@ fn run_home_body(
     restriction: &Restricted,
     fold_alignment: &HomeFoldAlignment,
     shared_parses: &hares_input::ParsedInputsCache,
+    shared_observer: Option<&SharedInputObserver>,
 ) -> HomeRun {
     let failed = |message: String| HomeRun {
         bldg_id: entry.config.settings.bldg_id,
@@ -1270,10 +2062,11 @@ fn run_home_body(
     }
     let steps = configured_steps(&config.settings.sim_config);
 
-    let mut dwelling = match build_dwelling(&config, shared_parses) {
-        Ok(dwelling) => dwelling,
-        Err(err) => return failed(err.to_string()),
-    };
+    let mut dwelling =
+        match build_dwelling_with_shared_observer(&config, shared_parses, shared_observer) {
+            Ok(dwelling) => dwelling,
+            Err(err) => return failed(err.to_string()),
+        };
     let has_fleet_report = config
         .settings
         .sim_config

@@ -24,7 +24,7 @@ use std::sync::Arc;
 use arrow::array::{Array, Float64Array, TimestampMillisecondArray};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
-use hares_core::{Dwelling, DwellingConfig, RunResult};
+use hares_core::{CheckpointCodec, Dwelling, DwellingConfig, RunResult};
 use hares_equipment::{Equipment, StateTransferPolicy};
 use hares_input::{
     Destination, Frequency, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
@@ -339,17 +339,33 @@ fn continuous_and_resumed(
         hares_core::CHECKPOINT_VERSION,
         "checkpoint schema version"
     );
+    let json_bytes = checkpoint
+        .to_json_bytes()
+        .expect("the original checkpoint serializes");
+    assert_eq!(
+        checkpoint
+            .to_bytes_with_codec(CheckpointCodec::Json)
+            .expect("the JSON codec serializes"),
+        json_bytes,
+        "the JSON codec emits the unchanged legacy JSON bytes"
+    );
+    let frame = checkpoint
+        .to_bytes_with_codec(CheckpointCodec::Postcard)
+        .expect("the binary frame encodes");
+    assert_eq!(
+        hares_core::DwellingCheckpoint::from_bytes_auto(&frame).expect("the binary frame decodes"),
+        checkpoint,
+        "the binary frame round-trips every checkpoint field"
+    );
     let file = checkpoint_path("resume");
-    checkpoint.save(&file).expect("checkpoint writes");
+    checkpoint
+        .save_with_codec(&file, CheckpointCodec::Postcard)
+        .expect("checkpoint writes");
 
     let mut resumed = dwelling();
     let loaded = hares_core::DwellingCheckpoint::load(&file).expect("checkpoint loads");
-    let original_json: serde_json::Value = serde_json::from_slice(
-        &checkpoint
-            .to_json_bytes()
-            .expect("the original checkpoint serializes"),
-    )
-    .expect("the original checkpoint JSON parses");
+    let original_json: serde_json::Value =
+        serde_json::from_slice(&json_bytes).expect("the original checkpoint JSON parses");
     let reloaded_json: serde_json::Value = serde_json::from_slice(
         &loaded
             .to_json_bytes()
@@ -378,7 +394,7 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
     // of another test's load.
     static CHECKPOINT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = CHECKPOINT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    dir.join(format!("{name}-{}-{seq}.json", std::process::id()))
+    dir.join(format!("{name}-{}-{seq}.chkpt", std::process::id()))
 }
 
 /// A canonical JSON digest whose float spellings preserve every finite
@@ -1232,6 +1248,15 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
             .unwrap_or_else(|err| panic!("{kind}: checkpoint JSON encode failed: {err}"));
         let decoded = hares_core::DwellingCheckpoint::deserialize_gated(&json)
             .unwrap_or_else(|err| panic!("{kind}: checkpoint JSON decode failed: {err}"));
+        let frame = checkpoint
+            .to_bytes_with_codec(CheckpointCodec::Postcard)
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint binary encode failed: {err}"));
+        let binary_decoded = hares_core::DwellingCheckpoint::from_bytes_auto(&frame)
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint binary decode failed: {err}"));
+        assert_eq!(
+            binary_decoded, checkpoint,
+            "{kind}: the binary frame round-trips the full Kiva checkpoint"
+        );
         assert_eq!(
             decoded.thermal.ground_domains.len(),
             checkpoint.thermal.ground_domains.len(),
@@ -1277,7 +1302,7 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
 
         let mut resumed = kiva_full_year_dwelling(kind);
         resumed
-            .load_checkpoint(decoded)
+            .load_checkpoint(binary_decoded)
             .unwrap_or_else(|err| panic!("{kind}: checkpoint restore failed: {err}"));
 
         for step in checkpoint_step..(365 * 24) {
@@ -1538,6 +1563,12 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
             .expect("the saved checkpoint encodes as postcard"),
     )
     .expect("the postcard checkpoint decodes");
+    let binary_decoded = hares_core::DwellingCheckpoint::from_bytes_auto(
+        &checkpoint
+            .to_bytes_with_codec(CheckpointCodec::Postcard)
+            .expect("the saved checkpoint encodes as a binary frame"),
+    )
+    .expect("the binary frame decodes");
     assert_eq!(
         json_decoded, checkpoint,
         "the JSON round-trip preserves every checkpoint section"
@@ -1545,6 +1576,10 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
     assert_eq!(
         postcard_decoded, checkpoint,
         "the postcard round-trip preserves every checkpoint section"
+    );
+    assert_eq!(
+        binary_decoded, checkpoint,
+        "the binary frame round-trip preserves every checkpoint section"
     );
 
     let mut restored_json =
@@ -1557,6 +1592,11 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
     restored_postcard
         .load_checkpoint(postcard_decoded)
         .expect("the postcard checkpoint restores");
+    let mut restored_binary =
+        Dwelling::from_toml_config(&path).expect("the binary-restored target builds");
+    restored_binary
+        .load_checkpoint(binary_decoded)
+        .expect("the binary checkpoint restores");
 
     for step in 2..4 {
         let expected = continuous
@@ -1572,6 +1612,7 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
         for (label, restored) in [
             ("json", &mut restored_json),
             ("postcard", &mut restored_postcard),
+            ("binary", &mut restored_binary),
         ] {
             let actual = restored
                 .step()
@@ -1613,7 +1654,11 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
     }
 
     let continuous_result = continuous.finish().expect("continuous finishes");
-    for (label, mut restored) in [("json", restored_json), ("postcard", restored_postcard)] {
+    for (label, mut restored) in [
+        ("json", restored_json),
+        ("postcard", restored_postcard),
+        ("binary", restored_binary),
+    ] {
         let restored_result = restored.finish().expect("restored finishes");
         assert_eq!(
             metrics_digest(&restored_result),

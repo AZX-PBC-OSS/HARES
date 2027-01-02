@@ -215,11 +215,138 @@ pub(super) fn sorted_entries(dir: &Path) -> Result<Vec<std::path::PathBuf>, Defa
     Ok(paths)
 }
 
+fn toml_value_memory_bytes(value: &toml::Value) -> usize {
+    use crate::memory::{add, mul, string_bytes, vec_bytes};
+    let mut bytes = std::mem::size_of::<toml::Value>();
+    match value {
+        toml::Value::String(text) => add(bytes, string_bytes(text)),
+        toml::Value::Array(values) => {
+            bytes = add(bytes, vec_bytes(values));
+            for value in values {
+                bytes = add(bytes, toml_value_memory_bytes(value));
+            }
+            bytes
+        }
+        toml::Value::Table(table) => {
+            bytes = add(
+                bytes,
+                mul(table.len(), std::mem::size_of::<(String, toml::Value)>()),
+            );
+            for (key, value) in table {
+                bytes = add(bytes, string_bytes(key));
+                bytes = add(bytes, toml_value_memory_bytes(value));
+            }
+            bytes
+        }
+        _ => bytes,
+    }
+}
+
+fn equipment_defaults_map_memory_bytes(map: &HashMap<String, EquipmentDefaults>) -> usize {
+    use crate::memory::{add, hash_map_bytes, string_bytes};
+    let mut bytes = std::mem::size_of::<HashMap<String, EquipmentDefaults>>();
+    bytes = add(bytes, hash_map_bytes(map));
+    for (key, defaults) in map {
+        bytes = add(bytes, string_bytes(key));
+        let params = &defaults.params;
+        bytes = add(bytes, hash_map_bytes(params));
+        for (name, value) in params {
+            bytes = add(bytes, string_bytes(name));
+            bytes = add(bytes, toml_value_memory_bytes(value));
+        }
+    }
+    bytes
+}
+
+fn hvac_curve_map_memory_bytes(map: &HashMap<String, HvacCurveSet>) -> usize {
+    use crate::memory::{add, hash_map_bytes, string_bytes, vec_bytes};
+    let mut bytes = std::mem::size_of::<HashMap<String, HvacCurveSet>>();
+    bytes = add(bytes, hash_map_bytes(map));
+    for (key, curves) in map {
+        bytes = add(bytes, string_bytes(key));
+        bytes = add(bytes, std::mem::size_of::<HvacCurveSet>());
+        bytes = add(bytes, vec_bytes(&curves.variants));
+        for variant in &curves.variants {
+            bytes = add(bytes, std::mem::size_of::<HvacCurveVariant>());
+            bytes = add(bytes, string_bytes(&variant.name));
+        }
+    }
+    bytes
+}
+
+fn pv_panel_map_memory_bytes(map: &HashMap<String, PvPanelDefaults>) -> usize {
+    use crate::memory::{add, hash_map_bytes, string_bytes};
+    let mut bytes = std::mem::size_of::<HashMap<String, PvPanelDefaults>>();
+    bytes = add(bytes, hash_map_bytes(map));
+    for (key, panel) in map {
+        bytes = add(bytes, string_bytes(key));
+        bytes = add(bytes, std::mem::size_of::<PvPanelDefaults>());
+        bytes = add(bytes, string_bytes(&panel.name));
+        bytes = add(bytes, string_bytes(&panel.module_type));
+    }
+    bytes
+}
+
 impl DefaultsStore {
     /// Create an empty store (useful for tests without filesystem fixtures).
     #[must_use]
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// A conservative estimate of every byte the loaded defaults store
+    /// retains: its tables, parsed values, index, LUT, and raw input log.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, hash_map_bytes, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, hash_map_bytes(&self.zip_by_equipment));
+        for key in self.zip_by_equipment.keys() {
+            bytes = add(bytes, string_bytes(key));
+        }
+        bytes = add(bytes, hvac_curve_map_memory_bytes(&self.hvac_cooling));
+        bytes = add(bytes, hvac_curve_map_memory_bytes(&self.hvac_heating));
+        bytes = add(bytes, vec_bytes(&self.hvac_multispeed));
+        for row in self.hvac_multispeed.iter() {
+            bytes = add(bytes, std::mem::size_of::<HvacMultispeedParameters>());
+            bytes = add(bytes, string_bytes(&row.hvac_name));
+            bytes = add(bytes, vec_bytes(&row.capacity_ratios));
+            bytes = add(bytes, vec_bytes(&row.airflow_ratios));
+            bytes = add(bytes, vec_bytes(&row.cops));
+            bytes = add(bytes, vec_bytes(&row.shrs));
+        }
+        bytes = add(bytes, self.hvac_multispeed_index.estimated_memory_bytes());
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.battery));
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.envelope));
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.ev));
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.generator));
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.loads));
+        bytes = add(bytes, equipment_defaults_map_memory_bytes(&self.pv));
+        bytes = add(bytes, pv_panel_map_memory_bytes(&self.pv_panel));
+        bytes = add(
+            bytes,
+            equipment_defaults_map_memory_bytes(&self.water_heating),
+        );
+        if let Some(csv) = &self.water_heating_csv {
+            bytes = add(bytes, csv.estimated_memory_bytes());
+        }
+        if let Some(mapping) = &self.ev_mapping {
+            bytes = add(bytes, mapping.estimated_memory_bytes());
+        }
+        if let Some(lut) = &self.envelope_lut {
+            bytes = add(bytes, lut.estimated_memory_bytes());
+        }
+        if let Some(curve) = &self.generator_curve {
+            bytes = add(bytes, std::mem::size_of::<GeneratorEfficiencyCurve>());
+            bytes = add(bytes, vec_bytes(&curve.points));
+        }
+        bytes = add(bytes, vec_bytes(&self.input_log));
+        for (path, content) in &self.input_log {
+            bytes = add(bytes, string_bytes(path));
+            bytes = add(bytes, vec_bytes(content));
+        }
+        bytes
     }
 
     /// A store carrying only the supplied multi-speed rows, for resolver tests

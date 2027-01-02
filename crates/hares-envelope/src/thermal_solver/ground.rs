@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hares_physics::kiva_2d::{
-    FoundationFace, GroundDomain2D, HarmonicWeather, InitializationMode, PreparedAdvance,
-    StepOutcome, WeatherHistory, WeatherHistoryInitialization,
+    FoundationFace, GroundDomain2D, GroundDomainState, HarmonicWeather, InitializationMode,
+    PreparedAdvance, StepOutcome, WeatherHistory, WeatherHistoryInitialization,
 };
 use hares_types::{EnvironmentState, HaresError};
 use nalgebra::{DMatrix, DVector, LU};
@@ -144,6 +144,14 @@ impl Default for GroundSystem {
             counters: KivaGroundCounters::default(),
         }
     }
+}
+
+/// Staged ground-domain restore: the validated state vectors and any
+/// replacement prepared-advance buffer, installed infallibly on commit.
+#[derive(Debug)]
+pub(crate) struct PreparedGroundRestore {
+    states: Vec<GroundDomainState>,
+    prepared_advances: Option<Vec<PreparedAdvance>>,
 }
 
 /// Solver-owned Kiva ground runtime: domains, interface weights, preallocated
@@ -771,48 +779,36 @@ impl GroundSystem {
         Ok(())
     }
 
-    /// Reserve the per-step prepared-token capacity that cloning an empty
-    /// `Vec` drops, so the first advance after a restore does not grow it.
-    pub(crate) fn ensure_restore_scratch_capacities(&mut self) {
-        if self.prepared_advances.capacity() < self.domains.len() {
-            self.prepared_advances
-                .reserve_exact(self.domains.len() - self.prepared_advances.len());
+    /// Stages the ground-domain state and expanded runtime buffers for a
+    /// snapshot already validated by [`Self::validate_snapshot_states`].
+    ///
+    /// All allocations happen here so [`Self::commit_restore`] can install
+    /// the staged state infallibly and without allocating.
+    pub(crate) fn prepare_restore(&self, states: &[GroundDomainSnapshot]) -> PreparedGroundRestore {
+        PreparedGroundRestore {
+            states: states.iter().map(|entry| entry.state.clone()).collect(),
+            prepared_advances: (self.prepared_advances.capacity() < self.domains.len())
+                .then(|| Vec::with_capacity(self.domains.len())),
         }
     }
 
-    /// Restore ground domain states from a snapshot already validated by
-    /// [`Self::validate_snapshot_states`].
-    ///
-    /// The caller (`ThermalSolver::restore_state`) runs full snapshot
-    /// validation, including [`Self::validate_snapshot_states`], before any
-    /// mutation. This keeps the domain count guard so a direct internal
-    /// mismatch cannot be silently truncated by `zip`, and each
-    /// `restore_state_slices` still validates slice lengths and finiteness
-    /// before mutating a domain.
-    pub(crate) fn restore_snapshot_states(
-        &mut self,
-        states: &[GroundDomainSnapshot],
-    ) -> Result<(), String> {
-        if states.len() != self.domains.len() {
-            return Err(format!(
-                "ground_domains length: got {}, expected {}",
-                states.len(),
-                self.domains.len()
-            ));
+    /// Installs the state staged by [`Self::prepare_restore`] without fallible
+    /// work or allocation.
+    pub(crate) fn commit_restore(&mut self, prepared: PreparedGroundRestore) {
+        assert_eq!(
+            prepared.states.len(),
+            self.domains.len(),
+            "ground restore states were validated against this domain list"
+        );
+        if let Some(prepared_advances) = prepared.prepared_advances {
+            self.prepared_advances = prepared_advances;
         }
-        for (domain_idx, (domain, entry)) in self.domains.iter_mut().zip(states.iter()).enumerate()
-        {
-            domain
-                .restore_state_slices(
-                    &entry.state.cell_temperatures_c,
-                    &entry.state.pending_interface_temperatures_c,
-                )
-                .map_err(|err| format!("ground_domains[{domain_idx}]: {err}"))?;
+        for (domain, state) in self.domains.iter_mut().zip(&prepared.states) {
+            domain.restore_validated_state(state);
         }
         self.last_outcomes.fill(StepOutcome {
             net_boundary_energy_j: 0.0,
         });
-        Ok(())
     }
 
     /// Start-of-step interface temperature for a Kiva driver [deg C].

@@ -5506,6 +5506,16 @@ class BuildInfo:
     def rustc(self) -> str: ...
     def __repr__(self) -> str: ...
 
+class ProcessMemory:
+    """The process's resident memory at the time of a measurement."""
+    @property
+    def rss_bytes(self) -> int | None: ...
+    @property
+    def peak_rss_bytes(self) -> int | None: ...
+    @property
+    def source(self) -> str: ...
+    def __repr__(self) -> str: ...
+
 class Provenance:
     """The run's provenance: what produced it."""
     @property
@@ -5754,6 +5764,40 @@ def parse_resstock_csv(
 # Fleet
 # ---------------------------------------------------------------------------
 
+class FleetShardSpec:
+    """One shard's identity and its contiguous slice of the fleet's homes."""
+    @property
+    def shard_index(self) -> int: ...
+    @property
+    def shard_count(self) -> int: ...
+    @property
+    def home_range(self) -> range: ...
+    def __repr__(self) -> str: ...
+
+class FleetShardPlan:
+    """A balanced contiguous partition of a fleet's homes across shards."""
+    @classmethod
+    def contiguous(cls, home_count: int, shard_count: int) -> FleetShardPlan: ...
+    @property
+    def home_count(self) -> int: ...
+    @property
+    def shard_count(self) -> int: ...
+    @property
+    def ranges(self) -> list[FleetShardSpec]: ...
+    def shard_of(self, home_index: int) -> FleetShardSpec | None: ...
+    def merge_shards(
+        self,
+        report: FleetReport,
+        fragments: Sequence[str | Path],
+        *,
+        memory_budget_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
+        raise_on_failure: bool | None = None,
+    ) -> FleetMergedResult:
+        """Deterministically merge the listed fragment directories into the
+        table-level aggregate, covered-weight and homes tables."""
+    def __repr__(self) -> str: ...
+
 class Fleet:
     @classmethod
     def from_buildings(
@@ -5794,15 +5838,72 @@ class Fleet:
         chunk_size: int = 64,
         raise_on_failure: bool | None = ...,
         progress: Callable[[int, int], None] | None = ...,
-    ) -> FleetResult: ...
+        memory_budget_bytes: int | None = None,
+        per_dwelling_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
+    ) -> FleetResult:
+        """Simulate the fleet through the streaming ordered fold.
+
+        The keyword-only memory budget is opt-in: ``memory_budget_bytes`` sets
+        the accounted ceiling, optional ``per_dwelling_bytes`` overrides the
+        calibrated per-dwelling charge, and ``fixed_reserve_bytes`` is explicit
+        headroom excluded from ``accounted_bytes``. Invalid budget kwargs
+        (``bool``, non-int, overflow, non-positive budget or charge, a negative
+        reserve, or an advanced keyword without a budget) raise ``ValueError``
+        before any Rust work. A budgeted run clamps its chunk size to the
+        maximum homes the budget admits and refuses over-budget chunks,
+        in-flight outcomes, fold growth, or final tables with
+        ``HaresSimulationError`` carrying the structured refusal attributes.
+        """
+    def shard(self, spec: FleetShardSpec) -> Fleet:
+        """Slice the fleet to the shard specification, preserving alignment
+        and progress and clearing the full-fleet construction report."""
+    def merge_shards(
+        self,
+        report: FleetReport,
+        fragments: Sequence[str | Path],
+        *,
+        memory_budget_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
+        raise_on_failure: bool | None = None,
+    ) -> FleetMergedResult:
+        """Build the balanced contiguous plan over this fleet's home count and
+        the fragment count, then delegate to ``FleetShardPlan.merge_shards``
+        without building or running any dwelling."""
+    def simulate_to_fragment(
+        self,
+        report: FleetReport,
+        directory: str | Path,
+        *,
+        n_threads: int | None = ...,
+        chunk_size: int = 64,
+        raise_on_failure: bool | None = ...,
+        progress: Callable[[int, int], None] | None = ...,
+        shard_index: int | None = None,
+        shard_count: int | None = None,
+        shard: FleetShardSpec | None = None,
+        home_index_offset: int | None = None,
+        memory_budget_bytes: int | None = None,
+        per_dwelling_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
+    ) -> FleetRunSummary:
+        """Simulate the fleet and publish one canonical Arrow IPC fragment
+        directory: six uncompressed IPC files plus a complete ``manifest.json``
+        written last with the canonical schema digest and per-file SHA-256
+        hashes. ``shard_index`` and ``shard_count`` must be supplied
+        together and cannot be combined with ``shard``; invalid combinations
+        raise ``ValueError`` before any Rust work. A pre-sliced ``shard``
+        fleet must hold exactly the shard's home count."""
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 
 class Alignment:
     """The fleet's declared time alignment: ``instant(offset)`` buckets
     every home on the offset's period boundaries and labels the rows at
-    the offset; ``local_clock()`` aligns the rows by the naive local
-    period start the homes share."""
+    the offset; at non-``Frequency.run_period()`` frequencies all resolved
+    homes must share at least one whole reference period in their
+    fleet-wide common window. ``local_clock()`` aligns the rows by the
+    naive local period start the homes share."""
     @classmethod
     def instant(cls, offset: str) -> Alignment: ...
     @classmethod
@@ -5858,8 +5959,23 @@ class SteppableFleet:
     def from_configs(
         cls,
         configs: list[DwellingConfig],
-        n_threads: int = ...,
-    ) -> SteppableFleet: ...
+        n_threads: int = 0,
+        *,
+        memory_budget_bytes: int | None = None,
+        per_dwelling_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
+    ) -> SteppableFleet:
+        """Build one steppable fleet from dwelling configs.
+
+        The keyword-only memory budget is opt-in: ``memory_budget_bytes``
+        sets the accounted ceiling, optional ``per_dwelling_bytes`` overrides
+        the calibrated per-dwelling charge, and ``fixed_reserve_bytes`` is
+        explicit headroom excluded from ``accounted_bytes``. Invalid budget
+        kwargs (``bool``, non-int, overflow, non-positive budget or charge, a
+        negative reserve, or an advanced keyword without a budget) raise
+        ``ValueError`` before any Rust work. A budget refusal raises
+        ``HaresSimulationError`` carrying the structured refusal attributes.
+        """
     @classmethod
     def from_hpxml_batch(
         cls,
@@ -5883,6 +5999,9 @@ class SteppableFleet:
         defaults: str | ParsedDefaults | None = None,
         bldg_ids: Sequence[int] | None = None,
         overrides: Sequence[dict[str, object] | None] | None = None,
+        memory_budget_bytes: int | None = None,
+        per_dwelling_bytes: int | None = None,
+        fixed_reserve_bytes: int = 0,
     ) -> SteppableFleet:
         """Build one steppable fleet from a batch of HPXML documents.
 
@@ -5918,8 +6037,15 @@ class SteppableFleet:
         ``P = V^2/R`` deep-sag physics remain outside the defaults table.
 
         An empty ``hpxml_paths``, a per-home sequence whose length differs
-        from the batch, an invalid simulation span and a negative
-        ``n_threads`` raise ``ValueError``.
+        from the batch, an invalid simulation span, a negative
+        ``n_threads`` and invalid memory-budget kwargs raise ``ValueError``.
+        """
+    def memory_usage(self) -> FleetMemoryUsage:
+        """The fleet's current accounted memory usage beside a fresh
+        diagnostic ``ProcessMemory`` reading. The resident fleet reports
+        ``live_home_count = homes``, its full-run ``Destination::Memory``
+        recorder projection in ``result_bytes``, and zero fold/checkpoint
+        bytes outside active codec work.
         """
     def observation_plan(self, fields: Sequence[str]) -> FleetObservationPlan:
         """Compile the fleet's shared observation layout for ``fields``: one
@@ -6079,7 +6205,97 @@ class FleetResult:
     @property
     def peak_live_home_results(self) -> int: ...
     @property
+    def memory_usage(self) -> FleetMemoryUsage:
+        """The finished result's accounted memory usage beside a fresh
+        diagnostic ``ProcessMemory`` reading, evaluated on demand.
+
+        ``live_home_count`` and the shared, live, fold and checkpoint
+        components are zero; ``result_bytes`` is the actual retained result.
+        """
+    @property
     def zone_metrics(self) -> dict[int, dict[str, ZoneMetrics]]: ...
+    def __repr__(self) -> str: ...
+
+class FleetRunSummary:
+    """The summary of one ``simulate_to_fragment`` run."""
+    @property
+    def homes(self) -> int: ...
+    @property
+    def coverage(self) -> Coverage: ...
+    @property
+    def n_succeeded(self) -> int: ...
+    @property
+    def n_degraded(self) -> int: ...
+    @property
+    def n_failed(self) -> int: ...
+    @property
+    def effective_chunk_size(self) -> int: ...
+    @property
+    def peak_live_home_results(self) -> int: ...
+    @property
+    def memory_usage(self) -> FleetMemoryUsage:
+        """The finished run's accounted memory usage, captured once at run
+        end: ``live_home_count`` and shared/live/fold/checkpoint components
+        are zero, ``result_bytes`` is the sink's final retained bytes."""
+    def __repr__(self) -> str: ...
+
+class FleetMergedResult:
+    """The table-level outcome of a deterministic coordinator merge."""
+    @property
+    def aggregate(self) -> FleetTable: ...
+    @property
+    def covered_weight(self) -> FleetTable: ...
+    @property
+    def homes(self) -> FleetTable: ...
+    @property
+    def coverage(self) -> Coverage: ...
+    @property
+    def n_succeeded(self) -> int: ...
+    @property
+    def n_degraded(self) -> int: ...
+    @property
+    def n_failed(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+class FleetMemoryUsage:
+    """Accounted memory usage for a resident fleet or finished batch result,
+    beside a diagnostic ``ProcessMemory`` reading.
+
+    ``accounted_bytes`` is the saturating sum of ``shared_input_bytes``,
+    ``live_home_bytes``, ``fold_bytes``, ``result_bytes`` and
+    ``checkpoint_bytes`` and excludes ``fixed_reserve_bytes``. Every
+    admission test compares ``accounted_bytes + fixed_reserve_bytes`` with
+    ``budget_bytes``. The per-dwelling charge is a calibrated planning
+    ceiling, not a live RSS reading; ``process_memory`` is diagnostic only
+    and never participates in admission.
+    """
+
+    @property
+    def homes(self) -> int: ...
+    @property
+    def live_home_count(self) -> int: ...
+    @property
+    def per_dwelling_charge_bytes(self) -> int: ...
+    @property
+    def shared_input_bytes(self) -> int: ...
+    @property
+    def live_home_bytes(self) -> int: ...
+    @property
+    def fold_bytes(self) -> int: ...
+    @property
+    def result_bytes(self) -> int: ...
+    @property
+    def checkpoint_bytes(self) -> int: ...
+    @property
+    def accounted_bytes(self) -> int: ...
+    @property
+    def fixed_reserve_bytes(self) -> int: ...
+    @property
+    def budget_bytes(self) -> int | None: ...
+    @property
+    def has_unestimated_shared(self) -> bool: ...
+    @property
+    def process_memory(self) -> ProcessMemory: ...
     def __repr__(self) -> str: ...
 
 # ---------------------------------------------------------------------------
@@ -6096,7 +6312,36 @@ class HaresEquipmentError(ValueError):
     """Raised when an equipment operation is invalid."""
 
 class HaresSimulationError(RuntimeError):
-    """Raised when a simulation cannot proceed."""
+    """Raised when a simulation cannot proceed.
+
+    Variant-specific attributes are attached dynamically and are present only
+    on the corresponding failure; each is mutable on the raised instance:
+
+    * A fleet memory-budget refusal carries ``component``
+      (``"shared_inputs"``, ``"live_homes"``, ``"fold_cells"``, ``"results"``,
+      or ``"checkpoint"``), ``budget_bytes``, ``accounted_bytes``,
+      ``attempted_bytes`` (``18446744073709551615`` when unestimable shared
+      input memory refuses), ``fixed_reserve_bytes``, ``home_index``,
+      ``bldg_id``, and ``homes_admitted``.
+    * ``NoCoveredWeightStream`` carries ``ok``, ``degraded``, and ``failed``.
+    * ``FleetRunFailures`` carries ``failures`` (``list[str]``).
+    * The legacy ``NoCoveredWeight`` fleet-simulation error carries the
+      diagnostic ``homes`` polars ``DataFrame``.
+    """
+
+    component: str | None
+    budget_bytes: int | None
+    accounted_bytes: int | None
+    attempted_bytes: int | None
+    fixed_reserve_bytes: int | None
+    home_index: int | None
+    bldg_id: int | None
+    homes_admitted: int | None
+    ok: int | None
+    degraded: int | None
+    failed: int | None
+    failures: list[str] | None
+    homes: pl.DataFrame | None
 
 class HaresHealthPolicyError(HaresSimulationError):
     """Raised when a counted health event crosses the run's health policy
@@ -6691,13 +6936,19 @@ class Dwelling:
     def reseed(self, seed: int) -> None: ...
     def observation_plan(self, fields: list[str]) -> ObservationPlan: ...
     def observe_into(self, plan: ObservationPlan, out: Buffer) -> None: ...
-    def save_state(self) -> bytes: ...
+    def save_state(
+        self, *, format: Literal["json", "binary"] = "json"
+    ) -> bytes: ...
     def load_state(self, state: bytes) -> None: ...
     def save_runtime_state(self) -> bytes: ...
     def load_state_with_runtime(self, state: bytes, runtime_state: bytes) -> None: ...
-    def snapshot_state(self) -> bytes: ...
+    def snapshot_state(
+        self, *, format: Literal["json", "binary"] = "json"
+    ) -> bytes: ...
     def restore_state(self, state: bytes, seed: int | None = None) -> None: ...
-    def save_checkpoint(self) -> bytes: ...
+    def save_checkpoint(
+        self, *, format: Literal["json", "binary"] = "json"
+    ) -> bytes: ...
     def restore_building_state(self, state: bytes) -> None: ...
     def set_solar_override(
         self,
@@ -7047,6 +7298,11 @@ def metrics_from_table(
 # build_info: the extension build's compile-time identity, the record
 # every run's Provenance.build carries.
 def build_info() -> BuildInfo: ...
+
+# process_memory_usage: a diagnostic snapshot of the current process's
+# resident memory (VmRSS/VmHWM on Linux, unavailable elsewhere). Never part of
+# admission, budgets, or per-step accounting.
+def process_memory_usage() -> ProcessMemory: ...
 
 # defaults_dir: the packaged defaults directory, the `defaults` tree the
 # installed `hares` package carries, resolved from the installed package's

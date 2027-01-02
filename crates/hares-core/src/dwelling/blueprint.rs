@@ -1039,6 +1039,30 @@ impl DwellingBlueprint {
         Arc::clone(&self.resampled_schedule)
     }
 
+    /// A conservative estimate of the shared byte footprint this blueprint
+    /// holds: its parsed-input handles (HPXML, weather with any forcing
+    /// caches, schedule, defaults), its resampled weather grid, its resampled
+    /// schedule, optional zone manifest, and cloned input records. Arithmetic
+    /// saturates at `usize::MAX`; the estimate is diagnostic input for memory accounting,
+    /// not a live RSS reading.
+    #[must_use]
+    pub fn estimated_shared_memory_bytes(&self) -> usize {
+        let mut bytes = self.inputs.estimated_memory_bytes();
+        bytes = bytes.saturating_add(
+            self.resampled_weather
+                .as_ref()
+                .map_or(0, |grid| grid.estimated_memory_bytes()),
+        );
+        bytes = bytes.saturating_add(self.resampled_schedule.estimated_memory_bytes());
+        if let Some(manifest) = &self.zone_manifest {
+            bytes = bytes.saturating_add(manifest.estimated_memory_bytes());
+        }
+        if let Some(records) = &self.input_records {
+            bytes = bytes.saturating_add(records.estimated_memory_bytes());
+        }
+        bytes
+    }
+
     /// Build the dwelling from this blueprint: the rng is cloned, the
     /// equipment specs are cloned, the parsed inputs are shared.
     ///
@@ -3322,6 +3346,55 @@ mod tests {
             generated_schedule_tail(rule, start, duration, time_res, true),
             Duration::seconds(expected),
             "the scan must not continue through March 31 after the skipped day"
+        );
+    }
+
+    #[test]
+    fn blueprint_shared_memory_estimator_includes_inputs_and_resampled_handles() {
+        let blueprint = builder().freeze().expect("the blueprint freezes");
+        let inputs = blueprint.inputs().estimated_memory_bytes();
+        let total = blueprint.estimated_shared_memory_bytes();
+        assert!(inputs > 0);
+        assert!(total > inputs);
+        assert!(blueprint.resampled_schedule().estimated_memory_bytes() > 0);
+        if let Some(weather) = blueprint.resampled_weather() {
+            assert!(weather.estimated_memory_bytes() > 0);
+        }
+    }
+
+    #[test]
+    fn blueprint_shared_memory_estimator_counts_cloned_input_record_paths() {
+        let blueprint = builder().freeze().expect("the blueprint freezes");
+        let records = blueprint
+            .input_records()
+            .expect("config inputs carry records");
+        let cloned_path_bytes = [&records.hpxml, &records.weather]
+            .into_iter()
+            .chain(records.schedule.as_ref())
+            .map(|record| match &record.source {
+                hares_input::InputRecordSource::Path(path) => path.as_os_str().len(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        assert!(cloned_path_bytes > 0);
+        let without_cloned_records = blueprint
+            .inputs()
+            .estimated_memory_bytes()
+            .saturating_add(
+                blueprint
+                    .resampled_weather()
+                    .map_or(0, |weather| weather.estimated_memory_bytes()),
+            )
+            .saturating_add(blueprint.resampled_schedule().estimated_memory_bytes())
+            .saturating_add(
+                blueprint
+                    .zone_manifest()
+                    .map_or(0, |manifest| manifest.estimated_memory_bytes()),
+            );
+
+        assert!(
+            blueprint.estimated_shared_memory_bytes() >= without_cloned_records + cloned_path_bytes,
+            "the blueprint's separately cloned record paths must be counted"
         );
     }
 }

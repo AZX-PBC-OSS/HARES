@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use arrow::array::{Array, Float64Array, RecordBatch};
 use arrow::compute::concat_batches;
 use chrono::{Duration, FixedOffset, TimeZone};
-use hares_core::{Dwelling, DwellingCheckpoint, DwellingConfig, SimulationConfig};
+use hares_core::{CheckpointCodec, Dwelling, DwellingCheckpoint, DwellingConfig, SimulationConfig};
 use hares_equipment::EvConfig;
 use hares_equipment::battery::Battery;
 use hares_equipment::config::ConfigValue;
@@ -1484,12 +1484,19 @@ fn assert_resume_equals_continuous(
     }
     let checkpoint = interrupted.save_checkpoint().expect("save checkpoint");
     at_checkpoint(&interrupted, &checkpoint);
+    let frame = checkpoint
+        .to_bytes_with_codec(CheckpointCodec::Postcard)
+        .expect("encode the checkpoint binary frame");
+    let decoded =
+        DwellingCheckpoint::from_bytes_auto(&frame).expect("decode the checkpoint binary frame");
+    assert_eq!(
+        decoded, checkpoint,
+        "the binary frame round-trips the checkpoint"
+    );
 
     let mut resumed =
         Dwelling::from_config(resumable_dwelling_config(case)).expect("build resumed dwelling");
-    resumed
-        .load_checkpoint(checkpoint)
-        .expect("load checkpoint");
+    resumed.load_checkpoint(decoded).expect("load checkpoint");
     resumed.simulate().expect("resumed run");
     let resumed_frame = recorded_frame(&resumed);
 

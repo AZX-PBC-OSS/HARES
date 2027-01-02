@@ -30,6 +30,8 @@
 //! report, and the witness asserts only state equality.
 
 mod common;
+#[path = "fleet_restore_timing.rs"]
+mod fleet_restore_timing;
 
 use std::path::Path;
 use std::time::Duration;
@@ -297,6 +299,10 @@ fn run_representation_once(repr: Representation, homes: usize) {
 }
 
 fn bench_fleet_snapshot(c: &mut Criterion) {
+    if fleet_restore_timing::restore_timing_requested() {
+        fleet_restore_timing::run_restore_timing_once();
+        return;
+    }
     if one_shot_requested() {
         run_snapshot_once();
         return;

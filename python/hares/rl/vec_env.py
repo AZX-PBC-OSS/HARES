@@ -270,7 +270,9 @@ class VecDwellingGymEnv(_VectorEnvBase):
         for dwelling in self._dwellings:
             dwelling.initialize()
 
-        self._initial_snapshots = [bytes(dwelling.save_state()) for dwelling in self._dwellings]
+        self._initial_snapshots = [
+            bytes(dwelling.save_state(format="binary")) for dwelling in self._dwellings
+        ]
         self.num_envs = len(self._dwellings)
         # The two lifecycle arguments: `auto_reset` resets an env whose
         # episode ended alone at the step's end (see step()), and

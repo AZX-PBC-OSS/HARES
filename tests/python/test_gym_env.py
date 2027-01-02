@@ -2561,7 +2561,7 @@ def test_vec_gym_time_res_s_none_fallback_warning():
         def initialize(self) -> None:
             pass
 
-        def save_state(self) -> bytes:
+        def save_state(self, *, format: str = "json") -> bytes:
             return b"{}"
 
     dwellings: list = [_DwellingLike() for _ in range(2)]
@@ -3008,6 +3008,26 @@ def test_snapshot_state_rejects_a_foreign_checkpoint_version():
     tampered = _json.dumps(blob).encode()
     with pytest.raises(Exception, match="version mismatch"):
         dwelling.restore_state(tampered)
+
+
+def test_rl_environments_capture_initial_snapshots_as_binary_frames():
+    """The single and vector episode environments capture their initial
+    reset snapshots in the framed binary checkpoint format, while the
+    dwelling checkpoint API itself still defaults to JSON."""
+    env = _make_env()
+    assert env._initial_snapshot.startswith(b"HARESDC\0")
+    vec_env = VecDwellingGymEnv(
+        dwellings=[_make_dwelling(seed=0), _make_dwelling(seed=1)],
+        observation_fields=_OBS_FIELDS,
+        action_space_config=_ACTION_CONFIG,
+        reward_fn=lambda ctx: -ctx["total_power_w"],
+        episode_length=timedelta(minutes=5),
+    )
+    assert vec_env._initial_snapshots
+    assert all(
+        snapshot.startswith(b"HARESDC\0") for snapshot in vec_env._initial_snapshots
+    )
+    assert env._dwelling.save_checkpoint().startswith(b"{")
 
 
 def test_masked_auto_reset_resets_the_ended_env_alone():

@@ -1,14 +1,17 @@
 //! Python bindings for fleet simulation.
 
 use std::collections::HashMap;
-use std::num::NonZeroUsize;
-use std::path::Path;
+use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use arrow::record_batch::RecordBatch;
 use hares_fleet::{
-    BatchOutput, BatchStepScratch, Coverage, Fleet, FleetBatchFailure, FleetReport, FleetResult,
+    BatchOutput, BatchStepScratch, Coverage, Fleet, FleetBatchFailure, FleetMemoryUsage,
+    FleetMergeOptions, FleetMergedResult, FleetReport, FleetResult, FleetRunSummary,
+    FleetShardPlan, FleetShardSpec, FleetSimulateOptions, FragmentPath, MemoryBudget,
+    SteppableFleetOptions,
 };
 use hares_input::ResStockVersion as IoResStockVersion;
 use pyo3::Python;
@@ -16,7 +19,7 @@ use pyo3::exceptions::{PyIndexError, PyOverflowError, PyRuntimeError, PyValueErr
 use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::pybacked::PyBackedBytes;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyType};
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyInt, PyList, PyRange, PyType};
 use pyo3_arrow::PyTable;
 use tracing::warn;
 
@@ -144,6 +147,344 @@ impl PyCoverage {
         format!(
             "Coverage(weight_total={}, weight_ok={}, weight_degraded={}, weight_failed={})",
             self.0.weight_total, self.0.weight_ok, self.0.weight_degraded, self.0.weight_failed,
+        )
+    }
+}
+
+/// A fleet's accounted memory usage and optional diagnostic process reading.
+#[pyclass(frozen, name = "FleetMemoryUsage")]
+#[derive(Debug, Clone, Copy)]
+pub struct PyFleetMemoryUsage(pub FleetMemoryUsage);
+
+#[pymethods]
+impl PyFleetMemoryUsage {
+    #[getter]
+    fn homes(&self) -> usize {
+        self.0.homes
+    }
+
+    #[getter]
+    fn live_home_count(&self) -> usize {
+        self.0.live_home_count
+    }
+
+    #[getter]
+    fn per_dwelling_charge_bytes(&self) -> u64 {
+        self.0.per_dwelling_charge_bytes
+    }
+
+    #[getter]
+    fn shared_input_bytes(&self) -> u64 {
+        self.0.shared_input_bytes
+    }
+
+    #[getter]
+    fn live_home_bytes(&self) -> u64 {
+        self.0.live_home_bytes
+    }
+
+    #[getter]
+    fn fold_bytes(&self) -> u64 {
+        self.0.fold_bytes
+    }
+
+    #[getter]
+    fn result_bytes(&self) -> u64 {
+        self.0.result_bytes
+    }
+
+    #[getter]
+    fn checkpoint_bytes(&self) -> u64 {
+        self.0.checkpoint_bytes
+    }
+
+    #[getter]
+    fn accounted_bytes(&self) -> u64 {
+        self.0.accounted_bytes
+    }
+
+    #[getter]
+    fn fixed_reserve_bytes(&self) -> u64 {
+        self.0.fixed_reserve_bytes
+    }
+
+    #[getter]
+    fn budget_bytes(&self) -> Option<u64> {
+        self.0.budget_bytes
+    }
+
+    #[getter]
+    fn has_unestimated_shared(&self) -> bool {
+        self.0.has_unestimated_shared
+    }
+
+    #[getter]
+    fn process_memory(&self) -> crate::py_memory::PyProcessMemory {
+        crate::py_memory::PyProcessMemory::from_inner(self.0.process_memory)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetMemoryUsage(homes={}, accounted_bytes={}, budget_bytes={:?}, \
+             fixed_reserve_bytes={}, has_unestimated_shared={})",
+            self.0.homes,
+            self.0.accounted_bytes,
+            self.0.budget_bytes,
+            self.0.fixed_reserve_bytes,
+            self.0.has_unestimated_shared,
+        )
+    }
+}
+
+/// One shard's identity and contiguous slice of a fleet's homes.
+#[pyclass(frozen, name = "FleetShardSpec")]
+#[derive(Debug, Clone)]
+pub struct PyFleetShardSpec(pub FleetShardSpec);
+
+#[pymethods]
+impl PyFleetShardSpec {
+    /// The shard's zero-based position in the plan.
+    #[getter]
+    pub fn shard_index(&self) -> usize {
+        self.0.shard_index()
+    }
+
+    /// The number of shards in the plan.
+    #[getter]
+    pub fn shard_count(&self) -> usize {
+        self.0.shard_count()
+    }
+
+    /// The shard's half-open range of global home indices.
+    #[getter]
+    pub fn home_range<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyRange>> {
+        let start = isize::try_from(self.0.home_range().start)
+            .map_err(|_| PyValueError::new_err("home_range start is out of range"))?;
+        let stop = isize::try_from(self.0.home_range().end)
+            .map_err(|_| PyValueError::new_err("home_range stop is out of range"))?;
+        PyRange::new(py, start, stop)
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetShardSpec(shard_index={}, shard_count={}, home_range={:?})",
+            self.0.shard_index(),
+            self.0.shard_count(),
+            self.0.home_range()
+        )
+    }
+}
+
+/// A balanced contiguous partition of a fleet's homes across shards.
+#[pyclass(frozen, name = "FleetShardPlan")]
+#[derive(Debug, Clone)]
+pub struct PyFleetShardPlan(pub FleetShardPlan);
+
+#[pymethods]
+impl PyFleetShardPlan {
+    /// Builds a balanced contiguous plan over `home_count` homes.
+    #[classmethod]
+    #[pyo3(signature = (home_count, shard_count))]
+    pub fn contiguous(
+        _cls: &Bound<'_, PyType>,
+        home_count: &Bound<'_, PyAny>,
+        shard_count: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let home_count = extract_nonneg_usize(home_count, "home_count")?;
+        let shard_count = extract_nonneg_usize(shard_count, "shard_count")?;
+        FleetShardPlan::contiguous(home_count, shard_count)
+            .map(Self)
+            .map_err(|err| PyValueError::new_err(err.to_string()))
+    }
+
+    /// The number of homes the plan covers.
+    #[getter]
+    pub fn home_count(&self) -> usize {
+        self.0.home_count()
+    }
+
+    /// The number of shards in the plan.
+    #[getter]
+    pub fn shard_count(&self) -> usize {
+        self.0.shard_count()
+    }
+
+    /// Every shard specification in shard order.
+    #[getter]
+    pub fn ranges(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+        let list = PyList::empty(py);
+        for spec in self.0.ranges() {
+            list.append(Py::new(py, PyFleetShardSpec(spec.clone()))?)?;
+        }
+        Ok(list.unbind())
+    }
+
+    /// The shard containing `home_index`, or `None` past the last home.
+    #[pyo3(signature = (home_index))]
+    pub fn shard_of(&self, home_index: &Bound<'_, PyAny>) -> PyResult<Option<PyFleetShardSpec>> {
+        let index = extract_nonneg_usize(home_index, "home_index")?;
+        Ok(self.0.shard_of(index).cloned().map(PyFleetShardSpec))
+    }
+
+    /// Deterministically merge the listed fragment directories into the
+    /// table-level aggregate, covered-weight and homes tables.
+    #[pyo3(signature = (report, fragments, *, memory_budget_bytes=None, fixed_reserve_bytes = 0, raise_on_failure=None))]
+    pub fn merge_shards(
+        &self,
+        py: Python<'_>,
+        report: &PyFleetReport,
+        fragments: Vec<PathBuf>,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
+        raise_on_failure: Option<bool>,
+    ) -> PyResult<PyFleetMergedResult> {
+        let options =
+            parse_merge_options(memory_budget_bytes, fixed_reserve_bytes, raise_on_failure)?;
+        let fragments: Vec<FragmentPath> = fragments.into_iter().map(FragmentPath).collect();
+        let result = py.detach(|| self.0.merge_shards(&report.0, &fragments, options));
+        match result {
+            Ok(result) => Ok(PyFleetMergedResult(result)),
+            Err(err) => Err(fleet_error_to_py_err(py, err)?),
+        }
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetShardPlan(home_count={}, shard_count={})",
+            self.0.home_count(),
+            self.0.shard_count()
+        )
+    }
+}
+
+/// The summary of one `simulate_to_fragment` run.
+#[pyclass(frozen, name = "FleetRunSummary")]
+#[derive(Debug, Clone)]
+pub struct PyFleetRunSummary(pub FleetRunSummary);
+
+#[pymethods]
+impl PyFleetRunSummary {
+    #[getter]
+    pub fn homes(&self) -> usize {
+        self.0.homes
+    }
+
+    #[getter]
+    pub fn coverage(&self) -> PyCoverage {
+        PyCoverage(self.0.coverage)
+    }
+
+    #[getter]
+    pub fn n_succeeded(&self) -> usize {
+        self.0.n_succeeded
+    }
+
+    #[getter]
+    pub fn n_degraded(&self) -> usize {
+        self.0.n_degraded
+    }
+
+    #[getter]
+    pub fn n_failed(&self) -> usize {
+        self.0.n_failed
+    }
+
+    #[getter]
+    pub fn effective_chunk_size(&self) -> usize {
+        self.0.effective_chunk_size
+    }
+
+    #[getter]
+    pub fn peak_live_home_results(&self) -> usize {
+        self.0.peak_live_home_results
+    }
+
+    #[getter]
+    pub fn memory_usage(&self) -> PyFleetMemoryUsage {
+        PyFleetMemoryUsage(self.0.memory_usage)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetRunSummary(homes={}, n_succeeded={}, n_degraded={}, n_failed={}, \
+             effective_chunk_size={})",
+            self.0.homes,
+            self.0.n_succeeded,
+            self.0.n_degraded,
+            self.0.n_failed,
+            self.0.effective_chunk_size
+        )
+    }
+}
+
+/// The table-level outcome of a deterministic coordinator merge.
+#[pyclass(frozen, name = "FleetMergedResult")]
+#[derive(Debug, Clone)]
+pub struct PyFleetMergedResult(pub FleetMergedResult);
+
+#[pymethods]
+impl PyFleetMergedResult {
+    /// The weighted fleet timeseries recomputed from the fragments.
+    #[getter]
+    pub fn aggregate(&self) -> PyFleetTable {
+        PyFleetTable {
+            batch: self.0.aggregate.clone(),
+        }
+    }
+
+    /// The weight behind each aggregate cell.
+    #[getter]
+    pub fn covered_weight(&self) -> PyFleetTable {
+        PyFleetTable {
+            batch: self.0.covered_weight.clone(),
+        }
+    }
+
+    /// One row per home in global home-index order, matching the legacy homes table.
+    #[getter]
+    pub fn homes(&self) -> PyFleetTable {
+        PyFleetTable {
+            batch: self.0.homes.clone(),
+        }
+    }
+
+    #[getter]
+    pub fn coverage(&self) -> PyCoverage {
+        PyCoverage(self.0.coverage)
+    }
+
+    #[getter]
+    pub fn n_succeeded(&self) -> usize {
+        self.0.n_succeeded
+    }
+
+    #[getter]
+    pub fn n_degraded(&self) -> usize {
+        self.0.n_degraded
+    }
+
+    #[getter]
+    pub fn n_failed(&self) -> usize {
+        self.0.n_failed
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "FleetMergedResult(aggregate_rows={}, homes={}, n_succeeded={}, n_degraded={}, \
+             n_failed={})",
+            self.0.aggregate.num_rows(),
+            self.0.homes.num_rows(),
+            self.0.n_succeeded,
+            self.0.n_degraded,
+            self.0.n_failed,
         )
     }
 }
@@ -303,7 +644,8 @@ impl PyFleet {
     /// finished chunk's homes fold into the running aggregate one at a
     /// time in entry order before the next chunk starts. The global fold
     /// order is the entry order for every chunk size and thread count.
-    #[pyo3(signature = (report, *, n_threads=None, chunk_size=64, raise_on_failure=None, progress=None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (report, *, n_threads=None, chunk_size=64, raise_on_failure=None, progress=None, memory_budget_bytes=None, per_dwelling_bytes=None, fixed_reserve_bytes = 0))]
     pub fn simulate(
         &self,
         py: Python<'_>,
@@ -312,11 +654,26 @@ impl PyFleet {
         chunk_size: usize,
         raise_on_failure: Option<bool>,
         progress: Option<&Bound<'_, PyAny>>,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        per_dwelling_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
     ) -> PyResult<PyFleetResult> {
         let thread_count = normalize_thread_count(n_threads)?;
         let chunk = NonZeroUsize::new(chunk_size)
             .ok_or_else(|| PyValueError::new_err("chunk_size must be at least 1"))?;
+        let memory_budget = parse_memory_budget_kwargs(
+            memory_budget_bytes,
+            per_dwelling_bytes,
+            fixed_reserve_bytes,
+        )?;
         let raise_on_failure = raise_on_failure.unwrap_or(false);
+        let mut options = FleetSimulateOptions::new()
+            .with_threads(thread_count)
+            .with_chunk_size(chunk)
+            .with_raise_on_failure(raise_on_failure);
+        if let Some(budget) = memory_budget {
+            options = options.with_memory_budget(budget);
+        }
 
         let result = if let Some(callback) = progress {
             // PyO3 `#[pymethods]` require `&self`, but `Fleet::set_progress` mutates
@@ -331,9 +688,9 @@ impl PyFleet {
                     }
                 });
             });
-            py.detach(|| fleet_clone.simulate(&report.0, thread_count, chunk))
+            py.detach(|| fleet_clone.simulate_with_options(&report.0, options))
         } else {
-            py.detach(|| self.fleet.simulate(&report.0, thread_count, chunk))
+            py.detach(|| self.fleet.simulate_with_options(&report.0, options))
         };
 
         let result = match result {
@@ -341,27 +698,170 @@ impl PyFleet {
             Err(err) => return Err(fleet_error_to_py_err(py, err)?),
         };
 
-        if raise_on_failure {
-            let failed: Vec<String> = result
-                .homes
-                .iter()
-                .filter_map(|home| match &home.status {
-                    hares_fleet::HomeStatus::Failed(reason) => {
-                        Some(format!("home {}: {reason}", home.bldg_id))
-                    }
-                    _ => None,
-                })
-                .collect();
-            if !failed.is_empty() {
-                return Err(HaresSimulationError::new_err(format!(
-                    "fleet simulation failed for {} home(s): {}",
-                    failed.len(),
-                    failed.join("; ")
+        Ok(PyFleetResult { result })
+    }
+
+    /// Slice the fleet to a shard specification, preserving alignment and
+    /// progress and clearing the full-fleet construction report.
+    pub fn shard(&self, spec: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let spec = spec
+            .extract::<PyRef<'_, PyFleetShardSpec>>()
+            .map_err(|_| PyValueError::new_err("spec must be a FleetShardSpec"))?;
+        let fleet = self
+            .fleet
+            .shard(&spec.0)
+            .map_err(|err| PyValueError::new_err(err.to_string()))?;
+        Ok(Self { fleet })
+    }
+
+    /// Convenience coordinator merge: builds the balanced contiguous plan
+    /// over this fleet's home count and the fragment count, then delegates to
+    /// ``FleetShardPlan.merge_shards``. No dwelling config is built or run.
+    #[pyo3(signature = (report, fragments, *, memory_budget_bytes=None, fixed_reserve_bytes = 0, raise_on_failure=None))]
+    pub fn merge_shards(
+        &self,
+        py: Python<'_>,
+        report: &PyFleetReport,
+        fragments: Vec<PathBuf>,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
+        raise_on_failure: Option<bool>,
+    ) -> PyResult<PyFleetMergedResult> {
+        let options =
+            parse_merge_options(memory_budget_bytes, fixed_reserve_bytes, raise_on_failure)?;
+        let fragments: Vec<FragmentPath> = fragments.into_iter().map(FragmentPath).collect();
+        let result = py.detach(|| self.fleet.merge_shards(&report.0, &fragments, options));
+        match result {
+            Ok(result) => Ok(PyFleetMergedResult(result)),
+            Err(err) => Err(fleet_error_to_py_err(py, err)?),
+        }
+    }
+
+    /// Simulate the fleet into one canonical Arrow IPC fragment directory.
+    ///
+    /// ``shard_index`` and ``shard_count`` are provided together to slice the
+    /// full fleet into that shard; ``shard`` runs directly on a pre-sliced
+    /// worker. Combining the two forms or supplying only one of
+    /// ``shard_index``/``shard_count`` raises ``ValueError`` before any Rust
+    /// work.
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (report, directory, *, n_threads=None, chunk_size=64, raise_on_failure=None, progress=None, shard_index=None, shard_count=None, shard=None, home_index_offset=None, memory_budget_bytes=None, per_dwelling_bytes=None, fixed_reserve_bytes = 0))]
+    pub fn simulate_to_fragment(
+        &self,
+        py: Python<'_>,
+        report: &PyFleetReport,
+        directory: PathBuf,
+        n_threads: Option<isize>,
+        chunk_size: usize,
+        raise_on_failure: Option<bool>,
+        progress: Option<&Bound<'_, PyAny>>,
+        shard_index: Option<&Bound<'_, PyAny>>,
+        shard_count: Option<&Bound<'_, PyAny>>,
+        shard: Option<&Bound<'_, PyAny>>,
+        home_index_offset: Option<&Bound<'_, PyAny>>,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        per_dwelling_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
+    ) -> PyResult<PyFleetRunSummary> {
+        let thread_count = normalize_thread_count(n_threads)?;
+        let chunk = NonZeroUsize::new(chunk_size)
+            .ok_or_else(|| PyValueError::new_err("chunk_size must be at least 1"))?;
+        let memory_budget = parse_memory_budget_kwargs(
+            memory_budget_bytes,
+            per_dwelling_bytes,
+            fixed_reserve_bytes,
+        )?;
+        let shard_index = optional_nonneg_usize(shard_index, "shard_index")?;
+        let shard_count = optional_nonneg_usize(shard_count, "shard_count")?;
+        let home_index_offset = optional_nonneg_usize(home_index_offset, "home_index_offset")?;
+        let shard_arg = match shard {
+            None => None,
+            Some(obj) if obj.is_none() => None,
+            Some(obj) => Some(
+                obj.extract::<PyRef<'_, PyFleetShardSpec>>()
+                    .map_err(|_| PyValueError::new_err("shard must be a FleetShardSpec"))?
+                    .0
+                    .clone(),
+            ),
+        };
+        match (shard_index, shard_count) {
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "shard_index and shard_count must be provided together",
+                ));
+            }
+            (Some(_), Some(_)) if shard_arg.is_some() => {
+                return Err(PyValueError::new_err(
+                    "shard cannot be combined with shard_index/shard_count",
+                ));
+            }
+            _ => {}
+        }
+        let mut convenience_fleet: Option<Fleet> = None;
+        let mut shard_spec = shard_arg;
+        if let (Some(index), Some(count)) = (shard_index, shard_count) {
+            if count == 0 {
+                return Err(PyValueError::new_err("shard_count must be at least 1"));
+            }
+            if index >= count {
+                return Err(PyValueError::new_err(format!(
+                    "shard_index {index} is out of range for shard_count {count}"
                 )));
             }
+            let plan = FleetShardPlan::contiguous(self.fleet.len(), count)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            let spec = plan
+                .ranges()
+                .get(index)
+                .cloned()
+                .ok_or_else(|| PyValueError::new_err("shard_index is out of range"))?;
+            let sliced = self
+                .fleet
+                .shard(&spec)
+                .map_err(|err| PyValueError::new_err(err.to_string()))?;
+            convenience_fleet = Some(sliced);
+            shard_spec = Some(spec);
+        }
+        let raise_on_failure = raise_on_failure.unwrap_or(false);
+        let mut options = FleetSimulateOptions::new()
+            .with_threads(thread_count)
+            .with_chunk_size(chunk)
+            .with_raise_on_failure(raise_on_failure);
+        if let Some(offset) = home_index_offset {
+            options = options.with_home_index_offset(offset);
+        }
+        if let Some(budget) = memory_budget {
+            options = options.with_memory_budget(budget);
         }
 
-        Ok(PyFleetResult { result })
+        let base_fleet = convenience_fleet.as_ref().unwrap_or(&self.fleet);
+        let progress_fleet = if let Some(callback) = progress {
+            let mut fleet_clone = base_fleet.clone();
+            let callback: Py<PyAny> = callback.clone().unbind();
+            fleet_clone.set_progress(move |done: usize, total: usize| {
+                Python::attach(|py| {
+                    if let Err(err) = callback.call1(py, (done, total)) {
+                        warn!("progress callback error: {}", err);
+                    }
+                });
+            });
+            Some(fleet_clone)
+        } else {
+            None
+        };
+        let fleet_for_run = progress_fleet.as_ref().unwrap_or(base_fleet);
+        let result = py.detach(|| {
+            fleet_for_run.simulate_to_fragment(
+                &report.0,
+                Path::new(&directory),
+                shard_spec,
+                options,
+            )
+        });
+        match result {
+            Ok(summary) => Ok(PyFleetRunSummary(summary)),
+            Err(err) => Err(fleet_error_to_py_err(py, err)?),
+        }
     }
 
     fn __len__(&self) -> usize {
@@ -461,6 +961,13 @@ impl PyFleetResult {
     #[getter]
     pub fn peak_live_home_results(&self) -> usize {
         self.result.peak_live_home_results
+    }
+
+    /// The finished result's accounted memory usage beside a fresh diagnostic
+    /// process-memory reading, evaluated on demand.
+    #[getter]
+    pub fn memory_usage(&self) -> PyFleetMemoryUsage {
+        PyFleetMemoryUsage(self.result.memory_usage())
     }
 
     /// The per-zone metrics of every home that requested metrics, as a nested
@@ -567,17 +1074,241 @@ fn normalize_thread_count(n_threads: Option<isize>) -> PyResult<usize> {
     }
 }
 
+/// Extract a non-negative Python integer positional/keyword argument as a
+/// platform `usize`, rejecting `bool`, non-integers, negatives and overflow
+/// as `ValueError`.
+fn extract_nonneg_usize(value: &Bound<'_, PyAny>, name: &str) -> PyResult<usize> {
+    let parsed = extract_budget_u64(value, name)?;
+    usize::try_from(parsed)
+        .map_err(|_| PyValueError::new_err(format!("{name} is out of range for this platform")))
+}
+
+fn optional_nonneg_usize(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<usize>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    extract_nonneg_usize(value, name).map(Some)
+}
+
+fn unsigned_u64_range_error(name: &str) -> PyErr {
+    PyValueError::new_err(format!(
+        "{name} must fit in an unsigned 64-bit integer (0..=18446744073709551615)"
+    ))
+}
+
+/// Extract a non-negative Python integer budget keyword as `u64`, rejecting
+/// `bool`, non-integers, and overflow or negative values as `ValueError`.
+fn extract_budget_u64(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u64> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyValueError::new_err(format!(
+            "{name} must be an integer, not bool"
+        )));
+    }
+    if !value.is_instance_of::<PyInt>() {
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        return Err(PyValueError::new_err(format!(
+            "{name} must be an integer, got {type_name}"
+        )));
+    }
+    let py = value.py();
+    let parsed = match value.extract::<i128>() {
+        Ok(parsed) => parsed,
+        Err(err) if err.is_instance_of::<PyOverflowError>(py) => {
+            return Err(unsigned_u64_range_error(name));
+        }
+        Err(_) => return Err(unsigned_u64_range_error(name)),
+    };
+    u64::try_from(parsed).map_err(|_| unsigned_u64_range_error(name))
+}
+
+/// Extract an optional Python integer budget keyword as `u64`: `None` and
+/// omission are absent, while any other invalid value is a `ValueError`.
+fn optional_budget_u64(value: Option<&Bound<'_, PyAny>>, name: &str) -> PyResult<Option<u64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    extract_budget_u64(value, name).map(Some)
+}
+
+/// The `fixed_reserve_bytes` keyword extractor: its default is the literal
+/// `0`, so an explicit `None` is rejected as a non-integer rather than being
+/// confused with an omitted argument.
+fn extract_fixed_reserve(value: &Bound<'_, PyAny>) -> PyResult<u64> {
+    extract_budget_u64(value, "fixed_reserve_bytes")
+}
+
+/// Parse the resident constructors' keyword-only memory-budget arguments into
+/// the Rust budget, with every invalid value raising `ValueError` before any
+/// Rust work starts.
+fn parse_memory_budget_kwargs(
+    memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+    per_dwelling_bytes: Option<&Bound<'_, PyAny>>,
+    fixed_reserve_bytes: u64,
+) -> PyResult<Option<MemoryBudget>> {
+    let max = optional_budget_u64(memory_budget_bytes, "memory_budget_bytes")?;
+    let charge = optional_budget_u64(per_dwelling_bytes, "per_dwelling_bytes")?;
+    let reserve = fixed_reserve_bytes;
+    let Some(max) = max else {
+        if charge.is_some() {
+            return Err(PyValueError::new_err(
+                "per_dwelling_bytes requires memory_budget_bytes",
+            ));
+        }
+        if reserve != 0 {
+            return Err(PyValueError::new_err(
+                "fixed_reserve_bytes requires memory_budget_bytes",
+            ));
+        }
+        return Ok(None);
+    };
+    if max == 0 {
+        return Err(PyValueError::new_err(
+            "memory_budget_bytes must be greater than zero",
+        ));
+    }
+    let max = NonZeroU64::new(max).expect("checked nonzero");
+    let budget = match charge {
+        Some(0) => {
+            return Err(PyValueError::new_err(
+                "per_dwelling_bytes must be greater than zero",
+            ));
+        }
+        Some(charge) => {
+            MemoryBudget::new_with_charge(max, NonZeroU64::new(charge).expect("checked nonzero"))
+        }
+        None => MemoryBudget::new(max),
+    };
+    Ok(Some(budget.with_fixed_reserve(reserve)))
+}
+
+fn parse_merge_options(
+    memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+    fixed_reserve_bytes: u64,
+    raise_on_failure: Option<bool>,
+) -> PyResult<FleetMergeOptions> {
+    let memory_budget = parse_memory_budget_kwargs(memory_budget_bytes, None, fixed_reserve_bytes)?;
+    let mut options =
+        FleetMergeOptions::new().with_raise_on_failure(raise_on_failure.unwrap_or(false));
+    if let Some(budget) = memory_budget {
+        options = options.with_memory_budget(budget);
+    }
+    Ok(options)
+}
+
 fn to_py_err<E: std::fmt::Display>(err: E) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
+/// Map a `MemoryBudgetExceeded` error to `HaresSimulationError` carrying the
+/// structured refusal attributes on both fleet error mappers.
+fn memory_budget_exceeded_error(py: Python<'_>, err: hares_fleet::FleetError) -> PyErr {
+    use hares_fleet::FleetError;
+    let message = err.to_string();
+    let FleetError::MemoryBudgetExceeded {
+        component,
+        budget_bytes,
+        accounted_bytes,
+        attempted_bytes,
+        fixed_reserve_bytes,
+        home_index,
+        bldg_id,
+        homes_admitted,
+        ..
+    } = err
+    else {
+        return HaresSimulationError::new_err(message);
+    };
+    let py_err = HaresSimulationError::new_err(message);
+    let value = py_err.value(py);
+    let _ = value.setattr("component", component.as_str());
+    let _ = value.setattr("budget_bytes", budget_bytes);
+    let _ = value.setattr("accounted_bytes", accounted_bytes);
+    let _ = value.setattr("attempted_bytes", attempted_bytes);
+    let _ = value.setattr("fixed_reserve_bytes", fixed_reserve_bytes);
+    let _ = value.setattr("home_index", home_index);
+    let _ = value.setattr("bldg_id", bldg_id);
+    let _ = value.setattr("homes_admitted", homes_admitted);
+    py_err
+}
+
+fn memory_budget_exceeded_to_py_err(err: hares_fleet::FleetError) -> PyErr {
+    Python::attach(|py| memory_budget_exceeded_error(py, err))
+}
+
+/// Map `NoCoveredWeightStream` to `HaresSimulationError` carrying the actual
+/// status counts as `ok`, `degraded` and `failed` attributes.
+fn no_covered_weight_stream_error(py: Python<'_>, err: hares_fleet::FleetError) -> PyErr {
+    use hares_fleet::FleetError;
+    let message = err.to_string();
+    if let FleetError::NoCoveredWeightStream {
+        ok,
+        degraded,
+        failed,
+    } = err
+    {
+        let py_err = HaresSimulationError::new_err(message);
+        let value = py_err.value(py);
+        let _ = value.setattr("ok", ok);
+        let _ = value.setattr("degraded", degraded);
+        let _ = value.setattr("failed", failed);
+        py_err
+    } else {
+        HaresSimulationError::new_err(message)
+    }
+}
+
+fn no_covered_weight_stream_to_py_err(err: hares_fleet::FleetError) -> PyErr {
+    Python::attach(|py| no_covered_weight_stream_error(py, err))
+}
+
+/// Map `FleetRunFailures` to `HaresSimulationError` carrying the ordered
+/// failure strings as its `failures` attribute.
+fn fleet_run_failures_error(py: Python<'_>, err: hares_fleet::FleetError) -> PyErr {
+    use hares_fleet::FleetError;
+    let message = err.to_string();
+    if let FleetError::FleetRunFailures { failures } = err {
+        let py_err = HaresSimulationError::new_err(message);
+        let value = py_err.value(py);
+        let _ = value.setattr("failures", failures);
+        py_err
+    } else {
+        HaresSimulationError::new_err(message)
+    }
+}
+
+fn fleet_run_failures_to_py_err(err: hares_fleet::FleetError) -> PyErr {
+    Python::attach(|py| fleet_run_failures_error(py, err))
+}
+
 /// The fleet error surface: `NoCoveredWeight` raises the simulation error
 /// with the counts in its message and the full homes table as the
-/// exception's `homes` attribute, read as `FleetResult.homes` is; every
-/// other fleet error is a `ValueError` with its display.
+/// exception's `homes` attribute, read as `FleetResult.homes` is;
+/// `MemoryBudgetExceeded` raises `HaresSimulationError` carrying the
+/// structured refusal attributes; every other fleet error is a `ValueError`
+/// with its display.
 fn fleet_error_to_py_err(py: Python<'_>, err: hares_fleet::fleet::FleetError) -> PyResult<PyErr> {
+    use hares_fleet::fleet::FleetError;
+    if matches!(&err, FleetError::MemoryBudgetExceeded { .. }) {
+        return Ok(memory_budget_exceeded_error(py, err));
+    }
+    if matches!(&err, FleetError::NoCoveredWeightStream { .. }) {
+        return Ok(no_covered_weight_stream_error(py, err));
+    }
+    if matches!(&err, FleetError::FleetRunFailures { .. }) {
+        return Ok(fleet_run_failures_error(py, err));
+    }
     match &err {
-        hares_fleet::fleet::FleetError::NoCoveredWeight { homes, .. } => {
+        FleetError::NoCoveredWeight { homes, .. } => {
             let message = err.to_string();
             let table = crate::conversions::batches_to_py_table(vec![homes.clone()])?;
             let py_table = Py::new(py, table)?;
@@ -587,6 +1318,7 @@ fn fleet_error_to_py_err(py: Python<'_>, err: hares_fleet::fleet::FleetError) ->
             py_err.value(py).setattr("homes", df)?;
             Ok(py_err)
         }
+        FleetError::FleetSink { .. } => Ok(HaresSimulationError::new_err(err.to_string())),
         _ => Ok(to_py_err(err)),
     }
 }
@@ -597,17 +1329,28 @@ fn fleet_error_to_py_err(py: Python<'_>, err: hares_fleet::fleet::FleetError) ->
 /// malformed frame, a frame that does not match this fleet, a bad
 /// selection, or a dwelling that refused a clean rolled-back restore is
 /// the caller's input (`ValueError`); a failed or corrupted dwelling, a
-/// fleet poisoned by a failed restore, a failed telemetry snapshot, and a
-/// step past the fleet's finished end are the simulation's failure
+/// fleet poisoned by a failed restore, a failed telemetry snapshot, a step
+/// past the fleet's finished end, and a memory-budget refusal (carrying its
+/// structured refusal attributes) are the simulation's failure
 /// (`HaresSimulationError`).
-fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
+pub(crate) fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
     use hares_fleet::FleetError;
 
+    if matches!(&err, FleetError::MemoryBudgetExceeded { .. }) {
+        return memory_budget_exceeded_to_py_err(err);
+    }
+    if matches!(&err, FleetError::NoCoveredWeightStream { .. }) {
+        return no_covered_weight_stream_to_py_err(err);
+    }
+    if matches!(&err, FleetError::FleetRunFailures { .. }) {
+        return fleet_run_failures_to_py_err(err);
+    }
     match &err {
         FleetError::NoSuchHome { index, len } => {
             PyIndexError::new_err(format!("dwelling_index {index} out of range (len={len})"))
         }
-        FleetError::Telemetry { .. }
+        FleetError::FleetSink { .. }
+        | FleetError::Telemetry { .. }
         | FleetError::AlreadyFinished { .. }
         | FleetError::SnapshotFailedDwelling { .. }
         | FleetError::SnapshotCapture { .. }
@@ -638,8 +1381,7 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::UnalignedPremiseTimestamps { .. }
         | FleetError::ExternalWeatherUnsupported { .. }
         // Batch/construction-only variants: not returned by SteppableFleet
-        // runtime methods, listed explicitly so any new FleetError variant
-        // forces a deliberate Python classification at compile time.
+        // runtime methods on the common path, classified as caller input.
         | FleetError::ResStock(_)
         | FleetError::EmptySteppableFleetConfig
         | FleetError::AllSteppableDwellingsFailed { .. }
@@ -658,18 +1400,26 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::HeterogeneousPhysicsProfiles { .. }
         | FleetError::TypicalYearRequired { .. }
         | FleetError::TypicalYearConflict { .. }
-        | FleetError::ResStockWeatherUnresolved { .. } => PyValueError::new_err(err.to_string()),
+        | FleetError::ResStockWeatherUnresolved { .. }
+        | FleetError::InvalidShardPlan { .. }
+        | FleetError::MalformedShardFragment { .. }
+        | FleetError::ShardCoverage { .. } => PyValueError::new_err(err.to_string()),
+        // The type is `#[non_exhaustive]`; a future variant not yet classified
+        // falls back to caller input until a deliberate Python mapping is
+        // added, preserving the construction/mutation input split above.
+        _ => PyValueError::new_err(err.to_string()),
     }
 }
 
 /// The fleet's declared time alignment: the calendar the homes'
 /// reductions bucket onto and the rows the fleet's products align by.
 /// `Alignment.instant("-07:00")` buckets every home on the offset's
-/// period boundaries and labels the rows at the offset;
-/// `Alignment.local_clock()` aligns the rows by the naive local period
-/// start the homes share. A fleet with no declared alignment keeps the
-/// homes' own local calendars and fails when the homes span more than
-/// one UTC offset.
+/// period boundaries and labels the rows at the offset; at non-`RunPeriod`
+/// frequencies all resolved homes must share at least one whole reference
+/// period in their fleet-wide common window. `Alignment.local_clock()`
+/// aligns the rows by the naive local period start the homes share. A
+/// fleet with no declared alignment keeps the homes' own local calendars
+/// and fails when the homes span more than one UTC offset.
 #[pyclass(name = "Alignment", from_py_object)]
 #[derive(Debug, Clone, Copy)]
 pub struct PyAlignment(pub hares_fleet::Alignment);
@@ -838,6 +1588,30 @@ impl PySteppableFleet {
                 "steppable fleet state is corrupted (internal panic: {}); \
                  create a new SteppableFleet instance",
                 e
+            ))
+        })
+    }
+
+    /// Locks the fleet inside a detached Rust call without touching Python,
+    /// so a refusal maps to a Python exception only after the guard drops and
+    /// the GIL is held again.
+    fn lock_fleet_call(
+        &self,
+    ) -> std::result::Result<
+        std::sync::MutexGuard<'_, hares_fleet::SteppableFleet>,
+        SteppableCallError,
+    > {
+        if self.poisoned.load(Ordering::Acquire) {
+            return Err(SteppableCallError::Mutex(
+                "steppable fleet is in a fatal error state (internal state corruption); \
+                 create a new SteppableFleet instance"
+                    .to_string(),
+            ));
+        }
+        self.fleet.lock().map_err(|e| {
+            SteppableCallError::Mutex(format!(
+                "steppable fleet state is corrupted (internal panic: {e}); \
+                 create a new SteppableFleet instance"
             ))
         })
     }
@@ -1020,21 +1794,33 @@ fn batch_failures_to_py(py: Python<'_>, failures: &[FleetBatchFailure]) -> PyRes
 #[pymethods]
 impl PySteppableFleet {
     #[classmethod]
-    #[pyo3(signature = (configs, n_threads=0))]
+    #[pyo3(signature = (configs, n_threads=0, *, memory_budget_bytes=None, per_dwelling_bytes=None, fixed_reserve_bytes = 0))]
     pub fn from_configs(
         _cls: &Bound<'_, PyType>,
         configs: Vec<PyDwellingConfig>,
         n_threads: isize,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        per_dwelling_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
     ) -> PyResult<Self> {
         let thread_count = normalize_thread_count(Some(n_threads))?;
+        let memory_budget = parse_memory_budget_kwargs(
+            memory_budget_bytes,
+            per_dwelling_bytes,
+            fixed_reserve_bytes,
+        )?;
         let dwelling_configs: Vec<_> = configs
             .iter()
             .map(|c| c.to_dwelling_config())
             .collect::<PyResult<Vec<_>>>()?;
 
+        let mut options = SteppableFleetOptions::new().with_threads(thread_count);
+        if let Some(budget) = memory_budget {
+            options = options.with_memory_budget(budget);
+        }
         let (fleet, build_errors) =
-            hares_fleet::SteppableFleet::from_configs(dwelling_configs, thread_count)
-                .map_err(to_py_err)?;
+            hares_fleet::SteppableFleet::from_configs_with_options(dwelling_configs, options)
+                .map_err(steppable_error_to_py_err)?;
         Ok(Self::from_constructed(fleet, build_errors))
     }
 
@@ -1080,6 +1866,9 @@ impl PySteppableFleet {
         defaults = None,
         bldg_ids = None,
         overrides = None,
+        memory_budget_bytes = None,
+        per_dwelling_bytes = None,
+        fixed_reserve_bytes = 0,
     ))]
     #[allow(clippy::too_many_arguments)]
     pub fn from_hpxml_batch(
@@ -1096,8 +1885,16 @@ impl PySteppableFleet {
         defaults: Option<&Bound<'_, PyAny>>,
         bldg_ids: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyAny>>,
+        memory_budget_bytes: Option<&Bound<'_, PyAny>>,
+        per_dwelling_bytes: Option<&Bound<'_, PyAny>>,
+        #[pyo3(from_py_with = extract_fixed_reserve)] fixed_reserve_bytes: u64,
     ) -> PyResult<Self> {
         let thread_count = normalize_thread_count(Some(n_threads))?;
+        let memory_budget = parse_memory_budget_kwargs(
+            memory_budget_bytes,
+            per_dwelling_bytes,
+            fixed_reserve_bytes,
+        )?;
         let inputs = crate::py_fleet_batch::resolve_batch_inputs(
             hpxml_paths,
             weather_paths,
@@ -1115,6 +1912,7 @@ impl PySteppableFleet {
             inputs,
             enable_zip_voltage,
             thread_count,
+            memory_budget,
         )?;
         Ok(Self::from_constructed(fleet, build_errors))
     }
@@ -1317,14 +2115,14 @@ impl PySteppableFleet {
         )?;
         validate_voltages_shape(&buffer, n_dwellings)?;
         let voltages = buffer.as_slice();
-        let result = py.detach(|| {
-            let mut fleet = self.acquire()?;
+        let result = py.detach(|| -> std::result::Result<(), SteppableCallError> {
+            let mut fleet = self.lock_fleet_call()?;
             fleet
                 .set_grid_voltages(voltages)
-                .map_err(steppable_error_to_py_err)
+                .map_err(SteppableCallError::Fleet)
         });
         drop(buffer);
-        result
+        self.finish_step_call(result)
     }
 
     /// Steps the fleet once and writes every dwelling's observation row into
@@ -1685,13 +2483,15 @@ impl PySteppableFleet {
     ) -> PyResult<Bound<'py, PyBytes>> {
         let selection = snapshot_selection(indices.as_ref())?;
         // The frame is built detached, under the fleet's lock; the guard
-        // drops when the closure returns, before `PyBytes` allocates.
-        let frame = py.detach(|| {
-            let mut fleet = self.acquire()?;
+        // drops when the closure returns, before any Python error or
+        // `PyBytes` allocation runs with the GIL held.
+        let result = py.detach(|| -> std::result::Result<Vec<u8>, SteppableCallError> {
+            let mut fleet = self.lock_fleet_call()?;
             fleet
-                .snapshot_state(selection.as_deref())
-                .map_err(steppable_error_to_py_err)
-        })?;
+                .snapshot_state_with_owned_copy(selection.as_deref())
+                .map_err(SteppableCallError::Fleet)
+        });
+        let frame = self.finish_step_call(result)?;
         PyBytes::new_with(py, frame.len(), |buffer| {
             buffer.copy_from_slice(&frame);
             Ok(())
@@ -1718,12 +2518,20 @@ impl PySteppableFleet {
         state: PyBackedBytes,
         seed: Option<u64>,
     ) -> PyResult<()> {
-        py.detach(|| {
-            let mut fleet = self.acquire()?;
+        let result = py.detach(|| -> std::result::Result<(), SteppableCallError> {
+            let mut fleet = self.lock_fleet_call()?;
             fleet
                 .restore_state(&state, seed)
-                .map_err(steppable_error_to_py_err)
-        })
+                .map_err(SteppableCallError::Fleet)
+        });
+        self.finish_step_call(result)
+    }
+
+    /// The fleet's current accounted memory usage beside a fresh diagnostic
+    /// `ProcessMemory` reading.
+    pub fn memory_usage(&self) -> PyResult<PyFleetMemoryUsage> {
+        let fleet = self.acquire()?;
+        Ok(PyFleetMemoryUsage(fleet.memory_usage()))
     }
 
     pub fn telemetry(&self, dwelling_index: usize) -> PyResult<PyTelemetry> {
@@ -2108,6 +2916,82 @@ mod tests {
             ] {
                 assert_maps_to::<HaresSimulationError>(py, err, label);
             }
+        });
+    }
+
+    #[test]
+    fn memory_budget_refusals_carry_structured_attributes_on_both_mappers() {
+        use hares_fleet::{FleetError, MemoryComponent};
+
+        Python::attach(|py| {
+            let make_error = || FleetError::MemoryBudgetExceeded {
+                component: MemoryComponent::Checkpoint,
+                budget_bytes: 1_000_000,
+                accounted_bytes: 800_000,
+                attempted_bytes: 1_200_000,
+                fixed_reserve_bytes: 65_536,
+                home_index: Some(2),
+                bldg_id: Some(17),
+                homes_admitted: 3,
+                detail: "snapshot frame".to_string(),
+            };
+            let assert_attrs = |py_err: pyo3::PyErr, label: &str| {
+                assert!(
+                    py_err
+                        .get_type(py)
+                        .is_subclass_of::<HaresSimulationError>()
+                        .expect("subclass check"),
+                    "{label} maps to HaresSimulationError"
+                );
+                let value = py_err.value(py);
+                let attr = |name: &str| {
+                    value
+                        .getattr(name)
+                        .unwrap_or_else(|_| panic!("{label} carries '{name}'"))
+                };
+                assert_eq!(
+                    attr("component")
+                        .extract::<String>()
+                        .expect("component str"),
+                    "checkpoint"
+                );
+                assert_eq!(
+                    attr("budget_bytes").extract::<u64>().expect("budget"),
+                    1_000_000
+                );
+                assert_eq!(
+                    attr("accounted_bytes").extract::<u64>().expect("accounted"),
+                    800_000
+                );
+                assert_eq!(
+                    attr("attempted_bytes").extract::<u64>().expect("attempted"),
+                    1_200_000
+                );
+                assert_eq!(
+                    attr("fixed_reserve_bytes")
+                        .extract::<u64>()
+                        .expect("reserve"),
+                    65_536
+                );
+                assert_eq!(
+                    attr("home_index")
+                        .extract::<Option<usize>>()
+                        .expect("home index"),
+                    Some(2)
+                );
+                assert_eq!(
+                    attr("bldg_id").extract::<Option<i64>>().expect("bldg id"),
+                    Some(17)
+                );
+                assert_eq!(
+                    attr("homes_admitted").extract::<usize>().expect("admitted"),
+                    3
+                );
+            };
+            assert_attrs(steppable_error_to_py_err(make_error()), "steppable");
+            let fleet_err =
+                super::fleet_error_to_py_err(py, make_error()).expect("fleet error conversion");
+            assert_attrs(fleet_err, "fleet");
         });
     }
 

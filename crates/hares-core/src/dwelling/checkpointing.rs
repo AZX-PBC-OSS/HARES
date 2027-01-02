@@ -5,7 +5,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use chrono_tz::Tz;
 use hares_control::{DispatchRequest, PRIORITY_TIER_COUNT};
-use hares_envelope::{ElectricalSolver, FluidSolver, ThermalSolver};
+use hares_envelope::{
+    ElectricalSolver, FluidSolver, PreparedThermalRestore, PreparedVentilationRoster,
+};
 use hares_equipment::{ComponentRollback, EquipmentRollback};
 use hares_input::{Destination, WeatherTick};
 use hares_output::{MetricsCalculator, StreamingRecorder};
@@ -80,15 +82,15 @@ enum StagedEnvironmentWeather {
 /// decoding it), which the prepared restore carries the pre-call backups
 /// for: [`Dwelling::rollback_prepared_restore`] reloads them and the saved
 /// RNG, leaving the dwelling exactly as it was. Every other staged value
-/// (the environment, the thermal and fluid solvers, the restored electrical
-/// solver and service, the island imbalance, the metrics calculator and
+/// (the environment, the prepared thermal restore and staged fluid solver,
+/// the restored electrical solver and service, the island imbalance, the metrics calculator and
 /// recorders, the tariff and billing state, the roster-filtered telemetry snapshots,
 /// and the runtime sidecar) is built off to the side, so an error in any of
 /// them leaves the live dwelling untouched.
 #[must_use = "a prepared restore must be committed or rolled back"]
 pub struct PreparedDwellingRestore {
     env: EnvironmentState,
-    thermal_solver: ThermalSolver,
+    thermal_restore: PreparedThermalRestore,
     fluid_solver: FluidSolver,
     humidity_ratios: HashMap<ZoneId, f64>,
     clock_step: u64,
@@ -497,8 +499,9 @@ impl Dwelling {
     ///
     /// The staged values are the restored environment (computed on a clone
     /// of the live environment manager, so the manager itself is untouched),
-    /// the thermal and fluid solvers, the restored electrical solver and its
-    /// derived island imbalance, the humidity ratios, the metrics calculator
+    /// the prepared thermal restore and staged fluid solver, the restored
+    /// electrical solver and its derived island imbalance, the humidity ratios,
+    /// the metrics calculator
     /// and the recorders, the tariff and billing state, the roster-filtered
     /// equipment snapshots, the rebuilt runtime sidecar, and the run
     /// bookkeeping. The thermal solver is restored exactly once with the
@@ -534,7 +537,11 @@ impl Dwelling {
         self.validate_checkpoint_version_and_profile(cp)?;
         runtime.validate()?;
         cp.validate_for_json()?;
-        self.validate_building_state(cp)?;
+        let thermal_prepared = self
+            .thermal_solver
+            .prepare_restore(&cp.thermal)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+        self.validate_building_payload(cp)?;
         self.validate_last_external_weather(cp)?;
         self.validate_electrical_checkpoint(cp)?;
         // The checkpoint's electrical service is decoded and validated before
@@ -583,18 +590,20 @@ impl Dwelling {
         // canonicalize signed zero so a hand-built checkpoint cannot seed
         // `-0.0` into the restored dwelling.
         let occupancy_multiplier = hares_types::canonicalize_signed_zero(cp.occupancy_multiplier);
-        let thermal_temperatures = self.checkpoint_thermal_temperatures(cp);
         let mut env = self.staged_environment(
             cp,
-            &thermal_temperatures,
+            thermal_prepared.zone_temperatures_c(),
             restore_step,
             use_initial_environment_zones,
             staged_weather,
         )?;
-        // The restored thermal solver is built once with the staged
-        // checkpoint environment so an immediate ideal-capacity solve uses
-        // the checkpoint's site pressure and solved window-zone humidity.
-        let thermal_solver = self.restored_thermal_solver(cp, &env)?;
+        // The prepared thermal restore captures the staged environment's site
+        // pressure and solved window-zone humidity so an immediate
+        // ideal-capacity solve uses the checkpoint's values.
+        let thermal_restore = self
+            .thermal_solver
+            .attach_restore_environment(thermal_prepared, &env)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
         // The between-steps public views are the source's published grid,
         // price and electrical summary, not the override-composed grid and
         // cleared price and summary the environment update stamps: the
@@ -864,7 +873,7 @@ impl Dwelling {
         };
         Ok(PreparedDwellingRestore {
             env,
-            thermal_solver,
+            thermal_restore,
             fluid_solver,
             humidity_ratios,
             clock_step: cp.timestep_index,
@@ -907,7 +916,7 @@ impl Dwelling {
     pub fn commit_prepared_restore(&mut self, prepared: PreparedDwellingRestore) {
         let PreparedDwellingRestore {
             env,
-            thermal_solver,
+            thermal_restore,
             fluid_solver,
             mut humidity_ratios,
             clock_step,
@@ -941,7 +950,7 @@ impl Dwelling {
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
-        self.thermal_solver = thermal_solver;
+        self.thermal_solver.commit_restore(thermal_restore);
         self.fluid_solver = fluid_solver;
         std::mem::swap(
             &mut self.humidity_solver.humidity_ratios,
@@ -1161,7 +1170,11 @@ impl Dwelling {
         }
         self.validate_checkpoint_version_and_profile(cp)?;
         cp.validate_for_json()?;
-        self.validate_building_state(cp)?;
+        let thermal_prepared = self
+            .thermal_solver
+            .prepare_restore(&cp.thermal)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+        self.validate_building_payload(cp)?;
         // A later segment has its own start epoch. The donor's historical
         // tick is discarded, so its resume-time clock and source checks do
         // not apply here; validate_for_json still checks its physical fields.
@@ -1196,10 +1209,9 @@ impl Dwelling {
         // solver restores once with the staged checkpoint environment so an
         // immediate ideal-capacity solve sees the checkpoint pressure and
         // solved window-zone humidity.
-        let thermal_temperatures = self.checkpoint_thermal_temperatures(cp);
         let mut env = self.staged_environment(
             cp,
-            &thermal_temperatures,
+            thermal_prepared.zone_temperatures_c(),
             0,
             false,
             StagedEnvironmentWeather::Initial,
@@ -1210,14 +1222,20 @@ impl Dwelling {
         // declared service alone). The price view stays cleared, as the
         // environment update left it.
         env.grid = self.override_composed_grid();
-        let mut thermal_solver = self.restored_thermal_solver(cp, &env)?;
-        thermal_solver
-            .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
+        let thermal_prepared = self
+            .thermal_solver
+            .attach_restore_environment(thermal_prepared, &env)
+            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+        let prepared_ventilation: PreparedVentilationRoster = self
+            .thermal_solver
+            .prepare_ventilation_roster(&self.declared_ventilation_roster)
             .map_err(|err| {
                 HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
             })?;
         self.apply_building_state(cp)?;
-        self.thermal_solver = thermal_solver;
+        self.thermal_solver.commit_restore(thermal_prepared);
+        self.thermal_solver
+            .commit_ventilation_roster(prepared_ventilation);
         self.latest_env = env;
         // The environment rebuild clears the resolved sub-bus entries. This
         // restore starts a new segment with its own roster, so its declared
@@ -1250,34 +1268,6 @@ impl Dwelling {
         self.run_result = None;
         self.record_replay_blocker(hares_types::ReplayBlocker::StateRestored);
         Ok(())
-    }
-
-    /// Zone temperatures represented by the checkpointed thermal state vector.
-    /// The snapshot has already been validated by
-    /// [`Self::validate_building_state`], so this is the same reading the
-    /// restored solver exposes and lets the staged environment be built before
-    /// the one thermal restore.
-    fn checkpoint_thermal_temperatures(&self, cp: &DwellingCheckpoint) -> Vec<(ZoneId, f64)> {
-        self.thermal_solver
-            .zone_temperatures_from_state(&cp.thermal.x)
-    }
-
-    /// Restores the thermal solver from `cp` on a clone, leaving the live
-    /// solver untouched: the checkpoint's thermal snapshot has already been
-    /// validated by [`Self::validate_building_state`], so this is the one
-    /// restore call a restore makes, and a failure leaves the dwelling's
-    /// solver as it was. The staged checkpoint environment supplies the
-    /// pressure and solved zone humidity the dynamic window film reads.
-    fn restored_thermal_solver(
-        &self,
-        cp: &DwellingCheckpoint,
-        env: &EnvironmentState,
-    ) -> Result<ThermalSolver> {
-        let mut restored = self.thermal_solver.clone();
-        restored
-            .restore_state_with_environment(&cp.thermal, env)
-            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
-        Ok(restored)
     }
 
     /// The environment at `step`, with its zones and scheduled-space air
@@ -1609,14 +1599,12 @@ impl Dwelling {
         Ok(())
     }
 
-    /// Checks the format version and the building physics part of `cp`
-    /// (thermal snapshot, a finite non-negative humidity ratio for every
-    /// zone, fluid payload) against this dwelling without changing it.
-    fn validate_building_state(&self, cp: &DwellingCheckpoint) -> Result<()> {
-        self.validate_checkpoint_version_and_profile(cp)?;
-        self.thermal_solver
-            .validate_snapshot(&cp.thermal)
-            .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
+    /// Checks the non-thermal building physics part of a checkpoint (a finite
+    /// non-negative humidity ratio for every zone and the fluid payload)
+    /// without changing this dwelling. Callers validate the checkpoint version,
+    /// profile, and thermal snapshot separately through the staged thermal
+    /// restore, so thermal compatibility is checked once per restore.
+    fn validate_building_payload(&self, cp: &DwellingCheckpoint) -> Result<()> {
         for zone in &self.latest_env.zones {
             let mut matches = cp.humidity_states.iter().filter(|(id, _)| *id == zone.id);
             let Some(&(_, humidity)) = matches.next() else {
@@ -1873,11 +1861,9 @@ impl Dwelling {
     }
 
     /// Applies the building physics part of a checkpoint that
-    /// [`Self::validate_building_state`] accepted: the humidity solver's
-    /// ratios and the fluid solver's payload. The thermal solver and the
-    /// published environment are the caller's to stage, so a two-phase
-    /// restore moves the already-restored thermal solver in separately and
-    /// a prior-segment restore assigns it directly.
+    /// [`Self::validate_building_payload`] accepted: the humidity solver's
+    /// ratios and the fluid solver's payload. The caller commits the prepared
+    /// thermal restore and installs the published environment separately.
     fn apply_building_state(&mut self, cp: &DwellingCheckpoint) -> Result<()> {
         let checkpoint_zones: HashMap<ZoneId, f64> = cp.humidity_states.iter().copied().collect();
         for zone in &mut self.latest_env.zones {

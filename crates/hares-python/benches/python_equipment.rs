@@ -27,9 +27,11 @@ use _hares::bench_api::{
     register_hares_module, repo_path,
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use hares_core::CheckpointCodec;
 use numpy::PyArray2;
 use pyo3::prelude::*;
-use pyo3::types::{PyDict, PyModule};
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyBytes, PyDict, PyModule};
 
 const ENV_COUNTS: [usize; 2] = [16, 64];
 const OBS_FIELDS: [&str; 1] = ["total_power_w"];
@@ -99,17 +101,18 @@ fn snapshot(py: Python<'_>, dwelling: &Py<PyDwelling>) -> Vec<u8> {
     dwelling
         .bind(py)
         .borrow()
-        .snapshot_state(py)
+        .snapshot_state_with_codec(py, CheckpointCodec::Json)
         .expect("the initialized snapshot saves")
         .as_bytes()
         .to_vec()
 }
 
 fn restore(py: Python<'_>, dwelling: &Py<PyDwelling>, snapshot: &[u8]) {
+    let state: PyBackedBytes = PyBytes::new(py, snapshot).into();
     dwelling
         .bind(py)
         .borrow_mut()
-        .restore_state(snapshot, None)
+        .restore_state(py, state, None)
         .expect("the initialized snapshot restores");
 }
 

@@ -18,7 +18,7 @@
 use std::sync::Arc;
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_core::Dwelling;
+use hares_core::{CheckpointCodec, Dwelling, SNAPSHOT_MIN_FRAME_LEN};
 use hares_equipment::DerUpdate;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
@@ -697,6 +697,28 @@ fn to_json_bytes_and_postcard_payload_size_representative_kiva_checkpoints_witho
             postcard.capacity(),
             postcard.len()
         );
+
+        let binary = checkpoint
+            .to_bytes_with_codec(CheckpointCodec::Postcard)
+            .expect("serialize checkpoint to binary frame");
+        assert_eq!(
+            binary.len(),
+            postcard.len() + SNAPSHOT_MIN_FRAME_LEN,
+            "{fixture}: the binary frame carries the postcard payload plus header and CRC"
+        );
+        assert_eq!(
+            checkpoint.estimated_binary_frame_len(),
+            postcard_capacity + SNAPSHOT_MIN_FRAME_LEN,
+            "{fixture}: the binary frame estimate reserves the postcard tier plus the frame"
+        );
+        assert_eq!(
+            binary.capacity(),
+            checkpoint.estimated_binary_frame_len(),
+            "{fixture}: to_bytes_with_codec reserved {} bytes for a {}-byte frame; expected one \
+             pre-sized allocation with no doubling",
+            binary.capacity(),
+            binary.len()
+        );
     }
 }
 
@@ -784,6 +806,27 @@ fn kiva_json_validation_allocates_nothing_and_serialization_allocates_only_the_o
     assert_eq!(
         json, expected_json,
         "steady-state JSON serialization must emit identical wire bytes"
+    );
+
+    let expected_binary = checkpoint
+        .to_bytes_with_codec(CheckpointCodec::Postcard)
+        .expect("warm-up binary frame serialization");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let binary = checkpoint
+        .to_bytes_with_codec(CheckpointCodec::Postcard)
+        .expect("steady-state binary frame serialization");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "binary frame serialization allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(binary, expected_binary);
+    assert_eq!(
+        binary.capacity(),
+        checkpoint.estimated_binary_frame_len(),
+        "the steady-state binary frame reserved its estimate once"
     );
 }
 
@@ -918,6 +961,28 @@ fn to_json_bytes_and_postcard_payload_size_representative_report_checkpoints_wit
              expected the {postcard_capacity}-byte capacity tier (single allocation, no doubling)",
             postcard.capacity(),
             postcard.len()
+        );
+
+        let binary = checkpoint
+            .to_bytes_with_codec(CheckpointCodec::Postcard)
+            .expect("serialize report checkpoint to binary frame");
+        assert_eq!(
+            binary.len(),
+            postcard.len() + SNAPSHOT_MIN_FRAME_LEN,
+            "{fixture}: the report binary frame carries the postcard payload plus header and CRC"
+        );
+        assert_eq!(
+            checkpoint.estimated_binary_frame_len(),
+            postcard_capacity + SNAPSHOT_MIN_FRAME_LEN,
+            "{fixture}: the report binary frame estimate reserves the postcard tier plus the frame"
+        );
+        assert_eq!(
+            binary.capacity(),
+            checkpoint.estimated_binary_frame_len(),
+            "{fixture}: to_bytes_with_codec reserved {} bytes for a {}-byte report frame; expected \
+             one pre-sized allocation with no doubling",
+            binary.capacity(),
+            binary.len()
         );
     }
 }

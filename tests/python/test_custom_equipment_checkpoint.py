@@ -270,6 +270,29 @@ def test_round_trip_resumes_state_caches_and_outputs():
         assert continuous_frame[column].to_list() == resumed_frame[column].to_list(), column
 
 
+def test_binary_checkpoint_round_trips_custom_equipment_and_preserves_hook_errors():
+    continuous, continuous_stores = _build(reports=reports_for(0))
+    for _ in range(3):
+        continuous.step()
+    state = bytes(continuous.save_checkpoint(format="binary"))
+    assert state.startswith(b"HARESDC\0")
+    saved_energy = continuous_stores["PyStore"].energy_j
+
+    resumed, resumed_stores = _build(reports=reports_for(0))
+    resumed.load_state(state)
+    assert resumed_stores["PyStore"].energy_j == saved_energy
+    assert _snapshot(resumed, "PyStore") == _snapshot(continuous, "PyStore")
+    for _ in range(3):
+        assert resumed.step() == continuous.step()
+    assert resumed_stores["PyStore"].energy_j == continuous_stores["PyStore"].energy_j
+
+    failing, _ = _build(specs=[{"fail_save": True}])
+    failing.step()
+    with pytest.raises(StoreFailure) as excinfo:
+        failing.save_state(format="binary")
+    assert excinfo.value.args == ("save_state failed", 1)
+
+
 def test_nullable_telemetry_withdrawal_round_trips_checkpoint():
     class NullableStore(StatefulStore):
         def descriptor(self) -> EquipmentDescriptor:

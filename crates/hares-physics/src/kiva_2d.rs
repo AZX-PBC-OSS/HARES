@@ -1504,6 +1504,45 @@ impl GroundDomain2D {
         pending_interface_temperatures_c: &[f64],
     ) -> Result<(), Kiva2DError> {
         self.validate_state_slices(cell_temperatures_c, pending_interface_temperatures_c)?;
+        self.apply_state_slices(cell_temperatures_c, pending_interface_temperatures_c);
+        Ok(())
+    }
+
+    /// Install cell and pending-interface state already accepted by
+    /// [`Self::validate_state_slices`] on this domain.
+    ///
+    /// A staged restore validates the state during preparation and commits it
+    /// in an infallible, allocation-free phase, so this skips the repeated
+    /// validation pass. Callers must still pass slices validated for this
+    /// domain; a length mismatch fails the assertions rather than silently
+    /// truncating or partially restoring the state.
+    ///
+    /// # Panics
+    ///
+    /// Panics when either state vector's length differs from this domain's
+    /// validated cell or face count.
+    pub fn restore_validated_state(&mut self, state: &GroundDomainState) {
+        assert_eq!(
+            state.cell_temperatures_c.len(),
+            self.geometry.active_cell_count,
+            "restore_validated_state requires cell temperatures validated for this domain"
+        );
+        assert_eq!(
+            state.pending_interface_temperatures_c.len(),
+            self.geometry.face_count,
+            "restore_validated_state requires pending interfaces validated for this domain"
+        );
+        self.apply_state_slices(
+            &state.cell_temperatures_c,
+            &state.pending_interface_temperatures_c,
+        );
+    }
+
+    fn apply_state_slices(
+        &mut self,
+        cell_temperatures_c: &[f64],
+        pending_interface_temperatures_c: &[f64],
+    ) {
         let nx = self.geometry.nx;
         let mut flat_index = 0usize;
         for iz in 0..self.geometry.nz {
@@ -1516,7 +1555,6 @@ impl GroundDomain2D {
         for (index, &value) in pending_interface_temperatures_c.iter().enumerate() {
             self.state.interface_temperatures[index] = value;
         }
-        Ok(())
     }
 
     /// Restore cell and pending-interface state atomically.

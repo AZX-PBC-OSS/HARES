@@ -19,8 +19,7 @@
 //! (`a_checkpoint_restore_keeps_the_drawn_schedule`).
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
 
 use crate::checksum;
 use crate::telemetry::ObservationWarnOnce;
@@ -33,6 +32,11 @@ use hares_types::{
     SubBusGridState, ZoneId,
 };
 use serde::{Deserialize, Serialize};
+
+pub use crate::checkpoint_codec::{
+    CheckpointCodec, SNAPSHOT_ENVELOPE_VERSION, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAGIC,
+    SNAPSHOT_MIN_FRAME_LEN, SNAPSHOT_TRAILER_LEN,
+};
 
 /// Bump whenever checkpoint schema or state encoding changes. The test
 /// `checkpoint_shape_is_pinned_to_its_version` pins a fingerprint of the
@@ -1727,34 +1731,7 @@ impl DwellingCheckpoint {
 
     /// Persist checkpoint atomically with SHA-256 integrity checksum.
     pub fn save(&self, path: &Path) -> Result<(), HaresError> {
-        let result = (|| -> Result<(), HaresError> {
-            let json_bytes = self.to_json_bytes()?;
-
-            let tmp_bytes = checksum::write_with_sha256(&json_bytes);
-            let tmp_path = temp_checkpoint_path(path);
-            fs::write(&tmp_path, &tmp_bytes)
-                .map_err(|err| HaresError::Io(format!("checkpoint temp write failed: {err}")))?;
-            fs::rename(&tmp_path, path)
-                .map_err(|err| HaresError::Io(format!("checkpoint atomic rename failed: {err}")))?;
-            Ok(())
-        })();
-
-        #[cfg(feature = "observe")]
-        {
-            match &result {
-                Ok(()) => tracing::info!(
-                    checkpoint_path = %path.display(),
-                    "checkpoint saved successfully",
-                ),
-                Err(e) => tracing::error!(
-                    checkpoint_path = %path.display(),
-                    error = %e,
-                    "checkpoint save failed",
-                ),
-            }
-        }
-
-        result
+        self.save_with_codec(path, CheckpointCodec::Json)
     }
 
     /// Serializes the checkpoint to its lossless `postcard` payload, after
@@ -1815,9 +1792,9 @@ impl DwellingCheckpoint {
     /// incompatible schema (e.g. pre-v7 tuple-shaped `actor_states`) from a
     /// current-schema parse failure: for such a file the actionable error is
     /// the version mismatch naming both versions, not a parse failure naming
-    /// a field the reader cannot act on. Every deserialisation path (file
-    /// load, the Python binding's byte-level save/restore) goes through here
-    /// so the gate has one home.
+    /// a field the reader cannot act on. The JSON deserialisation paths and
+    /// the auto-detecting decode's JSON branch route here so the gate has
+    /// one home.
     pub fn deserialize_gated(json_bytes: &[u8]) -> Result<Self, HaresError> {
         #[derive(Deserialize)]
         struct FormatProbe {
@@ -1849,12 +1826,12 @@ impl DwellingCheckpoint {
     }
 
     /// Load checkpoint from disk, verifying SHA-256 integrity before
-    /// deserialisation.
+    /// auto-detecting the JSON or framed binary payload.
     pub fn load(path: &Path) -> Result<Self, HaresError> {
         let file_bytes = fs::read(path)
             .map_err(|err| HaresError::Io(format!("checkpoint read failed: {err}")))?;
 
-        let json_bytes = checksum::verify_sha256(&file_bytes).map_err(|msg| {
+        let payload = checksum::verify_sha256(&file_bytes).map_err(|msg| {
             #[cfg(feature = "observe")]
             tracing::info!(
                 checkpoint_path = %path.display(),
@@ -1871,7 +1848,7 @@ impl DwellingCheckpoint {
             "checkpoint integrity check passed",
         );
 
-        Self::deserialize_gated(json_bytes)
+        Self::from_bytes_auto(payload)
     }
 }
 
@@ -1984,28 +1961,15 @@ fn postcard_varint_len(mut value: usize) -> usize {
     bytes
 }
 
-fn temp_checkpoint_path(path: &Path) -> PathBuf {
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tid = std::thread::current().id();
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("dwelling.chkpt");
-    let tmp_name = format!("{file_name}.{nonce}.{tid:?}.tmp");
-    path.with_file_name(tmp_name)
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
 
     use super::{
-        ActorStateCheckpoint, CHECKPOINT_VERSION, DwellingCheckpoint, ElectricalCheckpoint,
-        ElectricalServiceCheckpoint, EquipmentStateCheckpoint, FleetDwellingRuntimeState,
-        GridStateCheckpoint, ObservationWarnOnce, PhysicsProfile, PriceSignal, ReportSection,
+        ActorStateCheckpoint, CHECKPOINT_VERSION, CheckpointCodec, DwellingCheckpoint,
+        ElectricalCheckpoint, ElectricalServiceCheckpoint, EquipmentStateCheckpoint,
+        FleetDwellingRuntimeState, GridStateCheckpoint, ObservationWarnOnce, PhysicsProfile,
+        PriceSignal, ReportSection,
     };
     use hares_envelope::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalSnapshot};
     use hares_types::{BusId, ElectricalSummary, GridState, SubBusGridState, ZoneId};
@@ -4106,6 +4070,117 @@ occupancy = 0.0
         assert!(
             result.is_err(),
             "save() should return Err for a non-writable path, but returned Ok"
+        );
+    }
+
+    #[test]
+    fn save_with_codec_writes_checksummed_json_and_binary_files() {
+        let cp = populated_checkpoint();
+
+        let (dir, json_path) = checkpoint_path();
+        cp.save_with_codec(&json_path, CheckpointCodec::Json)
+            .expect("save JSON checkpoint");
+        let json_file = std::fs::read(&json_path).expect("read JSON checkpoint");
+        assert_eq!(
+            json_file,
+            crate::checksum::write_with_sha256(&cp.to_json_bytes().expect("JSON bytes")),
+            "the JSON file keeps the existing SHA-256 wrapper and payload bytes"
+        );
+        assert_eq!(
+            DwellingCheckpoint::load(&json_path).expect("load JSON checkpoint"),
+            cp
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            1,
+            "a successful save leaves only its destination"
+        );
+
+        let binary_path = dir.path().join("checkpoint.haresdc");
+        cp.save_with_codec(&binary_path, CheckpointCodec::Postcard)
+            .expect("save binary checkpoint");
+        let binary_file = std::fs::read(&binary_path).expect("read binary checkpoint");
+        assert_eq!(
+            binary_file,
+            crate::checksum::write_with_sha256(
+                &cp.to_bytes_with_codec(CheckpointCodec::Postcard)
+                    .expect("binary bytes")
+            ),
+            "the binary file wraps the framed bytes in the SHA-256 checksum line"
+        );
+        assert_eq!(
+            DwellingCheckpoint::load(&binary_path).expect("auto-detect binary checkpoint"),
+            cp
+        );
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read dir").count(),
+            2,
+            "both successful saves leave only their destinations"
+        );
+    }
+
+    #[test]
+    fn save_failure_leaves_no_temp_file_and_keeps_the_io_error() {
+        let cp = populated_checkpoint();
+        let (dir, destination) = checkpoint_path();
+        std::fs::create_dir(&destination).expect("destination directory blocks persist");
+
+        let err = cp
+            .save_with_codec(&destination, CheckpointCodec::Json)
+            .expect_err("persisting over a directory must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("checkpoint atomic rename failed"),
+            "{message}"
+        );
+        #[cfg(unix)]
+        assert!(
+            message.contains(&std::io::Error::from_raw_os_error(21).to_string()),
+            "the original io error reaches the caller: {message}"
+        );
+        let entries: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|entry| {
+                entry
+                    .expect("dir entry")
+                    .file_name()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        assert_eq!(
+            entries,
+            vec![
+                destination
+                    .file_name()
+                    .expect("file name")
+                    .to_string_lossy()
+                    .into_owned()
+            ],
+            "a failed persist leaves no temporary file behind"
+        );
+
+        let (empty_dir, _) = checkpoint_path();
+        let missing_parent = empty_dir.path().join("missing").join("cp.haresdc");
+        let err = cp
+            .save_with_codec(&missing_parent, CheckpointCodec::Postcard)
+            .expect_err("creating a temp file in an absent directory must fail");
+        let message = err.to_string();
+        assert!(
+            message.contains("checkpoint temp create failed"),
+            "{message}"
+        );
+        #[cfg(unix)]
+        assert!(
+            message.contains(&std::io::Error::from_raw_os_error(2).to_string()),
+            "the original io error reaches the caller: {message}"
+        );
+        assert_eq!(
+            std::fs::read_dir(empty_dir.path())
+                .expect("read dir")
+                .count(),
+            0,
+            "a failed temp creation leaves no file behind"
         );
     }
 

@@ -1018,3 +1018,149 @@ class TestPhysicsProfileCheckpointContract:
         message = str(exc.value)
         assert "physics profile mismatch" in message
         assert "'fast'" in message and "'accurate'" in message
+
+
+class TestSnapshotCodecFormats:
+    """Single-dwelling snapshot codecs: JSON remains the default and the
+    framed binary form is an opt-in keyword, auto-detected on every restore
+    entry point and used by the pickle reduction."""
+
+    def test_default_is_json_and_binary_opt_in_round_trips_bitwise(self):
+        from conftest import make_dwelling
+
+        source = make_dwelling(duration_s=600, time_res_s=60, seed=5)
+        for _ in range(3):
+            source.step()
+        json_checkpoint = bytes(source.save_checkpoint())
+        assert json_checkpoint.startswith(b"{")
+        assert json_checkpoint == bytes(source.save_checkpoint(format="json"))
+        assert json_checkpoint == bytes(source.save_state())
+        assert json_checkpoint == bytes(source.save_state(format="json"))
+        assert json_checkpoint == bytes(source.snapshot_state())
+        assert json_checkpoint == bytes(source.snapshot_state(format="json"))
+
+        binary_checkpoint = bytes(source.save_checkpoint(format="binary"))
+        assert binary_checkpoint.startswith(b"HARESDC\0")
+        assert binary_checkpoint == bytes(source.save_checkpoint(format="binary"))
+        assert binary_checkpoint == bytes(source.save_state(format="binary"))
+        assert binary_checkpoint == bytes(source.snapshot_state(format="binary"))
+
+        forward = [_bitwise_step(source.step()) for _ in range(3)]
+        for label, blob in (("json", json_checkpoint), ("binary", binary_checkpoint)):
+            resumed = make_dwelling(duration_s=600, time_res_s=60, seed=5)
+            resumed.load_state(blob)
+            assert [_bitwise_step(resumed.step()) for _ in range(3)] == forward, label
+
+    def test_restore_entry_points_auto_detect_both_formats(self):
+        import json
+
+        from conftest import make_dwelling
+
+        source = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+        for _ in range(2):
+            source.step()
+        json_checkpoint = bytes(source.save_checkpoint(format="json"))
+        binary_checkpoint = bytes(source.save_checkpoint(format="binary"))
+        runtime = bytes(source.save_runtime_state())
+        forward = [_bitwise_step(source.step()) for _ in range(2)]
+
+        for label, blob in (("json", json_checkpoint), ("binary", binary_checkpoint)):
+            resumed = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+            resumed.load_state(blob)
+            assert [_bitwise_step(resumed.step()) for _ in range(2)] == forward, label
+
+            restored = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+            restored.restore_state(blob)
+            assert [_bitwise_step(restored.step()) for _ in range(2)] == forward, label
+
+            with_runtime = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+            with_runtime.load_state_with_runtime(blob, runtime)
+            assert [
+                _bitwise_step(with_runtime.step()) for _ in range(2)
+            ] == forward, label
+
+        json_target = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+        binary_target = make_dwelling(duration_s=600, time_res_s=60, seed=7)
+        json_target.restore_building_state(json_checkpoint)
+        binary_target.restore_building_state(binary_checkpoint)
+        assert json.loads(
+            bytes(json_target.save_checkpoint()), parse_float=str
+        ) == json.loads(bytes(binary_target.save_checkpoint()), parse_float=str)
+
+    def test_invalid_format_values_raise_value_error_before_any_save(self):
+        from typing import Any, cast
+
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling(duration_s=600, time_res_s=60)
+        for method_name in ("save_state", "snapshot_state", "save_checkpoint"):
+            method = getattr(dwelling, method_name)
+            for bad in (True, False, 1, None, "", "pickle", b"json", object()):
+                with pytest.raises(ValueError, match="format must be"):
+                    method(format=cast(Any, bad))
+            with pytest.raises(TypeError):
+                method("binary")
+
+    def test_binary_tampering_raises_config_error_and_bad_content_simulation_error(self):
+        import json
+        import struct
+
+        from conftest import make_dwelling
+
+        from hares._hares import HaresConfigError, HaresSimulationError
+
+        source = make_dwelling(duration_s=600, time_res_s=60)
+        source.step()
+        valid = bytes(source.save_checkpoint(format="binary"))
+        bad_frames = [
+            b"X" + valid[1:],
+            valid[:20],
+            valid[:-1],
+            valid + b"\0",
+            valid[:8] + struct.pack("<H", 2) + valid[10:],
+            valid[:10] + struct.pack("<H", 1) + valid[12:],
+            valid[:12] + struct.pack("<I", 44) + valid[16:],
+            valid[:16] + struct.pack("<Q", 0) + valid[24:],
+            valid[:16] + struct.pack("<Q", 2**64 - 1) + valid[24:],
+            valid[:-1] + bytes([valid[-1] ^ 0x01]),
+            b"",
+            b"not a checkpoint",
+        ]
+        target = make_dwelling(duration_s=600, time_res_s=60)
+        for frame in bad_frames:
+            with pytest.raises(HaresConfigError):
+                target.load_state(frame)
+
+        document = json.loads(bytes(source.save_checkpoint(format="json")))
+        document["occupancy_multiplier"] = -1.0
+        with pytest.raises(HaresSimulationError):
+            target.load_state(json.dumps(document).encode())
+
+    def test_pickle_reduce_emits_binary_and_legacy_json_pickle_still_restores(self):
+        import pickle
+        from collections.abc import Callable
+        from typing import Any, cast
+
+        from conftest import make_dwelling
+
+        source = make_dwelling(duration_s=600, time_res_s=60, seed=3)
+        for _ in range(2):
+            source.step()
+        reduction = source.__reduce__()
+        assert isinstance(reduction, tuple)
+        rebuild, args = reduction
+        assert callable(rebuild)
+        assert isinstance(args, tuple)
+        config_json, actor_count, checkpoint = args
+        assert bytes(checkpoint).startswith(b"HARESDC\0")
+        assert bytes(checkpoint) == bytes(source.save_checkpoint(format="binary"))
+        legacy_json = bytes(source.save_checkpoint(format="json"))
+        pickled = pickle.dumps(source)
+
+        forward = [_bitwise_step(source.step()) for _ in range(2)]
+        unpickled = pickle.loads(pickled)
+        assert [_bitwise_step(unpickled.step()) for _ in range(2)] == forward
+        legacy_rebuilt = cast(Callable[..., Any], rebuild)(
+            config_json, actor_count, legacy_json
+        )
+        assert [_bitwise_step(legacy_rebuilt.step()) for _ in range(2)] == forward

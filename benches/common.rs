@@ -121,19 +121,15 @@ pub fn numbered_path(dir: &Path, prefix: &str, ext: &str) -> PathBuf {
 }
 
 /// The peak resident set, read once after a one-shot run: the kernel's own
-/// high-water mark for the process (`VmHWM`, `/proc/self/status`), which
-/// `getrusage`'s max RSS equals on Linux. Returns `None` off Linux or when the
-/// status file cannot be read, so a caller reports the value as unavailable
-/// rather than failing the run.
+/// high-water mark for the process (`VmHWM`), delegated to
+/// [`hares_types::process_memory`] so the conversion and error handling have
+/// one owner. Returns `None` off Linux or when the measurement is
+/// unavailable, so a caller reports the value as unavailable rather than
+/// failing the run.
 pub fn peak_rss_kb() -> Option<u64> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix("VmHWM:") {
-            let value = rest.trim().trim_end_matches(" kB").trim();
-            return value.parse().ok();
-        }
-    }
-    None
+    hares_types::process_memory()
+        .peak_rss_bytes
+        .map(|bytes| bytes / 1024)
 }
 
 pub fn fixture_hpxml_path() -> PathBuf {
@@ -164,6 +160,12 @@ pub fn write_schedule_csv(path: &PathBuf) {
 /// that spans the year.
 pub fn write_annual_schedule_csv(path: &PathBuf, variant: usize) {
     write_schedule_csv_pattern(path, 365, variant);
+}
+
+/// A `days`-long 15-minute schedule at `variant`'s rotation, for the
+/// resident-memory calibration matrix's daily and heterogeneous cells.
+pub fn write_schedule_csv_days(path: &PathBuf, days: usize, variant: usize) {
+    write_schedule_csv_pattern(path, days, variant);
 }
 
 fn write_schedule_csv_pattern(path: &PathBuf, days: usize, variant: usize) {

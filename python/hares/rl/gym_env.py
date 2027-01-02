@@ -753,7 +753,7 @@ class DwellingGymEnv(_GYM_BASE):
                 self._dwelling.add_actor_by_name(actor_type, name, parameters)
             else:
                 self._dwelling.add_actor(entry[1])
-        self._initial_snapshot = bytes(self._dwelling.save_state())
+        self._initial_snapshot = bytes(self._dwelling.save_state(format="binary"))
         # The episode's finished run result, `None` until a truncating step
         # finalises the run through ``finish()``.
         self._run_result: Any = None

@@ -68,11 +68,11 @@ pub use thermal_solver::{
     InteriorLwrZoneConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
     InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, MixingSnapshotRecord, NaturalVentilationConfig,
-    NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
-    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
-    ThermalSolverConfig, ThermalSolverError, VentilationRosterUpdate,
-    WindowInteriorConvectionSurface, WindowSolarProperties, ZoneEnvelopeGains,
-    ZoneSensibleBreakdown,
+    NaturalVentilationPolicy, PreparedThermalRestore, PreparedVentilationRoster,
+    ScheduledVentilationCombination, StateSpaceWiring, THERMAL_SNAPSHOT_SCHEMA_VERSION,
+    ThermalInputPhase, ThermalSnapshot, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
+    VentilationRosterUpdate, WindowInteriorConvectionSurface, WindowSolarProperties,
+    ZoneEnvelopeGains, ZoneSensibleBreakdown,
 };
 #[cfg(feature = "profiling")]
 pub use thermal_solver::{IdealCapacityCounters, KivaGroundCounters};

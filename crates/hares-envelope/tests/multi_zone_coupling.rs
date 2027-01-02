@@ -19,7 +19,7 @@ use hares_envelope::thermal_solver::{
 use hares_envelope::{
     HumiditySolver, HumiditySolverConfig, IdealCapacityRequest, InteriorLwrMethod,
     InteriorLwrZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig, ThermalSolverError,
+    ThermalSolver, ThermalSolverConfig, ThermalSolverError, VentilationRosterUpdate,
 };
 use hares_physics::film_coefficients::{
     AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary, SurfaceRoughness,
@@ -1830,6 +1830,81 @@ fn simultaneous_ideal_targets_hit_distinct_coupled_zone_targets() {
         .1;
     assert!((t1 - 22.0).abs() < 1e-9, "t1={t1}, q1={q1}");
     assert!((t2 - 24.0).abs() < 1e-9, "t2={t2}, q2={q2}");
+}
+
+/// Preparing a ventilation roster validates and stages its replacement
+/// buffers without mutating the solver; committing it installs those buffers
+/// with zero allocations, and an invalid update is rejected with the solver
+/// unchanged.
+#[test]
+fn prepared_ventilation_roster_rejects_invalid_update_and_commits_without_allocating() {
+    use std::collections::BTreeMap;
+
+    use hares_physics::duct_model::MechanicalVentilationDirection;
+
+    let env = two_zone_env(20.0, 26.0, 10.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 20.0, config);
+    let before = solver.snapshot_state();
+
+    let invalid = VentilationRosterUpdate {
+        balanced: true,
+        direction: MechanicalVentilationDirection::Balanced,
+        sensible_recovery_efficiency: 1.5,
+        latent_recovery_efficiency: 0.0,
+        primary_flow_m3_s: 0.05,
+        zone_flows_m3_s: BTreeMap::new(),
+    };
+    solver
+        .prepare_ventilation_roster(&invalid)
+        .expect_err("an out-of-range recovery efficiency must fail preparation");
+    assert_eq!(
+        solver.snapshot_state(),
+        before,
+        "a rejected ventilation roster preparation must leave the solver unchanged"
+    );
+
+    let update = VentilationRosterUpdate {
+        balanced: true,
+        direction: MechanicalVentilationDirection::Balanced,
+        sensible_recovery_efficiency: 0.55,
+        latent_recovery_efficiency: 0.2,
+        primary_flow_m3_s: 0.06,
+        zone_flows_m3_s: BTreeMap::from([(ZONE2, 0.02)]),
+    };
+    let prepared = solver
+        .prepare_ventilation_roster(&update)
+        .expect("a valid roster prepares");
+    assert_eq!(
+        solver.snapshot_state(),
+        before,
+        "preparing a ventilation roster must not mutate the solver"
+    );
+    let before_commit = thread_allocations().expect("the test installs the counting allocator");
+    solver.commit_ventilation_roster(prepared);
+    let after_commit = thread_allocations().expect("the test installs the counting allocator");
+    assert_eq!(
+        after_commit - before_commit,
+        0,
+        "commit_ventilation_roster allocated {} times",
+        after_commit - before_commit
+    );
+    assert_eq!(solver.config().ventilation.balanced, update.balanced);
+    assert_eq!(
+        solver.config().ventilation.sensible_recovery_efficiency,
+        update.sensible_recovery_efficiency
+    );
+    assert_eq!(
+        solver.config().ventilation_flow_m3_s,
+        update.primary_flow_m3_s
+    );
+    assert_eq!(
+        solver.config().ventilation.zone_flow_m3_s.get(&ZONE2),
+        Some(&0.02)
+    );
 }
 
 #[path = "multi_zone_coupling/doorway.rs"]

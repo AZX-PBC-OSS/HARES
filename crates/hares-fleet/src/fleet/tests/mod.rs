@@ -54,13 +54,22 @@ mod fixture_start;
 #[path = "../../../../../tests/support/lut_gap_defaults.rs"]
 mod lut_gap_defaults;
 
+#[path = "../../../../../tests/support/multizone_fixture.rs"]
+mod multizone_fixture;
+
 mod alignment;
 mod batch_stepping;
 mod construction;
 mod folding;
+mod fragments;
+mod memory_budget;
+mod merge;
 mod observation;
 mod resstock;
+mod sharding;
+mod simulate_budget;
 mod snapshot;
+mod snapshot_budget;
 mod stepping;
 mod weather_stepping;
 
@@ -262,6 +271,41 @@ fn build_valid_configs(dir: &Path, count: usize) -> Vec<DwellingConfig> {
             zone_manifest: None,
         })
         .collect()
+}
+
+fn short_configs(dir: &Path, count: usize) -> Vec<DwellingConfig> {
+    let mut configs = build_valid_configs(dir, count);
+    for config in &mut configs {
+        config.settings.sim_config.duration = Duration::minutes(30);
+        config.settings.sim_config.time_res = Duration::minutes(30);
+        config.settings.sim_config.reports.clear();
+    }
+    configs
+}
+
+fn short_report() -> crate::fold::FleetReport {
+    crate::fold::FleetReport {
+        selection: hares_input::Selection::Verbosity(0),
+        frequency: hares_input::Frequency::Hourly,
+        health_policy: hares_input::HealthPolicy::default(),
+    }
+}
+
+fn degraded_schedule(path: &Path) -> PathBuf {
+    let stock = fs::read_to_string(repo_root().join("data/examples/BEopt_example_schedule.csv"))
+        .expect("the stock schedule reads");
+    let mut out = String::with_capacity(stock.len() + 8 * 8761);
+    for (index, line) in stock.lines().enumerate() {
+        if index == 0 {
+            out.push_str(line);
+            out.push_str(",unread_load\n");
+        } else {
+            out.push_str(line);
+            out.push_str(",0.0\n");
+        }
+    }
+    fs::write(path, out).expect("the unread schedule writes");
+    path.to_path_buf()
 }
 
 fn build_missing_configs(count: usize) -> Vec<DwellingConfig> {

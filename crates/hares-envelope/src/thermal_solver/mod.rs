@@ -49,13 +49,15 @@ mod refresh;
 mod snapshot;
 mod solar;
 mod stepping;
+mod ventilation_roster;
 
 pub use ideal_multi_zone::{IdealCapacityRequest, IdealCapacityTarget};
 pub use snapshot::{
-    GroundDomainSnapshot, MixingSnapshotRecord, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase,
-    ThermalSnapshot,
+    GroundDomainSnapshot, MixingSnapshotRecord, PreparedThermalRestore,
+    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot,
 };
 pub use stepping::SiteLocation;
+pub use ventilation_roster::PreparedVentilationRoster;
 
 pub(crate) use config::Result;
 pub use config::{
@@ -4570,198 +4572,6 @@ impl ThermalSolver {
             let additional = n_ext.saturating_sub(self.ext_surface_diag_buf.len());
             self.ext_surface_diag_buf.reserve_exact(additional);
         }
-    }
-
-    /// Rehydrates every scratch capacity a cloned solver resets to empty or
-    /// truncates to its live length, including coupling/exterior buffers and
-    /// clone-reset scratch storage, so the first step after a checkpoint
-    /// restore allocates nothing.
-    fn ensure_restore_scratch_capacities(&mut self) {
-        fn reserve<T>(buf: &mut Vec<T>, capacity: usize) {
-            if buf.capacity() < capacity {
-                buf.reserve_exact(capacity.saturating_sub(buf.len()));
-            }
-        }
-        fn reserve_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, capacity: usize) {
-            if map.capacity() < capacity {
-                map.reserve(capacity.saturating_sub(map.len()));
-            }
-        }
-        fn reserve_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, capacity: usize) {
-            if set.capacity() < capacity {
-                set.reserve(capacity.saturating_sub(set.len()));
-            }
-        }
-        self.ensure_coupling_buffer_capacities();
-        self.ground_system.ensure_restore_scratch_capacities();
-        let n_states = self.x.len();
-        let n_inputs = self.last_u.len();
-        let ideal_zone_count = self.zone_solve_indices.len();
-        let ideal_matrix_len = ideal_zone_count.saturating_mul(ideal_zone_count);
-        let max_interior_surfaces = self
-            .config
-            .interior_lwr_zones
-            .iter()
-            .map(|zone| zone.surfaces.len())
-            .max()
-            .unwrap_or(0);
-        let solar_max = self
-            .config
-            .interior_solar_zones
-            .iter()
-            .map(|zone| zone.surfaces.len())
-            .max()
-            .unwrap_or(0);
-        let max_radiant_surfaces = max_interior_surfaces.max(solar_max);
-        let zone_count = self.zone_temps_buf.len();
-        let n_lwr_zones = self.config.interior_lwr_zones.len();
-        let n_ext = self.config.exterior_surfaces.len();
-        let solar_capacity = self.solar_irradiance_capacity;
-        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-        let n_windows = self.config.window_properties.len();
-        reserve(&mut self.latent_buf, zone_count);
-        reserve(
-            &mut self.resolve_backup.last_coupling,
-            self.max_column_couplings,
-        );
-        reserve(&mut self.resolve_backup.non_port_zone_input_w, zone_count);
-        reserve_set(
-            &mut self.resolve_backup.ideal_capacity_degraded_zones,
-            zone_count,
-        );
-        reserve(&mut self.env_cache.ext_temps_warm_start, n_ext);
-        reserve(&mut self.env_cache.ext_temps_fixed_point, n_ext);
-        reserve(
-            &mut self.env_cache.identity.solar_irradiance,
-            solar_capacity,
-        );
-        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-        {
-            reserve(&mut self.env_cache.ext_surface_diag, n_ext);
-            reserve(&mut self.env_cache.window_solar_diag, n_windows);
-        }
-        reserve(&mut self.interior_surf_temps_buf, max_interior_surfaces);
-        reserve(&mut self.interior_surf_base_buf, max_interior_surfaces);
-        reserve(&mut self.interior_surf_prev_buf, max_interior_surfaces);
-        reserve(&mut self.infiltration_buf, zone_count);
-        reserve(&mut self.infiltration_by_zone_buf, zone_count);
-        reserve(&mut self.component_gains.infiltration_by_zone, zone_count);
-        reserve(&mut self.solar_absorbed_buf, max_radiant_surfaces);
-        reserve(&mut self.lwr_by_zone_buf, n_lwr_zones);
-        reserve(&mut self.component_gains.interior_lwr_by_zone, n_lwr_zones);
-        #[cfg(feature = "observe")]
-        reserve(&mut self.component_gains.jacket_loss_by_zone, zone_count);
-        reserve(&mut self.lwr_net_flux_buf, max_interior_surfaces);
-        reserve(&mut self.lwr_net_flux_prev_buf, max_interior_surfaces);
-        reserve(&mut self.lwr_surfaces_buf, max_interior_surfaces);
-        reserve(
-            &mut self.zone_energy_residuals_buf,
-            self.zone_energy_balance_specs.len(),
-        );
-        reserve(&mut self.non_port_zone_input_buf, zone_count);
-        reserve(&mut self.non_port_zone_input_w, zone_count);
-        reserve(&mut self.prepared_non_hvac_port_sources, n_inputs);
-        reserve(&mut self.latent_pairs_buf, zone_count);
-        reserve(&mut self.custom_payload_buf, zone_count * 5);
-        reserve(&mut self.thermal_balance_q_gains, zone_count.max(1));
-        reserve(&mut self.radiant_weights_buf, max_radiant_surfaces);
-        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-        {
-            reserve(&mut self.int_surface_diag_buf, max_interior_surfaces);
-            reserve(&mut self.window_solar_diag_buf, n_windows);
-            reserve(&mut self.component_gains.ext_surface_diag, n_ext);
-            reserve(
-                &mut self.component_gains.int_surface_diag,
-                max_interior_surfaces,
-            );
-            reserve(&mut self.component_gains.window_solar_diag, n_windows);
-        }
-        reserve_map(&mut self.solar_irr_slot_buf, n_ext.max(solar_capacity));
-        reserve(&mut self.solar_slot_map_keys, solar_capacity);
-        reserve(&mut self.resolved_windows, solar_capacity);
-        reserve_map(&mut self.energy_balance_residuals, zone_count + 1);
-        reserve_map(&mut self.zone_air_stored_w, zone_count + 1);
-        reserve_map(&mut self.ideal_capacity_failure_counts, zone_count + 1);
-        // Keep one spare slot so lazily inserted per-zone entries cannot
-        // trigger hot-path growth after restore.
-        reserve_map(&mut self.last_good_capacity_w, zone_count + 1);
-        reserve_map(&mut self.non_hvac_zone_input_w, zone_count + 1);
-        reserve_set(&mut self.ideal_capacity_degraded_zones, zone_count);
-        reserve_set(&mut self.ideal_capacity_degraded_warned_zones, zone_count);
-        reserve_set(&mut self.ideal_capacity_warned_zones, zone_count);
-        reserve_set(&mut self.lwr_linearised_warned_zones, zone_count);
-        self.woodbury_scratch.ensure_restore_capacities();
-        self.airflow_cache.ensure_capacities(
-            zone_count,
-            self.config.ventilation.zone_flow_m3_s.len(),
-            self.config.ventilation.zone_flow_schedule_cols.len(),
-        );
-        self.doorway_raw_buf = nalgebra::DVector::zeros(n_states).into();
-        self.doorway_response_buf = nalgebra::DVector::zeros(n_states).into();
-        self.combined_balance_ext = nalgebra::DVector::zeros(n_states).into();
-        self.combined_balance_int = nalgebra::DVector::zeros(n_states).into();
-        self.combined_balance_aff = nalgebra::DVector::zeros(n_states).into();
-        self.combined_balance_tmp = nalgebra::DVector::zeros(n_states).into();
-        self.ideal_gain_matrix = CloneScratch::from(vec![0.0_f64; ideal_matrix_len]);
-        self.ideal_system_matrix = CloneScratch::from(vec![0.0_f64; ideal_matrix_len]);
-        self.ideal_gain_lu.ensure_capacity(ideal_zone_count);
-        self.ideal_request_zones = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
-        self.ideal_order = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
-        self.ideal_active_order = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
-        self.ideal_base_temps = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_final_temps = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_capacities = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_neutral_buf = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_targets = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_heat_bounds = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_cool_bounds = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_target_kind = CloneScratch::from(vec![0_u8; ideal_zone_count]);
-        self.ideal_active = CloneScratch::from(vec![false; ideal_zone_count]);
-        self.ideal_rhs_buf = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
-        self.ideal_single_out_buf = CloneScratch::from(Vec::with_capacity(1));
-        self.ideal_base_state = nalgebra::DVector::zeros(n_states).into();
-        self.ideal_raw_buf = nalgebra::DVector::zeros(n_states).into();
-        self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
-        let n_convection = self.config.interior_convection_surfaces.len();
-        let has_nonlinear = self.config.has_nonlinear_interior_exchange();
-        self.ideal_convection_trial_u =
-            nalgebra::DVector::zeros(if has_nonlinear { n_inputs } else { 0 }).into();
-        reserve(&mut self.interior_convection_flux_buf, n_convection);
-        reserve(
-            &mut self.interior_convection_coupled_responses,
-            n_convection * n_states,
-        );
-        reserve(
-            &mut self.interior_convection_r_port_buf,
-            n_convection * n_convection,
-        );
-        reserve(&mut self.interior_convection_x0_buf, n_convection);
-        if has_nonlinear {
-            reserve(&mut self.interior_convection_zone_gain, n_states);
-            self.interior_convection_base_next = nalgebra::DVector::zeros(n_states);
-            self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states);
-            self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs);
-        } else {
-            self.interior_convection_zone_gain = Vec::new();
-            self.interior_convection_base_next = nalgebra::DVector::zeros(0);
-            self.interior_convection_base_next_ref = nalgebra::DVector::zeros(0);
-            self.interior_convection_trial_u = nalgebra::DVector::zeros(0);
-        }
-        self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
-            self.config.ventilation.zone_flow_schedule_cols.len(),
-        ));
-        let mut zone_ids: Vec<ZoneId> = self.wiring.zone_state_indices.keys().copied().collect();
-        zone_ids.sort_unstable();
-        self.by_zone_gains_buf = CloneScratch::from(
-            zone_ids
-                .iter()
-                .map(|&zone| (zone, ZoneEnvelopeGains::default()))
-                .collect::<Vec<_>>(),
-        );
-        self.window_solar_by_zone_buf =
-            CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
-        self.window_through_glass_by_zone_buf =
-            CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
     }
 
     /// Assembles the full input vector from outdoor, solar, LWR, and port

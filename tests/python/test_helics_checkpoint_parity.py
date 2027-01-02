@@ -868,3 +868,34 @@ def test_fleet_checkpoint_resumes_trajectory_and_publications(
 
     _assert_tail_parity(continuous_snapshots, resumed_snapshots, barrier)
     assert resumed_fed.requested_times == continuous_requested[barrier:]
+
+
+def test_helics_restore_accepts_json_and_binary_model_checkpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The HELICS dwelling keeps the JSON checkpoint default and its restore
+    auto-detects a binary model checkpoint packed in the same envelope."""
+    dwelling_module, _fleet_module, _fake_helics = _import_helics_modules(monkeypatch)
+
+    def build() -> Any:
+        return _build_base_dwelling(
+            start_time="2019-01-01T00:00:00",
+            duration_s=1200,
+            time_res_s=300,
+        )
+
+    source_dwelling = build()
+    for _ in range(2):
+        source_dwelling.step()
+    json_state = bytes(source_dwelling.save_checkpoint())
+    assert json_state.startswith(b"{")
+    binary_state = bytes(source_dwelling.save_checkpoint(format="binary"))
+    assert binary_state.startswith(b"HARESDC\0")
+    runtime_state = bytes(source_dwelling.save_runtime_state())
+    forward = _bitwise(source_dwelling.step())
+
+    for label, model_state in (("json", json_state), ("binary", binary_state)):
+        target_dwelling = build()
+        target = dwelling_module.HELICSDwelling(target_dwelling, fed_name="house_1")
+        target.restore_checkpoint(_pack_envelope(model_state, runtime_state))
+        assert _bitwise(target_dwelling.step()) == forward, label

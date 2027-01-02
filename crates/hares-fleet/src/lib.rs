@@ -10,14 +10,20 @@ static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
 
 pub mod fleet;
 pub mod fold;
+pub mod memory;
 pub mod progress;
 
 pub use fleet::{
     BatchObservationPlan, BatchOutput, BatchStepScratch, DwellingBuildError, FLEET_REPORT_NAME,
-    Fleet, FleetBatchFailure, FleetBuildReport, FleetError, FleetObservationPlan, FleetSnapshot,
-    FleetWeather, HomeStatus, PreparedDwelling, SimError, SteppableFleet, home_status,
+    Fleet, FleetBatchFailure, FleetBuildReport, FleetError, FleetHomeRecord, FleetMergeOptions,
+    FleetMergedResult, FleetObservationPlan, FleetResultSink, FleetRunSummary, FleetShardPlan,
+    FleetShardSpec, FleetSimulateOptions, FleetSnapshot, FleetWeather, FragmentPath, HomeStatus,
+    PreparedDwelling, SimError, SteppableFleet, SteppableFleetOptions, home_status,
 };
 pub use fold::{
     Alignment, Coverage, FleetClosureTelemetry, FleetReport, FleetResult, HomeClosureTelemetry,
     HomeResult,
+};
+pub use memory::{
+    DEFAULT_PER_DWELLING_CHARGE_BYTES, FleetMemoryUsage, MemoryBudget, MemoryComponent,
 };

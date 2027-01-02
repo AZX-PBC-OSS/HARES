@@ -6,11 +6,16 @@
 use hares_core::{ActionRowError, RunResult};
 use hares_types::HaresError;
 use rayon::ThreadPoolBuilder;
+
+use crate::memory::MemoryComponent;
 use thiserror::Error;
 
 mod batch;
 mod observation;
 mod resstock;
+mod shard;
+mod sim_budget;
+mod sink;
 mod snapshot;
 mod step_batch;
 mod steppable;
@@ -19,11 +24,18 @@ mod time_grid;
 #[cfg(test)]
 mod tests;
 
-pub use batch::Fleet;
+pub use batch::{Fleet, FleetSimulateOptions};
 pub use observation::{BatchObservationPlan, FleetObservationPlan};
+pub use shard::{
+    FleetMergeOptions, FleetMergedResult, FleetShardPlan, FleetShardSpec, FragmentPath,
+};
+pub use sink::{FleetHomeRecord, FleetResultSink, FleetRunSummary};
 pub use snapshot::FleetSnapshot;
 pub use step_batch::{BatchOutput, BatchStepScratch, FleetBatchFailure};
-pub use steppable::{FleetWeather, PreparedDwelling, SteppableFleet};
+pub use steppable::{
+    FleetWeather, PreparedDwelling, SteppableFleet, SteppableFleetOptions,
+    admit_roster_before_io_without_shared,
+};
 
 /// The report name the fleet appends to every home's config; a home
 /// whose own config already carries it is a construction error.
@@ -138,7 +150,12 @@ pub struct DwellingBuildError {
 }
 
 /// Errors returned while building a [`Fleet`].
+///
+/// The enum is `#[non_exhaustive]`: downstream exhaustive `match` expressions
+/// over its variants must carry a wildcard arm and will need review when a
+/// new variant is added.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum FleetError {
     #[error("resstock metadata parse failed: {0}")]
     ResStock(String),
@@ -222,10 +239,12 @@ pub enum FleetError {
     )]
     AlignmentRequired { offsets_s: Vec<i32> },
     #[error(
-        "dwelling {bldg_id} breaks the fleet's time grid: the homes' runs must share \
-         duration and resolution, and by the fleet's alignment a shared naive local \
-         start (or, under an `Instant` alignment, start instants on the declared \
-         offset's step grid covering at least one whole reference period)"
+        "home or fleet reference {bldg_id} fails the fleet's time-grid check: the runs \
+         must share duration and resolution, and by the fleet's alignment a shared \
+         naive local start (or, under an `Instant` alignment, start instants on the \
+         declared offset's step grid whose fleet-wide common window across all \
+         resolved homes covers at least one whole reference period; common-window \
+         failures name the fleet's first resolved reference home)"
     )]
     HeterogeneousTimeGrid { bldg_id: i64 },
     #[error(
@@ -401,6 +420,53 @@ pub enum FleetError {
     },
     #[error("the fleet is corrupted by a failed restore and refuses further mutation: {message}")]
     CorruptedFleet { message: String },
+    #[error("invalid shard plan: {message}")]
+    InvalidShardPlan { message: String },
+    #[error("malformed shard fragment: {message}")]
+    MalformedShardFragment { message: String },
+    #[error("the shard fragments do not cover the fleet plan: {message}")]
+    ShardCoverage { message: String },
+    #[error(
+        "the fleet's ok weight is zero: {ok} ok home(s), {degraded} degraded, {failed} failed; \
+         no aggregate is delivered to the sink"
+    )]
+    NoCoveredWeightStream {
+        ok: usize,
+        degraded: usize,
+        failed: usize,
+    },
+    #[error(
+        "fleet simulation failed for {} home(s): {}",
+        failures.len(),
+        failures.join("; ")
+    )]
+    FleetRunFailures { failures: Vec<String> },
+    #[error("fleet sink {operation} failed: {source}")]
+    FleetSink {
+        operation: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
+    #[error(
+        "fleet memory budget exceeded ({component}): budget {budget_bytes} B, accounted \
+         {accounted_bytes} B, attempted {attempted_bytes} B, fixed reserve \
+         {fixed_reserve_bytes} B, homes admitted {homes_admitted} \
+         (home_index={home_index:?}, bldg_id={bldg_id:?}): {detail}"
+    )]
+    MemoryBudgetExceeded {
+        component: MemoryComponent,
+        budget_bytes: u64,
+        /// Current accounted projection, excluding the fixed reserve.
+        accounted_bytes: u64,
+        /// Proposed accounted projection, excluding the fixed reserve; an
+        /// unestimable shared-input projection reports the sentinel `u64::MAX`.
+        attempted_bytes: u64,
+        fixed_reserve_bytes: u64,
+        home_index: Option<usize>,
+        bldg_id: Option<i64>,
+        homes_admitted: usize,
+        detail: String,
+    },
 }
 
 /// Errors returned by [`Fleet::simulate`].

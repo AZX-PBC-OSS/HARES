@@ -718,6 +718,193 @@ pub struct Building {
     pub has_zone_manifest: bool,
 }
 
+fn zone_ref_estimated_bytes(reference: &ZoneRef) -> usize {
+    use crate::memory::string_bytes;
+    match reference {
+        ZoneRef::Modelled(key) => string_bytes(&key.0),
+        ZoneRef::Other(raw) => string_bytes(raw),
+        ZoneRef::Outdoor | ZoneRef::Ground | ZoneRef::Adiabatic => 0,
+    }
+}
+
+fn boundary_type_estimated_bytes(boundary_type: &BoundaryType) -> usize {
+    use crate::memory::string_bytes;
+    match boundary_type {
+        BoundaryType::Other(raw) => string_bytes(raw),
+        _ => 0,
+    }
+}
+
+fn window_estimated_bytes(window: &Window) -> usize {
+    use crate::memory::{add, option_string_bytes, string_bytes};
+    let mut bytes = std::mem::size_of::<Window>();
+    bytes = add(bytes, string_bytes(&window.id));
+    bytes = add(bytes, option_string_bytes(&window.attached_to_wall_id));
+    bytes
+}
+
+fn boundary_estimated_bytes(boundary: &Boundary) -> usize {
+    use crate::memory::{add, option_string_bytes, string_bytes, vec_bytes};
+    let mut bytes = std::mem::size_of::<Boundary>();
+    bytes = add(bytes, string_bytes(&boundary.id));
+    bytes = add(
+        bytes,
+        boundary_type_estimated_bytes(&boundary.boundary_type),
+    );
+    bytes = add(bytes, vec_bytes(&boundary.r_value_layers_m2_k_w));
+    bytes = add(bytes, zone_ref_estimated_bytes(&boundary.interior));
+    bytes = add(bytes, zone_ref_estimated_bytes(&boundary.exterior));
+    bytes = add(bytes, vec_bytes(&boundary.material_layers));
+    bytes = add(bytes, option_string_bytes(&boundary.construction_type));
+    bytes = add(bytes, option_string_bytes(&boundary.finish_type));
+    bytes = add(bytes, option_string_bytes(&boundary.insulation_details));
+    bytes = add(bytes, option_string_bytes(&boundary.lut_boundary_name));
+    if let Some(spec) = &boundary.slab_spec {
+        bytes = add(bytes, std::mem::size_of::<SlabThermalSpec>());
+        bytes = add(bytes, option_string_bytes(&spec.connected_space));
+    }
+    if let Some(spec) = &boundary.foundation_wall_spec {
+        bytes = add(bytes, std::mem::size_of::<FoundationWallThermalSpec>());
+        bytes = add(bytes, option_string_bytes(&spec.connected_space));
+        bytes = add(bytes, vec_bytes(&spec.layers));
+    }
+    bytes
+}
+
+fn zone_estimated_bytes(zone: &Zone) -> usize {
+    use crate::memory::{add, option_string_bytes, string_bytes, vec_bytes};
+    let mut bytes = std::mem::size_of::<Zone>();
+    bytes = add(bytes, string_bytes(&zone.key.0));
+    bytes = add(bytes, option_string_bytes(&zone.display_name));
+    bytes = add(
+        bytes,
+        option_string_bytes(&zone.ventilation_schedule_column),
+    );
+    bytes = add(bytes, option_string_bytes(&zone.hpxml_location));
+    bytes = add(bytes, vec_bytes(&zone.attached_wall_ids));
+    for id in &zone.attached_wall_ids {
+        bytes = add(bytes, string_bytes(id));
+    }
+    bytes = add(bytes, vec_bytes(&zone.duct_systems));
+    for duct in &zone.duct_systems {
+        bytes = add(bytes, std::mem::size_of::<DuctSystem>());
+        bytes = add(bytes, string_bytes(&duct.id));
+        if let DuctLocation::Other(raw) = &duct.location {
+            bytes = add(bytes, string_bytes(raw));
+        }
+    }
+    bytes
+}
+
+fn xml_node_estimated_bytes(node: &XmlNode) -> usize {
+    use crate::memory::{add, hash_map_bytes, string_bytes, vec_bytes};
+    let mut bytes = std::mem::size_of::<XmlNode>();
+    bytes = add(bytes, string_bytes(&node.name));
+    bytes = add(bytes, string_bytes(&node.text));
+    bytes = add(bytes, hash_map_bytes(&node.attrs));
+    for (key, value) in &node.attrs {
+        bytes = add(bytes, string_bytes(key));
+        bytes = add(bytes, string_bytes(value));
+    }
+    bytes = add(bytes, vec_bytes(&node.children));
+    for child in &node.children {
+        bytes = add(bytes, xml_node_estimated_bytes(child));
+    }
+    bytes
+}
+
+impl Building {
+    /// A conservative estimate of every byte this parsed building retains:
+    /// its struct, typed collections and strings, and the retained raw XML
+    /// tree. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{
+            add, option_string_bytes, shared_string_bytes, string_bytes, vec_bytes,
+        };
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, vec_bytes(&self.zones));
+        for zone in &self.zones {
+            bytes = add(bytes, zone_estimated_bytes(zone));
+        }
+        bytes = add(bytes, vec_bytes(&self.boundaries));
+        for boundary in &self.boundaries {
+            bytes = add(bytes, boundary_estimated_bytes(boundary));
+        }
+        bytes = add(bytes, vec_bytes(&self.windows));
+        for window in &self.windows {
+            bytes = add(bytes, window_estimated_bytes(window));
+        }
+        bytes = add(bytes, vec_bytes(&self.skylights));
+        for window in &self.skylights {
+            bytes = add(bytes, window_estimated_bytes(window));
+        }
+        for values in [
+            &self.heating_weekday_setpoints_c,
+            &self.heating_weekend_setpoints_c,
+            &self.cooling_weekday_setpoints_c,
+            &self.cooling_weekend_setpoints_c,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            bytes = add(bytes, vec_bytes(values));
+        }
+        bytes = add(bytes, option_string_bytes(&self.foundation_name));
+        bytes = add(bytes, option_string_bytes(&self.residential_facility_type));
+        bytes = add(bytes, option_string_bytes(&self.climate_zone_iecc));
+        bytes = add(bytes, vec_bytes(&self.electric_panels));
+        for panel in &self.electric_panels {
+            bytes = add(bytes, std::mem::size_of::<ElectricPanel>());
+            bytes = add(bytes, option_string_bytes(&panel.system_id));
+        }
+        bytes = add(bytes, xml_node_estimated_bytes(&self.details_xml));
+        bytes = add(bytes, vec_bytes(&self.unavailable_periods));
+        bytes = add(bytes, option_string_bytes(&self.eri_calculation_version));
+        bytes = add(bytes, vec_bytes(&self.ventilation_flow_schedule_values));
+        bytes = add(bytes, vec_bytes(&self.parse_warnings));
+        for warning in &self.parse_warnings {
+            bytes = add(bytes, std::mem::size_of::<Warning>());
+            bytes = add(bytes, string_bytes(&warning.message));
+            bytes = add(bytes, shared_string_bytes(&warning.source));
+        }
+        bytes = add(bytes, vec_bytes(&self.doorways));
+        for doorway in &self.doorways {
+            bytes = add(bytes, std::mem::size_of::<Doorway>());
+            bytes = add(bytes, string_bytes(&doorway.connection_id));
+            bytes = add(bytes, string_bytes(&doorway.zone_a.0));
+            bytes = add(bytes, string_bytes(&doorway.zone_b.0));
+            match &doorway.opening {
+                DoorwayOpening::ScheduleColumn(column) => {
+                    bytes = add(bytes, string_bytes(column));
+                }
+                DoorwayOpening::ScheduleConfig(source) => {
+                    bytes = add(
+                        bytes,
+                        std::mem::size_of::<hares_types::ScheduleSourceConfig>(),
+                    );
+                    bytes = add(bytes, crate::memory::schedule_source_heap_bytes(source));
+                }
+                DoorwayOpening::Constant(_) => {}
+            }
+        }
+        bytes = add(bytes, vec_bytes(&self.space_manual_j_inputs));
+        for (key, _) in &self.space_manual_j_inputs {
+            bytes = add(bytes, string_bytes(&key.0));
+        }
+        bytes = add(bytes, vec_bytes(&self.occupancy_bindings));
+        for binding in &self.occupancy_bindings {
+            bytes = add(
+                bytes,
+                std::mem::size_of::<crate::zone_manifest::ManifestOccupancy>(),
+            );
+            bytes = add(bytes, string_bytes(&binding.zone_key.0));
+            bytes = add(bytes, option_string_bytes(&binding.schedule_column));
+        }
+        bytes
+    }
+}
+
 /// A legacy lookup asked for the unique conditioned zone of a building that
 /// declares several. Multi-zone inputs must bind each consumer explicitly
 /// rather than resolving the role to whichever zone comes first.
@@ -16370,6 +16557,95 @@ mod tests {
                 .expect("one conditioned zone"),
             Some(0),
             "the floating room must not compete for the conditioned zone index"
+        );
+    }
+
+    #[test]
+    fn building_estimator_is_positive_and_monotonic() {
+        let mut building = parse_building(SAMPLE_XML).expect("the fixture parses");
+        let base = building.estimated_memory_bytes();
+        assert!(base > 0);
+        building.details_xml.children.push(super::XmlNode {
+            name: "Extra".to_string(),
+            attrs: std::collections::HashMap::new(),
+            text: "x".repeat(128),
+            children: Vec::new(),
+        });
+        assert!(building.estimated_memory_bytes() > base);
+        let mut with_zone = parse_building(SAMPLE_XML).expect("the fixture parses");
+        with_zone
+            .parse_warnings
+            .push(hares_types::Warning::new("test", "a warning"));
+        assert!(with_zone.estimated_memory_bytes() > base);
+    }
+
+    #[test]
+    fn building_estimator_counts_owned_string_capacity() {
+        let mut building = parse_building(SAMPLE_XML).expect("the fixture parses");
+        building.details_xml.name = "x".to_string();
+        let before = building.estimated_memory_bytes();
+        let capacity_before = building.details_xml.name.capacity();
+        building.details_xml.name.reserve(before + 4096);
+        let added_capacity = building.details_xml.name.capacity() - capacity_before;
+
+        assert!(
+            building.estimated_memory_bytes() >= before + added_capacity,
+            "reserving owned string storage must grow the conservative estimate"
+        );
+    }
+
+    #[test]
+    fn building_estimator_counts_doorway_schedule_storage() {
+        let mut building = parse_building(SAMPLE_XML).expect("the fixture parses");
+        let zone_a = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == SpaceKind::Indoor)
+            .expect("an indoor zone")
+            .key
+            .clone();
+        let zone_b = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == SpaceKind::Attic)
+            .expect("an attic zone")
+            .key
+            .clone();
+        building.doorways = vec![super::Doorway {
+            connection_id: "door".to_string(),
+            zone_a,
+            zone_b,
+            width_m: 1.0,
+            height_m: 2.0,
+            discharge_coefficient: 0.6,
+            opening: super::DoorwayOpening::Constant(1.0),
+            permanent_opening: false,
+            sizing_open_fraction: Some(1.0),
+        }];
+        let base = building.estimated_memory_bytes();
+        let windows = (0..4)
+            .map(|index| {
+                hares_types::TimeWindow::new(
+                    hares_types::DayFilter::Any,
+                    index * 60,
+                    index * 60 + 60,
+                    0.5,
+                )
+            })
+            .collect::<Vec<_>>();
+        let added_payload = std::mem::size_of::<hares_types::ScheduleSourceConfig>()
+            + windows.capacity() * std::mem::size_of::<hares_types::TimeWindow>();
+        building.doorways[0].opening = super::DoorwayOpening::ScheduleConfig(Box::new(
+            hares_types::ScheduleSourceConfig::TimeWindows {
+                windows,
+                default: Some(0.0),
+                seed: None,
+            },
+        ));
+
+        assert!(
+            building.estimated_memory_bytes() >= base + added_payload,
+            "the boxed schedule and its time-window allocation must be counted"
         );
     }
 }

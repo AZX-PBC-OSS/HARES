@@ -450,6 +450,52 @@ pub struct EnvelopeLookup {
 }
 
 impl EnvelopeLookup {
+    /// A conservative estimate of the bytes retained by the loaded lookup
+    /// tables. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, hash_map_bytes, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, hash_map_bytes(&self.boundary_types));
+        for (key, rows) in &self.boundary_types {
+            bytes = add(bytes, string_bytes(key));
+            bytes = add(bytes, vec_bytes(rows));
+            for row in rows {
+                bytes = add(bytes, std::mem::size_of::<BoundaryTypeRow>());
+                bytes = add(bytes, string_bytes(&row.boundary_name));
+                bytes = add(bytes, string_bytes(&row.boundary_type));
+                bytes = add(bytes, string_bytes(&row.finish_type));
+                bytes = add(bytes, string_bytes(&row.construction_type));
+                bytes = add(bytes, string_bytes(&row.insulation_details));
+            }
+        }
+        bytes = add(bytes, hash_map_bytes(&self.materials));
+        for ((boundary_name, boundary_type), rows) in &self.materials {
+            bytes = add(bytes, string_bytes(boundary_name));
+            bytes = add(bytes, string_bytes(boundary_type));
+            bytes = add(bytes, vec_bytes(rows));
+            for row in rows {
+                bytes = add(bytes, std::mem::size_of::<MaterialRow>());
+                bytes = add(bytes, string_bytes(&row.boundary_name));
+                bytes = add(bytes, string_bytes(&row.boundary_type));
+            }
+        }
+        bytes = add(bytes, hash_map_bytes(&self.boundary_names));
+        for (key, name) in &self.boundary_names {
+            if let ZoneType::Other(raw) = &key.interior_zone {
+                bytes = add(bytes, string_bytes(raw));
+            }
+            if let ZoneType::Other(raw) = &key.exterior_zone {
+                bytes = add(bytes, string_bytes(raw));
+            }
+            if let BoundaryType::Other(raw) = &key.boundary_type {
+                bytes = add(bytes, string_bytes(raw));
+            }
+            bytes = add(bytes, string_bytes(name));
+        }
+        bytes
+    }
+
     /// Parse the envelope CSV files from `dir`.
     ///
     /// All three files are required: `Envelope Boundary Types.csv`,

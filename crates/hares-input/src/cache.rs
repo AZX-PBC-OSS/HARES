@@ -45,6 +45,8 @@ struct CacheState<K, V> {
     recent: VecDeque<(K, Arc<V>, usize)>,
     recent_bytes: usize,
     inserts_since_prune: usize,
+    next_generation: u64,
+    strong_publications: Vec<(u64, Arc<V>)>,
 }
 
 impl<K, V> Default for CacheState<K, V> {
@@ -54,6 +56,8 @@ impl<K, V> Default for CacheState<K, V> {
             recent: VecDeque::new(),
             recent_bytes: 0,
             inserts_since_prune: 0,
+            next_generation: 0,
+            strong_publications: Vec::new(),
         }
     }
 }
@@ -179,6 +183,103 @@ where
         }
     }
 
+    fn container_bytes(state: &CacheState<K, V>) -> usize {
+        let entry_slot = std::mem::size_of::<K>()
+            .saturating_add(std::mem::size_of::<Slot<V>>())
+            .saturating_add(std::mem::size_of::<usize>());
+        let recent_slot = std::mem::size_of::<K>()
+            .saturating_add(std::mem::size_of::<Arc<V>>())
+            .saturating_add(std::mem::size_of::<usize>());
+        let publication_slot = std::mem::size_of::<(u64, Arc<V>)>();
+        state
+            .entries
+            .capacity()
+            .saturating_mul(entry_slot)
+            .saturating_add(state.recent.capacity().saturating_mul(recent_slot))
+            .saturating_add(
+                state
+                    .strong_publications
+                    .capacity()
+                    .saturating_mul(publication_slot),
+            )
+    }
+
+    /// A conservative estimate of the bytes this cache retains: the
+    /// strongly-retained values measured by `estimate`, plus the map and
+    /// recency-queue allocations. The cache's own retention weight remains
+    /// independent, so reporting does not change admission or eviction.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub(crate) fn retained_bytes(&self, estimate: impl Fn(&V) -> usize) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let values = match &self.retention {
+            Retention::Strong => state
+                .entries
+                .values()
+                .fold(0_usize, |bytes, slot| match slot {
+                    Slot::ReadyStrong(value) => bytes.saturating_add(estimate(value)),
+                    Slot::InFlight(_) | Slot::ReadyWeak(_) => bytes,
+                }),
+            Retention::Bounded(_) => state.recent.iter().fold(0_usize, |bytes, (_, value, _)| {
+                bytes.saturating_add(estimate(value))
+            }),
+        };
+        values.saturating_add(Self::container_bytes(&state))
+    }
+
+    /// The values published since the last call, in publication order, plus
+    /// the generation cursor advanced past them. Strong caches retain every
+    /// publication until eviction, so a cursor visits each retained handle
+    /// once in time proportional to the delta.
+    pub(crate) fn retained_values_since(&self, cursor: &mut u64) -> Vec<Arc<V>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let values = match &self.retention {
+            Retention::Strong => {
+                let start = state
+                    .strong_publications
+                    .partition_point(|(generation, _)| *generation < *cursor);
+                state.strong_publications[start..]
+                    .iter()
+                    .map(|(_, value)| Arc::clone(value))
+                    .collect()
+            }
+            Retention::Bounded(_) => state
+                .recent
+                .iter()
+                .map(|(_, value, _)| Arc::clone(value))
+                .collect(),
+        };
+        *cursor = state.next_generation;
+        values
+    }
+
+    /// The map and recency-queue allocations without the retained values.
+    pub(crate) fn retained_container_bytes(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Self::container_bytes(&state)
+    }
+
+    /// The strongly retained values, cloned so callers can account for or
+    /// inspect them after releasing the cache lock.
+    pub(crate) fn retained_values(&self) -> Vec<Arc<V>> {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match &self.retention {
+            Retention::Strong => state
+                .entries
+                .values()
+                .filter_map(|slot| match slot {
+                    Slot::ReadyStrong(value) => Some(Arc::clone(value)),
+                    Slot::InFlight(_) | Slot::ReadyWeak(_) => None,
+                })
+                .collect(),
+            Retention::Bounded(_) => state
+                .recent
+                .iter()
+                .map(|(_, value, _)| Arc::clone(value))
+                .collect(),
+        }
+    }
+
     /// Drops every ready value while keeping in-flight slots intact so
     /// concurrent callers arriving before publication still join the
     /// in-flight build.
@@ -190,6 +291,7 @@ where
         state.recent.clear();
         state.recent_bytes = 0;
         state.inserts_since_prune = 0;
+        state.strong_publications.clear();
     }
 
     fn lead<E>(
@@ -205,9 +307,14 @@ where
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
                 match &self.retention {
                     Retention::Strong => {
+                        let generation = state.next_generation;
+                        state.next_generation = generation.wrapping_add(1);
                         state
                             .entries
                             .insert(key.clone(), Slot::ReadyStrong(Arc::clone(&value)));
+                        state
+                            .strong_publications
+                            .push((generation, Arc::clone(&value)));
                     }
                     Retention::Bounded(config) => {
                         let weight = (self.weight)(&value);
@@ -730,5 +837,63 @@ mod tests {
         assert!(Arc::ptr_eq(&leader_value, &follower_value));
         assert_eq!(*leader_value, 7);
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn retained_bytes_counts_strong_entries_and_bounded_recent_entries() {
+        let strong: SingleFlightCache<u32, u64> = SingleFlightCache::strong();
+        let first = strong
+            .get_or_build(&1, || Ok::<u64, ()>(10))
+            .expect("first");
+        let second = strong
+            .get_or_build(&2, || Ok::<u64, ()>(20))
+            .expect("second");
+        let estimate = |value: &u64| *value as usize;
+        let outstanding = estimate(&first) + estimate(&second);
+        let bytes = strong.retained_bytes(estimate);
+        assert!(
+            bytes >= outstanding,
+            "strong entries must be included: bytes={bytes}, outstanding={outstanding}"
+        );
+        drop(first);
+        drop(second);
+        let bounded = cache(2, None, |value| *value as usize);
+        let value = bounded
+            .get_or_build(&3, || Ok::<u64, ()>(30))
+            .expect("bounded value");
+        let bytes = bounded.retained_bytes(|value| *value as usize);
+        assert!(
+            bytes >= estimate(&value),
+            "bounded recent entries remain included: bytes={bytes}"
+        );
+    }
+
+    #[test]
+    fn retained_values_since_visits_each_publication_once() {
+        let cache: SingleFlightCache<u32, u32> = SingleFlightCache::strong();
+        let mut cursor = 0;
+        assert!(cache.retained_values_since(&mut cursor).is_empty());
+        let first = cache.get_or_build(&1, || Ok::<u32, ()>(11)).expect("first");
+        let second = cache
+            .get_or_build(&2, || Ok::<u32, ()>(22))
+            .expect("second");
+        let delta = cache.retained_values_since(&mut cursor);
+        assert_eq!(delta.len(), 2);
+        assert!(delta.iter().any(|value| Arc::ptr_eq(value, &first)));
+        assert!(delta.iter().any(|value| Arc::ptr_eq(value, &second)));
+        assert!(cache.retained_values_since(&mut cursor).is_empty());
+        let third = cache.get_or_build(&3, || Ok::<u32, ()>(33)).expect("third");
+        let delta = cache.retained_values_since(&mut cursor);
+        assert_eq!(delta.len(), 1);
+        assert!(Arc::ptr_eq(&delta[0], &third));
+        drop((first, second, third));
+        cache.evict_ready();
+        let rebuilt = cache
+            .get_or_build(&1, || Ok::<u32, ()>(44))
+            .expect("rebuilt");
+        let delta = cache.retained_values_since(&mut cursor);
+        assert_eq!(delta.len(), 1);
+        assert!(Arc::ptr_eq(&delta[0], &rebuilt));
+        assert!(cache.retained_values_since(&mut cursor).is_empty());
     }
 }
