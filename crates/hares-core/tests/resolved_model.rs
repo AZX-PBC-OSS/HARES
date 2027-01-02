@@ -4800,3 +4800,334 @@ fn roster_mutations_keep_setpoint_reconciliation_readback_aligned() {
         "clearing the roster clears every reconciliation entry"
     );
 }
+
+// ===========================================================================
+// The corrected NZERTF fixture declarations, resolved end to end
+// ===========================================================================
+
+/// The corrected NZERTF run window: 24 h on the shared 900 s step, so a
+/// full day of heating and hot-water draws drives the comparisons.
+const NZERTF_RUN_STEPS: usize = 96;
+const NZERTF_STEP_SECONDS: f64 = 900.0;
+
+/// The base OCHRE sample rewritten with the corrected NZERTF fixture
+/// declarations: one aggregate 10,240 W DC roof array of standard fixed
+/// modules attached to one inverter, supply and return ducts entirely
+/// inside the living space (R-8, the full duct area) with declared
+/// to-outside leakage, and the published `WaterFixturesUsageMultiplier`.
+/// Each declaration is a parameter so a control can drop or neutralize it,
+/// keeping every assertion deletion-sensitive.
+fn nzertf_corrected_xml(
+    inverter_max_power_output: Option<&str>,
+    supply_leakage_percent: &str,
+    return_leakage_percent: &str,
+    water_fixtures_usage_multiplier: &str,
+) -> String {
+    let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    // Wet-appliance draws are schedule-fed without the usage multiplier, so
+    // dropping the appliances leaves the fixture and distribution draws the
+    // multiplier scales as the tank's only draws.
+    let edited = without_element(&base, "Appliances")
+        .replace("<Units>CFM25</Units>", "<Units>Percent</Units>")
+        .replacen(
+            "<Value>75.0</Value>",
+            &format!("<Value>{supply_leakage_percent}</Value>"),
+            1,
+        )
+        .replacen(
+            "<Value>25.0</Value>",
+            &format!("<Value>{return_leakage_percent}</Value>"),
+            1,
+        )
+        .replace(
+            "<DuctLocation>attic - unvented</DuctLocation>",
+            "<DuctLocation>living space</DuctLocation>",
+        )
+        .replacen(
+            "<DuctInsulationRValue>4.0</DuctInsulationRValue>",
+            "<DuctInsulationRValue>8.0</DuctInsulationRValue>",
+            1,
+        )
+        .replacen(
+            "<DuctInsulationRValue>0.0</DuctInsulationRValue>",
+            "<DuctInsulationRValue>8.0</DuctInsulationRValue>",
+            1,
+        )
+        .replacen(
+            "<DuctSurfaceArea>150.0</DuctSurfaceArea>",
+            "<FractionDuctArea>1.0</FractionDuctArea>",
+            1,
+        )
+        .replacen(
+            "<DuctSurfaceArea>50.0</DuctSurfaceArea>",
+            "<FractionDuctArea>1.0</FractionDuctArea>",
+            1,
+        );
+    // Every anchor must match, so a shifted base fixture fails loudly here
+    // instead of silently testing an unedited sample.
+    assert_eq!(
+        edited
+            .matches("<DuctLocation>living space</DuctLocation>")
+            .count(),
+        2,
+        "the duct-location anchors must match"
+    );
+    assert_eq!(
+        edited
+            .matches("<FractionDuctArea>1.0</FractionDuctArea>")
+            .count(),
+        2,
+        "the duct-area anchors must match"
+    );
+    assert_eq!(
+        edited.matches("<Units>Percent</Units>").count(),
+        2,
+        "the leakage-unit anchors must match"
+    );
+    assert_eq!(
+        edited
+            .matches("<DuctInsulationRValue>8.0</DuctInsulationRValue>")
+            .count(),
+        2,
+        "the duct-insulation anchors must match"
+    );
+
+    let inverter_rating = inverter_max_power_output
+        .map(|value| format!("<MaxPowerOutput>{value}</MaxPowerOutput>"))
+        .unwrap_or_default();
+    let photovoltaics = format!(
+        "<Photovoltaics>\
+         <PVSystem>\
+         <SystemIdentifier id='PVSystem1'/>\
+         <Location>roof</Location>\
+         <ModuleType>standard</ModuleType>\
+         <Tracking>fixed</Tracking>\
+         <ArrayAzimuth>180.0</ArrayAzimuth>\
+         <ArrayTilt>18.4</ArrayTilt>\
+         <MaxPowerOutput>10240.0</MaxPowerOutput>\
+         <AttachedToInverter idref='Inverter1'/>\
+         </PVSystem>\
+         <Inverter>\
+         <SystemIdentifier id='Inverter1'/>\
+         {inverter_rating}\
+         <InverterEfficiency>0.955</InverterEfficiency>\
+         </Inverter>\
+         </Photovoltaics>"
+    );
+    let edited = edited
+        .replacen(
+            "</WaterHeating>",
+            &format!(
+                "  <extension>\n            <WaterFixturesUsageMultiplier>\
+                 {water_fixtures_usage_multiplier}</WaterFixturesUsageMultiplier>\n\
+                 </extension>\n        </WaterHeating>"
+            ),
+            1,
+        )
+        .replacen(
+            "</Systems>",
+            &format!("{photovoltaics}\n      </Systems>"),
+            1,
+        );
+    assert!(
+        edited.contains("<WaterFixturesUsageMultiplier>"),
+        "the water-heating extension anchor must match"
+    );
+    assert!(
+        edited.contains("<Photovoltaics>"),
+        "the systems anchor must match"
+    );
+    edited
+}
+
+/// Builds the corrected-NZERTF dwelling over the 24 h run window.
+fn nzertf_dwelling(xml: &str) -> Dwelling {
+    let (_dir, hpxml_path) = write_hpxml(xml);
+    let mut config = config(&hpxml_path);
+    config.settings.sim_config.duration = Duration::hours(24);
+    Dwelling::from_config(config).expect("the corrected-NZERTF dwelling builds")
+}
+
+/// The corrected NZERTF PV declaration reaches the built dwelling: the
+/// 10,240 W DC nameplate reads back unchanged and the inverter's explicit
+/// 10,000 W `MaxPowerOutput` becomes the apparent-power rating instead of
+/// the derived 10240/1.10 value an omitted rating would produce.
+#[test]
+fn nzertf_pv_nameplate_and_explicit_inverter_rating_reach_the_built_dwelling() {
+    let dwelling = nzertf_dwelling(&nzertf_corrected_xml(
+        Some("10000"),
+        "0.06",
+        "0.04",
+        "0.9414411",
+    ));
+    assert_eq!(
+        parameter(dwelling.resolved_model(), "PV", "nameplate_w").value,
+        10240.0,
+        "the declared DC nameplate must reach the built array unchanged"
+    );
+    assert_eq!(
+        resolved_entry(&dwelling, "PV").inverter_capacity_va,
+        Some(10000.0),
+        "the inverter's explicit MaxPowerOutput is the apparent-power rating"
+    );
+
+    // The control drops the inverter's MaxPowerOutput: the rating then
+    // derives from the array through the PVWatts DC:AC ratio, so the
+    // explicit-rating assertion is deletion-sensitive.
+    let control = nzertf_dwelling(&nzertf_corrected_xml(None, "0.06", "0.04", "0.9414411"));
+    let derived_inverter_va = resolved_entry(&control, "PV")
+        .inverter_capacity_va
+        .expect("an omitted inverter rating must derive from the array");
+    assert!(
+        (derived_inverter_va - 10240.0 / 1.10).abs() < 1e-9,
+        "an omitted inverter rating must derive from the array through the \
+         PVWatts DC:AC ratio, got {derived_inverter_va}"
+    );
+    assert_eq!(
+        parameter(control.resolved_model(), "PV", "nameplate_w").value,
+        10240.0,
+        "the control keeps the declared DC nameplate"
+    );
+}
+
+/// The declared to-outside leakage that reached the parsed ducts, per side.
+fn nzertf_duct_leakage(dwelling: &Dwelling) -> (Vec<f64>, Vec<f64>) {
+    use hares_input::hpxml::DuctType;
+    let mut supply = Vec::new();
+    let mut ret = Vec::new();
+    for zone in dwelling.blueprint().inputs().hpxml.building().zones.iter() {
+        for duct in &zone.duct_systems {
+            let Some(fraction) = duct.leakage_fraction else {
+                continue;
+            };
+            match duct.duct_type {
+                DuctType::Supply => supply.push(fraction),
+                DuctType::Return => ret.push(fraction),
+                DuctType::Unknown => {}
+            }
+        }
+    }
+    (supply, ret)
+}
+
+/// Ducts entirely inside the conditioned space never enter the heat
+/// balance, whatever leakage they declare to outside: the corrected NZERTF
+/// living-space ducts with 0.06 / 0.04 leakage resolve identically to
+/// zero-leakage ducts: no standalone duct infiltration and no duct loss
+/// on any step of a heating run.
+#[test]
+fn nzertf_conditioned_space_duct_leakage_stays_out_of_the_heat_balance() {
+    let mut leaky = nzertf_dwelling(&nzertf_corrected_xml(
+        Some("10000"),
+        "0.06",
+        "0.04",
+        "0.9414411",
+    ));
+    let mut tight = nzertf_dwelling(&nzertf_corrected_xml(
+        Some("10000"),
+        "0.0",
+        "0.0",
+        "0.9414411",
+    ));
+
+    // The declarations reached the parser on the conditioned ducts, so the
+    // equality that follows is not a silently dropped measurement.
+    let (supply, ret) = nzertf_duct_leakage(&leaky);
+    assert_eq!(
+        supply,
+        vec![0.06],
+        "the declared supply leakage must reach the parsed ducts"
+    );
+    assert_eq!(
+        ret,
+        vec![0.04],
+        "the declared return leakage must reach the parsed ducts"
+    );
+
+    let config = leaky.thermal_solver().config();
+    assert_eq!(
+        config.supply_duct_leakage_m3_s, 0.0,
+        "conditioned-space leakage must not enter the standalone infiltration fields"
+    );
+    assert_eq!(
+        config.return_duct_leakage_m3_s, 0.0,
+        "conditioned-space leakage must not enter the standalone infiltration fields"
+    );
+
+    let mut max_heating_w = 0.0_f64;
+    for _ in 0..NZERTF_RUN_STEPS {
+        leaky.step().expect("the leaky dwelling steps");
+        tight.step().expect("the tight dwelling steps");
+        let leaky_gains = leaky.thermal_solver().component_gains();
+        let tight_gains = tight.thermal_solver().component_gains();
+        assert_eq!(
+            leaky_gains.duct_loss_w, 0.0,
+            "conditioned-space ducts must model no duct loss"
+        );
+        assert_eq!(
+            leaky_gains.hvac_heating_w, tight_gains.hvac_heating_w,
+            "the declared to-outside leakage must not move the heat balance"
+        );
+        assert_eq!(
+            leaky_gains.hvac_cooling_w, tight_gains.hvac_cooling_w,
+            "the declared to-outside leakage must not move the heat balance"
+        );
+        max_heating_w = max_heating_w.max(leaky_gains.hvac_heating_w);
+    }
+    assert!(
+        max_heating_w > 0.0,
+        "the January window must run heating for the comparison to be non-vacuous"
+    );
+}
+
+/// The total hot-water mass the resistance tank delivers over the run
+/// window, integrated from the draw telemetry.
+fn nzertf_total_draw_kg(dwelling: &mut Dwelling) -> f64 {
+    use hares_types::telemetry_keys as tk;
+    let index = dwelling
+        .equipment()
+        .iter()
+        .position(|eq| eq.descriptor().name == "Electric Resistance Water Heater")
+        .expect("the dwelling has a water heater");
+    let mut total_kg = 0.0;
+    for _ in 0..NZERTF_RUN_STEPS {
+        dwelling.step().expect("the dwelling steps");
+        let flow_kg_s = dwelling.equipment()[index]
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("the tank reports its draw flow");
+        total_kg += flow_kg_s * NZERTF_STEP_SECONDS;
+    }
+    total_kg
+}
+
+/// The published `WaterFixturesUsageMultiplier` scales the resolved
+/// hot-water draw rather than being silently ignored or retuned: the
+/// corrected NZERTF multiplier's 24 h draw total is 0.9414411 of a 1.0
+/// control's on the same schedule.
+#[test]
+fn nzertf_water_fixtures_usage_multiplier_scales_the_resolved_draw() {
+    const USAGE_MULTIPLIER: f64 = 0.941_441_1;
+
+    let mut scaled = nzertf_dwelling(&nzertf_corrected_xml(
+        Some("10000"),
+        "0.06",
+        "0.04",
+        "0.9414411",
+    ));
+    let mut control = nzertf_dwelling(&nzertf_corrected_xml(Some("10000"), "0.06", "0.04", "1.0"));
+
+    let scaled_kg = nzertf_total_draw_kg(&mut scaled);
+    let control_kg = nzertf_total_draw_kg(&mut control);
+    assert!(
+        control_kg > 0.0,
+        "the schedule must draw hot water for the comparison to be non-vacuous"
+    );
+    let observed = scaled_kg / control_kg;
+    assert!(
+        (observed - USAGE_MULTIPLIER).abs() < 1e-6,
+        "the usage multiplier must scale the resolved draw proportionally: \
+         {scaled_kg} kg against {control_kg} kg gives {observed}, \
+         expected {USAGE_MULTIPLIER}"
+    );
+}

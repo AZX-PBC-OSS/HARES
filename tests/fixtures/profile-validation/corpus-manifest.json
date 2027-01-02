@@ -32,7 +32,7 @@
         "hpxml": {
           "root": "calibration",
           "path": "data/real_homes/nzertf_y1.xml",
-          "sha256": "7daf89f5bbb63d1a8f8f5f6e5305474bf683ab1400528b89067e9a29d3a32ff6"
+          "sha256": "4c55ddc84b7a17c07950a5aef7762aa93a1b7be4eb8f8d2504f9ef8698944b30"
         },
         "schedule": {
           "root": "calibration",
@@ -64,7 +64,7 @@
         "hpxml": {
           "root": "calibration",
           "path": "data/real_homes/nzertf_y2.xml",
-          "sha256": "7469e52b981445641a2395bbac9b9a14a82c84dcf30873fbd4013f2d68ab2914"
+          "sha256": "66d2ff831d737cd6729b4c32b7bd07b74a120cc9007fe3ddc656a5bc6a1c2048"
         },
         "schedule": {
           "root": "calibration",
