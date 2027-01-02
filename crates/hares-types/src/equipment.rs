@@ -9,7 +9,7 @@ use std::fmt;
 use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
-use crate::ports::{ElectricalAccumulator, PortSlots};
+use crate::ports::{ElectricalAccumulator, PortSlots, ThermalAccumulator};
 use crate::warning::Warning;
 use crate::{ControlCapabilities, DayFilter, HaresError, ThermalCategory, ZoneId};
 
@@ -1420,288 +1420,232 @@ pub fn validate_core_contract(
     let caps = desc.core_capabilities;
 
     if caps.contains(CoreCapabilities::REACTIVE) && !caps.contains(CoreCapabilities::ELECTRIC) {
-        return Err(HaresError::Equipment(format!(
-            "core_output contract violation for '{}' ({:?}): REACTIVE requires ELECTRIC",
-            desc.name, caps
-        )));
+        return Err(core_contract_static_detail_error(
+            desc,
+            caps,
+            "REACTIVE requires ELECTRIC",
+        ));
     }
     if co.flows.reactive_power_var.is_some() && co.flows.electric_w.is_none() {
-        return Err(HaresError::Equipment(format!(
-            "core_output contract violation for '{}' ({:?}): flows.reactive_power_var requires flows.electric_w",
-            desc.name, caps
-        )));
+        return Err(core_contract_static_detail_error(
+            desc,
+            caps,
+            "flows.reactive_power_var requires flows.electric_w",
+        ));
     }
 
-    // Count missing/undeclared-populated fields without allocating.
-    let mut missing_bits = 0u16;
-    let mut unexpected_bits = 0u16;
-    if caps.contains(CoreCapabilities::ELECTRIC) && co.flows.electric_w.is_none() {
-        missing_bits |= 1;
+    // Pack the populated fields into the same bit layout as CoreCapabilities
+    // so required/undeclared presence is one mask comparison rather than one
+    // branch per field. HAS_COP is excluded from the required mask: the COP of
+    // a step with no compressor input (runtime 0, the mode Off or Standby) is
+    // undefined, and the step publishes None, the output cell null (B-6). A
+    // declared HAS_COP equipment that never reports a COP shows up as a run of
+    // null COP cells, not a contract failure; the value's plausibility bounds
+    // below still apply when it is present.
+    let present_bits =
+        capability_presence_bit(co.flows.electric_w.is_some(), CoreCapabilities::ELECTRIC)
+            | capability_presence_bit(
+                co.flows.reactive_power_var.is_some(),
+                CoreCapabilities::REACTIVE,
+            )
+            | capability_presence_bit(co.flows.fuel_w.is_some(), CoreCapabilities::FUEL)
+            | capability_presence_bit(co.state.soc.is_some(), CoreCapabilities::HAS_SOC)
+            | capability_presence_bit(
+                co.state.operating_mode.is_some(),
+                CoreCapabilities::HAS_MODE,
+            )
+            | capability_presence_bit(
+                co.flows.thermal_output_w.is_some(),
+                CoreCapabilities::THERMAL,
+            )
+            | capability_presence_bit(co.state.speed_index.is_some(), CoreCapabilities::HAS_SPEED)
+            | capability_presence_bit(
+                co.state.setpoint_c.is_some(),
+                CoreCapabilities::HAS_SETPOINT,
+            )
+            | capability_presence_bit(co.performance.cop.is_some(), CoreCapabilities::HAS_COP);
+    let missing_bits = (caps.bits() & REQUIRED_CORE_CAPABILITY_BITS) & !present_bits;
+    let unexpected_bits = present_bits & !caps.bits();
+    if missing_bits != 0 || unexpected_bits != 0 {
+        return Err(core_contract_mask_error(
+            desc,
+            caps,
+            missing_bits,
+            unexpected_bits,
+        ));
     }
-    if !caps.contains(CoreCapabilities::ELECTRIC) && co.flows.electric_w.is_some() {
-        unexpected_bits |= 1;
-    }
-    if caps.contains(CoreCapabilities::REACTIVE) && co.flows.reactive_power_var.is_none() {
-        missing_bits |= 2;
-    }
-    if !caps.contains(CoreCapabilities::REACTIVE) && co.flows.reactive_power_var.is_some() {
-        unexpected_bits |= 2;
-    }
-    if caps.contains(CoreCapabilities::FUEL) && co.flows.fuel_w.is_none() {
-        missing_bits |= 4;
-    }
-    if !caps.contains(CoreCapabilities::FUEL) && co.flows.fuel_w.is_some() {
-        unexpected_bits |= 4;
-    }
-    if caps.contains(CoreCapabilities::HAS_SOC) && co.state.soc.is_none() {
-        missing_bits |= 8;
-    }
-    if !caps.contains(CoreCapabilities::HAS_SOC) && co.state.soc.is_some() {
-        unexpected_bits |= 8;
-    }
-    if caps.contains(CoreCapabilities::HAS_MODE) && co.state.operating_mode.is_none() {
-        missing_bits |= 16;
-    }
-    if !caps.contains(CoreCapabilities::HAS_MODE) && co.state.operating_mode.is_some() {
-        unexpected_bits |= 16;
-    }
-    if caps.contains(CoreCapabilities::THERMAL) && co.flows.thermal_output_w.is_none() {
-        missing_bits |= 32;
-    }
-    if !caps.contains(CoreCapabilities::THERMAL) && co.flows.thermal_output_w.is_some() {
-        unexpected_bits |= 32;
-    }
-    if caps.contains(CoreCapabilities::HAS_SPEED) && co.state.speed_index.is_none() {
-        missing_bits |= 64;
-    }
-    if !caps.contains(CoreCapabilities::HAS_SPEED) && co.state.speed_index.is_some() {
-        unexpected_bits |= 64;
-    }
-    if caps.contains(CoreCapabilities::HAS_SETPOINT) && co.state.setpoint_c.is_none() {
-        missing_bits |= 128;
-    }
-    if !caps.contains(CoreCapabilities::HAS_SETPOINT) && co.state.setpoint_c.is_some() {
-        unexpected_bits |= 128;
-    }
-    if !caps.contains(CoreCapabilities::HAS_COP) && co.performance.cop.is_some() {
-        unexpected_bits |= 256;
-    }
-    // HAS_COP does not require the COP at every step: the COP of a step
-    // with no compressor input (runtime 0, the mode Off or Standby) is
-    // undefined, and the step publishes None, the output cell null (B-6).
-    // A declared HAS_COP equipment that never reports a COP shows up as a
-    // run of null COP cells, not a contract failure; the value's
-    // plausibility bounds below still apply when it is present.
 
-    if missing_bits == 0 && unexpected_bits == 0 {
-        let checks: [(&str, Option<f64>); 7] = [
-            ("flows.reactive_power_var", co.flows.reactive_power_var),
-            ("flows.thermal_output_w", co.flows.thermal_output_w),
-            ("flows.sensible_cooling_w", co.flows.sensible_cooling_w),
-            ("flows.latent_cooling_w", co.flows.latent_cooling_w),
-            ("state.setpoint_c", co.state.setpoint_c),
-            ("performance.cop", co.performance.cop),
-            ("performance.main_power_w", co.performance.main_power_w),
-        ];
-        // Runtime finiteness guard - always present. Returns Err for
-        // non-finite values (NaN, ±∞) that would silently corrupt
-        // downstream telemetry, ports, and checkpoint serialization.
-        for (name, value) in &checks {
-            if let Some(v) = value
-                && !v.is_finite()
-            {
-                return Err(HaresError::Equipment(format!(
-                    "core_output contract violation for '{}' ({:?}): non-finite value in {}={}",
-                    desc.name, caps, name, v,
-                )));
-            }
-        }
+    // Read each optional numeric field once, then reject non-finite values in
+    // the established order before any physical-range comparison so NaN/±∞
+    // always reports the non-finite error rather than falling through a range
+    // check.
+    let thermal_output_w = co.flows.thermal_output_w;
+    let sensible_cooling_w = co.flows.sensible_cooling_w;
+    let latent_cooling_w = co.flows.latent_cooling_w;
+    let setpoint_c = co.state.setpoint_c;
+    let cop = co.performance.cop;
+    let main_power_w = co.performance.main_power_w;
+    reject_non_finite(
+        desc,
+        caps,
+        "flows.reactive_power_var",
+        co.flows.reactive_power_var,
+    )?;
+    reject_non_finite(desc, caps, "flows.thermal_output_w", thermal_output_w)?;
+    reject_non_finite(desc, caps, "flows.sensible_cooling_w", sensible_cooling_w)?;
+    reject_non_finite(desc, caps, "flows.latent_cooling_w", latent_cooling_w)?;
+    reject_non_finite(desc, caps, "state.setpoint_c", setpoint_c)?;
+    reject_non_finite(desc, caps, "performance.cop", cop)?;
+    reject_non_finite(desc, caps, "performance.main_power_w", main_power_w)?;
 
-        // --- physical-range validation ---
-        // Error for physically impossible values; warn for implausible-but-possible.
-
-        // COP must be > 0: negative implies a degenerate performance curve.
-        // COP = Q_thermal / W_electric, both ≥ 0, so negative COP is physically
-        // impossible. COP == 0 is valid for equipment that's off or in transition
-        // (zero useful output, zero work input - ratio undefined, reported as 0).
-        // AHRI 210/240-2023 §6.2: COP is total heating capacity / effective power
-        // input, both positive quantities when operating.
-        if let Some(c) = co.performance.cop {
-            if c < 0.0 {
-                return Err(HaresError::Equipment(format!(
-                    "core_output contract violation for '{}' ({:?}): \
-                     performance.cop={c} must be >= 0.0; \
-                     negative COP is physically impossible \
-                     (COP = Q_thermal / W_electric, both ≥ 0 per AHRI 210/240-2023 §6.2)",
-                    desc.name, caps
-                )));
-            }
-            // Upper plausibility bound. HARES equipment models clamp reported
-            // COP to [0, 8] (air conditioner, AHRI 210/240-2023 rated cooling
-            // COP ≈ 2.3-4.1) and [0, 10] (ASHP heater), and the Carnot limit
-            // (ASHRAE HoF 2021 Ch.2: COP_max = T_h / (T_h − T_c)) is ≈ 8-15 at
-            // typical residential heating lifts of 20-40 K. COP > 20 therefore
-            // indicates a bug (inverted EIR, percent-as-ratio, unit mix-up)
-            // rather than real equipment - but it is not physically impossible
-            // (Carnot COP diverges as the lift approaches zero), so warn
-            // rather than reject. COP == 0 is not a crossing at all: it is
-            // the documented-valid off-or-transition state (zero useful
-            // output, zero work input, ratio undefined, reported as 0), and
-            // warning on it would put a warning in every idling step of
-            // every home.
-            if c > 20.0 {
-                warnings.push(Warning::new(
-                    desc.name.clone(),
-                    format!(
-                        "performance.cop={c} exceeds the plausible bound of 20.0 \
-                         for residential vapor-compression equipment; may indicate \
-                         an inverted EIR curve or a percent-as-ratio bug"
-                    ),
-                ));
-                tracing::warn!(
-                    equipment = %desc.name,
-                    equipment_id = desc.id.0,
-                    cop = c,
-                    "performance.cop={c} exceeds the plausible bound of 20.0 for \
-                     residential vapor-compression equipment; may indicate an \
-                     inverted EIR curve or a percent-as-ratio bug"
-                );
-            }
-        }
-
-        // Main power consumed cannot be negative.
-        if let Some(p) = co.performance.main_power_w
-            && p < 0.0
-        {
-            return Err(HaresError::Equipment(format!(
-                "core_output contract violation for '{}' ({:?}): \
-                     performance.main_power_w={p} must be >= 0.0; \
-                     negative main power is physically impossible",
-                desc.name, caps
-            )));
-        }
-
-        // Sensible cooling by documented convention is ≤ 0 (heat removed from zone).
-        if let Some(sc) = co.flows.sensible_cooling_w
-            && sc > 0.0
-        {
-            return Err(HaresError::Equipment(format!(
-                "core_output contract violation for '{}' ({:?}): \
-                     flows.sensible_cooling_w={sc} must be <= 0.0; \
-                     positive sensible cooling violates the sign convention \
-                     (negative = heat removed from zone)",
-                desc.name, caps
-            )));
-        }
-
-        // Latent cooling by documented convention is ≤ 0 (moisture condensed from zone air).
-        if let Some(lc) = co.flows.latent_cooling_w
-            && lc > 0.0
-        {
-            return Err(HaresError::Equipment(format!(
-                "core_output contract violation for '{}' ({:?}): \
-                     flows.latent_cooling_w={lc} must be <= 0.0; \
-                     positive latent cooling violates the sign convention \
-                     (negative = moisture condensed from zone)",
-                desc.name, caps
-            )));
-        }
-
-        // setpoint_c: [-50, 80] °C is the plausible residential HVAC range.
-        // Values outside this are physically possible (extreme arctic climates,
-        // industrial process heat) but rare - warn rather than reject.
-        // ASHRAE HoF 2021 Ch. 17: residential heating setpoints rarely below 15°C;
-        // ASHRAE 55-2020 §5.3: typical occupied range 20-30°C.
-        if let Some(sp) = co.state.setpoint_c
-            && !(-50.0..=80.0).contains(&sp)
-        {
-            warnings.push(Warning::new(
-                desc.name.clone(),
-                format!(
-                    "state.setpoint_c={sp} °C outside plausible residential HVAC range \
-                     [-50, 80]"
-                ),
+    // --- physical-range validation ---
+    // Error for physically impossible values; warn for implausible-but-possible.
+    if let Some(c) = cop {
+        if c < 0.0 {
+            return Err(core_range_violation_error(
+                desc,
+                caps,
+                CoreRangeViolation::NegativeCop(c),
             ));
-            if sp > 100.0 {
-                tracing::warn!(
-                    equipment = %desc.name,
-                    equipment_id = desc.id.0,
-                    setpoint_c = sp,
-                    "setpoint_c={sp} °C outside plausible residential HVAC range [-50, 80] \
-                         and may indicate a Fahrenheit-to-Celsius conversion bug"
-                );
-            } else {
-                tracing::warn!(
-                    equipment = %desc.name,
-                    equipment_id = desc.id.0,
-                    setpoint_c = sp,
-                    "setpoint_c={sp} °C outside plausible residential HVAC range [-50, 80]"
-                );
-            }
         }
-
-        // thermal_output_w: [-100 kW, 100 kW] soft plausibility range, warn-only.
-        // The largest residential heat pumps and furnaces deliver ≈ 35-40 kW
-        // (120-140 kBtu/h); 100 kW leaves ~2.5× headroom for central
-        // multi-family plant while still catching W-vs-kW unit bugs (×1000)
-        // and performance-curve blow-ups. HARES's scope is residential load
-        // simulation - commercial HVAC equipment that could legitimately
-        // exceed this range is out of scope by design (constitution, "Scope:
-        // residential load profile simulation"), so no per-equipment-class
-        // allowlist is needed; any value past the bound is a diagnostic
-        // signal, never a block.
-        if let Some(t) = co.flows.thermal_output_w
-            && !(-100_000.0..=100_000.0).contains(&t)
-        {
-            warnings.push(Warning::new(
-                desc.name.clone(),
-                format!(
-                    "flows.thermal_output_w={t} W outside residential plausibility \
-                     range [-100, 100] kW; may indicate a W-vs-kW unit bug or a \
-                     performance-curve blow-up"
-                ),
-            ));
-            tracing::warn!(
-                equipment = %desc.name,
-                equipment_id = desc.id.0,
-                thermal_output_w = t,
-                "thermal_output_w={t} W outside residential plausibility range \
-                     [-100, 100] kW; may indicate a W-vs-kW unit bug or a \
-                     performance-curve blow-up"
-            );
+        if c > 20.0 {
+            warn_implausible_cop(desc, c, warnings);
         }
-
-        // --- mode-vs-flows consistency checks ---
-        crate::mode_flow_guard::check_mode_flow_consistency(desc, co)
-            .map_err(|v| HaresError::Equipment(v.message))?;
-
-        return Ok(());
     }
 
-    // Only build the error string on the failure path.
-    static NAMES: [(u16, &str); 9] = [
-        (1, "flows.electric_w"),
-        (2, "flows.reactive_power_var"),
-        (4, "flows.fuel_w"),
-        (8, "state.soc"),
-        (16, "state.operating_mode"),
-        (32, "flows.thermal_output_w"),
-        (64, "state.speed_index"),
-        (128, "state.setpoint_c"),
-        (256, "performance.cop"),
-    ];
-    let missing: String = NAMES
-        .iter()
-        .filter(|(bit, _)| missing_bits & bit != 0)
-        .map(|(_, name)| *name)
-        .collect::<Vec<_>>()
-        .join(", ");
-    let unexpected: String = NAMES
-        .iter()
-        .filter(|(bit, _)| unexpected_bits & bit != 0)
-        .map(|(_, name)| *name)
-        .collect::<Vec<_>>()
-        .join(", ");
+    if let Some(p) = main_power_w
+        && p < 0.0
+    {
+        return Err(core_range_violation_error(
+            desc,
+            caps,
+            CoreRangeViolation::NegativeMainPower(p),
+        ));
+    }
+
+    if let Some(sc) = sensible_cooling_w
+        && sc > 0.0
+    {
+        return Err(core_range_violation_error(
+            desc,
+            caps,
+            CoreRangeViolation::PositiveSensibleCooling(sc),
+        ));
+    }
+
+    if let Some(lc) = latent_cooling_w
+        && lc > 0.0
+    {
+        return Err(core_range_violation_error(
+            desc,
+            caps,
+            CoreRangeViolation::PositiveLatentCooling(lc),
+        ));
+    }
+
+    // setpoint_c: [-50, 80] °C is the plausible residential HVAC range.
+    // Values outside this are physically possible (extreme arctic climates,
+    // industrial process heat) but rare - warn rather than reject.
+    if let Some(sp) = setpoint_c
+        && !(-50.0..=80.0).contains(&sp)
+    {
+        warn_setpoint_out_of_plausible_range(desc, sp, warnings);
+    }
+
+    // thermal_output_w: [-100 kW, 100 kW] soft plausibility range, warn-only;
+    // far enough above residential equipment to signal W-vs-kW or curve bugs.
+    if let Some(t) = thermal_output_w
+        && !(-100_000.0..=100_000.0).contains(&t)
+    {
+        warn_thermal_output_out_of_plausible_range(desc, t, warnings);
+    }
+
+    // --- mode-vs-flows consistency checks ---
+    crate::mode_flow_guard::check_mode_flow_consistency(desc, co)
+        .map_err(|v| HaresError::Equipment(v.message))?;
+
+    Ok(())
+}
+
+/// Packed presence bit for one declared `CoreCapabilities` field.
+#[inline]
+fn capability_presence_bit(present: bool, capability: CoreCapabilities) -> u16 {
+    if present { capability.bits() } else { 0 }
+}
+
+/// Rejects a non-finite optional numeric field before any range comparison.
+#[inline]
+fn reject_non_finite(
+    desc: &EquipmentDescriptor,
+    caps: CoreCapabilities,
+    field: &'static str,
+    value: Option<f64>,
+) -> Result<(), HaresError> {
+    match value {
+        Some(v) if !v.is_finite() => Err(core_non_finite_error(desc, caps, field, v)),
+        _ => Ok(()),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn core_contract_static_detail_error(
+    desc: &EquipmentDescriptor,
+    caps: CoreCapabilities,
+    detail: &str,
+) -> HaresError {
+    HaresError::Equipment(format!(
+        "core_output contract violation for '{}' ({:?}): {detail}",
+        desc.name, caps
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn core_non_finite_error(
+    desc: &EquipmentDescriptor,
+    caps: CoreCapabilities,
+    field: &str,
+    value: f64,
+) -> HaresError {
+    HaresError::Equipment(format!(
+        "core_output contract violation for '{}' ({:?}): non-finite value in {field}={value}",
+        desc.name, caps
+    ))
+}
+
+/// Which capability-presence bit a missing/unexpected mask failure names,
+/// in the order the diagnostic lists them.
+const CORE_CONTRACT_FIELD_NAMES: [(CoreCapabilities, &str); 9] = [
+    (CoreCapabilities::ELECTRIC, "flows.electric_w"),
+    (CoreCapabilities::REACTIVE, "flows.reactive_power_var"),
+    (CoreCapabilities::FUEL, "flows.fuel_w"),
+    (CoreCapabilities::HAS_SOC, "state.soc"),
+    (CoreCapabilities::HAS_MODE, "state.operating_mode"),
+    (CoreCapabilities::THERMAL, "flows.thermal_output_w"),
+    (CoreCapabilities::HAS_SPEED, "state.speed_index"),
+    (CoreCapabilities::HAS_SETPOINT, "state.setpoint_c"),
+    (CoreCapabilities::HAS_COP, "performance.cop"),
+];
+
+#[cold]
+#[inline(never)]
+fn core_contract_mask_error(
+    desc: &EquipmentDescriptor,
+    caps: CoreCapabilities,
+    missing_bits: u16,
+    unexpected_bits: u16,
+) -> HaresError {
+    let names = |bits: u16| -> String {
+        CORE_CONTRACT_FIELD_NAMES
+            .iter()
+            .filter(|(capability, _)| bits & capability.bits() != 0)
+            .map(|(_, name)| *name)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let missing = names(missing_bits);
+    let unexpected = names(unexpected_bits);
     let mut details = Vec::new();
     if !missing.is_empty() {
         details.push(format!("missing {missing}"));
@@ -1709,13 +1653,135 @@ pub fn validate_core_contract(
     if !unexpected.is_empty() {
         details.push(format!("undeclared fields populated: {unexpected}"));
     }
-
-    Err(HaresError::Equipment(format!(
+    HaresError::Equipment(format!(
         "core_output contract violation for '{}' ({:?}): {}",
         desc.name,
         caps,
         details.join("; "),
-    )))
+    ))
+}
+
+/// A physically impossible core-output value rejected by `validate_core_contract`.
+enum CoreRangeViolation {
+    NegativeCop(f64),
+    NegativeMainPower(f64),
+    PositiveSensibleCooling(f64),
+    PositiveLatentCooling(f64),
+}
+
+#[cold]
+#[inline(never)]
+fn core_range_violation_error(
+    desc: &EquipmentDescriptor,
+    caps: CoreCapabilities,
+    violation: CoreRangeViolation,
+) -> HaresError {
+    let detail = match violation {
+        CoreRangeViolation::NegativeCop(c) => format!(
+            "performance.cop={c} must be >= 0.0; \
+             negative COP is physically impossible \
+             (COP = Q_thermal / W_electric, both ≥ 0 per AHRI 210/240-2023 §6.2)"
+        ),
+        CoreRangeViolation::NegativeMainPower(p) => format!(
+            "performance.main_power_w={p} must be >= 0.0; \
+             negative main power is physically impossible"
+        ),
+        CoreRangeViolation::PositiveSensibleCooling(sc) => format!(
+            "flows.sensible_cooling_w={sc} must be <= 0.0; \
+             positive sensible cooling violates the sign convention \
+             (negative = heat removed from zone)"
+        ),
+        CoreRangeViolation::PositiveLatentCooling(lc) => format!(
+            "flows.latent_cooling_w={lc} must be <= 0.0; \
+             positive latent cooling violates the sign convention \
+             (negative = moisture condensed from zone)"
+        ),
+    };
+    HaresError::Equipment(format!(
+        "core_output contract violation for '{}' ({:?}): {detail}",
+        desc.name, caps
+    ))
+}
+
+/// Warns once when a reported COP crosses the plausibility bound.
+#[cold]
+#[inline(never)]
+fn warn_implausible_cop(desc: &EquipmentDescriptor, cop: f64, warnings: &mut Vec<Warning>) {
+    warnings.push(Warning::new(
+        desc.name.clone(),
+        format!(
+            "performance.cop={cop} exceeds the plausible bound of 20.0 \
+             for residential vapor-compression equipment; may indicate \
+             an inverted EIR curve or a percent-as-ratio bug"
+        ),
+    ));
+    tracing::warn!(
+        equipment = %desc.name,
+        equipment_id = desc.id.0,
+        cop = cop,
+        "performance.cop={cop} exceeds the plausible bound of 20.0 for \
+         residential vapor-compression equipment; may indicate an \
+         inverted EIR curve or a percent-as-ratio bug"
+    );
+}
+
+/// Warns once when a reported setpoint leaves the plausible residential range.
+#[cold]
+#[inline(never)]
+fn warn_setpoint_out_of_plausible_range(
+    desc: &EquipmentDescriptor,
+    setpoint_c: f64,
+    warnings: &mut Vec<Warning>,
+) {
+    warnings.push(Warning::new(
+        desc.name.clone(),
+        format!(
+            "state.setpoint_c={setpoint_c} °C outside plausible residential HVAC range \
+             [-50, 80]"
+        ),
+    ));
+    if setpoint_c > 100.0 {
+        tracing::warn!(
+            equipment = %desc.name,
+            equipment_id = desc.id.0,
+            setpoint_c = setpoint_c,
+            "setpoint_c={setpoint_c} °C outside plausible residential HVAC range [-50, 80] \
+             and may indicate a Fahrenheit-to-Celsius conversion bug"
+        );
+    } else {
+        tracing::warn!(
+            equipment = %desc.name,
+            equipment_id = desc.id.0,
+            setpoint_c = setpoint_c,
+            "setpoint_c={setpoint_c} °C outside plausible residential HVAC range [-50, 80]"
+        );
+    }
+}
+
+/// Warns once when a reported thermal output leaves the plausible range.
+#[cold]
+#[inline(never)]
+fn warn_thermal_output_out_of_plausible_range(
+    desc: &EquipmentDescriptor,
+    thermal_output_w: f64,
+    warnings: &mut Vec<Warning>,
+) {
+    warnings.push(Warning::new(
+        desc.name.clone(),
+        format!(
+            "flows.thermal_output_w={thermal_output_w} W outside residential plausibility \
+             range [-100, 100] kW; may indicate a W-vs-kW unit bug or a \
+             performance-curve blow-up"
+        ),
+    ));
+    tracing::warn!(
+        equipment = %desc.name,
+        equipment_id = desc.id.0,
+        thermal_output_w = thermal_output_w,
+        "thermal_output_w={thermal_output_w} W outside residential plausibility range \
+         [-100, 100] kW; may indicate a W-vs-kW unit bug or a \
+         performance-curve blow-up"
+    );
 }
 
 /// Tolerance for [`validate_port_core_electrical_consistency`]: ~1e-6
@@ -1728,7 +1794,13 @@ const PORT_CORE_ELECTRICAL_TOL: f64 = 1e-6;
 /// absolute/relative tolerance [`PORT_CORE_ELECTRICAL_TOL`]. A non-finite
 /// difference (NaN/Inf leaking through the port or CoreOutput) is always a
 /// mismatch.
+#[inline]
 fn port_core_mismatch(expected: f64, actual: f64) -> bool {
+    // The healthy path is an exact match; NaN and infinities fall through
+    // because `is_finite` rejects them, so non-finite values still mismatch.
+    if expected == actual && expected.is_finite() {
+        return false;
+    }
     let diff = (expected - actual).abs();
     !diff.is_finite() || diff > PORT_CORE_ELECTRICAL_TOL * expected.abs().max(actual.abs()).max(1.0)
 }
@@ -1760,86 +1832,172 @@ pub fn validate_port_core_electrical_consistency(
     pre: ElectricalAccumulator,
     post: &ElectricalAccumulator,
 ) -> Result<(), HaresError> {
-    let load_delta_w = post.load_power_w - pre.load_power_w;
-    let generation_delta_w = post.generation_power_w - pre.generation_power_w;
-    let reactive_delta_var = post.reactive_power_var - pre.reactive_power_var;
-
-    let fail = |detail: String| -> Result<(), HaresError> {
-        Err(HaresError::Equipment(format!(
-            "port/core electrical consistency violation for '{}': {detail} \
-             (port deltas this step: load {load_delta_w} W, generation \
-             {generation_delta_w} W, reactive {reactive_delta_var} VAR)",
-            desc.name,
-        )))
+    let deltas = ElectricalDeltas {
+        load_w: post.load_power_w - pre.load_power_w,
+        generation_w: post.generation_power_w - pre.generation_power_w,
+        reactive_var: post.reactive_power_var - pre.reactive_power_var,
     };
 
     match co.flows.electric_w {
         None => {
-            if port_core_mismatch(0.0, load_delta_w) || port_core_mismatch(0.0, generation_delta_w)
+            if port_core_mismatch(0.0, deltas.load_w)
+                || port_core_mismatch(0.0, deltas.generation_w)
             {
-                return fail(
-                    "flows.electric_w is None but the electrical port received an \
-                     active-power contribution"
-                        .to_string(),
-                );
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::ElectricNoneActiveContribution,
+                    deltas,
+                ));
             }
         }
         Some(ElectricPower::Consumption(w)) => {
-            if port_core_mismatch(w, load_delta_w) {
-                return fail(format!(
-                    "flows.electric_w is Consumption({w} W) but the port load delta \
-                     is {load_delta_w} W (expected {w} W)"
+            if port_core_mismatch(w, deltas.load_w) {
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::ConsumptionLoad { reported_w: w },
+                    deltas,
                 ));
             }
-            if port_core_mismatch(0.0, generation_delta_w) {
-                return fail(format!(
-                    "flows.electric_w is Consumption({w} W) but the port received a \
-                     generation contribution of {generation_delta_w} W (expected 0 W)"
+            if port_core_mismatch(0.0, deltas.generation_w) {
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::ConsumptionGeneration { reported_w: w },
+                    deltas,
                 ));
             }
         }
         Some(ElectricPower::Generation(w)) => {
-            let expected_w = -w;
-            if port_core_mismatch(expected_w, generation_delta_w) {
-                return fail(format!(
-                    "flows.electric_w is Generation({w} W) but the port generation \
-                     delta is {generation_delta_w} W (expected {expected_w} W)"
+            if port_core_mismatch(-w, deltas.generation_w) {
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::GenerationGeneration { reported_w: w },
+                    deltas,
                 ));
             }
-            if port_core_mismatch(0.0, load_delta_w) {
-                return fail(format!(
-                    "flows.electric_w is Generation({w} W) but the port received a \
-                     load contribution of {load_delta_w} W (expected 0 W)"
+            if port_core_mismatch(0.0, deltas.load_w) {
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::GenerationLoad { reported_w: w },
+                    deltas,
                 ));
             }
         }
         Some(ElectricPower::Bidirectional(w)) => {
-            let net_delta_w = load_delta_w + generation_delta_w;
+            let net_delta_w = deltas.load_w + deltas.generation_w;
             if port_core_mismatch(w, net_delta_w) {
-                return fail(format!(
-                    "flows.electric_w is Bidirectional({w} W) but the net port \
-                     active delta is {net_delta_w} W (expected {w} W)"
+                return Err(electrical_consistency_error(
+                    desc,
+                    ElectricalMismatch::BidirectionalNet {
+                        reported_w: w,
+                        net_delta_w,
+                    },
+                    deltas,
                 ));
             }
         }
     }
 
     let expected_q_var = co.flows.reactive_power_var.unwrap_or(0.0);
-    if port_core_mismatch(expected_q_var, reactive_delta_var) {
-        return fail(format!(
-            "flows.reactive_power_var is {:?} but the port reactive delta is \
-             {reactive_delta_var} VAR (expected {expected_q_var} VAR)",
-            co.flows.reactive_power_var,
+    if port_core_mismatch(expected_q_var, deltas.reactive_var) {
+        return Err(electrical_consistency_error(
+            desc,
+            ElectricalMismatch::Reactive {
+                reported_var: co.flows.reactive_power_var,
+            },
+            deltas,
         ));
     }
 
     Ok(())
 }
 
+/// The port deltas this step, carried into the cold diagnostic helper.
+#[derive(Clone, Copy)]
+struct ElectricalDeltas {
+    load_w: f64,
+    generation_w: f64,
+    reactive_var: f64,
+}
+
+/// A port/core electrical mismatch identified on the hot path.
+enum ElectricalMismatch {
+    ElectricNoneActiveContribution,
+    ConsumptionLoad { reported_w: f64 },
+    ConsumptionGeneration { reported_w: f64 },
+    GenerationGeneration { reported_w: f64 },
+    GenerationLoad { reported_w: f64 },
+    BidirectionalNet { reported_w: f64, net_delta_w: f64 },
+    Reactive { reported_var: Option<f64> },
+}
+
+#[cold]
+#[inline(never)]
+fn electrical_consistency_error(
+    desc: &EquipmentDescriptor,
+    mismatch: ElectricalMismatch,
+    deltas: ElectricalDeltas,
+) -> HaresError {
+    let detail = match mismatch {
+        ElectricalMismatch::ElectricNoneActiveContribution => {
+            "flows.electric_w is None but the electrical port received an \
+             active-power contribution"
+                .to_string()
+        }
+        ElectricalMismatch::ConsumptionLoad { reported_w } => format!(
+            "flows.electric_w is Consumption({reported_w} W) but the port load delta \
+             is {} W (expected {reported_w} W)",
+            deltas.load_w
+        ),
+        ElectricalMismatch::ConsumptionGeneration { reported_w } => format!(
+            "flows.electric_w is Consumption({reported_w} W) but the port received a \
+             generation contribution of {} W (expected 0 W)",
+            deltas.generation_w
+        ),
+        ElectricalMismatch::GenerationGeneration { reported_w } => {
+            let expected_w = -reported_w;
+            format!(
+                "flows.electric_w is Generation({reported_w} W) but the port generation \
+                 delta is {} W (expected {expected_w} W)",
+                deltas.generation_w
+            )
+        }
+        ElectricalMismatch::GenerationLoad { reported_w } => format!(
+            "flows.electric_w is Generation({reported_w} W) but the port received a \
+             load contribution of {} W (expected 0 W)",
+            deltas.load_w
+        ),
+        ElectricalMismatch::BidirectionalNet {
+            reported_w,
+            net_delta_w,
+        } => format!(
+            "flows.electric_w is Bidirectional({reported_w} W) but the net port \
+             active delta is {net_delta_w} W (expected {reported_w} W)"
+        ),
+        ElectricalMismatch::Reactive { reported_var } => {
+            let expected_q_var = reported_var.unwrap_or(0.0);
+            format!(
+                "flows.reactive_power_var is {reported_var:?} but the port reactive delta is \
+                 {} VAR (expected {expected_q_var} VAR)",
+                deltas.reactive_var
+            )
+        }
+    };
+    HaresError::Equipment(format!(
+        "port/core electrical consistency violation for '{}': {detail} \
+         (port deltas this step: load {} W, generation \
+         {} W, reactive {} VAR)",
+        desc.name, deltas.load_w, deltas.generation_w, deltas.reactive_var,
+    ))
+}
+
 /// Verifies that an HVAC equipment's reported thermal output equals the
 /// sensible, radiant and latent HVAC contributions it deposited across all
 /// zones. Other thermal categories have separate accounting contracts and do
 /// not participate. `step_index` is optional context for the caller's error.
+///
+/// For a caller that tracks which thermal slot indices the equipment can
+/// touch, [`validate_port_core_thermal_consistency_for_indices`] validates
+/// the same aggregate over those indices without changing the calculation.
 pub fn validate_port_core_thermal_consistency(
     desc: &EquipmentDescriptor,
     co: &CoreOutput,
@@ -1847,42 +2005,128 @@ pub fn validate_port_core_thermal_consistency(
     post: &PortSlots,
     step_index: Option<u64>,
 ) -> Result<(), HaresError> {
+    validate_hvac_thermal_consistency(desc, co, pre, post, ThermalSlotScope::All, step_index)
+}
+
+/// Index-scoped companion to [`validate_port_core_thermal_consistency`].
+///
+/// `indices` must be unique and in live [`PortSlots::thermal`] order (strictly
+/// ascending); the selected slots are summed in that order, so validating the
+/// full ordered table gives the same floating-point association, tolerance
+/// boundary, and diagnostic as the full-table entry point. Non-HVAC equipment
+/// returns `Ok(())` before the indices are inspected, matching the full-table
+/// check.
+pub fn validate_port_core_thermal_consistency_for_indices(
+    desc: &EquipmentDescriptor,
+    co: &CoreOutput,
+    pre: &PortSlots,
+    post: &PortSlots,
+    indices: &[usize],
+    step_index: Option<u64>,
+) -> Result<(), HaresError> {
+    if desc.end_use == EndUse::HVAC_HEATING || desc.end_use == EndUse::HVAC_COOLING {
+        debug_assert!(
+            indices.windows(2).all(|pair| pair[0] < pair[1]),
+            "HVAC thermal scope indices must be unique and in live thermal-table order"
+        );
+        debug_assert!(
+            indices.iter().all(|&index| index < post.thermal.len()),
+            "HVAC thermal scope index is out of bounds"
+        );
+    }
+    validate_hvac_thermal_consistency(
+        desc,
+        co,
+        pre,
+        post,
+        ThermalSlotScope::Indices(indices),
+        step_index,
+    )
+}
+
+/// Which thermal slots the shared HVAC aggregate check sums.
+enum ThermalSlotScope<'a> {
+    All,
+    Indices(&'a [usize]),
+}
+
+/// One thermal slot's HVAC heating and cooling delta between `after` and
+/// `before`: the sensible, radiant, and latent contributions of
+/// [`ThermalCategory::HvacHeating`] and [`ThermalCategory::HvacCooling`].
+/// Other thermal categories have separate accounting contracts and do not
+/// participate.
+#[must_use]
+#[inline]
+pub fn hvac_thermal_slot_delta(after: &ThermalAccumulator, before: &ThermalAccumulator) -> f64 {
+    [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
+        .into_iter()
+        .map(|cat| {
+            let after_total = after.sensible_for_category(cat)
+                + after.radiant_for_category(cat)
+                + after.latent_for_category(cat);
+            let before_total = before.sensible_for_category(cat)
+                + before.radiant_for_category(cat)
+                + before.latent_for_category(cat);
+            after_total - before_total
+        })
+        .sum()
+}
+
+fn validate_hvac_thermal_consistency(
+    desc: &EquipmentDescriptor,
+    co: &CoreOutput,
+    pre: &PortSlots,
+    post: &PortSlots,
+    scope: ThermalSlotScope<'_>,
+    step_index: Option<u64>,
+) -> Result<(), HaresError> {
     if desc.end_use != EndUse::HVAC_HEATING && desc.end_use != EndUse::HVAC_COOLING {
         return Ok(());
     }
     debug_assert_eq!(post.thermal.len(), pre.thermal.len());
-    let port_total: f64 = post
-        .thermal
-        .iter()
-        .zip(&pre.thermal)
-        .map(|(after, before)| {
-            [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
-                .into_iter()
-                .map(|cat| {
-                    let after = after.sensible_for_category(cat)
-                        + after.radiant_for_category(cat)
-                        + after.latent_for_category(cat);
-                    let before = before.sensible_for_category(cat)
-                        + before.radiant_for_category(cat)
-                        + before.latent_for_category(cat);
-                    after - before
-                })
-                .sum::<f64>()
-        })
-        .sum();
+    let port_total: f64 = match scope {
+        ThermalSlotScope::All => post
+            .thermal
+            .iter()
+            .zip(&pre.thermal)
+            .map(|(after, before)| hvac_thermal_slot_delta(after, before))
+            .sum(),
+        ThermalSlotScope::Indices(indices) => indices
+            .iter()
+            .map(|&index| hvac_thermal_slot_delta(&post.thermal[index], &pre.thermal[index]))
+            .sum(),
+    };
     let equip_total = co.flows.thermal_output_w.unwrap_or(0.0);
     let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
     let diff = (port_total - equip_total).abs();
     if diff > tolerance {
-        let step = step_index.map_or_else(String::new, |index| format!(" at step {index}"));
-        return Err(HaresError::InvalidState(format!(
-            "HVAC thermal consistency{step} for '{}': HVAC port total {port_total:.6} W \
-             does not match equipment thermal_output_w {equip_total:.6} W \
-             (diff {diff:.6} W)",
-            desc.name,
-        )));
+        return Err(hvac_thermal_consistency_error(
+            desc,
+            port_total,
+            equip_total,
+            diff,
+            step_index,
+        ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn hvac_thermal_consistency_error(
+    desc: &EquipmentDescriptor,
+    port_total: f64,
+    equip_total: f64,
+    diff: f64,
+    step_index: Option<u64>,
+) -> HaresError {
+    let step = step_index.map_or_else(String::new, |index| format!(" at step {index}"));
+    HaresError::InvalidState(format!(
+        "HVAC thermal consistency{step} for '{}': HVAC port total {port_total:.6} W \
+         does not match equipment thermal_output_w {equip_total:.6} W \
+         (diff {diff:.6} W)",
+        desc.name,
+    ))
 }
 
 bitflags! {
@@ -1900,6 +2144,12 @@ bitflags! {
         const HAS_COP      = 0b0000_0001_0000_0000;
     }
 }
+
+/// `CoreCapabilities` bits whose declared capability requires a populated
+/// `CoreOutput` field. `HAS_COP` is excluded: COP may be absent on an off or
+/// standby step while still being valid when declared.
+const REQUIRED_CORE_CAPABILITY_BITS: u16 =
+    CoreCapabilities::all().bits() & !CoreCapabilities::HAS_COP.bits();
 
 /// Describes one telemetry channel exposed by an equipment model.
 ///
@@ -4464,5 +4714,764 @@ mod tests {
             .validate()
             .is_err()
         );
+    }
+
+    fn equipment_error_message(err: HaresError) -> String {
+        match err {
+            HaresError::Equipment(message) => message,
+            other => panic!("expected Equipment error, got {other:?}"),
+        }
+    }
+
+    fn invalid_state_error_message(err: HaresError) -> String {
+        match err {
+            HaresError::InvalidState(message) => message,
+            other => panic!("expected InvalidState error, got {other:?}"),
+        }
+    }
+
+    fn core_validation_descriptor(
+        name: &str,
+        core_capabilities: CoreCapabilities,
+    ) -> EquipmentDescriptor {
+        EquipmentDescriptor {
+            id: EquipmentId(77),
+            name: name.to_string(),
+            end_use: EndUse::OTHER,
+            equipment_type: Cow::Borrowed("Test"),
+            zone: None,
+            fuel: FuelType::Electric,
+            stage: ExecutionStage::Independent,
+            control_capabilities: ControlCapabilities::empty(),
+            core_capabilities,
+            telemetry_fields: vec![],
+            zone_type: None,
+        }
+    }
+
+    fn core_output_with_capabilities(present: CoreCapabilities) -> CoreOutput {
+        CoreOutput {
+            flows: CoreFlows {
+                electric_w: present
+                    .contains(CoreCapabilities::ELECTRIC)
+                    .then_some(ElectricPower::Consumption(1.0)),
+                reactive_power_var: present.contains(CoreCapabilities::REACTIVE).then_some(0.0),
+                fuel_w: present
+                    .contains(CoreCapabilities::FUEL)
+                    .then_some(FuelPower {
+                        fuel_type: FuelType::Gas,
+                        consumption_w: 1.0,
+                    }),
+                thermal_output_w: present.contains(CoreCapabilities::THERMAL).then_some(0.0),
+                ..Default::default()
+            },
+            state: CoreState {
+                operating_mode: present
+                    .contains(CoreCapabilities::HAS_MODE)
+                    .then_some(OperatingMode::Standby),
+                soc: present
+                    .contains(CoreCapabilities::HAS_SOC)
+                    .then(|| Soc::try_from(0.5).expect("valid soc")),
+                speed_index: present.contains(CoreCapabilities::HAS_SPEED).then_some(0),
+                setpoint_c: present
+                    .contains(CoreCapabilities::HAS_SETPOINT)
+                    .then_some(20.0),
+            },
+            performance: CorePerformance {
+                cop: present.contains(CoreCapabilities::HAS_COP).then_some(3.0),
+                main_power_w: Some(1.0),
+            },
+        }
+    }
+
+    fn core_contract_error_prefix(desc: &EquipmentDescriptor) -> String {
+        format!(
+            "core_output contract violation for '{}' ({:?}): ",
+            desc.name, desc.core_capabilities
+        )
+    }
+
+    #[test]
+    fn core_contract_accepts_every_consistent_capability_subset() {
+        for raw in 0u16..512 {
+            let caps = CoreCapabilities::from_bits_retain(raw);
+            let desc = core_validation_descriptor("Subset", caps);
+            let out = core_output_with_capabilities(caps);
+            if caps.contains(CoreCapabilities::REACTIVE)
+                && !caps.contains(CoreCapabilities::ELECTRIC)
+            {
+                let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+                    .expect_err("REACTIVE without ELECTRIC must be rejected");
+                assert_eq!(
+                    equipment_error_message(err),
+                    format!(
+                        "{}REACTIVE requires ELECTRIC",
+                        core_contract_error_prefix(&desc)
+                    )
+                );
+                continue;
+            }
+            let mut warnings = Vec::new();
+            super::validate_core_contract(&desc, &out, &mut warnings)
+                .unwrap_or_else(|err| panic!("caps {caps:?} should validate: {err}"));
+            assert!(warnings.is_empty(), "caps {caps:?} should emit no warning");
+        }
+    }
+
+    #[test]
+    fn core_contract_packed_presence_mask_matches_every_capability_bit() {
+        let bits = [
+            (CoreCapabilities::ELECTRIC, "flows.electric_w"),
+            (CoreCapabilities::REACTIVE, "flows.reactive_power_var"),
+            (CoreCapabilities::FUEL, "flows.fuel_w"),
+            (CoreCapabilities::HAS_SOC, "state.soc"),
+            (CoreCapabilities::HAS_MODE, "state.operating_mode"),
+            (CoreCapabilities::THERMAL, "flows.thermal_output_w"),
+            (CoreCapabilities::HAS_SPEED, "state.speed_index"),
+            (CoreCapabilities::HAS_SETPOINT, "state.setpoint_c"),
+            (CoreCapabilities::HAS_COP, "performance.cop"),
+        ];
+
+        for (bit, field_name) in bits {
+            let context = if bit == CoreCapabilities::REACTIVE {
+                CoreCapabilities::ELECTRIC
+            } else {
+                CoreCapabilities::empty()
+            };
+            let declared = context | bit;
+
+            // Declared and populated is accepted.
+            let desc = core_validation_descriptor("Presence", declared);
+            let out = core_output_with_capabilities(declared);
+            super::validate_core_contract(&desc, &out, &mut Vec::new())
+                .unwrap_or_else(|err| panic!("{field_name} present should pass: {err}"));
+
+            // Declared but absent is missing, except HAS_COP.
+            let desc = core_validation_descriptor("Presence", declared);
+            let out = core_output_with_capabilities(context);
+            if bit == CoreCapabilities::HAS_COP {
+                super::validate_core_contract(&desc, &out, &mut Vec::new())
+                    .expect("COP may be absent even when HAS_COP is declared");
+            } else {
+                let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+                    .expect_err("declared field absent must be rejected");
+                assert_eq!(
+                    equipment_error_message(err),
+                    format!("{}missing {field_name}", core_contract_error_prefix(&desc))
+                );
+            }
+
+            // Undeclared but populated is unexpected.
+            let desc = core_validation_descriptor("Presence", context);
+            let out = core_output_with_capabilities(declared);
+            let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+                .expect_err("undeclared field populated must be rejected");
+            assert_eq!(
+                equipment_error_message(err),
+                format!(
+                    "{}undeclared fields populated: {field_name}",
+                    core_contract_error_prefix(&desc)
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn core_contract_combined_missing_and_unexpected_names_both_in_order() {
+        let desc = core_validation_descriptor(
+            "Combined Presence",
+            CoreCapabilities::ELECTRIC | CoreCapabilities::HAS_SOC,
+        );
+        let out =
+            core_output_with_capabilities(CoreCapabilities::HAS_SOC | CoreCapabilities::HAS_MODE);
+        let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+            .expect_err("combined missing and unexpected must be rejected");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{}missing flows.electric_w; undeclared fields populated: state.operating_mode",
+                core_contract_error_prefix(&desc)
+            )
+        );
+    }
+
+    #[test]
+    fn core_contract_non_finite_precedes_physical_range_errors() {
+        let caps = CoreCapabilities::ELECTRIC
+            | CoreCapabilities::REACTIVE
+            | CoreCapabilities::THERMAL
+            | CoreCapabilities::HAS_SETPOINT
+            | CoreCapabilities::HAS_COP;
+        let desc = core_validation_descriptor("Non-Finite Precedence", caps);
+        let fields = [
+            "flows.reactive_power_var",
+            "flows.thermal_output_w",
+            "flows.sensible_cooling_w",
+            "flows.latent_cooling_w",
+            "state.setpoint_c",
+            "performance.cop",
+            "performance.main_power_w",
+        ];
+
+        for field_name in fields {
+            for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                let mut out = core_output_with_capabilities(caps);
+                match field_name {
+                    "flows.reactive_power_var" => {
+                        out.flows.reactive_power_var = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    "flows.thermal_output_w" => {
+                        out.flows.thermal_output_w = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    "flows.sensible_cooling_w" => {
+                        out.flows.sensible_cooling_w = Some(non_finite);
+                        out.flows.latent_cooling_w = Some(10.0);
+                    }
+                    "flows.latent_cooling_w" => {
+                        out.flows.latent_cooling_w = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    "state.setpoint_c" => {
+                        out.state.setpoint_c = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    "performance.cop" => {
+                        out.performance.cop = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    "performance.main_power_w" => {
+                        out.performance.main_power_w = Some(non_finite);
+                        out.flows.sensible_cooling_w = Some(10.0);
+                    }
+                    _ => unreachable!(),
+                }
+                let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+                    .expect_err("non-finite value must be rejected");
+                assert_eq!(
+                    equipment_error_message(err),
+                    format!(
+                        "{}non-finite value in {field_name}={non_finite}",
+                        core_contract_error_prefix(&desc)
+                    )
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn core_contract_reports_exact_range_error_messages() {
+        let caps = CoreCapabilities::ELECTRIC
+            | CoreCapabilities::THERMAL
+            | CoreCapabilities::HAS_SETPOINT
+            | CoreCapabilities::HAS_COP;
+        let desc = core_validation_descriptor("Range Exact", caps);
+        let prefix = core_contract_error_prefix(&desc);
+
+        let mut out = core_output_with_capabilities(caps);
+        out.performance.cop = Some(-2.5);
+        let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+            .expect_err("negative COP must be rejected");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{prefix}performance.cop=-2.5 must be >= 0.0; negative COP is physically \
+                 impossible (COP = Q_thermal / W_electric, both ≥ 0 per AHRI 210/240-2023 §6.2)"
+            )
+        );
+
+        let mut out = core_output_with_capabilities(caps);
+        out.performance.main_power_w = Some(-1.0);
+        let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+            .expect_err("negative main power must be rejected");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{prefix}performance.main_power_w=-1 must be >= 0.0; negative main power is \
+                 physically impossible"
+            )
+        );
+
+        let mut out = core_output_with_capabilities(caps);
+        out.flows.sensible_cooling_w = Some(500.0);
+        let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+            .expect_err("positive sensible cooling must be rejected");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{prefix}flows.sensible_cooling_w=500 must be <= 0.0; positive sensible cooling \
+                 violates the sign convention (negative = heat removed from zone)"
+            )
+        );
+
+        let mut out = core_output_with_capabilities(caps);
+        out.flows.latent_cooling_w = Some(300.0);
+        let err = super::validate_core_contract(&desc, &out, &mut Vec::new())
+            .expect_err("positive latent cooling must be rejected");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{prefix}flows.latent_cooling_w=300 must be <= 0.0; positive latent cooling \
+                 violates the sign convention (negative = moisture condensed from zone)"
+            )
+        );
+    }
+
+    #[test]
+    fn core_contract_warnings_keep_exact_text_and_order() {
+        let caps = CoreCapabilities::ELECTRIC
+            | CoreCapabilities::THERMAL
+            | CoreCapabilities::HAS_SETPOINT
+            | CoreCapabilities::HAS_COP;
+        let desc = core_validation_descriptor("Multi Warning", caps);
+        let mut out = core_output_with_capabilities(caps);
+        out.performance.cop = Some(25.0);
+        out.state.setpoint_c = Some(90.0);
+        out.flows.thermal_output_w = Some(200_000.0);
+        let mut warnings = Vec::new();
+        super::validate_core_contract(&desc, &out, &mut warnings)
+            .expect("plausibility crossings warn rather than reject");
+        let messages: Vec<&str> = warnings.iter().map(|w| w.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            vec![
+                "performance.cop=25 exceeds the plausible bound of 20.0 for residential \
+                 vapor-compression equipment; may indicate an inverted EIR curve or a \
+                 percent-as-ratio bug",
+                "state.setpoint_c=90 °C outside plausible residential HVAC range [-50, 80]",
+                "flows.thermal_output_w=200000 W outside residential plausibility range \
+                 [-100, 100] kW; may indicate a W-vs-kW unit bug or a performance-curve blow-up",
+            ]
+        );
+        for warning in &warnings {
+            assert_eq!(warning.source.as_ref(), "Multi Warning");
+            assert_eq!(warning.step_index, None);
+        }
+    }
+
+    #[test]
+    fn core_contract_warning_emits_before_a_later_range_error() {
+        let caps = CoreCapabilities::ELECTRIC
+            | CoreCapabilities::THERMAL
+            | CoreCapabilities::HAS_SETPOINT
+            | CoreCapabilities::HAS_COP;
+        let desc = core_validation_descriptor("Warning Then Error", caps);
+        let mut out = core_output_with_capabilities(caps);
+        out.performance.cop = Some(25.0);
+        out.performance.main_power_w = Some(-1.0);
+        let mut warnings = Vec::new();
+        let err = super::validate_core_contract(&desc, &out, &mut warnings)
+            .expect_err("negative main power still rejects after an earlier warning");
+        assert_eq!(
+            equipment_error_message(err),
+            format!(
+                "{}performance.main_power_w=-1 must be >= 0.0; negative main power is \
+                 physically impossible",
+                core_contract_error_prefix(&desc)
+            )
+        );
+        assert_eq!(warnings.len(), 1, "the earlier cop warning is not lost");
+        assert_eq!(
+            warnings[0].message,
+            "performance.cop=25 exceeds the plausible bound of 20.0 for residential \
+             vapor-compression equipment; may indicate an inverted EIR curve or a \
+             percent-as-ratio bug"
+        );
+    }
+
+    fn electrical_expected(
+        name: &str,
+        detail: &str,
+        load_w: f64,
+        generation_w: f64,
+        reactive_var: f64,
+    ) -> String {
+        format!(
+            "port/core electrical consistency violation for '{name}': {detail} \
+             (port deltas this step: load {load_w} W, generation {generation_w} W, \
+             reactive {reactive_var} VAR)"
+        )
+    }
+
+    #[test]
+    fn port_core_electrical_consistency_reports_exact_cold_messages() {
+        let desc = consistency_test_descriptor("Electrical Exact");
+
+        let co = CoreOutput::default();
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(300.0, 0.0, 0.0),
+        )
+        .expect_err("undeclared port contribution must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is None but the electrical port received an active-power \
+                 contribution",
+                300.0,
+                0.0,
+                0.0,
+            )
+        );
+
+        let co = electric_core_output(ElectricPower::Consumption(10.0), None);
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(5.0, 0.0, 0.0),
+        )
+        .expect_err("consumption load mismatch must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is Consumption(10 W) but the port load delta is 5 W \
+                 (expected 10 W)",
+                5.0,
+                0.0,
+                0.0,
+            )
+        );
+
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(10.0, 2.0, 0.0),
+        )
+        .expect_err("consumption with generation contribution must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is Consumption(10 W) but the port received a generation \
+                 contribution of 2 W (expected 0 W)",
+                10.0,
+                2.0,
+                0.0,
+            )
+        );
+
+        let co = electric_core_output(ElectricPower::Generation(20.0), None);
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(0.0, -15.0, 0.0),
+        )
+        .expect_err("generation mismatch must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is Generation(20 W) but the port generation delta is -15 W \
+                 (expected -20 W)",
+                0.0,
+                -15.0,
+                0.0,
+            )
+        );
+
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(3.0, -20.0, 0.0),
+        )
+        .expect_err("generation with load contribution must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is Generation(20 W) but the port received a load contribution \
+                 of 3 W (expected 0 W)",
+                3.0,
+                -20.0,
+                0.0,
+            )
+        );
+
+        let co = electric_core_output(ElectricPower::Bidirectional(5.0), None);
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(3.0, 1.0, 0.0),
+        )
+        .expect_err("bidirectional net mismatch must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.electric_w is Bidirectional(5 W) but the net port active delta is 4 W \
+                 (expected 5 W)",
+                3.0,
+                1.0,
+                0.0,
+            )
+        );
+
+        let co = electric_core_output(ElectricPower::Consumption(10.0), Some(2.5));
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(10.0, 0.0, 1.5),
+        )
+        .expect_err("reactive value mismatch must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.reactive_power_var is Some(2.5) but the port reactive delta is 1.5 VAR \
+                 (expected 2.5 VAR)",
+                10.0,
+                0.0,
+                1.5,
+            )
+        );
+
+        let co = electric_core_output(ElectricPower::Consumption(10.0), None);
+        let err = validate_port_core_electrical_consistency(
+            &desc,
+            &co,
+            accumulator(0.0, 0.0, 0.0),
+            &accumulator(10.0, 0.0, 1.1),
+        )
+        .expect_err("reactive None with port reactive must fail");
+        assert_eq!(
+            equipment_error_message(err),
+            electrical_expected(
+                "Electrical Exact",
+                "flows.reactive_power_var is None but the port reactive delta is 1.1 VAR \
+                 (expected 0 VAR)",
+                10.0,
+                0.0,
+                1.1,
+            )
+        );
+    }
+
+    fn thermal_descriptor(name: &str, end_use: EndUse) -> EquipmentDescriptor {
+        EquipmentDescriptor {
+            id: EquipmentId(88),
+            name: name.to_string(),
+            end_use,
+            equipment_type: Cow::Borrowed("Heat Pump"),
+            zone: None,
+            fuel: FuelType::Electric,
+            stage: ExecutionStage::Thermal,
+            control_capabilities: ControlCapabilities::empty(),
+            core_capabilities: CoreCapabilities::ELECTRIC | CoreCapabilities::THERMAL,
+            telemetry_fields: vec![],
+            zone_type: None,
+        }
+    }
+
+    fn thermal_core_output(thermal_output_w: Option<f64>) -> CoreOutput {
+        CoreOutput {
+            flows: CoreFlows {
+                thermal_output_w,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    fn thermal_slots(zones: usize) -> PortSlots {
+        PortSlots {
+            thermal: (0..zones)
+                .map(|index| ThermalAccumulator::new(ZoneId(index as u16 + 1)))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn hvac_thermal_expected(
+        name: &str,
+        step_index: Option<u64>,
+        port_total: f64,
+        equip_total: f64,
+        diff: f64,
+    ) -> String {
+        let step = step_index.map_or_else(String::new, |index| format!(" at step {index}"));
+        format!(
+            "HVAC thermal consistency{step} for '{name}': HVAC port total {port_total:.6} W \
+             does not match equipment thermal_output_w {equip_total:.6} W (diff {diff:.6} W)"
+        )
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_reports_exact_cold_message() {
+        let desc = thermal_descriptor("Thermal Exact", EndUse::HVAC_HEATING);
+        let pre = thermal_slots(2);
+        let mut post = pre.clone();
+        post.thermal[0].add(1000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[1].add(500.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let co = thermal_core_output(Some(1000.0));
+
+        let err = validate_port_core_thermal_consistency(&desc, &co, &pre, &post, Some(7))
+            .expect_err("thermal total mismatch must fail");
+        assert_eq!(
+            invalid_state_error_message(err),
+            "HVAC thermal consistency at step 7 for 'Thermal Exact': HVAC port total \
+             1500.000000 W does not match equipment thermal_output_w 1000.000000 W \
+             (diff 500.000000 W)"
+        );
+
+        let err = validate_port_core_thermal_consistency(&desc, &co, &pre, &post, None)
+            .expect_err("thermal total mismatch must fail");
+        assert_eq!(
+            invalid_state_error_message(err),
+            "HVAC thermal consistency for 'Thermal Exact': HVAC port total 1500.000000 W \
+             does not match equipment thermal_output_w 1000.000000 W (diff 500.000000 W)"
+        );
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_scoped_matches_full_table() {
+        let desc = thermal_descriptor("Thermal Parity", EndUse::HVAC_HEATING);
+        let pre = thermal_slots(3);
+        let mut post = pre.clone();
+        post.thermal[0].add(400.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[1].add(-150.0, 0.0, 0.0, ThermalCategory::HvacCooling);
+        post.thermal[2].add(50.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let all_indices = [0, 1, 2];
+
+        let ok_co = thermal_core_output(Some(300.0));
+        validate_port_core_thermal_consistency(&desc, &ok_co, &pre, &post, None)
+            .expect("matching full-table total must pass");
+        validate_port_core_thermal_consistency_for_indices(
+            &desc,
+            &ok_co,
+            &pre,
+            &post,
+            &all_indices,
+            None,
+        )
+        .expect("matching scoped total must pass");
+
+        let bad_co = thermal_core_output(Some(999.0));
+        let full_err = validate_port_core_thermal_consistency(&desc, &bad_co, &pre, &post, Some(3))
+            .expect_err("mismatched full-table total must fail");
+        let scoped_err = validate_port_core_thermal_consistency_for_indices(
+            &desc,
+            &bad_co,
+            &pre,
+            &post,
+            &all_indices,
+            Some(3),
+        )
+        .expect_err("mismatched scoped total must fail");
+        let full_message = invalid_state_error_message(full_err);
+        let scoped_message = invalid_state_error_message(scoped_err);
+        assert_eq!(scoped_message, full_message);
+        assert_eq!(
+            full_message,
+            hvac_thermal_expected("Thermal Parity", Some(3), 300.0, 999.0, 699.0)
+        );
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_scoped_ignores_unselected_slots() {
+        let desc = thermal_descriptor("Thermal Scoped", EndUse::HVAC_HEATING);
+        let pre = thermal_slots(2);
+        let mut post = pre.clone();
+        post.thermal[0].add(1000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[1].add(5000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let co = thermal_core_output(Some(1000.0));
+
+        validate_port_core_thermal_consistency_for_indices(&desc, &co, &pre, &post, &[0], None)
+            .expect("the selected slot matches its reported thermal output");
+        let err = validate_port_core_thermal_consistency(&desc, &co, &pre, &post, None)
+            .expect_err("the full table still sees the unselected zone");
+        assert_eq!(
+            invalid_state_error_message(err),
+            hvac_thermal_expected("Thermal Scoped", None, 6000.0, 1000.0, 5000.0)
+        );
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_scoped_and_full_share_tolerance_boundary() {
+        let desc = thermal_descriptor("Thermal Tolerance", EndUse::HVAC_HEATING);
+        let pre = thermal_slots(1);
+        let mut post = pre.clone();
+        post.thermal[0].add(1000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let indices = [0];
+
+        let boundary_co = thermal_core_output(Some(1001.0));
+        validate_port_core_thermal_consistency(&desc, &boundary_co, &pre, &post, None)
+            .expect("diff equal to tolerance passes on the full table");
+        validate_port_core_thermal_consistency_for_indices(
+            &desc,
+            &boundary_co,
+            &pre,
+            &post,
+            &indices,
+            None,
+        )
+        .expect("diff equal to tolerance passes on the scoped path");
+
+        let over_co = thermal_core_output(Some(1001.5));
+        let full_err = validate_port_core_thermal_consistency(&desc, &over_co, &pre, &post, None)
+            .expect_err("diff past tolerance fails on the full table");
+        let scoped_err = validate_port_core_thermal_consistency_for_indices(
+            &desc, &over_co, &pre, &post, &indices, None,
+        )
+        .expect_err("diff past tolerance fails on the scoped path");
+        assert_eq!(
+            invalid_state_error_message(scoped_err),
+            invalid_state_error_message(full_err)
+        );
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_scoped_preserves_table_order_association() {
+        let desc = thermal_descriptor("Thermal Order", EndUse::HVAC_HEATING);
+        let pre = thermal_slots(4);
+        let mut post = pre.clone();
+        // In live table order the running sum is ((1e16 + 1.0) - 1e16) + 1.0 = 1.0.
+        post.thermal[0].add(1.0e16, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[1].add(1.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[2].add(-1.0e16, 0.0, 0.0, ThermalCategory::HvacHeating);
+        post.thermal[3].add(1.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let co = thermal_core_output(Some(3.0));
+        let all_indices = [0, 1, 2, 3];
+
+        let full_err = validate_port_core_thermal_consistency(&desc, &co, &pre, &post, None)
+            .expect_err("order-sensitive total must mismatch");
+        let scoped_err = validate_port_core_thermal_consistency_for_indices(
+            &desc,
+            &co,
+            &pre,
+            &post,
+            &all_indices,
+            None,
+        )
+        .expect_err("scoped order-sensitive total must mismatch");
+        let full_message = invalid_state_error_message(full_err);
+        assert_eq!(invalid_state_error_message(scoped_err), full_message);
+        assert_eq!(
+            full_message,
+            hvac_thermal_expected("Thermal Order", None, 1.0, 3.0, 2.0)
+        );
+    }
+
+    #[test]
+    fn port_core_thermal_consistency_non_hvac_passes_both_entry_points() {
+        let desc = thermal_descriptor("Water Heater", EndUse::WATER_HEATING);
+        let pre = thermal_slots(1);
+        let mut post = pre.clone();
+        post.thermal[0].add(5000.0, 0.0, 0.0, ThermalCategory::HvacHeating);
+        let co = thermal_core_output(Some(0.0));
+        validate_port_core_thermal_consistency(&desc, &co, &pre, &post, None)
+            .expect("non-HVAC equipment is not subject to the HVAC thermal check");
+        validate_port_core_thermal_consistency_for_indices(&desc, &co, &pre, &post, &[0], None)
+            .expect("non-HVAC scoped check also passes");
     }
 }

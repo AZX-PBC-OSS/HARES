@@ -672,6 +672,10 @@ impl RoomAC {
 }
 
 impl Equipment for AirConditioner {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         Some(self.core.hvac.config.design_airflow_m3_s)
     }
@@ -922,6 +926,10 @@ impl Equipment for AirConditioner {
 }
 
 impl Equipment for RoomAC {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn shared_design_airflow_m3_s(&self) -> Option<f64> {
         Some(self.core.hvac.config.design_airflow_m3_s)
     }

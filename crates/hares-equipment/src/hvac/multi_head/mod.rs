@@ -1079,6 +1079,10 @@ impl MultiHeadMiniSplit {
 }
 
 impl Equipment for MultiHeadMiniSplit {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

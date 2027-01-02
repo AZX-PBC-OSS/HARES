@@ -686,6 +686,10 @@ impl Dehumidifier {
 }
 
 impl Equipment for Dehumidifier {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

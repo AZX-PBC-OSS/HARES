@@ -2073,6 +2073,10 @@ impl HeatPumpWH {
 }
 
 impl Equipment for HeatPumpWH {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn schedule_column_indices(&self) -> Vec<usize> {
         crate::schedule_helpers::schedule_source_column_indices(&[
             self.draw_flow_rate_source.as_ref(),

@@ -982,6 +982,10 @@ impl EventBasedLoad {
 }
 
 impl Equipment for EventBasedLoad {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn schedule_column_indices(&self) -> Vec<usize> {
         crate::schedule_helpers::schedule_source_column_indices(&[
             Some(&self.event_window_source),
@@ -1792,6 +1796,10 @@ impl WetAppliance {
 }
 
 impl Equipment for WetAppliance {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn wet_appliance_schedule_info(&self) -> Option<WetApplianceScheduleInfo> {
         Some(self.schedule_info.clone())
     }

@@ -689,6 +689,45 @@ pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
     fn ports(&self) -> &[PortDeclaration];
 
+    /// Whether every port write this equipment's [`Self::step`] can perform
+    /// lands in a slot resolved from its own [`Self::ports`] declarations,
+    /// its descriptor capabilities, and its [`Self::zone_bindings`].
+    ///
+    /// The default is `false`, which keeps the dwelling's exact full-table
+    /// pre-step snapshot, swap rollback, and full-table thermal validation
+    /// around the step: the fail-safe boundary for external, host, Python,
+    /// and arbitrary custom equipment that may write to any pre-existing
+    /// shared slot. Returning `true` opts into declared-port-scoped
+    /// snapshots, restores, and thermal validation, and is only correct for
+    /// an equipment that can never write outside the scope resolved by
+    /// [`hares_types::PortSlotScope::resolve`].
+    ///
+    /// That resolver takes the live [`hares_types::PortSlots`] layout, this
+    /// equipment's [`Self::ports`] declarations, the descriptor's
+    /// `core_capabilities` and `end_use`, and its `zone_bindings()` zones.
+    /// Each declaration must resolve to an existing slot: `Thermal` and
+    /// `Humidity` by zone, `Fluid` by loop, fluid type, and node
+    /// (`FluidNodeId(0)` when no node is declared), `Custom` by domain, and
+    /// non-main `Electrical` by bus id; `Electrical` defaults to the main
+    /// bus and `Fuel` selects the shared fuel accumulator.
+    /// `CoreCapabilities::ELECTRIC` or `CoreCapabilities::REACTIVE` adds the
+    /// main electrical bus when no electrical port is declared,
+    /// `CoreCapabilities::FUEL` adds the fuel accumulator, and
+    /// `EndUse::HVAC_HEATING` or `EndUse::HVAC_COOLING` adds every bound
+    /// zone's thermal slot. A declaration with a missing required zone,
+    /// loop id, domain, or fluid type, a bound zone absent from the layout, or
+    /// any required slot absent from the layout makes the resolver return
+    /// `None`. A `false` answer to this method and a `None` resolution both
+    /// select the full-table snapshot, rollback, and thermal validation.
+    ///
+    /// The answer is read whenever the dwelling rebuilds its per-equipment
+    /// step cache: roster re-planning, duct-sealing refresh, and checkpoint
+    /// restore. An implementation must keep it stable for the registered
+    /// lifetime.
+    fn writes_only_declared_ports(&self) -> bool {
+        false
+    }
+
     /// The reserved action-group this equipment belongs to, if any.
     ///
     /// Used to expand reserved group targets into concrete equipment
@@ -4624,6 +4663,36 @@ mod tests {
             Box::new(()),
         );
         assert_new_seams_reach_eq(&detached, &env);
+        assert!(
+            !detached.writes_only_declared_ports(),
+            "delegate_equipment_body! must forward the declared-write opt-in (the mock defaults false)"
+        );
+        assert!(
+            !wrapper.writes_only_declared_ports(),
+            "delegate_equipment! must forward the declared-write opt-in (the mock defaults false)"
+        );
+    }
+
+    #[test]
+    fn delegate_equipment_forwards_the_declared_write_boundary_opt_in() {
+        let cfg = ideal_hvac_config_with_mode("on");
+        let env = sample_env();
+        let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
+        inner.init(&cfg, &env).expect("init IdealHvac");
+        assert!(
+            inner.writes_only_declared_ports(),
+            "the audited built-in IdealHvac opts into the declared-write boundary"
+        );
+        let wrapper = WrappedIdealHvac { inner };
+        assert!(
+            wrapper.writes_only_declared_ports(),
+            "delegate_equipment! must forward the wrapped equipment's opt-in"
+        );
+        let detached = DetachedEquipment::new(Box::new(wrapper), Box::new(()));
+        assert!(
+            detached.writes_only_declared_ports(),
+            "DetachedEquipment must forward the wrapped equipment's opt-in"
+        );
     }
 
     #[test]

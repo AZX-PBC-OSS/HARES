@@ -5,9 +5,13 @@
 
 use std::collections::{HashMap, HashSet};
 
+use bitflags::bitflags;
 use serde::{Deserialize, Serialize};
 
-use crate::{BusId, DomainId, FluidNodeId, FluidType, FuelType, HaresError, LoopId, ZoneId};
+use crate::{
+    BusId, CoreCapabilities, DomainId, EndUse, FluidNodeId, FluidType, FuelType, HaresError,
+    LoopId, ZoneId,
+};
 
 pub const CUSTOM_PAYLOAD_LEN: usize = 16;
 
@@ -768,6 +772,223 @@ pub struct PortSlots {
     pub humidity: Vec<HumidityAccumulator>,
 }
 
+bitflags! {
+    /// Packed port-class bitmask of a resolved [`PortSlotScope`].
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+    pub struct PortScopeClasses: u16 {
+        /// One or more thermal accumulator slots are in scope.
+        const THERMAL = 1 << 0;
+        /// The main electrical bus accumulator ([`PortSlots::electrical`]) is
+        /// in scope.
+        const ELECTRICAL_MAIN = 1 << 1;
+        /// One or more non-main electrical sub-bus accumulators are in scope.
+        const ELECTRICAL_SUB_BUS = 1 << 2;
+        /// The shared fuel accumulator ([`PortSlots::fuel`]) is in scope.
+        const FUEL = 1 << 3;
+        /// One or more fluid accumulators are in scope.
+        const FLUID = 1 << 4;
+        /// One or more custom-domain accumulators are in scope.
+        const CUSTOM = 1 << 5;
+        /// One or more humidity accumulators are in scope.
+        const HUMIDITY = 1 << 6;
+    }
+}
+
+/// One equipment's declared-port scope within a live [`PortSlots`] layout.
+///
+/// Derived once from the equipment's port declarations, core capabilities,
+/// end use, and zone bindings against the live layout. The packed
+/// [`PortScopeClasses`] bitmask answers class membership directly while the
+/// index vectors pin the exact slots of each multi-slot class in live table
+/// order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortSlotScope {
+    classes: PortScopeClasses,
+    thermal: Vec<usize>,
+    electrical_sub_buses: Vec<usize>,
+    fluid: Vec<usize>,
+    custom: Vec<usize>,
+    humidity: Vec<usize>,
+}
+
+impl PortSlotScope {
+    /// Resolves `declarations` against `layout`, with the capability and
+    /// zone-binding fallbacks that keep declared capabilities from diverging
+    /// from declared ports:
+    ///
+    /// - `CoreCapabilities::ELECTRIC` or `REACTIVE` with no explicit
+    ///   `Electrical` declaration includes the main electrical accumulator;
+    /// - `CoreCapabilities::FUEL` includes the fuel accumulator;
+    /// - HVAC heating/cooling equipment includes every zone in `bound_zones`
+    ///   (its `zone_bindings()`) in its thermal scope.
+    ///
+    /// Returns `None` when a declaration is missing a required identifier
+    /// (zone for thermal or humidity, loop id or fluid type for fluid, domain
+    /// id for custom), when a malformed declaration cannot be resolved to a
+    /// specific slot, or when a declared slot is absent from `layout`
+    /// (including a bound HVAC zone's thermal slot). Callers treat `None` as
+    /// a full-table fallback so an unrecognized layout can never narrow the
+    /// write boundary silently.
+    #[must_use]
+    pub fn resolve(
+        layout: &PortSlots,
+        declarations: &[PortDeclaration],
+        capabilities: CoreCapabilities,
+        end_use: &EndUse,
+        bound_zones: &[ZoneId],
+    ) -> Option<Self> {
+        let mut scope = Self::default();
+        let mut has_electrical_declaration = false;
+
+        for decl in declarations {
+            match decl.port_type {
+                PortType::Thermal => {
+                    let zone = decl.zone?;
+                    let index = layout.thermal.iter().position(|acc| acc.zone == zone)?;
+                    scope.thermal.push(index);
+                    scope.classes |= PortScopeClasses::THERMAL;
+                }
+                PortType::Humidity => {
+                    let zone = decl.zone?;
+                    let index = layout.humidity.iter().position(|acc| acc.zone == zone)?;
+                    scope.humidity.push(index);
+                    scope.classes |= PortScopeClasses::HUMIDITY;
+                }
+                PortType::Fluid => {
+                    let (Some(loop_id), Some(fluid_type)) = (decl.loop_id, decl.fluid_type) else {
+                        // A malformed fluid declaration names no specific slot,
+                        // so the scope cannot be narrowed safely.
+                        return None;
+                    };
+                    let node_id = decl.fluid_node_id.unwrap_or(FluidNodeId(0));
+                    let index = layout.fluid.iter().position(|acc| {
+                        acc.loop_id == loop_id
+                            && acc.fluid_type == fluid_type
+                            && acc.node_id == node_id
+                    })?;
+                    scope.fluid.push(index);
+                    scope.classes |= PortScopeClasses::FLUID;
+                }
+                PortType::Custom => {
+                    let domain_id = decl.domain_id?;
+                    let index = layout
+                        .custom
+                        .iter()
+                        .position(|acc| acc.domain_id == domain_id)?;
+                    scope.custom.push(index);
+                    scope.classes |= PortScopeClasses::CUSTOM;
+                }
+                PortType::Electrical => {
+                    has_electrical_declaration = true;
+                    let bus_id = decl.electrical_bus_id.unwrap_or(BusId::MAIN);
+                    if bus_id.is_main() {
+                        scope.classes |= PortScopeClasses::ELECTRICAL_MAIN;
+                    } else {
+                        let index = layout
+                            .electrical_sub_buses
+                            .binary_search_by_key(&bus_id, |slot| slot.bus_id)
+                            .ok()?;
+                        scope.electrical_sub_buses.push(index);
+                        scope.classes |= PortScopeClasses::ELECTRICAL_SUB_BUS;
+                    }
+                }
+                PortType::Fuel => {
+                    scope.classes |= PortScopeClasses::FUEL;
+                }
+            }
+        }
+
+        if capabilities.intersects(CoreCapabilities::ELECTRIC | CoreCapabilities::REACTIVE)
+            && !has_electrical_declaration
+        {
+            scope.classes |= PortScopeClasses::ELECTRICAL_MAIN;
+        }
+        if capabilities.contains(CoreCapabilities::FUEL) {
+            scope.classes |= PortScopeClasses::FUEL;
+        }
+        if *end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING {
+            for &zone in bound_zones {
+                let index = layout.thermal.iter().position(|acc| acc.zone == zone)?;
+                scope.thermal.push(index);
+                scope.classes |= PortScopeClasses::THERMAL;
+            }
+        }
+
+        for indices in [
+            &mut scope.thermal,
+            &mut scope.electrical_sub_buses,
+            &mut scope.fluid,
+            &mut scope.custom,
+            &mut scope.humidity,
+        ] {
+            indices.sort_unstable();
+            indices.dedup();
+        }
+        Some(scope)
+    }
+
+    /// The packed port-class bitmask of this scope.
+    #[must_use]
+    pub fn classes(&self) -> PortScopeClasses {
+        self.classes
+    }
+
+    /// Live `PortSlots::thermal` indices in scope, unique and ascending.
+    #[must_use]
+    pub fn thermal_indices(&self) -> &[usize] {
+        &self.thermal
+    }
+
+    /// Live `PortSlots::electrical_sub_buses` indices in scope, unique and
+    /// ascending.
+    #[must_use]
+    pub fn electrical_sub_bus_indices(&self) -> &[usize] {
+        &self.electrical_sub_buses
+    }
+
+    /// Live `PortSlots::fluid` indices in scope, unique and ascending.
+    #[must_use]
+    pub fn fluid_indices(&self) -> &[usize] {
+        &self.fluid
+    }
+
+    /// Live `PortSlots::custom` indices in scope, unique and ascending.
+    #[must_use]
+    pub fn custom_indices(&self) -> &[usize] {
+        &self.custom
+    }
+
+    /// Live `PortSlots::humidity` indices in scope, unique and ascending.
+    #[must_use]
+    pub fn humidity_indices(&self) -> &[usize] {
+        &self.humidity
+    }
+
+    fn electrical_totals(&self, slots: &PortSlots) -> ElectricalAccumulator {
+        let mut total = if self.classes.contains(PortScopeClasses::ELECTRICAL_MAIN) {
+            slots.electrical
+        } else {
+            ElectricalAccumulator::default()
+        };
+        for &index in &self.electrical_sub_buses {
+            total.add_assign(&slots.electrical_sub_buses[index].electrical);
+        }
+        total
+    }
+}
+
+/// Discarded contribution totals over a [`PortSlotScope`], in the same
+/// units and signs as the full-table rollback log.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PortDeltaTotals {
+    pub thermal_w: f64,
+    pub electrical_w: f64,
+    /// Discarded reactive power in `var`, matching
+    /// [`ElectricalAccumulator::reactive_power_var`].
+    pub electrical_var: f64,
+    pub fuel_w: f64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FluidSlotKey {
     loop_id: LoopId,
@@ -1126,6 +1347,115 @@ impl PortSlots {
         self.fluid.clone_from(&source.fluid);
         self.custom.clone_from(&source.custom);
         self.humidity.clone_from(&source.humidity);
+    }
+
+    /// Copies only the slots selected by `scope` from `source` into `self`,
+    /// leaving every accumulator outside the scope untouched. Reuses the
+    /// existing buffers (no allocation) and requires that `self` and `source`
+    /// carry the same layout the scope was resolved against.
+    pub fn copy_scope_from(&mut self, source: &Self, scope: &PortSlotScope) {
+        let classes = scope.classes;
+        if classes.contains(PortScopeClasses::THERMAL) {
+            for &index in &scope.thermal {
+                self.thermal[index] = source.thermal[index];
+            }
+        }
+        if classes.contains(PortScopeClasses::ELECTRICAL_MAIN) {
+            self.electrical = source.electrical;
+        }
+        if classes.contains(PortScopeClasses::ELECTRICAL_SUB_BUS) {
+            for &index in &scope.electrical_sub_buses {
+                self.electrical_sub_buses[index] = source.electrical_sub_buses[index];
+            }
+        }
+        if classes.contains(PortScopeClasses::FUEL) {
+            self.fuel = source.fuel;
+        }
+        if classes.contains(PortScopeClasses::FLUID) {
+            for &index in &scope.fluid {
+                self.fluid[index] = source.fluid[index];
+            }
+        }
+        if classes.contains(PortScopeClasses::CUSTOM) {
+            for &index in &scope.custom {
+                self.custom[index] = source.custom[index];
+            }
+        }
+        if classes.contains(PortScopeClasses::HUMIDITY) {
+            for &index in &scope.humidity {
+                self.humidity[index] = source.humidity[index];
+            }
+        }
+    }
+
+    /// Restores the slots selected by `scope` from `snapshot` into `self`,
+    /// leaving every accumulator outside the scope untouched. The rollback
+    /// counterpart of [`Self::copy_scope_from`].
+    pub fn restore_scope_from(&mut self, snapshot: &Self, scope: &PortSlotScope) {
+        self.copy_scope_from(snapshot, scope);
+    }
+
+    /// Discarded contribution totals over `scope`: what `self` carries beyond
+    /// `restored` in the scoped slots. The scoped counterpart of the full-table
+    /// rollback totals, summing thermal slots in live table order and the
+    /// scoped electrical buses in [`Self::electrical_totals`] order so the
+    /// floating-point association matches the full-table calculation when the
+    /// scope spans the table. Like [`Self::copy_scope_from`] and
+    /// [`Self::restore_scope_from`], `self` and `restored` must carry the same
+    /// layout `scope` was resolved against.
+    #[must_use]
+    pub fn discarded_totals_scoped(
+        &self,
+        restored: &Self,
+        scope: &PortSlotScope,
+    ) -> PortDeltaTotals {
+        let classes = scope.classes;
+        let thermal_w = if classes.contains(PortScopeClasses::THERMAL) {
+            let rolled_back: f64 = scope
+                .thermal
+                .iter()
+                .map(|&index| self.thermal[index].total_gain_w())
+                .sum();
+            let restored_w: f64 = scope
+                .thermal
+                .iter()
+                .map(|&index| restored.thermal[index].total_gain_w())
+                .sum();
+            rolled_back - restored_w
+        } else {
+            0.0
+        };
+        let (electrical_w, electrical_var) = if classes
+            .intersects(PortScopeClasses::ELECTRICAL_MAIN | PortScopeClasses::ELECTRICAL_SUB_BUS)
+        {
+            let rolled_back = scope.electrical_totals(self);
+            let restored_totals = scope.electrical_totals(restored);
+            (
+                rolled_back.net_active_w() - restored_totals.net_active_w(),
+                rolled_back.reactive_power_var - restored_totals.reactive_power_var,
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let fuel_w = if classes.contains(PortScopeClasses::FUEL) {
+            let rolled_back: f64 = ALL_FUEL_TYPES
+                .iter()
+                .map(|&fuel_type| self.fuel.get(fuel_type))
+                .sum();
+            let restored_fuel: f64 = ALL_FUEL_TYPES
+                .iter()
+                .map(|&fuel_type| restored.fuel.get(fuel_type))
+                .sum();
+            rolled_back - restored_fuel
+        } else {
+            0.0
+        };
+        PortDeltaTotals {
+            thermal_w,
+            electrical_w,
+            electrical_var,
+            fuel_w,
+        }
     }
 
     /// The dwelling's premise-wide electrical totals: [`Self::electrical`]
@@ -2876,5 +3206,305 @@ mod tests {
             .expect("main electrical and fuel are always present");
         assert!(extension.is_empty());
         assert_eq!(slots, before);
+    }
+
+    fn populated_layout() -> PortSlots {
+        let mut slots = PortSlots::from_declarations(&[
+            PortDeclaration::electrical(),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(2)),
+            PortDeclaration::humidity(ZoneId(1)),
+            PortDeclaration::humidity(ZoneId(2)),
+            PortDeclaration::fluid(LoopId(1), FluidType::Water),
+            PortDeclaration::custom(DomainId(1)),
+        ]);
+        slots.electrical.load_power_w = 11.0;
+        slots.electrical.generation_power_w = -3.0;
+        slots.electrical.reactive_power_var = 2.0;
+        slots.electrical_sub_buses[0].electrical.load_power_w = 5.0;
+        slots.electrical_sub_buses[0].electrical.reactive_power_var = 1.0;
+        slots.thermal[0].sensible_gain_w = 101.0;
+        slots.thermal[0].radiant_gain_w = 7.0;
+        slots.thermal[1].sensible_gain_w = 202.0;
+        slots.humidity[0].moisture_mass_flow_kg_s = 0.001;
+        slots.humidity[1].moisture_mass_flow_kg_s = 0.002;
+        slots.fluid[0].total_thermal_power_w = 33.0;
+        slots.custom[0].payload = [4.5; CUSTOM_PAYLOAD_LEN];
+        slots.fuel.add(FuelType::Electric, 9.0).unwrap();
+        slots.fuel.add(FuelType::Gas, 15.0).unwrap();
+        slots
+    }
+
+    #[test]
+    fn electrical_only_scope_copies_and_restores_only_electrical_slots() {
+        let layout = populated_layout();
+        let scope = PortSlotScope::resolve(
+            &layout,
+            &[PortDeclaration::electrical()],
+            CoreCapabilities::ELECTRIC,
+            &EndUse::OTHER,
+            &[],
+        )
+        .expect("every declared slot resolves");
+        assert!(scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN));
+        assert!(!scope.classes().contains(PortScopeClasses::THERMAL));
+        assert!(!scope.classes().contains(PortScopeClasses::FUEL));
+        assert!(!scope.classes().contains(PortScopeClasses::FLUID));
+        assert!(!scope.classes().contains(PortScopeClasses::CUSTOM));
+        assert!(!scope.classes().contains(PortScopeClasses::HUMIDITY));
+        assert!(scope.thermal_indices().is_empty());
+
+        let source = layout.clone();
+        let mut snapshot = populated_layout();
+        snapshot.electrical_sub_buses[0].electrical.load_power_w = 88.0;
+        snapshot.thermal[0].sensible_gain_w = 555.0;
+        snapshot.thermal[1].sensible_gain_w = 666.0;
+        snapshot.humidity[0].moisture_mass_flow_kg_s = 0.05;
+        snapshot.humidity[1].moisture_mass_flow_kg_s = 0.06;
+        snapshot.fluid[0].total_thermal_power_w = 777.0;
+        snapshot.custom[0].payload = [9.0; CUSTOM_PAYLOAD_LEN];
+        snapshot.fuel.add(FuelType::Electric, 30.0).unwrap();
+        snapshot.fuel.add(FuelType::Gas, 40.0).unwrap();
+        let snapshot_fuel_electric = snapshot.fuel.get(FuelType::Electric);
+        let snapshot_fuel_gas = snapshot.fuel.get(FuelType::Gas);
+        snapshot.copy_scope_from(&source, &scope);
+        assert_eq!(
+            snapshot.electrical.load_power_w.to_bits(),
+            source.electrical.load_power_w.to_bits()
+        );
+        assert_eq!(
+            snapshot.electrical.generation_power_w.to_bits(),
+            source.electrical.generation_power_w.to_bits()
+        );
+        assert_eq!(
+            snapshot.electrical.reactive_power_var.to_bits(),
+            source.electrical.reactive_power_var.to_bits()
+        );
+        assert_eq!(
+            snapshot.electrical_sub_buses[0].electrical.load_power_w,
+            88.0
+        );
+        assert_eq!(snapshot.thermal[0].sensible_gain_w, 555.0);
+        assert_eq!(snapshot.thermal[1].sensible_gain_w, 666.0);
+        assert_eq!(snapshot.humidity[0].moisture_mass_flow_kg_s, 0.05);
+        assert_eq!(snapshot.humidity[1].moisture_mass_flow_kg_s, 0.06);
+        assert_eq!(snapshot.fluid[0].total_thermal_power_w, 777.0);
+        assert_eq!(snapshot.custom[0].payload, [9.0; CUSTOM_PAYLOAD_LEN]);
+        assert_eq!(
+            snapshot.fuel.get(FuelType::Electric),
+            snapshot_fuel_electric
+        );
+        assert_eq!(snapshot.fuel.get(FuelType::Gas), snapshot_fuel_gas);
+
+        let mut restored = layout.clone();
+        restored.electrical.load_power_w = 999.0;
+        restored.thermal[0].sensible_gain_w = 888.0;
+        restored.fuel.add(FuelType::Gas, 77.0).unwrap();
+        restored.restore_scope_from(&snapshot, &scope);
+        assert_eq!(
+            restored.electrical.load_power_w.to_bits(),
+            source.electrical.load_power_w.to_bits()
+        );
+        assert_eq!(restored.thermal[0].sensible_gain_w, 888.0);
+        assert_eq!(restored.thermal[1].sensible_gain_w, 202.0);
+        assert_eq!(restored.fuel.get(FuelType::Gas), 92.0);
+        assert_eq!(restored.humidity[1].moisture_mass_flow_kg_s, 0.002);
+        assert_eq!(restored.fluid[0].total_thermal_power_w, 33.0);
+        assert_eq!(restored.custom[0].payload, [4.5; CUSTOM_PAYLOAD_LEN]);
+    }
+
+    #[test]
+    fn single_zone_thermal_scope_copies_and_restores_only_its_zone() {
+        let layout = PortSlots::from_declarations(&[
+            PortDeclaration::electrical(),
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(2)),
+            PortDeclaration::thermal(ZoneId(3)),
+        ]);
+        let scope = PortSlotScope::resolve(
+            &layout,
+            &[PortDeclaration::thermal(ZoneId(2))],
+            CoreCapabilities::empty(),
+            &EndUse::OTHER,
+            &[],
+        )
+        .expect("every declared slot resolves");
+        assert_eq!(scope.thermal_indices(), &[1]);
+        assert!(!scope.classes().contains(PortScopeClasses::FUEL));
+        assert!(!scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN));
+
+        let mut source = layout.clone();
+        source.thermal[0].sensible_gain_w = 10.0;
+        source.thermal[1].sensible_gain_w = 20.0;
+        source.thermal[2].sensible_gain_w = 30.0;
+        let mut snapshot = layout.clone();
+        snapshot.thermal[0].sensible_gain_w = 111.0;
+        snapshot.thermal[2].sensible_gain_w = 333.0;
+        snapshot.electrical.load_power_w = 77.0;
+        snapshot.copy_scope_from(&source, &scope);
+        assert_eq!(snapshot.thermal[0].sensible_gain_w, 111.0);
+        assert_eq!(snapshot.thermal[1].sensible_gain_w, 20.0);
+        assert_eq!(snapshot.thermal[2].sensible_gain_w, 333.0);
+        assert_eq!(snapshot.electrical.load_power_w, 77.0);
+
+        let mut restored = layout.clone();
+        restored.thermal[0].sensible_gain_w = 100.0;
+        restored.thermal[1].sensible_gain_w = 200.0;
+        restored.thermal[2].sensible_gain_w = 300.0;
+        restored.electrical.load_power_w = 400.0;
+        restored.restore_scope_from(&snapshot, &scope);
+        assert_eq!(restored.thermal[0].sensible_gain_w, 100.0);
+        assert_eq!(restored.thermal[1].sensible_gain_w, 20.0);
+        assert_eq!(restored.thermal[2].sensible_gain_w, 300.0);
+        assert_eq!(restored.electrical.load_power_w, 400.0);
+    }
+
+    #[test]
+    fn scope_resolve_applies_capability_and_bound_zone_fallbacks() {
+        let layout = PortSlots::from_declarations(&[
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(2)),
+        ]);
+        let scope = PortSlotScope::resolve(
+            &layout,
+            &[],
+            CoreCapabilities::ELECTRIC | CoreCapabilities::REACTIVE | CoreCapabilities::FUEL,
+            &EndUse::HVAC_HEATING,
+            &[ZoneId(2)],
+        )
+        .expect("empty declarations resolve with the capability fallbacks");
+        assert!(scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN));
+        assert!(scope.classes().contains(PortScopeClasses::FUEL));
+        assert!(scope.classes().contains(PortScopeClasses::THERMAL));
+        assert_eq!(scope.thermal_indices(), &[1]);
+
+        let explicit_sub_bus = PortSlots::from_declarations(&[
+            PortDeclaration::electrical_on_bus(BusId(3)),
+            PortDeclaration::thermal(ZoneId(1)),
+        ]);
+        let scope = PortSlotScope::resolve(
+            &explicit_sub_bus,
+            &[PortDeclaration::electrical_on_bus(BusId(3))],
+            CoreCapabilities::ELECTRIC,
+            &EndUse::OTHER,
+            &[ZoneId(1)],
+        )
+        .expect("the sub-bus declaration resolves");
+        assert!(!scope.classes().contains(PortScopeClasses::ELECTRICAL_MAIN));
+        assert!(
+            scope
+                .classes()
+                .contains(PortScopeClasses::ELECTRICAL_SUB_BUS)
+        );
+        assert_eq!(scope.electrical_sub_bus_indices(), &[0]);
+        assert!(
+            !scope.classes().contains(PortScopeClasses::THERMAL),
+            "a non-HVAC equipment's zone bindings do not widen its thermal scope"
+        );
+    }
+
+    #[test]
+    fn scope_resolve_fails_closed_when_a_declared_or_bound_slot_is_missing() {
+        let empty = PortSlots::default();
+        assert!(
+            PortSlotScope::resolve(
+                &empty,
+                &[PortDeclaration::thermal(ZoneId(1))],
+                CoreCapabilities::empty(),
+                &EndUse::OTHER,
+                &[],
+            )
+            .is_none(),
+            "a declared thermal slot missing from the layout must not narrow silently"
+        );
+        let layout = PortSlots::from_declarations(&[PortDeclaration::electrical()]);
+        assert!(
+            PortSlotScope::resolve(
+                &layout,
+                &[],
+                CoreCapabilities::empty(),
+                &EndUse::HVAC_COOLING,
+                &[ZoneId(9)],
+            )
+            .is_none(),
+            "an HVAC bound zone missing from the layout must not narrow silently"
+        );
+        assert!(
+            PortSlotScope::resolve(
+                &layout,
+                &[PortDeclaration {
+                    port_type: PortType::Fluid,
+                    zone: None,
+                    loop_id: None,
+                    domain_id: None,
+                    fluid_type: Some(FluidType::Water),
+                    fluid_node_id: None,
+                    electrical_bus_id: None,
+                }],
+                CoreCapabilities::empty(),
+                &EndUse::OTHER,
+                &[],
+            )
+            .is_none(),
+            "a malformed fluid declaration must not narrow silently"
+        );
+    }
+
+    #[test]
+    fn scoped_discarded_totals_sum_only_the_scoped_slots() {
+        let restored = populated_layout();
+        let mut polluted = restored.clone();
+        polluted.thermal[0].sensible_gain_w += 10.0;
+        polluted.thermal[0].radiant_gain_w += 5.0;
+        polluted.thermal[1].sensible_gain_w += 40.0; // unscoped
+        polluted.electrical.load_power_w += 20.0;
+        polluted.electrical.reactive_power_var += 6.0;
+        polluted.electrical_sub_buses[0]
+            .electrical
+            .generation_power_w -= 4.0;
+        polluted.electrical_sub_buses[0]
+            .electrical
+            .reactive_power_var += 2.0;
+        polluted.humidity[0].moisture_mass_flow_kg_s += 0.5; // unscoped
+        polluted.fuel.add(FuelType::Electric, 3.0).unwrap();
+        polluted.fuel.add(FuelType::Propane, 8.0).unwrap();
+
+        let scope = PortSlotScope::resolve(
+            &restored,
+            &[
+                PortDeclaration::electrical(),
+                PortDeclaration::thermal(ZoneId(1)),
+                PortDeclaration::fuel(),
+            ],
+            CoreCapabilities::ELECTRIC,
+            &EndUse::OTHER,
+            &[],
+        )
+        .expect("scope resolves");
+        let totals = polluted.discarded_totals_scoped(&restored, &scope);
+        assert_eq!(totals.thermal_w, 15.0);
+        assert_eq!(totals.electrical_w, 20.0);
+        assert_eq!(totals.electrical_var, 6.0);
+        assert_eq!(totals.fuel_w, 11.0);
+
+        let sub_bus_scope = PortSlotScope::resolve(
+            &restored,
+            &[
+                PortDeclaration::electrical_on_bus(BusId(1)),
+                PortDeclaration::humidity(ZoneId(1)),
+                PortDeclaration::fluid(LoopId(1), FluidType::Water),
+                PortDeclaration::custom(DomainId(1)),
+            ],
+            CoreCapabilities::empty(),
+            &EndUse::OTHER,
+            &[],
+        )
+        .expect("scope resolves");
+        let sub_bus_totals = polluted.discarded_totals_scoped(&restored, &sub_bus_scope);
+        assert_eq!(sub_bus_totals.thermal_w, 0.0);
+        assert_eq!(sub_bus_totals.electrical_w, -4.0);
+        assert_eq!(sub_bus_totals.electrical_var, 2.0);
+        assert_eq!(sub_bus_totals.fuel_w, 0.0);
     }
 }

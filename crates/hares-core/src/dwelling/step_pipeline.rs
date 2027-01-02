@@ -1763,7 +1763,10 @@ impl StepPipeline {
             super::check_pending_host_error(d.equipment[idx].as_mut(), &mut d.terminal_error)?;
         }
         if d.step_validation_enabled {
-            d.rollback_ports.copy_into(&d.ports);
+            match d.roster.equipment_step_caches[idx].port_scope() {
+                Some(scope) => d.rollback_ports.copy_scope_from(&d.ports, scope),
+                None => d.rollback_ports.copy_into(&d.ports),
+            }
         }
         // Snapshot the shared electrical bus so the post-step delta is
         // exactly this equipment's contribution (ElectricalAccumulator is

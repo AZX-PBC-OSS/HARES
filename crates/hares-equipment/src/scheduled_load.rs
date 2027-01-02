@@ -417,6 +417,10 @@ impl ScheduledLoad {
 }
 
 impl Equipment for ScheduledLoad {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn schedule_column_indices(&self) -> Vec<usize> {
         crate::schedule_helpers::schedule_source_column_indices(&[
             Some(&self.power_source),

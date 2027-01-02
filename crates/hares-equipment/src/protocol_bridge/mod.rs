@@ -198,6 +198,10 @@ impl ProtocolBridge {
 }
 
 impl Equipment for ProtocolBridge {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         // The bridge forwards control payloads; the physics it runs is the
         // target equipment's, so it carries no resolved parameters of its own.

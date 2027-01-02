@@ -7,9 +7,11 @@
 //! compile and run in release too, warm-up included). The bench steps the
 //! two shared fixtures with the block on (the default, the untouched
 //! path) and off (`set_step_validation_enabled`, the measurement
-//! instrument whose witness runs before anything is timed): the paired
-//! delta between the arms is the block's per-step cost, and the off arm
-//! is the comparison the number is read against.
+//! instrument whose witness runs before anything is timed). The arms are
+//! separate Criterion benchmarks at the group's 10-sample minimum, not
+//! paired samples, so the difference between their median estimates
+//! describes the block's per-step cost and the off arm is the comparison
+//! the number is read against.
 //!
 //! The two rosters bound the cost's shape the way the checkpoint bench's
 //! do: the synthetic TOML dwelling (one zone, one furnace, 60 s steps) is
@@ -35,12 +37,13 @@ use hares_core::Dwelling;
 
 /// One roster's two arms: the block on (the default, the untouched path)
 /// and off (`set_step_validation_enabled`), each from the roster's dwelling
-/// restored to its step-0 checkpoint. The arms alternate on/off so each
-/// pair sits adjacent in the sitting. The dwelling and its checkpoint are
-/// built once, on the first arm's first sample, so a filtered run skips the
-/// roster's construction; each iteration restores the checkpoint and sets
-/// the arm's validation flag outside the timer, so the timed region is only
-/// the arm's march.
+/// restored to its step-0 checkpoint. The on and off arms run one after the
+/// other per roster, each as its own Criterion benchmark with the group's
+/// 10-sample minimum rather than paired samples. The dwelling and its
+/// checkpoint are built once, on the first arm's first sample, so a filtered
+/// run skips the roster's construction; each iteration restores the
+/// checkpoint and sets the arm's validation flag outside the timer, so the
+/// timed region is only the arm's march.
 fn bench_arm<F: Fn() -> Dwelling>(
     group: &mut BenchmarkGroup<'_, WallTime>,
     profile_arm: common::ProfileArm,

@@ -371,6 +371,10 @@ impl TanklessWH {
 }
 
 impl Equipment for TanklessWH {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn schedule_column_indices(&self) -> Vec<usize> {
         crate::schedule_helpers::schedule_source_column_indices(&[
             self.draw_flow_rate_kg_s_source.as_ref(),

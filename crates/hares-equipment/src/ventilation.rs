@@ -1055,6 +1055,10 @@ impl Ventilation {
 }
 
 impl Equipment for Ventilation {
+    fn writes_only_declared_ports(&self) -> bool {
+        true
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The schedule source at its seed and cursor: the production phase
         // reads it from the construction position, whatever the warm-up

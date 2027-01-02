@@ -26,6 +26,7 @@ mod solver_builder;
 mod solver_test_fixtures;
 mod state_transfer;
 mod step_pipeline;
+mod step_scope;
 mod surface_geometry;
 mod synthetic;
 #[cfg(test)]
@@ -80,10 +81,12 @@ use hares_envelope::EnvelopeDiagnostics;
 use hares_envelope::{
     ElectricalSolver, FluidSolver, FluidSolverConfig, HumiditySolver, ThermalSolver,
 };
+#[cfg(test)]
+use hares_equipment::EquipmentZoneBindings;
 use hares_equipment::{
     ActorSeed, BatteryLutType, BypassDownstreamLoad, ConfigPayload, DerUpdate, Equipment,
-    EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, EquipmentZoneBindings,
-    IdealTarget, OcvTable, RegularGridInterpolator, SetpointReconciliation, UNegTable,
+    EquipmentConfig, EquipmentRegistry, EquipmentSiteExportAllowances, IdealTarget, OcvTable,
+    RegularGridInterpolator, SetpointReconciliation, UNegTable,
 };
 use hares_input::{
     Building, DefaultsSource, Destination, EquipmentSpec, InputSource, PvPanelDefaults,
@@ -115,11 +118,12 @@ use hares_types::{
     ElectricalService, ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage,
     GridState, HaresError, HealthEvent, OccupancyAssignment, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning,
-    ZoneId, ZoneMap, ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
+    ZoneId, ZoneMap, ZoneRole, ZoneState, hvac_thermal_slot_delta, telemetry_keys as tk,
+    validate_core_contract,
 };
 use hares_types::{
     ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency,
-    validate_port_core_thermal_consistency,
+    validate_port_core_thermal_consistency, validate_port_core_thermal_consistency_for_indices,
 };
 #[cfg(test)]
 use rand::SeedableRng;
@@ -2122,11 +2126,11 @@ pub struct Dwelling {
     pub ports: PortSlots,
     /// Pre-allocated snapshot buffer for equipment port rollback and the
     /// per-equipment thermal consistency delta. On each equipment step the
-    /// current `ports` state is copied into this buffer (reusing existing Vec
-    /// capacities) via [`PortSlots::copy_into`]. If the step fails, `ports` and
-    /// `rollback_ports` are swapped (O(1), no allocation) to restore the
-    /// pre-step state. Initialised from the same port declarations as `ports`
-    /// so capacities always match.
+    /// current `ports` state is captured without allocating: declared-scope
+    /// equipment copies only its resolved slots, while full-table equipment
+    /// uses [`PortSlots::copy_into`]. Failure restores that same scope, using
+    /// an O(1) swap for full-table equipment. Initialised from the same port
+    /// declarations as `ports` so capacities always match.
     rollback_ports: PortSlots,
     /// The per-equipment enforcement block's switch: when true, each
     /// equipment's step captures the pre-step rollback ports and the step's
@@ -6962,14 +6966,40 @@ impl Dwelling {
     /// cancel. Only `HvacHeating` and `HvacCooling` participate; duct loss,
     /// jacket loss, dehumidification, and internal gains have separate
     /// accounting contracts.
+    ///
+    /// Non-HVAC equipment skips the check entirely via the cached step
+    /// metadata; a scoped equipment validates only its resolved thermal
+    /// indices, while a full-table equipment keeps the full-table check.
     fn verify_equipment_thermal_consistency(&self, idx: usize) -> Result<()> {
-        validate_port_core_thermal_consistency(
-            self.equipment[idx].descriptor(),
-            self.equipment[idx].core_output(),
-            &self.rollback_ports,
-            &self.ports,
-            Some(self.clock.current_step()),
-        )
+        let cache = &self.roster.equipment_step_caches[idx];
+        let Some(check) = cache.thermal_check() else {
+            return Ok(());
+        };
+        let descriptor = self.equipment[idx].descriptor();
+        let core_output = self.equipment[idx].core_output();
+        let step = Some(self.clock.current_step());
+        match check {
+            step_scope::HvacThermalCheck::FullTable => validate_port_core_thermal_consistency(
+                descriptor,
+                core_output,
+                &self.rollback_ports,
+                &self.ports,
+                step,
+            ),
+            step_scope::HvacThermalCheck::Scoped => {
+                let scope = cache
+                    .port_scope()
+                    .expect("a scoped thermal check carries a port scope");
+                validate_port_core_thermal_consistency_for_indices(
+                    descriptor,
+                    core_output,
+                    &self.rollback_ports,
+                    &self.ports,
+                    scope.thermal_indices(),
+                    step,
+                )
+            }
+        }
     }
 
     /// Verify one successful multi-zone HVAC equipment step against its own
@@ -6979,53 +7009,33 @@ impl Dwelling {
     /// because its ports were rolled back; single-zone equipment keeps the
     /// aggregate check in [`Self::verify_equipment_thermal_consistency`].
     fn verify_per_zone_thermal_consistency(&self, idx: usize) -> Result<()> {
-        if self.step_failed.get(idx).copied().unwrap_or(false) {
+        let cache = &self.roster.equipment_step_caches[idx];
+        let per_zone = cache.per_zone_thermal();
+        if per_zone.is_empty() || self.step_failed.get(idx).copied().unwrap_or(false) {
             return Ok(());
         }
         let eq = &self.equipment[idx];
-        let EquipmentZoneBindings::Many(zones) = eq.zone_bindings() else {
-            return Ok(());
-        };
         let descriptor = eq.descriptor();
-        if descriptor.end_use != EndUse::HVAC_HEATING && descriptor.end_use != EndUse::HVAC_COOLING
-        {
-            return Ok(());
-        }
         debug_assert_eq!(self.ports.thermal.len(), self.rollback_ports.thermal.len());
-        for &zone in zones {
-            let port_total: f64 = self
-                .ports
-                .thermal
-                .iter()
-                .zip(&self.rollback_ports.thermal)
-                .filter(|(after, _)| after.zone == zone)
-                .map(|(after, before)| {
-                    [ThermalCategory::HvacHeating, ThermalCategory::HvacCooling]
-                        .into_iter()
-                        .map(|category| {
-                            let after = after.sensible_for_category(category)
-                                + after.radiant_for_category(category)
-                                + after.latent_for_category(category);
-                            let before = before.sensible_for_category(category)
-                                + before.radiant_for_category(category)
-                                + before.latent_for_category(category);
-                            after - before
-                        })
-                        .sum::<f64>()
-                })
-                .sum();
-            let equip_total = eq.per_zone_thermal_output_w(zone).unwrap_or(0.0);
+        for slot in per_zone {
+            let port_total: f64 = slot.thermal_index.map_or(0.0, |index| {
+                hvac_thermal_slot_delta(
+                    &self.ports.thermal[index],
+                    &self.rollback_ports.thermal[index],
+                )
+            });
+            let equip_total = eq.per_zone_thermal_output_w(slot.zone).unwrap_or(0.0);
             let tolerance = 1.0_f64.max(1e-6 * port_total.abs());
             let diff = (port_total - equip_total).abs();
             if diff > tolerance {
-                return Err(HaresError::InvalidState(format!(
-                    "HVAC per-zone thermal consistency at step {} for '{}' zone {}: HVAC port \
-                     total {port_total:.6} W does not match equipment per-zone thermal_output_w \
-                     {equip_total:.6} W (diff {diff:.6} W)",
+                return Err(step_scope::per_zone_thermal_consistency_error(
+                    descriptor,
+                    slot.zone,
+                    port_total,
+                    equip_total,
+                    diff,
                     self.clock.current_step(),
-                    descriptor.name,
-                    zone.0,
-                )));
+                ));
             }
         }
         Ok(())
@@ -8101,11 +8111,11 @@ impl Dwelling {
 
     /// Roll back port contributions from a failed equipment step.
     ///
-    /// Called after `self.rollback_ports.copy_into(&self.ports)` captured
-    /// the pre-step snapshot and the equipment's `step()` returned `Err`.
-    /// Swaps `self.ports` ↔ `self.rollback_ports` (restoring pre-step state),
-    /// computes discarded contribution totals, pushes a warning, increments
-    /// the run-total health counter, and emits a `tracing::warn!`.
+    /// Called after the equipment's pre-step snapshot was captured and its
+    /// `step()` returned `Err`. Restores the captured declared scope or swaps
+    /// the full tables for unscoped equipment, computes discarded contribution
+    /// totals, pushes a warning, increments the run-total health counter, and
+    /// emits a `tracing::warn!`.
     fn rollback_failed_equipment_ports(&mut self, idx: usize, err: &HaresError) {
         self.warnings.push_from(
             self.equipment[idx].descriptor().name.as_ref(),
@@ -8114,26 +8124,49 @@ impl Dwelling {
                 self.equipment[idx].descriptor().name
             ),
         );
-        // self.rollback_ports holds the pre-step snapshot (from copy_into);
-        // self.ports holds the polluted post-step state.
-        std::mem::swap(&mut self.ports, &mut self.rollback_ports);
-        // Now self.ports is restored, self.rollback_ports is polluted.
+        let (
+            discarded_thermal_w,
+            discarded_electrical_w,
+            discarded_electrical_kvar,
+            discarded_fuel_w,
+        ) = if let Some(scope) = self.roster.equipment_step_caches[idx].port_scope() {
+            // Scoped equipment: the polluted post-step state is in `ports` and
+            // the pre-step snapshot is in `rollback_ports`. Measure the
+            // discarded contribution before restoring only the scoped slots,
+            // leaving every untouched accumulator earlier equipment wrote this
+            // step intact.
+            let totals = self
+                .ports
+                .discarded_totals_scoped(&self.rollback_ports, scope);
+            self.ports.restore_scope_from(&self.rollback_ports, scope);
+            (
+                totals.thermal_w,
+                totals.electrical_w,
+                totals.electrical_var,
+                totals.fuel_w,
+            )
+        } else {
+            // self.rollback_ports holds the pre-step snapshot (from copy_into);
+            // self.ports holds the polluted post-step state.
+            std::mem::swap(&mut self.ports, &mut self.rollback_ports);
+            // Now self.ports is restored, self.rollback_ports is polluted.
+            let thermal_w = discarded_thermal_w(&self.rollback_ports, &self.ports);
+            let electrical_w = self.rollback_ports.electrical_totals().net_active_w()
+                - self.ports.electrical_totals().net_active_w();
+            let electrical_kvar = self.rollback_ports.electrical_totals().reactive_power_var
+                - self.ports.electrical_totals().reactive_power_var;
+            let fuel_w = ALL_FUEL_TYPES
+                .iter()
+                .map(|&ft| self.rollback_ports.fuel.get(ft))
+                .sum::<f64>()
+                - ALL_FUEL_TYPES
+                    .iter()
+                    .map(|&ft| self.ports.fuel.get(ft))
+                    .sum::<f64>();
+            (thermal_w, electrical_w, electrical_kvar, fuel_w)
+        };
         let name = &self.equipment[idx].descriptor().name;
         let id = self.equipment[idx].descriptor().id;
-        let discarded_thermal_w = discarded_thermal_w(&self.rollback_ports, &self.ports);
-        let discarded_electrical_w: f64 = self.rollback_ports.electrical_totals().net_active_w()
-            - self.ports.electrical_totals().net_active_w();
-        let discarded_electrical_kvar: f64 =
-            self.rollback_ports.electrical_totals().reactive_power_var
-                - self.ports.electrical_totals().reactive_power_var;
-        let discarded_fuel_w: f64 = ALL_FUEL_TYPES
-            .iter()
-            .map(|&ft| self.rollback_ports.fuel.get(ft))
-            .sum::<f64>()
-            - ALL_FUEL_TYPES
-                .iter()
-                .map(|&ft| self.ports.fuel.get(ft))
-                .sum::<f64>();
         self.health.port_rollbacks += 1;
         tracing::warn!(
             equipment = %name,
@@ -10454,6 +10487,7 @@ destination = "memory"
         }
         dwelling.step_failed = vec![false; dwelling.equipment.len()];
         dwelling.consecutive_step_failures = vec![0; dwelling.equipment.len()];
+        dwelling.refresh_equipment_step_caches();
         assert_eq!(
             dwelling.roster.equipment_ids.len(),
             dwelling.consecutive_step_failures.len(),
@@ -11195,6 +11229,7 @@ destination = "memory"
         ports: Vec<PortDeclaration>,
         multi_zone_bindings: Option<Vec<ZoneId>>,
         per_zone_reported: Option<Vec<(ZoneId, f64)>>,
+        declared_only: bool,
     }
 
     #[cfg(test)]
@@ -11230,7 +11265,13 @@ destination = "memory"
                 ],
                 multi_zone_bindings: None,
                 per_zone_reported: None,
+                declared_only: false,
             }
+        }
+
+        fn with_declared_only_ports(mut self) -> Self {
+            self.declared_only = true;
+            self
         }
 
         fn with_zone_delivery(mut self, zone: ZoneId, delivered_w: f64) -> Self {
@@ -11252,6 +11293,10 @@ destination = "memory"
 
     #[cfg(test)]
     impl Equipment for ThermalPortEquipment {
+        fn writes_only_declared_ports(&self) -> bool {
+            self.declared_only
+        }
+
         fn descriptor(&self) -> &EquipmentDescriptor {
             &self.descriptor
         }
@@ -12198,6 +12243,544 @@ destination = "memory"
         dwelling
             .verify_per_zone_thermal_consistency(0)
             .expect("a failed equipment step is skipped by the per-zone check");
+    }
+
+    #[test]
+    fn scoped_single_zone_hvac_validation_ignores_stale_untouched_zones() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("ScopedSingleHeater", 1_000.0, 1_000.0)
+            .with_declared_only_ports();
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init scoped single-zone equipment");
+        let zone2_provider = ScriptedPortEquipment::new(
+            1199,
+            "Zone2SlotProvider",
+            vec![PortDeclaration::thermal(ZoneId(2))],
+            Vec::new(),
+        );
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(zone2_provider), Box::new(eq)]);
+        let stale_index = dwelling
+            .rollback_ports
+            .thermal
+            .iter()
+            .position(|acc| acc.zone == ZoneId(2))
+            .expect("the populated layout has a thermal slot for the untouched zone");
+        dwelling.rollback_ports.thermal[stale_index].sensible_gain_w = 250_000.0;
+
+        dwelling
+            .run_timestep(false)
+            .expect("scoped validation must ignore the stale untouched zone in rollback_ports");
+    }
+
+    #[test]
+    fn scoped_single_zone_hvac_validation_reports_exact_mismatch() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("ScopedSingleMismatch", 1_000.0, 900.0)
+            .with_declared_only_ports();
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init scoped single-zone equipment");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+        let step = dwelling.clock.current_step();
+
+        let err = dwelling
+            .run_timestep(false)
+            .expect_err("a scoped single-zone mismatch must fail the step");
+        match err {
+            HaresError::InvalidState(message) => assert_eq!(
+                message,
+                format!(
+                    "HVAC thermal consistency at step {step} for 'ScopedSingleMismatch': HVAC port total \
+                     1000.000000 W does not match equipment thermal_output_w 900.000000 W \
+                     (diff 100.000000 W)"
+                ),
+            ),
+            other => panic!("expected InvalidState thermal consistency error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn scoped_multi_zone_hvac_validation_passes_and_reports_exact_mismatches() {
+        let mut passing = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("ScopedMultiPass", 1_000.0, 2_000.0)
+            .with_zone_delivery(ZoneId(2), 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 1_000.0), (ZoneId(2), 1_000.0)])
+            .with_declared_only_ports();
+        eq.init(&EquipmentConfig::default(), &passing.latest_env)
+            .expect("init scoped multi-zone equipment");
+        replace_equipment_for_test(&mut passing, vec![Box::new(eq)]);
+        passing
+            .run_timestep(false)
+            .expect("a matching scoped multi-zone delivery passes both checks");
+
+        let mut aggregate = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("ScopedMultiAggregate", 1_000.0, 1_900.0)
+            .with_zone_delivery(ZoneId(2), 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 1_000.0), (ZoneId(2), 1_000.0)])
+            .with_declared_only_ports();
+        eq.init(&EquipmentConfig::default(), &aggregate.latest_env)
+            .expect("init scoped multi-zone equipment");
+        replace_equipment_for_test(&mut aggregate, vec![Box::new(eq)]);
+        let step = aggregate.clock.current_step();
+        let err = aggregate
+            .run_timestep(false)
+            .expect_err("a scoped multi-zone aggregate mismatch must fail the step");
+        match err {
+            HaresError::InvalidState(message) => assert_eq!(
+                message,
+                format!(
+                    "HVAC thermal consistency at step {step} for 'ScopedMultiAggregate': HVAC port total \
+                     2000.000000 W does not match equipment thermal_output_w 1900.000000 W \
+                     (diff 100.000000 W)"
+                ),
+            ),
+            other => panic!("expected InvalidState thermal consistency error, got {other:?}"),
+        }
+
+        let mut per_zone = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("ScopedMultiPerZone", 1_000.0, 2_000.0)
+            .with_zone_delivery(ZoneId(2), 1_000.0)
+            .with_multi_zone_bindings(vec![ZoneId(1), ZoneId(2)])
+            .with_per_zone_report(vec![(ZoneId(1), 2_000.0), (ZoneId(2), 0.0)])
+            .with_declared_only_ports();
+        eq.init(&EquipmentConfig::default(), &per_zone.latest_env)
+            .expect("init scoped multi-zone equipment");
+        replace_equipment_for_test(&mut per_zone, vec![Box::new(eq)]);
+        let step = per_zone.clock.current_step();
+        let err = per_zone
+            .run_timestep(false)
+            .expect_err("a scoped multi-zone per-zone mismatch must fail the step");
+        match err {
+            HaresError::InvalidState(message) => assert_eq!(
+                message,
+                format!(
+                    "HVAC per-zone thermal consistency at step {step} for 'ScopedMultiPerZone' \
+                     zone 1: HVAC port total 1000.000000 W does not match equipment per-zone \
+                     thermal_output_w 2000.000000 W (diff 1000.000000 W)"
+                ),
+            ),
+            other => panic!("expected InvalidState per-zone consistency error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn full_table_hvac_validation_catches_write_to_another_existing_zone() {
+        let mut dwelling = cz4a_with_metrics(false);
+        let mut eq = ThermalPortEquipment::new("CrossZoneHeater", 1_000.0, 1_000.0);
+        // The zone-2 slot exists in the multi-zone layout, but this external
+        // equipment declares only zone 1; its out-of-scope write must still be
+        // validated through the full-table fallback.
+        eq.additional_deliveries.push((ZoneId(2), 500.0));
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init external HVAC equipment");
+        assert!(!eq.writes_only_declared_ports());
+        let zone2_provider = ScriptedPortEquipment::new(
+            1198,
+            "Zone2SlotProvider",
+            vec![PortDeclaration::thermal(ZoneId(2))],
+            Vec::new(),
+        );
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(zone2_provider), Box::new(eq)]);
+        let step = dwelling.clock.current_step();
+
+        let err = dwelling
+            .run_timestep(false)
+            .expect_err("a full-table HVAC write to another existing zone must fail validation");
+        match err {
+            HaresError::InvalidState(message) => assert_eq!(
+                message,
+                format!(
+                    "HVAC thermal consistency at step {step} for 'CrossZoneHeater': HVAC port total \
+                     1500.000000 W does not match equipment thermal_output_w 1000.000000 W \
+                     (diff 500.000000 W)"
+                ),
+            ),
+            other => panic!("expected InvalidState thermal consistency error, got {other:?}"),
+        }
+    }
+
+    const EARLIER_WRITER_ELECTRICAL_W: f64 = 300.0;
+    const EARLIER_WRITER_THERMAL_ZONE1_W: f64 = 100.0;
+    const EARLIER_WRITER_THERMAL_ZONE2_W: f64 = 200.0;
+    const EARLIER_WRITER_FUEL_GAS_W: f64 = 40.0;
+    const EARLIER_WRITER_FLUID_LOOP: LoopId = LoopId(9);
+    const EARLIER_WRITER_FLUID_FLOW_KG_S: f64 = 0.1;
+    const EARLIER_WRITER_FLUID_THERMAL_W: f64 = 500.0;
+    const EARLIER_WRITER_CUSTOM_DOMAIN: hares_types::DomainId = hares_types::DomainId(9);
+    const EARLIER_WRITER_HUMIDITY_ZONE1_KG_S: f64 = 0.001;
+    const EARLIER_WRITER_HUMIDITY_ZONE2_KG_S: f64 = 0.002;
+
+    fn earlier_writer_declarations() -> Vec<PortDeclaration> {
+        vec![
+            PortDeclaration::electrical(),
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(2)),
+            PortDeclaration::fuel(),
+            PortDeclaration::fluid(EARLIER_WRITER_FLUID_LOOP, FluidType::Water),
+            PortDeclaration::custom(EARLIER_WRITER_CUSTOM_DOMAIN),
+            PortDeclaration::humidity(ZoneId(1)),
+            PortDeclaration::humidity(ZoneId(2)),
+        ]
+    }
+
+    fn earlier_writer_writes() -> Vec<PortContribution> {
+        vec![
+            PortContribution::Electrical {
+                active_power_w: EARLIER_WRITER_ELECTRICAL_W,
+                reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
+            },
+            PortContribution::Thermal {
+                zone: ZoneId(1),
+                sensible_gain_w: EARLIER_WRITER_THERMAL_ZONE1_W,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::InternalGain,
+            },
+            PortContribution::Thermal {
+                zone: ZoneId(2),
+                sensible_gain_w: EARLIER_WRITER_THERMAL_ZONE2_W,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::InternalGain,
+            },
+            PortContribution::Fuel {
+                fuel_type: FuelType::Gas,
+                consumption_w: EARLIER_WRITER_FUEL_GAS_W,
+            },
+            PortContribution::Fluid {
+                loop_id: EARLIER_WRITER_FLUID_LOOP,
+                flow_rate_kg_s: EARLIER_WRITER_FLUID_FLOW_KG_S,
+                supply_temp_c: 50.0,
+                return_temp_c: 40.0,
+                fluid_type: FluidType::Water,
+                thermal_power_w: Some(EARLIER_WRITER_FLUID_THERMAL_W),
+                node_id: hares_types::FluidNodeId(0),
+                direction: hares_types::HeatTransferDirection::Source,
+            },
+            PortContribution::Custom {
+                domain_id: EARLIER_WRITER_CUSTOM_DOMAIN,
+                payload: [1.5; hares_types::CUSTOM_PAYLOAD_LEN],
+            },
+            PortContribution::Humidity {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: EARLIER_WRITER_HUMIDITY_ZONE1_KG_S,
+                paired_latent_gain_w: 0.0,
+            },
+            PortContribution::Humidity {
+                zone: ZoneId(2),
+                moisture_mass_flow_kg_s: EARLIER_WRITER_HUMIDITY_ZONE2_KG_S,
+                paired_latent_gain_w: 0.0,
+            },
+        ]
+    }
+
+    fn earlier_writer() -> ScriptedPortEquipment {
+        ScriptedPortEquipment::new(
+            1200,
+            "EarlierWriter",
+            earlier_writer_declarations(),
+            earlier_writer_writes(),
+        )
+        .with_electrical_core(EARLIER_WRITER_ELECTRICAL_W)
+    }
+
+    fn assert_earlier_contributions_preserved(dwelling: &Dwelling) {
+        let ports = &dwelling.ports;
+        assert_eq!(ports.electrical.load_power_w, EARLIER_WRITER_ELECTRICAL_W);
+        let thermal_w = |zone: ZoneId| {
+            ports
+                .thermal
+                .iter()
+                .find(|acc| acc.zone == zone)
+                .unwrap_or_else(|| panic!("missing thermal accumulator for {zone:?}"))
+                .sensible_gain_w
+        };
+        assert_eq!(thermal_w(ZoneId(1)), EARLIER_WRITER_THERMAL_ZONE1_W);
+        assert_eq!(thermal_w(ZoneId(2)), EARLIER_WRITER_THERMAL_ZONE2_W);
+        assert_eq!(ports.fuel.get(FuelType::Gas), EARLIER_WRITER_FUEL_GAS_W);
+        let fluid = ports
+            .fluid
+            .iter()
+            .find(|acc| acc.loop_id == EARLIER_WRITER_FLUID_LOOP)
+            .expect("the earlier writer's fluid loop accumulator exists");
+        assert_eq!(fluid.total_flow_kg_s, EARLIER_WRITER_FLUID_FLOW_KG_S);
+        assert_eq!(fluid.total_thermal_power_w, EARLIER_WRITER_FLUID_THERMAL_W);
+        let custom = ports
+            .custom
+            .iter()
+            .find(|acc| acc.domain_id == EARLIER_WRITER_CUSTOM_DOMAIN)
+            .expect("the earlier writer's custom accumulator exists");
+        assert_eq!(custom.payload, [1.5; hares_types::CUSTOM_PAYLOAD_LEN]);
+        let humidity_w = |zone: ZoneId| {
+            ports
+                .humidity
+                .iter()
+                .find(|acc| acc.zone == zone)
+                .unwrap_or_else(|| panic!("missing humidity accumulator for {zone:?}"))
+                .moisture_mass_flow_kg_s
+        };
+        assert_eq!(humidity_w(ZoneId(1)), EARLIER_WRITER_HUMIDITY_ZONE1_KG_S);
+        assert_eq!(humidity_w(ZoneId(2)), EARLIER_WRITER_HUMIDITY_ZONE2_KG_S);
+    }
+
+    fn assert_single_rollback_warning(
+        capture: &crate::environment::tracing_capture::WarningCapture,
+        thermal_w: f64,
+        electrical_w: f64,
+        electrical_kvar: f64,
+        fuel_w: f64,
+    ) {
+        use crate::environment::tracing_capture::CapturedFieldValue;
+        let events = capture.events();
+        assert_eq!(events.len(), 1, "expected one rollback warning event");
+        let fields = &events[0].fields;
+        assert_eq!(
+            fields.get("discarded_thermal_w"),
+            Some(&CapturedFieldValue::F64(thermal_w))
+        );
+        assert_eq!(
+            fields.get("discarded_electrical_w"),
+            Some(&CapturedFieldValue::F64(electrical_w))
+        );
+        assert_eq!(
+            fields.get("discarded_electrical_kvar"),
+            Some(&CapturedFieldValue::F64(electrical_kvar))
+        );
+        assert_eq!(
+            fields.get("discarded_fuel_w"),
+            Some(&CapturedFieldValue::F64(fuel_w))
+        );
+    }
+
+    fn minimal_rollback_dwelling() -> Dwelling {
+        let (_dir, path) = temp_toml("rollback_minimal");
+        write_minimal_toml(&path);
+        Dwelling::from_toml_config(&path).expect("minimal rollback dwelling builds")
+    }
+
+    fn expected_budget_error(name: &str, message: &str) -> String {
+        format!(
+            "equipment '{name}' failed 1 consecutive steps, more than \
+             max_consecutive_step_failures = 0; last failure: equipment error: {message}"
+        )
+    }
+
+    #[test]
+    fn scoped_electrical_only_failure_preserves_earlier_untouched_accumulators() {
+        let mut dwelling = minimal_rollback_dwelling();
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        let scoped_failure = ScriptedPortEquipment::new(
+            1201,
+            "ScopedElectricalFailure",
+            vec![PortDeclaration::electrical()],
+            vec![PortContribution::Electrical {
+                active_power_w: 500.0,
+                reactive_power_var: 0.0,
+                bus_id: BusId::MAIN,
+                switchover_unserved_w: 0.0,
+            }],
+        )
+        .declared_only()
+        .failing("scoped electrical failure");
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(earlier_writer()), Box::new(scoped_failure)],
+        );
+        let capture = crate::environment::tracing_capture::WarningCapture::new(
+            "rolled back port contributions",
+        );
+        let _guard = capture.install();
+
+        let err = dwelling
+            .step()
+            .expect_err("the zero failure budget surfaces the failure");
+        match err {
+            HaresError::Simulation(message) => assert_eq!(
+                message,
+                expected_budget_error("ScopedElectricalFailure", "scoped electrical failure")
+            ),
+            other => panic!("expected the budget Simulation error, got {other:?}"),
+        }
+        assert_earlier_contributions_preserved(&dwelling);
+        assert_eq!(dwelling.ports.electrical.load_power_w, 300.0);
+        assert!(
+            dwelling.warnings.iter().any(|warning| {
+                warning.message
+                    == "equipment step failed for 'ScopedElectricalFailure' : \
+                        equipment error: scoped electrical failure"
+            }),
+            "the failure warning carries the exact cause: {:?}",
+            dwelling.warnings
+        );
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+        assert_single_rollback_warning(&capture, 0.0, 500.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn scoped_sub_bus_failure_restores_only_its_declared_bus() {
+        let mut dwelling = minimal_rollback_dwelling();
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        let sub_bus = BusId(7);
+        let scoped_failure = ScriptedPortEquipment::new(
+            1204,
+            "ScopedSubBusFailure",
+            vec![PortDeclaration::electrical_on_bus(sub_bus)],
+            vec![PortContribution::Electrical {
+                active_power_w: 500.0,
+                reactive_power_var: 0.0,
+                bus_id: sub_bus,
+                switchover_unserved_w: 0.0,
+            }],
+        )
+        .declared_only()
+        .failing("scoped sub-bus failure");
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(earlier_writer()), Box::new(scoped_failure)],
+        );
+        let capture = crate::environment::tracing_capture::WarningCapture::new(
+            "rolled back port contributions",
+        );
+        let _guard = capture.install();
+
+        let err = dwelling
+            .step()
+            .expect_err("the zero failure budget surfaces the failure");
+        match err {
+            HaresError::Simulation(message) => assert_eq!(
+                message,
+                expected_budget_error("ScopedSubBusFailure", "scoped sub-bus failure")
+            ),
+            other => panic!("expected the budget Simulation error, got {other:?}"),
+        }
+        assert_earlier_contributions_preserved(&dwelling);
+        let sub_bus_load = dwelling
+            .ports
+            .electrical_on_bus(sub_bus)
+            .expect("the declared sub-bus accumulator exists")
+            .load_power_w;
+        assert_eq!(
+            sub_bus_load, 0.0,
+            "the failed sub-bus write was rolled back to its zero pre-step value"
+        );
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+        assert_single_rollback_warning(&capture, 0.0, 500.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn scoped_single_zone_thermal_failure_preserves_untouched_accumulators() {
+        let mut dwelling = minimal_rollback_dwelling();
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        let scoped_failure = ScriptedPortEquipment::new(
+            1202,
+            "ScopedThermalFailure",
+            vec![PortDeclaration::thermal(ZoneId(1))],
+            vec![PortContribution::Thermal {
+                zone: ZoneId(1),
+                sensible_gain_w: 60.0,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::InternalGain,
+            }],
+        )
+        .declared_only()
+        .failing("scoped thermal failure");
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(earlier_writer()), Box::new(scoped_failure)],
+        );
+        let capture = crate::environment::tracing_capture::WarningCapture::new(
+            "rolled back port contributions",
+        );
+        let _guard = capture.install();
+
+        let err = dwelling
+            .step()
+            .expect_err("the zero failure budget surfaces the failure");
+        match err {
+            HaresError::Simulation(message) => assert_eq!(
+                message,
+                expected_budget_error("ScopedThermalFailure", "scoped thermal failure")
+            ),
+            other => panic!("expected the budget Simulation error, got {other:?}"),
+        }
+        assert_earlier_contributions_preserved(&dwelling);
+        let zone1_w = dwelling
+            .ports
+            .thermal
+            .iter()
+            .find(|acc| acc.zone == ZoneId(1))
+            .expect("zone 1 thermal accumulator")
+            .sensible_gain_w;
+        assert_eq!(zone1_w, 100.0, "the failed zone-1 write was rolled back");
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+        assert_single_rollback_warning(&capture, 60.0, 0.0, 0.0, 0.0);
+    }
+
+    #[test]
+    fn full_table_failure_restores_out_of_scope_slot_and_reports_exact_totals() {
+        let mut dwelling = minimal_rollback_dwelling();
+        dwelling.sim_config.max_consecutive_step_failures = 0;
+        let failure = ScriptedPortEquipment::new(
+            1203,
+            "OutOfScopeFailure",
+            vec![PortDeclaration::electrical()],
+            vec![
+                PortContribution::Electrical {
+                    active_power_w: 500.0,
+                    reactive_power_var: 0.0,
+                    bus_id: BusId::MAIN,
+                    switchover_unserved_w: 0.0,
+                },
+                // Out-of-scope write into another equipment's pre-existing
+                // shared thermal slot.
+                PortContribution::Thermal {
+                    zone: ZoneId(2),
+                    sensible_gain_w: 250.0,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: 0.0,
+                    category: ThermalCategory::InternalGain,
+                },
+            ],
+        )
+        .failing("out of scope recoverable failure");
+        replace_equipment_for_test(
+            &mut dwelling,
+            vec![Box::new(earlier_writer()), Box::new(failure)],
+        );
+        let capture = crate::environment::tracing_capture::WarningCapture::new(
+            "rolled back port contributions",
+        );
+        let _guard = capture.install();
+
+        let err = dwelling
+            .step()
+            .expect_err("the zero failure budget surfaces the failure");
+        match err {
+            HaresError::Simulation(message) => assert_eq!(
+                message,
+                expected_budget_error("OutOfScopeFailure", "out of scope recoverable failure")
+            ),
+            other => panic!("expected the budget Simulation error, got {other:?}"),
+        }
+        assert_earlier_contributions_preserved(&dwelling);
+        let zone2_w = dwelling
+            .ports
+            .thermal
+            .iter()
+            .find(|acc| acc.zone == ZoneId(2))
+            .expect("zone 2 thermal accumulator")
+            .sensible_gain_w;
+        assert_eq!(
+            zone2_w, 200.0,
+            "the out-of-scope zone-2 write was rolled back"
+        );
+        assert_eq!(dwelling.ports.electrical.load_power_w, 300.0);
+        assert_eq!(dwelling.health().port_rollbacks, 1);
+        assert_single_rollback_warning(&capture, 250.0, 500.0, 0.0, 0.0);
     }
 
     #[test]
@@ -17650,6 +18233,150 @@ occupancy = 0.0
 
         fn save_state(&self) -> std::result::Result<Vec<u8>, hares_types::HaresError> {
             Ok(vec![])
+        }
+
+        fn load_state(
+            &mut self,
+            _state: &[u8],
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn apply_signal(
+            &mut self,
+            _signal: &ControlSignal,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+    }
+
+    /// A test equipment that deposits a scripted set of port contributions,
+    /// optionally fails after depositing, and optionally opts into the
+    /// declared-write boundary. Used to prove scoped/full rollback and the
+    /// fail-safe out-of-scope write boundary through the real `Dwelling::step`.
+    struct ScriptedPortEquipment {
+        descriptor: EquipmentDescriptor,
+        telemetry: Telemetry,
+        core_output: CoreOutput,
+        ports: Vec<PortDeclaration>,
+        declared_only: bool,
+        writes: Vec<PortContribution>,
+        failure: Option<String>,
+    }
+
+    impl ScriptedPortEquipment {
+        fn new(
+            id: u32,
+            name: &str,
+            ports: Vec<PortDeclaration>,
+            writes: Vec<PortContribution>,
+        ) -> Self {
+            Self {
+                descriptor: EquipmentDescriptor {
+                    id: EquipmentId(id),
+                    name: name.to_string(),
+                    end_use: EndUse::OTHER,
+                    equipment_type: Cow::Borrowed("ScriptedPortEquipment"),
+                    zone: Some(ZoneId(1)),
+                    fuel: FuelType::Electric,
+                    stage: ExecutionStage::Independent,
+                    control_capabilities: ControlCapabilities::empty(),
+                    core_capabilities: CoreCapabilities::empty(),
+                    telemetry_fields: Vec::new(),
+                    zone_type: None,
+                },
+                telemetry: Telemetry::default(),
+                core_output: CoreOutput::default(),
+                ports,
+                declared_only: false,
+                writes,
+                failure: None,
+            }
+        }
+
+        fn declared_only(mut self) -> Self {
+            self.declared_only = true;
+            self
+        }
+
+        fn failing(mut self, message: &str) -> Self {
+            self.failure = Some(message.to_string());
+            self
+        }
+
+        fn with_electrical_core(mut self, power_w: f64) -> Self {
+            self.descriptor.core_capabilities |= CoreCapabilities::ELECTRIC;
+            self.core_output.flows.electric_w =
+                Some(hares_types::ElectricPower::consumption(power_w).expect("finite power"));
+            self
+        }
+    }
+
+    impl Equipment for ScriptedPortEquipment {
+        fn writes_only_declared_ports(&self) -> bool {
+            self.declared_only
+        }
+
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            &self.descriptor
+        }
+
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            Vec::new()
+        }
+
+        fn rename(&mut self, name: String) {
+            self.descriptor.name = name;
+        }
+
+        fn set_equipment_id(
+            &mut self,
+            id: EquipmentId,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            hares_equipment::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            &self.ports
+        }
+
+        fn init(
+            &mut self,
+            _config: &EquipmentConfig,
+            _env: &hares_types::EnvironmentState,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            Ok(())
+        }
+
+        fn update_control(&mut self, _env: &hares_types::EnvironmentState) -> OperatingMode {
+            OperatingMode::Off
+        }
+
+        fn step(
+            &mut self,
+            _env: &hares_types::EnvironmentState,
+            _dt: Duration,
+            ports: &mut PortSlots,
+        ) -> std::result::Result<(), hares_types::HaresError> {
+            for contribution in &self.writes {
+                ports.accumulate(contribution)?;
+            }
+            if let Some(message) = &self.failure {
+                return Err(HaresError::Equipment(message.clone()));
+            }
+            Ok(())
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            &self.telemetry
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            &self.core_output
+        }
+
+        fn save_state(&self) -> std::result::Result<Vec<u8>, hares_types::HaresError> {
+            Ok(Vec::new())
         }
 
         fn load_state(

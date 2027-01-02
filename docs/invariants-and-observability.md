@@ -195,12 +195,27 @@ it.
 ### The Per-Equipment Enforcement Block and Its Cost
 
 Beside the whole-run checks above, each equipment's own step carries an
-enforcement block: the pipeline captures the pre-step rollback ports
-(`rollback_ports.copy_into`) and, on the step's success, validates the
-equipment's core-output contract (`validate_core_contract`, warnings landing
-in the run's log stamped with the step) and the port/core electrical
-consistency (`validate_port_core_electrical_consistency`). The block runs
-unconditionally in every build profile.
+enforcement block. Before the step, the pipeline captures the pre-step
+rollback ports from cached per-equipment metadata: audited built-in equipment
+that opts into `Equipment::writes_only_declared_ports` captures only its
+resolved declared slots, while external, host, Python, and arbitrary custom
+equipment keeps the full-table `rollback_ports.copy_into` capture by default.
+On success, every equipment validates its core-output contract
+(`validate_core_contract`, warnings landing in the run's log stamped with the
+step) and port/core electrical consistency
+(`validate_port_core_electrical_consistency`). The declared-capability
+presence check in `validate_core_contract` packs populated fields into the
+same `u16` bitmask as `CoreCapabilities` so missing and undeclared fields
+resolve from one presence bitmask instead of one branch per field, and the
+rejections and plausibility warnings format their messages only in cold
+helpers when they trigger. HVAC equipment also runs the aggregate and
+applicable per-zone thermal consistency checks; the aggregate check sums
+resolved thermal indices for declared-scope equipment and the full table
+otherwise, while multi-zone equipment checks each bound zone's cached slot. On
+failure, declared-scope equipment restores only its captured slots and records
+the scoped discarded totals, while full-table equipment swaps the complete
+`ports` and `rollback_ports` tables as before. The block runs unconditionally
+in every build profile.
 
 The block's share of a step is measured, not assumed: the `invariant_cost`
 bench (`benches/invariant_cost.rs`, gated by the CI bench job like every
@@ -221,9 +236,32 @@ equipment deposits 1 kW and whose second fails after depositing, the
 default state's rollback restores the deposit and the step completes,
 while the off state's rollback swaps in the snapshot the skipped capture
 never wrote, and the step's always-on electrical consistency check names
-the lost contribution. The paired delta the bench records is therefore
-the block's own cost. The same witness runs at suite cost in the
-bench_construction suite.
+the lost contribution. The difference between the on and off arms is
+therefore the block's own cost estimate. The same witness runs at suite cost
+in the bench_construction suite.
+
+The on and off arms are separate Criterion benchmarks at the group's
+10-sample minimum; Criterion reports a median point estimate for each arm,
+not paired samples, so the `on - off` values below are arithmetic
+differences between those two medians. The following descriptive medians
+were recorded on the same host and toolchain (neither the host nor the
+toolchain is recorded with these numbers), comparing the full-table build at
+commit `4f87fc77d` with the declared-port-scope build in three alternating
+runs of `cargo bench -p hares-core --bench invariant_cost --locked`
+(Criterion `bench` profile, 10-sample minimum; median estimate in
+milliseconds per timed iteration of 480 steps on `small` and 96 steps on
+`large`):
+
+| Physics profile | Roster | Full-table `on` | Full-table `off` | Full-table `on - off` | Declared-scope `on` | Declared-scope `off` | Declared-scope `on - off` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `fast` | `small` | 1.540 | 1.504 | 0.037 | 1.530 | 1.518 | 0.012 |
+| `fast` | `large` | 1.218 | 1.136 | 0.082 | 1.199 | 1.142 | 0.057 |
+| `accurate` | `small` | 2.919 | 2.842 | 0.077 | 2.939 | 2.893 | 0.046 |
+| `accurate` | `large` | 1.967 | 1.920 | 0.047 | 1.983 | 1.932 | 0.051 |
+
+The published table records one median per arm without per-run spread or
+sample distribution, so these numbers are descriptive and the between-build
+differences are not a noise bound or a significance claim.
 
 ### Ordering Contract
 

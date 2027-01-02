@@ -21,6 +21,10 @@ macro_rules! delegate_equipment_body {
             self.$inner.ports()
         }
 
+        fn writes_only_declared_ports(&self) -> bool {
+            self.$inner.writes_only_declared_ports()
+        }
+
         fn electrical_bus_id(&self) -> hares_types::BusId {
             self.$inner.electrical_bus_id()
         }

@@ -866,6 +866,14 @@ Existing profile-explicit Criterion benchmarks (three paired rounds):
 | `fleet_snapshot/postcard_snapshot/100` | 0.9206 | 0.0042 | 0.0211 | 1.0024 | 0.0360 | 0.0461 | 1.387 / 1.507 ms | 1696.89 / 1722.50 |
 | `invariant_cost/on/large` | 0.5901 | 0.0019 | 0.0253 | 0.9677 | 0.0316 | 0.0665 | 1.664 / 2.819 ms | 50.78 / 52.48 |
 
+The `invariant_cost/on/large` row above is the Fast and Accurate median
+point estimates from this campaign's paired profile rounds at engine commit
+`d2e32044671f74878b02dd7c0d2fa1cd87f839b9` (2026-12-31). It is a separate
+measurement from the full-table-build versus declared-port-scope descriptive
+medians in [`invariants-and-observability.md`](invariants-and-observability.md),
+which were recorded without host or toolchain provenance; the two sets of
+numbers are not directly comparable.
+
 Single-building fresh-process runs at 30 s, 60 s, and 900 s resolutions
 (30-day and 1-year horizons, ResStock 2025.1 fixture, warm-up disabled):
 
