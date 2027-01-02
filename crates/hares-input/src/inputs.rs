@@ -42,6 +42,61 @@ fn input_record(source: &InputSource) -> Result<InputRecord, HaresError> {
     })
 }
 
+fn input_source_estimated_bytes(source: &InputSource) -> usize {
+    use crate::memory::{add, path_bytes, shared_string_bytes};
+    match source {
+        InputSource::Path(path) => add(std::mem::size_of::<InputSource>(), path_bytes(path)),
+        InputSource::Text(text) => add(
+            std::mem::size_of::<InputSource>(),
+            shared_string_bytes(text),
+        ),
+        InputSource::Bytes(bytes) => add(std::mem::size_of::<InputSource>(), bytes.len()),
+    }
+}
+
+fn weather_input_estimated_bytes(input: &WeatherInput) -> usize {
+    use crate::memory::{add, path_bytes, shared_string_bytes};
+    match input {
+        WeatherInput::Path(path) => add(std::mem::size_of::<WeatherInput>(), path_bytes(path)),
+        WeatherInput::Text { content, .. } => add(
+            std::mem::size_of::<WeatherInput>(),
+            shared_string_bytes(content),
+        ),
+        WeatherInput::Bytes { content, .. } => {
+            add(std::mem::size_of::<WeatherInput>(), content.len())
+        }
+        WeatherInput::External(_config) => add(
+            std::mem::size_of::<WeatherInput>(),
+            std::mem::size_of::<ExternalWeatherConfig>(),
+        ),
+    }
+}
+
+fn defaults_source_estimated_bytes(source: &DefaultsSource) -> usize {
+    use crate::memory::{add, path_bytes, string_bytes};
+    let mut bytes = std::mem::size_of::<DefaultsSource>();
+    bytes = add(bytes, path_bytes(&source.base));
+    bytes = add(
+        bytes,
+        crate::memory::mul(
+            source.files.len(),
+            std::mem::size_of::<(String, InputSource)>(),
+        ),
+    );
+    for (relative, replacement) in &source.files {
+        bytes = add(bytes, string_bytes(relative));
+        bytes = add(bytes, input_source_estimated_bytes(replacement));
+    }
+    bytes
+}
+
+fn weather_meta_estimated_bytes(meta: &WeatherMeta) -> usize {
+    crate::memory::add(
+        std::mem::size_of::<WeatherMeta>(),
+        meta.estimated_heap_bytes(),
+    )
+}
+
 // ── Sources ─────────────────────────────────────────────────────────────────
 
 /// Where one input document comes from: a path, in-memory UTF-8 text, or
@@ -375,6 +430,21 @@ impl ParsedHpxml {
     #[must_use]
     pub fn record(&self) -> &InputSource {
         &self.source
+    }
+
+    /// A conservative estimate of every byte this parsed HPXML handle
+    /// retains: the shared building (typed fields, collections, strings and
+    /// raw XML tree) and its source content. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        crate::memory::add(
+            std::mem::size_of::<Self>(),
+            crate::memory::add(
+                self.building.estimated_memory_bytes(),
+                input_source_estimated_bytes(&self.source),
+            ),
+        )
     }
 }
 
@@ -751,6 +821,144 @@ impl ParsedWeather {
         let file = self.file()?;
         file.forcing_blocks.get_or_build(key, build)
     }
+
+    /// A conservative estimate of every byte this parsed weather handle
+    /// retains: the source series, cached resampled grids and forcing
+    /// tables, metadata strings, and provenance. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.estimated_memory_bytes_impl(false)
+    }
+
+    /// The handle and cache-container estimate without any cached weather
+    /// series, resampled grids, or forcing values. Fleet accounting adds
+    /// each cached value by `Arc` identity, including values blueprints and
+    /// dwellings retain after cache eviction.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn estimated_memory_bytes_for_fleet(&self) -> usize {
+        self.estimated_memory_bytes_impl(true)
+    }
+
+    /// The strongly retained resampled grids for pointer-deduplicated fleet
+    /// accounting.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_resampled_grids(&self) -> Vec<Arc<ResampledWeather>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => file.resampled_grids.retained_values(),
+            ParsedWeatherKind::External(_) => Vec::new(),
+        }
+    }
+
+    /// The strongly retained eager materialized series for
+    /// pointer-deduplicated fleet accounting.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_eager_series(&self) -> Vec<Arc<WeatherTimeSeries>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => file
+                .resampled_eager
+                .retained_values()
+                .into_iter()
+                .map(|series| Arc::clone(series.as_ref()))
+                .collect(),
+            ParsedWeatherKind::External(_) => Vec::new(),
+        }
+    }
+
+    /// The strongly retained forcing tables for pointer-deduplicated fleet
+    /// accounting. Their bytes are already included in this handle's estimate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_forcing_tables(&self) -> Vec<Arc<ForcingTable>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => file.forcing.cache.retained_values(),
+            ParsedWeatherKind::External(_) => Vec::new(),
+        }
+    }
+
+    /// The strongly retained lazy forcing grids for pointer-deduplicated fleet
+    /// accounting. Their bytes are already included in this handle's estimate.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_forcing_blocks(&self) -> Vec<Arc<LazyForcingBlocks>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => file.forcing_blocks.retained_values(),
+            ParsedWeatherKind::External(_) => Vec::new(),
+        }
+    }
+
+    fn estimated_memory_bytes_impl(&self, exclude_cached_values: bool) -> usize {
+        use crate::memory::add;
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, weather_input_estimated_bytes(&self.source));
+        if let Some((record, _)) = &self.provenance {
+            bytes = add(
+                bytes,
+                if exclude_cached_values {
+                    match &self.kind {
+                        ParsedWeatherKind::File(_) => {
+                            record.estimated_memory_bytes_excluding_shared_source()
+                        }
+                        // External weather's serialized provenance bytes are
+                        // not present in its source configuration; charge
+                        // them once through this handle.
+                        ParsedWeatherKind::External(_) => record.estimated_memory_bytes(),
+                    }
+                } else {
+                    record.estimated_memory_bytes()
+                },
+            );
+        }
+        match &self.kind {
+            ParsedWeatherKind::File(file) => {
+                bytes = add(bytes, std::mem::size_of::<FileWeather>());
+                if !exclude_cached_values {
+                    bytes = add(bytes, file.series.estimated_retained_memory_bytes());
+                }
+                bytes = if exclude_cached_values {
+                    add(bytes, file.resampled_grids.retained_container_bytes())
+                } else {
+                    add(
+                        bytes,
+                        file.resampled_grids
+                            .retained_bytes(ResampledWeather::estimated_memory_bytes),
+                    )
+                };
+                bytes = if exclude_cached_values {
+                    add(bytes, file.resampled_eager.retained_container_bytes())
+                } else {
+                    add(
+                        bytes,
+                        file.resampled_eager
+                            .retained_bytes(|series| series.estimated_retained_memory_bytes()),
+                    )
+                };
+                bytes = if exclude_cached_values {
+                    add(bytes, file.forcing.cache.retained_container_bytes())
+                } else {
+                    add(bytes, file.forcing.estimated_retained_bytes())
+                };
+                bytes = if exclude_cached_values {
+                    add(bytes, file.forcing_blocks.retained_container_bytes())
+                } else {
+                    add(
+                        bytes,
+                        file.forcing_blocks
+                            .retained_bytes(LazyForcingBlocks::estimated_memory_bytes),
+                    )
+                };
+            }
+            ParsedWeatherKind::External(external) => {
+                bytes = add(bytes, std::mem::size_of::<ExternalParsedWeather>());
+                bytes = add(bytes, std::mem::size_of::<ExternalWeatherConfig>());
+                bytes = add(bytes, weather_meta_estimated_bytes(&external.meta));
+            }
+        }
+        bytes
+    }
 }
 
 /// The lazy forcing grid cache: bounded by capacity and the shared 32 MiB
@@ -808,6 +1016,11 @@ impl Default for ForcingCache {
 }
 
 impl ForcingCache {
+    fn estimated_retained_bytes(&self) -> usize {
+        self.cache
+            .retained_bytes(ForcingTable::estimated_memory_bytes)
+    }
+
     fn get_or_build(
         &self,
         key: &ForcingKey,
@@ -1131,6 +1344,23 @@ impl ParsedSchedule {
     #[must_use]
     pub fn record(&self) -> Option<&InputSource> {
         self.source.as_ref()
+    }
+
+    /// A conservative estimate of every byte this parsed schedule handle
+    /// retains: the shared schedule series, its source content, and any
+    /// generated profiles. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::add;
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.schedule.estimated_memory_bytes());
+        if let Some(source) = &self.source {
+            bytes = add(bytes, input_source_estimated_bytes(source));
+        }
+        if let Some(profiles) = &self.generated_profiles {
+            bytes = add(bytes, profiles.estimated_memory_bytes());
+        }
+        bytes
     }
 }
 
@@ -1487,6 +1717,20 @@ impl ParsedDefaults {
         ));
         Ok(crate::input::defaults_files_digest(&log))
     }
+
+    /// A conservative estimate of every byte this parsed defaults handle
+    /// retains: the store, schedule profiles, source identity, and retained
+    /// profile bytes. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::add;
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.store.estimated_memory_bytes());
+        bytes = add(bytes, self.profiles.estimated_memory_bytes());
+        bytes = add(bytes, defaults_source_estimated_bytes(&self.source));
+        bytes = add(bytes, self.profiles_bytes.len());
+        bytes
+    }
 }
 
 /// The schedule profiles and the bytes they were parsed from: the base
@@ -1608,6 +1852,48 @@ impl ParsedInputsCache {
         self.schedules.evict_ready();
     }
 
+    /// Every weather handle currently retained by this construction cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_weather(&self) -> Vec<Arc<ParsedWeather>> {
+        self.weather.retained_values()
+    }
+
+    /// Every defaults handle currently retained by this construction cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_defaults(&self) -> Vec<Arc<ParsedDefaults>> {
+        self.defaults.retained_values()
+    }
+
+    /// Every HPXML handle currently retained by this construction cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_hpxml(&self) -> Vec<Arc<ParsedHpxml>> {
+        self.hpxml.retained_values()
+    }
+
+    /// Every schedule handle currently retained by this construction cache.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_schedules(&self) -> Vec<Arc<ParsedSchedule>> {
+        self.schedules.retained_values()
+    }
+
+    /// The handles published to this strong cache since `cursor` last
+    /// advanced, so a resident build can reconcile each retained handle once
+    /// instead of rescanning the whole cache after every failed wave.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_since(&self, cursor: &mut ParsedInputsCacheCursor) -> ParsedInputsDelta {
+        ParsedInputsDelta {
+            weather: self.weather.retained_values_since(&mut cursor.weather),
+            defaults: self.defaults.retained_values_since(&mut cursor.defaults),
+            hpxml: self.hpxml.retained_values_since(&mut cursor.hpxml),
+            schedules: self.schedules.retained_values_since(&mut cursor.schedules),
+        }
+    }
+
     /// The weather handle for `weather`, parsed once per unique input.
     ///
     /// # Errors
@@ -1699,6 +1985,39 @@ impl ParsedInputsCache {
             defaults_handle,
             generation,
         )
+    }
+}
+
+/// A cursor into [`ParsedInputsCache`]'s strong publications: each accepted
+/// delta advances its four publication generations.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct ParsedInputsCacheCursor {
+    weather: u64,
+    defaults: u64,
+    hpxml: u64,
+    schedules: u64,
+}
+
+/// The newly retained handles a [`ParsedInputsCache`] published since a
+/// [`ParsedInputsCacheCursor`] was last accepted.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct ParsedInputsDelta {
+    pub weather: Vec<Arc<ParsedWeather>>,
+    pub defaults: Vec<Arc<ParsedDefaults>>,
+    pub hpxml: Vec<Arc<ParsedHpxml>>,
+    pub schedules: Vec<Arc<ParsedSchedule>>,
+}
+
+impl ParsedInputsDelta {
+    /// Whether the cache published no handle since the cursor.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.weather.is_empty()
+            && self.defaults.is_empty()
+            && self.hpxml.is_empty()
+            && self.schedules.is_empty()
     }
 }
 
@@ -1955,6 +2274,33 @@ impl ParsedInputs {
     #[must_use]
     pub fn records(&self) -> Option<&crate::input::InputRecords> {
         self.records.as_ref()
+    }
+
+    /// A conservative estimate of the shared memory owned by this parsed
+    /// input set: every handle's retained parse, the zone manifest when
+    /// present, resolved metadata and input records. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, option_string_bytes, shared_string_bytes, string_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.hpxml.estimated_memory_bytes());
+        bytes = add(bytes, self.weather.estimated_memory_bytes());
+        bytes = add(bytes, self.schedule.estimated_memory_bytes());
+        bytes = add(bytes, self.defaults.estimated_memory_bytes());
+        bytes = add(bytes, option_string_bytes(&self.effective_climate_zone));
+        if let Some(manifest) = &self.zone_manifest {
+            bytes = add(bytes, manifest.estimated_memory_bytes());
+        }
+        if let Some(records) = &self.records {
+            bytes = add(bytes, records.estimated_memory_bytes());
+        }
+        if let Some(warning) = &self.climate_zone_warning {
+            bytes = add(bytes, std::mem::size_of::<hares_types::Warning>());
+            bytes = add(bytes, string_bytes(&warning.message));
+            bytes = add(bytes, shared_string_bytes(&warning.source));
+        }
+        bytes
     }
 
     /// [`Self::parse`]'s records for an assembly from sources: the
@@ -2875,6 +3221,104 @@ mod tests {
         }
     }
 
+    #[test]
+    fn weather_cache_estimates_count_conservative_retained_memory() {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.epw"),
+        ))
+        .expect("the weather parses");
+        let source = weather.series().expect("file weather carries a series");
+        let start = DateTime::parse_from_rfc3339("2021-01-01T00:00:00-07:00")
+            .expect("a valid fixture start");
+
+        let mut eager_series = (*source).clone();
+        eager_series.dry_bulb_c.reserve(4096);
+        let eager_series = Arc::new(eager_series);
+        let eager = resampled_eager_cache();
+        eager
+            .get_or_build(
+                &(
+                    3600,
+                    crate::weather::FirstHour::default(),
+                    start.naive_local(),
+                    crate::weather::WeatherYear::Typical,
+                ),
+                || Ok::<Arc<WeatherTimeSeries>, ()>(Arc::clone(&eager_series)),
+            )
+            .expect("the eager weather entry builds");
+        assert!(
+            eager.retained_bytes(|series| series.estimated_retained_memory_bytes())
+                >= eager_series.estimated_retained_memory_bytes(),
+            "the eager cache must charge owned weather-column capacity"
+        );
+
+        let row = crate::forcing::ForcingRow {
+            humidity_ratio: 0.0,
+            wet_bulb_c: 0.0,
+            enthalpy_j_kg: 0.0,
+            day_of_year: 1,
+            weather_row_idx: 0,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 0.0,
+            mains_temp_c: 0.0,
+            #[cfg(feature = "observe")]
+            raw_day_of_year: 1,
+            #[cfg(feature = "observe")]
+            utc_day_of_year: 1,
+        };
+        let mut rows = Vec::with_capacity(4096);
+        rows.push(row);
+        let forcing = ForcingCache::default();
+        let table = forcing
+            .get_or_build(&forcing_key_marker(100), || {
+                Ok::<ForcingTable, HaresError>(ForcingTable::from_rows(rows))
+            })
+            .expect("the forcing table builds");
+        assert!(
+            forcing.estimated_retained_bytes() >= table.estimated_memory_bytes(),
+            "the forcing cache must charge owned row capacity"
+        );
+
+        let resampled = ResampledWeather::resample(
+            Arc::clone(&source),
+            900,
+            crate::weather::FirstHour::default(),
+            start.naive_local(),
+            crate::weather::WeatherYear::Typical,
+        )
+        .expect("the lazy weather grid resolves");
+        let blocks = LazyForcingBlocks::new(crate::forcing::ForcingGridSpec {
+            weather: Arc::new(resampled),
+            weather_meta: source.meta.clone(),
+            addressing: crate::weather::WeatherAddressing::new(
+                &source,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect("the source weather addresses"),
+            layout: crate::weather::RecordLayout::new(3600, 900)
+                .expect("the sub-hourly layout is valid"),
+            step_secs: 900,
+            start_time: start,
+            skip_feb29: false,
+            feb29_midnights: Vec::new(),
+            horizon_steps: 96,
+            mains_t_annual_avg_c: 10.0,
+            mains_dt_annual_range_c: 10.0,
+            site_pressure_override_kpa: None,
+        });
+        let forcing_blocks = forcing_blocks_cache();
+        let blocks = forcing_blocks
+            .get_or_build(&forcing_key_marker(101), || {
+                Ok::<LazyForcingBlocks, HaresError>(blocks)
+            })
+            .expect("the lazy forcing grid builds");
+        assert!(
+            forcing_blocks.retained_bytes(LazyForcingBlocks::estimated_memory_bytes)
+                >= blocks.estimated_memory_bytes(),
+            "the lazy forcing cache must charge its pinned weather and metadata"
+        );
+    }
+
     /// The forcing cache's strong retention is bounded by the 32 MiB total
     /// byte budget: two 17 MiB tables leave the newest retained, and a single
     /// over-budget table is returned without being pinned.
@@ -3475,5 +3919,131 @@ mod tests {
             .read_text()
             .expect_err("external weather carries no document text");
         assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+    }
+}
+
+#[cfg(test)]
+mod memory_estimator_tests {
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    use super::{
+        DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedSchedule,
+        ParsedWeather, WeatherInput,
+    };
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn fleet_weather_estimate_retains_external_provenance_bytes() {
+        use crate::external_weather::AnnualClimateSummary;
+        use crate::site_location::{FieldSource, SiteLocation};
+
+        let site = SiteLocation {
+            latitude_deg: 39.74,
+            longitude_deg: -104.99,
+            elevation_m: 1609.0,
+            utc_offset_h: -7.0,
+            latitude_source: FieldSource::CallerOverride,
+            longitude_source: FieldSource::CallerOverride,
+            elevation_source: FieldSource::CallerOverride,
+            utc_offset_source: FieldSource::CallerOverride,
+        };
+        let config =
+            crate::ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0));
+        let weather =
+            ParsedWeather::parse(&WeatherInput::External(config)).expect("external weather parses");
+
+        // External weather has no cached series or grids to exclude. Its
+        // serialized provenance bytes are unique to the handle, not shared
+        // with the source configuration, so the fleet estimate retains them.
+        assert_eq!(
+            weather.estimated_memory_bytes_for_fleet(),
+            weather.estimated_memory_bytes()
+        );
+    }
+
+    #[test]
+    fn shared_input_estimators_are_positive_and_monotonic() {
+        let root = repo_root();
+        let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+        let hpxml_source = InputSource::Path(home.join("building.xml"));
+        let schedule_source = InputSource::Path(home.join("schedule.csv"));
+        let weather_input = WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw"));
+        let defaults_source = DefaultsSource::directory(root.join("python/hares/defaults"));
+
+        let inputs = ParsedInputs::parse(
+            &hpxml_source,
+            Some(&schedule_source),
+            &weather_input,
+            &defaults_source,
+            None,
+        )
+        .expect("the fixture inputs parse");
+        let hpxml_bytes = inputs.hpxml.estimated_memory_bytes();
+        let schedule_bytes = inputs.schedule.estimated_memory_bytes();
+        let weather_bytes = inputs.weather.estimated_memory_bytes();
+        let defaults_bytes = inputs.defaults.estimated_memory_bytes();
+        assert!(hpxml_bytes > 0 && schedule_bytes > 0 && weather_bytes > 0 && defaults_bytes > 0);
+        let total = inputs.estimated_memory_bytes();
+        assert!(total >= hpxml_bytes + schedule_bytes + weather_bytes + defaults_bytes);
+        assert!(total > inputs.hpxml.estimated_memory_bytes());
+
+        // HPXML: adding a raw XML child grows the estimate.
+        let parsed_hpxml = ParsedHpxml::parse(&hpxml_source).expect("HPXML parses");
+        let building = (*parsed_hpxml.building()).clone();
+        let base = ParsedHpxml::from_building(building.clone()).estimated_memory_bytes();
+        let mut grown_building = building;
+        grown_building
+            .details_xml
+            .children
+            .push(crate::hpxml::building::XmlNode {
+                name: "Extra".to_string(),
+                attrs: std::collections::HashMap::new(),
+                text: "x".repeat(64),
+                children: Vec::new(),
+            });
+        let grown = ParsedHpxml::from_building(grown_building).estimated_memory_bytes();
+        assert!(grown > base, "base={base} grown={grown}");
+
+        // Schedule: adding a row grows the estimate.
+        let small = ParsedSchedule::parse(
+            &InputSource::Text(Arc::from(
+                "Time,Load (kW)\n2021-01-01T00:00:00-07:00,1.0\n2021-01-01T00:15:00-07:00,2.0\n",
+            )),
+            None,
+        )
+        .expect("short schedule parses");
+        let large = ParsedSchedule::parse(
+            &InputSource::Text(Arc::from(
+                "Time,Load (kW)\n2021-01-01T00:00:00-07:00,1.0\n2021-01-01T00:15:00-07:00,2.0\n2021-01-01T00:30:00-07:00,3.0\n2021-01-01T00:45:00-07:00,4.0\n",
+            )),
+            None,
+        )
+        .expect("long schedule parses");
+        assert!(large.estimated_memory_bytes() > small.estimated_memory_bytes());
+
+        // Defaults: the loaded tree is larger than the empty handle.
+        assert!(ParsedDefaults::empty().estimated_memory_bytes() > 0);
+        assert!(defaults_bytes > ParsedDefaults::empty().estimated_memory_bytes());
+
+        // Weather: resolving a shared resampled grid grows the handle's estimate.
+        let weather = ParsedWeather::parse(&weather_input).expect("weather parses");
+        let before = weather.estimated_memory_bytes();
+        let start = chrono::NaiveDate::from_ymd_opt(2021, 1, 1)
+            .expect("date")
+            .and_hms_opt(0, 0, 0)
+            .expect("time");
+        weather
+            .resampled_grid(
+                900,
+                crate::weather::FirstHour::default(),
+                start,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect("the shared grid resolves");
+        assert!(weather.estimated_memory_bytes() > before);
     }
 }

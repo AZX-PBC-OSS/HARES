@@ -18,6 +18,7 @@ pub mod hvac_rating;
 pub mod input;
 pub mod input_schema;
 pub mod inputs;
+pub(crate) mod memory;
 pub mod natural_ventilation;
 pub mod parse_counts;
 pub mod psm3;
@@ -106,8 +107,8 @@ pub use hpxml::{
 pub use input::{InputRecord, InputRecordSource, InputRecords, defaults_files_digest};
 pub use inputs::{
     DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedInputsCache,
-    ParsedSchedule, ParsedWeather, ScheduleGeneration, SiteMetaCache, WeatherInput,
-    read_site_input, read_weather_meta_input,
+    ParsedInputsCacheCursor, ParsedInputsDelta, ParsedSchedule, ParsedWeather, ScheduleGeneration,
+    SiteMetaCache, WeatherInput, read_site_input, read_weather_meta_input,
 };
 pub use psm3::parse_psm3;
 pub use resstock::{

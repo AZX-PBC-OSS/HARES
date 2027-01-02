@@ -928,6 +928,20 @@ pub struct WeatherMeta {
     pub timezone_source: WeatherTimezoneSource,
 }
 
+impl WeatherMeta {
+    /// Heap storage owned by this metadata's strings.
+    #[must_use]
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        use crate::memory::{add, option_string_bytes, string_bytes};
+        let mut bytes = string_bytes(&self.location);
+        bytes = add(bytes, option_string_bytes(&self.station_wmo));
+        if let WeatherDstDates::Unsupported(raw) = &self.dst_dates {
+            bytes = add(bytes, string_bytes(raw));
+        }
+        bytes
+    }
+}
+
 /// Addressable weather columns.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WeatherField {
@@ -1384,6 +1398,34 @@ impl LazyHourlyWeather {
         self.source.len() * self.interpolation.steps_per_hour
     }
 
+    /// A conservative estimate of the bytes this lazy grid retains: the
+    /// source series it pins, its metadata, and every block slot's maximum
+    /// retained row payload. Arithmetic saturates at `usize::MAX`.
+    fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, mul};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.source.estimated_retained_memory_bytes());
+        bytes = add(bytes, self.meta.estimated_heap_bytes());
+        bytes = add(
+            bytes,
+            mul(
+                WEATHER_BLOCK_CAPACITY.saturating_mul(WEATHER_BLOCK_ROWS),
+                std::mem::size_of::<WeatherRow>(),
+            ),
+        );
+        bytes
+    }
+
+    /// The lazy grid's own retained bytes without the source series, which
+    /// fleet accounting charges separately by `Arc` identity.
+    fn estimated_memory_bytes_excluding_source(&self) -> usize {
+        let full = self.estimated_memory_bytes();
+        if full == usize::MAX {
+            return usize::MAX;
+        }
+        full.saturating_sub(self.source.estimated_retained_memory_bytes())
+    }
+
     fn block(&self, block_index: usize) -> Arc<Vec<WeatherRow>> {
         let start = block_index * WEATHER_BLOCK_ROWS;
         let end = (start + WEATHER_BLOCK_ROWS).min(self.len());
@@ -1640,6 +1682,39 @@ impl ResampledWeather {
         estimated_series_bytes(self.len(), self.has_albedo())
     }
 
+    /// A conservative estimate of the bytes retained by this resampled
+    /// grid: the materialized series itself, or a lazy grid's source series
+    /// and its bounded block cache. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::add;
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => add(
+                std::mem::size_of::<Self>(),
+                series.estimated_retained_memory_bytes(),
+            ),
+            ResampledWeatherKind::HourlyBlocks(lazy) => {
+                add(std::mem::size_of::<Self>(), lazy.estimated_memory_bytes())
+            }
+        }
+    }
+
+    /// The grid's own retained bytes without any weather series it pins.
+    /// Fleet accounting charges materialized and source series separately by
+    /// `Arc` identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn estimated_memory_bytes_excluding_series(&self) -> usize {
+        use crate::memory::add;
+        match &self.kind {
+            ResampledWeatherKind::Materialized(_) => std::mem::size_of::<Self>(),
+            ResampledWeatherKind::HourlyBlocks(lazy) => add(
+                std::mem::size_of::<Self>(),
+                lazy.estimated_memory_bytes_excluding_source(),
+            ),
+        }
+    }
+
     /// Materialize the grid as a [`WeatherTimeSeries`], enforcing the 64 MiB
     /// eager limit. A materialized grid returns its own shared allocation.
     ///
@@ -1871,6 +1946,44 @@ impl WeatherTimeSeries {
     #[must_use]
     pub fn estimated_memory_bytes(&self) -> Option<usize> {
         estimated_series_bytes(self.len(), self.surface_albedo.is_some())
+    }
+
+    /// A conservative estimate of every byte this series retains: its
+    /// struct, metadata, stamps, and each column's allocated capacity.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_retained_memory_bytes(&self) -> usize {
+        use crate::memory::{add, mul, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.meta.estimated_heap_bytes());
+        bytes = add(bytes, std::mem::size_of::<DesignConditions>());
+        bytes = add(
+            bytes,
+            mul(self.stamps.capacity(), std::mem::size_of::<RecordStamp>()),
+        );
+        let columns: [&Vec<f64>; 14] = [
+            &self.dry_bulb_c,
+            &self.dew_point_c,
+            &self.rel_humidity_pct,
+            &self.pressure_kpa,
+            &self.ghi_w_m2,
+            &self.dni_w_m2,
+            &self.dhi_w_m2,
+            &self.wind_speed_m_s,
+            &self.wind_dir_deg,
+            &self.opaque_sky_cover,
+            &self.horizontal_infrared_w_m2,
+            &self.sky_temp_c,
+            &self.ground_temp_c,
+            &self.liquid_precip_m,
+        ];
+        for column in columns {
+            bytes = add(bytes, vec_bytes(column));
+        }
+        if let Some(albedo) = &self.surface_albedo {
+            bytes = add(bytes, vec_bytes(albedo));
+        }
+        bytes
     }
 
     /// Whether the file carries Feb 29 records: any stamp dated Feb 29.
@@ -2365,6 +2478,14 @@ pub struct WeatherAddressing {
 }
 
 impl WeatherAddressing {
+    /// Heap storage retained by actual-year record addressing.
+    #[must_use]
+    pub(crate) fn estimated_heap_bytes(&self) -> usize {
+        self.actual_index
+            .as_ref()
+            .map_or(0, crate::memory::hash_map_bytes)
+    }
+
     /// The addressing for one parsed file under one weather-year rule.
     ///
     /// # Errors
@@ -4453,6 +4574,83 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         assert!(
             matches!(RecordLayout::new(0, 0), Err(WeatherError::Resample(_))),
             "zero file and run step must be rejected"
+        );
+    }
+
+    #[test]
+    fn memory_estimators_are_positive_and_monotonic() {
+        let small = differential_hourly_series(1, false);
+        let large = differential_hourly_series(2, false);
+        let small_bytes = small.estimated_retained_memory_bytes();
+        let large_bytes = large.estimated_retained_memory_bytes();
+        assert!(small_bytes > 0);
+        assert!(large_bytes > small_bytes);
+        assert!(
+            large.estimated_memory_bytes().expect("fits usize")
+                > small.estimated_memory_bytes().expect("fits usize")
+        );
+
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("date")
+            .and_hms_opt(0, 0, 0)
+            .expect("time");
+        use super::ResampledWeather;
+        let source = Arc::new(small);
+        let materialized = ResampledWeather::resample(
+            Arc::clone(&source),
+            3600,
+            FirstHour::Hour24,
+            start,
+            WeatherYear::Typical,
+        )
+        .expect("same-step grid");
+        let lazy =
+            ResampledWeather::resample(source, 900, FirstHour::Hour24, start, WeatherYear::Typical)
+                .expect("lazy grid");
+        assert!(materialized.estimated_memory_bytes() > 0);
+        assert!(lazy.estimated_memory_bytes() > 0);
+        assert!(
+            materialized.estimated_memory_bytes() >= large_bytes / 2,
+            "the materialized grid counts its retained series"
+        );
+    }
+
+    #[test]
+    fn lazy_weather_estimator_counts_cloned_metadata() {
+        use super::ResampledWeather;
+
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("date")
+            .and_hms_opt(0, 0, 0)
+            .expect("time");
+        let short_source = Arc::new(differential_hourly_series(1, false));
+        let mut long_series = differential_hourly_series(1, false);
+        long_series.meta.station_wmo = Some("725650".to_string());
+        long_series.meta.dst_dates =
+            WeatherDstDates::Unsupported("2nd Sunday in March, 1st Sunday in November".to_string());
+        let long_source = Arc::new(long_series);
+        let lazy_overhead = |source: &Arc<WeatherTimeSeries>| {
+            let grid = ResampledWeather::resample(
+                Arc::clone(source),
+                900,
+                FirstHour::Hour24,
+                start,
+                WeatherYear::Typical,
+            )
+            .expect("lazy grid");
+            grid.estimated_memory_bytes() - source.estimated_retained_memory_bytes()
+        };
+        let short_overhead = lazy_overhead(&short_source);
+        let long_overhead = lazy_overhead(&long_source);
+        let added_metadata = crate::memory::option_string_bytes(&long_source.meta.station_wmo)
+            + match &long_source.meta.dst_dates {
+                WeatherDstDates::Unsupported(raw) => crate::memory::string_bytes(raw),
+                _ => 0,
+            };
+
+        assert!(
+            long_overhead >= short_overhead + added_metadata,
+            "the lazy grid must count its own cloned station and DST strings"
         );
     }
 }

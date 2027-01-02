@@ -6,6 +6,7 @@ import math
 import struct
 import sys
 import threading
+from typing import Any, cast
 
 import pytest
 from conftest import (
@@ -29,7 +30,9 @@ from steppable_fleet_helpers import (
 from hares import (
     ControlSignal,
     DwellingConfig,
+    FleetMemoryUsage,
     ParsedHpxml,
+    ProcessMemory,
     SimulationConfig,
     SteppableFleet,
 )
@@ -918,3 +921,244 @@ def test_snapshot_frame_versions_and_bitwise_round_trip() -> None:
     fleet.restore_state(state)
     assert fleet.current_step() == 1
     assert [step_keys(fleet) for _ in range(2)] == forward
+
+
+def test_from_configs_memory_budget_and_memory_usage_contract() -> None:
+    configs = [_build_valid_config(bldg_id=1)]
+    unbudgeted = SteppableFleet.from_configs(configs, n_threads=0)
+    usage = unbudgeted.memory_usage()
+    assert isinstance(usage, FleetMemoryUsage)
+    assert usage.homes == 1
+    assert usage.live_home_count == 1
+    assert usage.live_home_bytes == usage.per_dwelling_charge_bytes
+    assert usage.fold_bytes == 0
+    assert usage.checkpoint_bytes == 0
+    assert usage.fixed_reserve_bytes == 0
+    assert usage.budget_bytes is None
+    assert usage.accounted_bytes == (
+        usage.shared_input_bytes
+        + usage.live_home_bytes
+        + usage.fold_bytes
+        + usage.result_bytes
+        + usage.checkpoint_bytes
+    )
+    assert isinstance(usage.process_memory, ProcessMemory)
+    assert usage.process_memory.source in {"linux-proc-status", "unavailable"}
+    for field in (
+        "homes",
+        "live_home_count",
+        "per_dwelling_charge_bytes",
+        "shared_input_bytes",
+        "live_home_bytes",
+        "fold_bytes",
+        "result_bytes",
+        "checkpoint_bytes",
+        "accounted_bytes",
+        "fixed_reserve_bytes",
+        "budget_bytes",
+        "has_unestimated_shared",
+        "process_memory",
+    ):
+        with pytest.raises(AttributeError):
+            setattr(usage, field, 0)
+
+    budgeted = SteppableFleet.from_configs(
+        configs,
+        n_threads=0,
+        memory_budget_bytes=1_000_000_000,
+        per_dwelling_bytes=2_000_000,
+        fixed_reserve_bytes=33_554_432,
+    )
+    budget_usage = budgeted.memory_usage()
+    assert budget_usage.budget_bytes == 1_000_000_000
+    assert budget_usage.per_dwelling_charge_bytes == 2_000_000
+    assert budget_usage.fixed_reserve_bytes == 33_554_432
+    assert budget_usage.live_home_bytes == 2_000_000
+    assert budget_usage.accounted_bytes == (
+        budget_usage.shared_input_bytes
+        + budget_usage.live_home_bytes
+        + budget_usage.result_bytes
+    )
+    assert budget_usage.accounted_bytes <= budget_usage.budget_bytes
+    assert step_keys(budgeted) == step_keys(unbudgeted)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"memory_budget_bytes": True},
+        {"memory_budget_bytes": "100"},
+        {"memory_budget_bytes": 100.5},
+        {"memory_budget_bytes": 0},
+        {"memory_budget_bytes": -5},
+        {"memory_budget_bytes": 1 << 200},
+        {"per_dwelling_bytes": 1000},
+        {"fixed_reserve_bytes": 1000},
+        {"memory_budget_bytes": 1000, "per_dwelling_bytes": 0},
+        {"memory_budget_bytes": 1000, "per_dwelling_bytes": -1},
+        {"memory_budget_bytes": 1000, "per_dwelling_bytes": True},
+        {"memory_budget_bytes": 1000, "fixed_reserve_bytes": -1},
+        {"memory_budget_bytes": 1000, "fixed_reserve_bytes": False},
+        {"memory_budget_bytes": 1000, "fixed_reserve_bytes": None},
+        {"memory_budget_bytes": 1000, "fixed_reserve_bytes": 1 << 200},
+    ],
+)
+def test_from_configs_memory_budget_kwargs_reject_invalid_values_before_work(
+    kwargs: dict[str, object],
+) -> None:
+    with pytest.raises(ValueError) as exc:
+        SteppableFleet.from_configs(
+            [_build_valid_config(1)], n_threads=0, **cast("dict[str, Any]", kwargs)
+        )
+    message = str(exc.value)
+    assert any(
+        name in message
+        for name in ("memory_budget_bytes", "per_dwelling_bytes", "fixed_reserve_bytes")
+    ), message
+    for value in kwargs.values():
+        if isinstance(value, int) and not isinstance(value, bool) and not (
+            0 <= value <= (1 << 64) - 1
+        ):
+            assert "unsigned 64-bit integer" in message, message
+            assert "18446744073709551615" in message, message
+
+
+def test_memory_budget_refusal_is_structured_hares_simulation_error() -> None:
+    configs = [_build_valid_config(1)]
+    with pytest.raises(HaresSimulationError) as exc:
+        SteppableFleet.from_configs(configs, n_threads=0, memory_budget_bytes=1)
+    value = exc.value
+    assert value.component == "live_homes"
+    assert value.budget_bytes == 1
+    assert value.fixed_reserve_bytes == 0
+    assert value.home_index == 0
+    assert value.bldg_id == 1
+    assert value.homes_admitted == 0
+    assert value.accounted_bytes == 0
+    attempted_bytes = value.attempted_bytes
+    assert attempted_bytes is not None
+    assert attempted_bytes > 0
+
+    usage = SteppableFleet.from_configs(configs, n_threads=0).memory_usage()
+    fleet = SteppableFleet.from_configs(
+        configs, n_threads=0, memory_budget_bytes=usage.accounted_bytes
+    )
+    assert fleet.memory_usage().accounted_bytes == usage.accounted_bytes
+    with pytest.raises(HaresSimulationError) as snapshot_exc:
+        fleet.snapshot_state()
+    snapshot_value = snapshot_exc.value
+    assert snapshot_value.component == "checkpoint"
+    assert snapshot_value.budget_bytes == usage.accounted_bytes
+    assert snapshot_value.accounted_bytes == usage.accounted_bytes
+    snapshot_attempted = snapshot_value.attempted_bytes
+    snapshot_accounted = snapshot_value.accounted_bytes
+    assert snapshot_attempted is not None
+    assert snapshot_accounted is not None
+    assert snapshot_attempted > snapshot_accounted
+    assert snapshot_value.homes_admitted == 1
+
+
+def test_budgeted_snapshot_restore_matches_unbudgeted_trajectory() -> None:
+    configs = [_build_valid_config(1), _build_valid_config(2)]
+    unbudgeted = SteppableFleet.from_configs(configs, n_threads=0)
+    budgeted = SteppableFleet.from_configs(
+        configs,
+        n_threads=0,
+        memory_budget_bytes=1_000_000_000,
+        fixed_reserve_bytes=1_048_576,
+    )
+    assert step_keys(budgeted) == step_keys(unbudgeted)
+    unbudgeted_state = unbudgeted.snapshot_state()
+    budgeted_state = budgeted.snapshot_state()
+    assert budgeted_state[:8] == b"HARESFS\0"
+    assert unbudgeted_state[:8] == b"HARESFS\0"
+    assert budgeted.snapshot_state() == budgeted_state
+    assert unbudgeted.snapshot_state() == unbudgeted_state
+
+    forward = [step_keys(unbudgeted) for _ in range(2)]
+    budgeted.restore_state(unbudgeted_state)
+    assert [step_keys(budgeted) for _ in range(2)] == forward
+    unbudgeted.restore_state(budgeted_state)
+    assert [step_keys(unbudgeted) for _ in range(2)] == forward
+
+
+def test_concurrent_budget_refusals_do_not_deadlock_the_gil() -> None:
+    """A budget-refused snapshot or restore releases the fleet lock before
+    mapping its Python error, so a thread holding the GIL while waiting on
+    the fleet mutex cannot deadlock against it."""
+    import subprocess
+
+    script = r"""
+import sys
+import threading
+
+root = sys.argv[1]
+sys.path.insert(0, root + "/python")
+from hares import DwellingConfig, SimulationConfig, SteppableFleet
+from hares._hares import HaresSimulationError
+
+examples = root + "/data/examples"
+configs = [
+    DwellingConfig(
+        hpxml=examples + "/BEopt_example.xml",
+        schedule=examples + "/BEopt_example_schedule.csv",
+        weather=examples + "/USA_CO_Denver.Intl.AP.725650_TMY3.epw",
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=3600, time_res=60
+        ),
+        bldg_id=index + 1,
+    )
+    for index in range(2)
+]
+reference = SteppableFleet.from_configs(configs, n_threads=0)
+frame = reference.snapshot_state()
+usage = reference.memory_usage()
+tight = SteppableFleet.from_configs(
+    configs, n_threads=0, memory_budget_bytes=usage.accounted_bytes
+)
+for call in (lambda: tight.snapshot_state(), lambda: tight.restore_state(frame)):
+    try:
+        call()
+    except HaresSimulationError as exc:
+        assert exc.component == "checkpoint", exc.component
+    else:
+        raise AssertionError("budget refusal did not trigger")
+
+rounds = 64
+for operation in ("snapshot", "restore"):
+    barrier = threading.Barrier(5)
+    errors = []
+
+    def worker(index: int) -> None:
+        try:
+            for _ in range(rounds):
+                barrier.wait()
+                if index == 0:
+                    try:
+                        if operation == "snapshot":
+                            tight.snapshot_state()
+                        else:
+                            tight.restore_state(frame)
+                    except HaresSimulationError:
+                        pass
+                else:
+                    tight.current_step()
+                barrier.wait()
+        except BaseException as exc:
+            errors.append(exc)
+            barrier.abort()
+
+    threads = [threading.Thread(target=worker, args=(index,)) for index in range(5)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert not errors, errors
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(ROOT)],
+        timeout=30,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout

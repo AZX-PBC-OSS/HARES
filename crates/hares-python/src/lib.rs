@@ -34,6 +34,7 @@ mod py_gym;
 mod py_hvac;
 mod py_inputs;
 mod py_loads;
+mod py_memory;
 mod py_metrics;
 mod py_output_decl;
 mod py_pv_sizing;
@@ -80,8 +81,9 @@ use py_equipment::{
     PyProtocolBridge, PyPv, PyPvSoilingConfig, PyTelemetryField,
 };
 use py_fleet::{
-    PyAlignment, PyCoverage, PyFleet, PyFleetObservationPlan, PyFleetReport, PyFleetResult,
-    PySteppableFleet,
+    PyAlignment, PyCoverage, PyFleet, PyFleetMemoryUsage, PyFleetMergedResult,
+    PyFleetObservationPlan, PyFleetReport, PyFleetResult, PyFleetRunSummary, PyFleetShardPlan,
+    PyFleetShardSpec, PySteppableFleet,
 };
 use py_metrics::{
     PyEfficiencyMetrics, PyEnvelopeComponentLoadsKwh, PyGasEnergyMetrics, PyGridInteractionMetrics,
@@ -181,6 +183,11 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyFleetObservationPlan>()?;
     m.add_class::<PyFleetReport>()?;
     m.add_class::<PyFleetResult>()?;
+    m.add_class::<PyFleetMemoryUsage>()?;
+    m.add_class::<PyFleetShardSpec>()?;
+    m.add_class::<PyFleetShardPlan>()?;
+    m.add_class::<PyFleetRunSummary>()?;
+    m.add_class::<PyFleetMergedResult>()?;
     m.add_class::<py_fleet::PyFleetTable>()?;
     m.add_class::<PyCoverage>()?;
     m.add_class::<PyActor>()?;
@@ -248,6 +255,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEfficiencyMetrics>()?;
     m.add_class::<PyGasEnergyMetrics>()?;
     m.add_class::<PyWeatherTimeSeries>()?;
+    m.add_class::<py_memory::PyProcessMemory>()?;
     py_external_weather::register(m)?;
     m.add_class::<PyRoofPlane>()?;
     m.add_class::<PyRoofShape>()?;
@@ -313,6 +321,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(py_gym::build_control_signal_py, m)?)?;
     m.add_function(wrap_pyfunction!(py_catalogue::metrics_from_table, m)?)?;
     m.add_function(wrap_pyfunction!(py_result::build_info, m)?)?;
+    m.add_function(wrap_pyfunction!(py_memory::process_memory_usage, m)?)?;
     m.add_function(wrap_pyfunction!(py_inputs::defaults_dir, m)?)?;
     m.add_function(wrap_pyfunction!(py_schema::input_schema, m)?)?;
     m.add_function(wrap_pyfunction!(py_report::_selection_from_state, m)?)?;

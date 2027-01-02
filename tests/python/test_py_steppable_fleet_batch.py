@@ -33,6 +33,7 @@ from hares import (
     SimulationConfig,
     SteppableFleet,
 )
+from hares._hares import HaresSimulationError
 from hares._hares_types import PhysicsProfileName
 
 _TWO_HOMES = [str(BEOPT_HPXML), str(BEOPT_HPXML)]
@@ -718,3 +719,101 @@ def test_from_hpxml_batch_parallel_preparation_matches_serial_bitwise_and_preser
     assert serial.build_errors == parallel.build_errors
     for _ in range(int(serial.total_steps())):
         assert step_keys(parallel) == step_keys(serial)
+
+
+def test_from_hpxml_batch_memory_budget_kwargs_and_usage() -> None:
+    fleet = SteppableFleet.from_hpxml_batch(
+        _TWO_HOMES,
+        str(DENVER_EPW),
+        start_time=BATCH_START,
+        duration=3600,
+        memory_budget_bytes=1_000_000_000,
+        fixed_reserve_bytes=1_048_576,
+    )
+    usage = fleet.memory_usage()
+    assert usage.homes == 2
+    assert usage.live_home_count == 2
+    assert usage.budget_bytes == 1_000_000_000
+    assert usage.fixed_reserve_bytes == 1_048_576
+    assert usage.accounted_bytes == (
+        usage.shared_input_bytes + usage.live_home_bytes + usage.result_bytes
+    )
+
+    with pytest.raises(ValueError, match="memory_budget_bytes"):
+        SteppableFleet.from_hpxml_batch(
+            [],
+            str(DENVER_EPW),
+            start_time=BATCH_START,
+            duration=3600,
+            memory_budget_bytes=True,
+        )
+    with pytest.raises(ValueError, match="per_dwelling_bytes"):
+        SteppableFleet.from_hpxml_batch(
+            _TWO_HOMES,
+            str(DENVER_EPW),
+            start_time=BATCH_START,
+            duration=3600,
+            per_dwelling_bytes=1000,
+        )
+    with pytest.raises(HaresSimulationError) as exc:
+        SteppableFleet.from_hpxml_batch(
+            _TWO_HOMES,
+            str(DENVER_EPW),
+            start_time=BATCH_START,
+            duration=3600,
+            memory_budget_bytes=1,
+        )
+    assert exc.value.component == "live_homes"
+    assert exc.value.budget_bytes == 1
+    assert exc.value.homes_admitted == 0
+
+
+def test_from_hpxml_batch_charges_inputs_cached_by_failed_preparation(
+    tmp_path: Path,
+) -> None:
+    reference = SteppableFleet.from_hpxml_batch(
+        [str(BEOPT_HPXML)],
+        str(DENVER_EPW),
+        schedule_paths=str(BEOPT_SCHEDULE),
+        start_time=BATCH_START,
+        duration=3600,
+    )
+    distinct_weather = tmp_path / "distinct-weather.epw"
+    shutil.copy(DENVER_EPW, distinct_weather)
+    missing_schedule = tmp_path / "missing-schedule.csv"
+
+    with pytest.raises(HaresSimulationError) as exc:
+        SteppableFleet.from_hpxml_batch(
+            _TWO_HOMES,
+            [str(DENVER_EPW), str(distinct_weather)],
+            schedule_paths=[str(BEOPT_SCHEDULE), str(missing_schedule)],
+            start_time=BATCH_START,
+            duration=3600,
+            memory_budget_bytes=reference.memory_usage().accounted_bytes,
+            n_threads=0,
+        )
+
+    assert exc.value.component == "live_homes"
+    assert exc.value.home_index == 0
+    assert exc.value.homes_admitted == 0
+    attempted_bytes = exc.value.attempted_bytes
+    assert attempted_bytes is not None
+    assert attempted_bytes > reference.memory_usage().accounted_bytes
+
+
+def test_from_hpxml_batch_admits_roster_before_reading_defaults(tmp_path: Path) -> None:
+    missing_defaults = tmp_path / "missing-defaults"
+
+    with pytest.raises(HaresSimulationError) as exc:
+        SteppableFleet.from_hpxml_batch(
+            _TWO_HOMES,
+            str(DENVER_EPW),
+            start_time=BATCH_START,
+            duration=3600,
+            defaults=str(missing_defaults),
+            memory_budget_bytes=1,
+        )
+
+    assert exc.value.component == "live_homes"
+    assert exc.value.home_index == 0
+    assert exc.value.homes_admitted == 0

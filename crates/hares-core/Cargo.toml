@@ -58,7 +58,9 @@ nalgebra = { workspace = true }
 toml = { workspace = true }
 thiserror = { workspace = true }
 chrono-tz = { workspace = true }
+crc = { workspace = true }
 sha2 = { workspace = true }
+tempfile = { workspace = true }
 uom.workspace = true
 
 [dev-dependencies]
@@ -68,7 +70,6 @@ tracing-subscriber = { version = "0.3", features = ["fmt"] }
 criterion = { workspace = true }
 hares-fleet = { workspace = true }
 rayon = { workspace = true }
-tempfile = { workspace = true }
 libc = "0.2"
 serde-reflection = "0.6.0"
 # The test builds' allocation witnesses read the leaf's counting

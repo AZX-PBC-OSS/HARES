@@ -1608,3 +1608,119 @@ fn tarp_flux_closes_with_open_doorway_and_interior_exchange() {
         }
     }
 }
+
+/// A doorway restore's staged commit installs the mixing records, sensor
+/// flows, and proved doorway operator with zero allocations.
+#[test]
+fn doorway_commit_restore_allocates_nothing() {
+    let temps = [24.0, 18.0, 21.0];
+    let humidity = [0.008; 3];
+    let dt_s = 300.0;
+    let env = zone_chain_env(3, &temps, dt_s, &humidity);
+    let caps = [25_000.0, 22_000.0, 28_000.0];
+    let mut source = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), chain_doorways(3));
+    let ports = n_zone_ports(3);
+    source
+        .resolve_new(&ports, &env, Duration::from_secs_f64(dt_s))
+        .expect("doorway step");
+    let snapshot = source.snapshot_state();
+    assert!(
+        snapshot
+            .last_mixing
+            .iter()
+            .any(|record| record.h_mix_w_k > 0.0),
+        "precondition: the snapshot carries active doorway mixing"
+    );
+
+    let mut target = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), chain_doorways(3));
+    let prepared = target
+        .prepare_restore(&snapshot)
+        .expect("doorway restore prepares");
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    target.commit_restore(prepared);
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    assert_eq!(
+        after - before,
+        0,
+        "doorway commit_restore allocated {} times",
+        after - before
+    );
+    assert_eq!(target.snapshot_state(), snapshot);
+}
+
+/// Restoring active doorways without a fixed column coupling must still
+/// rehydrate a cloned solver's Woodbury scratch for a later roster change.
+#[test]
+fn doorway_restore_rehydrates_woodbury_scratch_before_later_coupling() {
+    let temps = [24.0, 18.0];
+    let humidity = [0.008; 2];
+    let dt_s = 300.0;
+    let env = zone_chain_env(2, &temps, dt_s, &humidity);
+    let caps = [25_000.0, 22_000.0];
+    let mut source = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, None, chain_doorways(2));
+    source
+        .resolve_new(&n_zone_ports(2), &env, Duration::from_secs_f64(dt_s))
+        .expect("doorway step");
+    let snapshot = source.snapshot_state();
+    assert!(
+        snapshot
+            .last_mixing
+            .iter()
+            .any(|record| record.h_mix_w_k > 0.0),
+        "precondition: the snapshot carries active doorway mixing"
+    );
+    assert!(
+        snapshot.last_coupling.is_empty(),
+        "precondition: the snapshot has no fixed column coupling"
+    );
+
+    let mut target_template =
+        n_zone_doorway_solver(&env, dt_s, &caps, 20.0, None, chain_doorways(2));
+    target_template
+        .set_ventilation_flow(0.1)
+        .expect("primary-zone coupling applies");
+    target_template
+        .prepare_inputs(&n_zone_ports(2), &env)
+        .expect("warm the single-coupling operator before cloning");
+    let reference_snapshot = target_template.snapshot_state();
+    assert!(
+        !reference_snapshot.last_coupling.is_empty(),
+        "precondition: the control snapshot already has one fixed column coupling"
+    );
+    let mut target = target_template.clone();
+    target
+        .restore_state(&snapshot)
+        .expect("doorway restore succeeds");
+    let mut roster = VentilationRosterUpdate::from_solver_config(target.config());
+    roster.primary_flow_m3_s = 0.1;
+    roster.zone_flows_m3_s.insert(ZONE2, 0.05);
+    target
+        .apply_ventilation_roster(roster.clone())
+        .expect("a later roster change adds a second fixed column coupling");
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    target
+        .prepare_inputs(&n_zone_ports(2), &env)
+        .expect("first two-coupling prepare after restore succeeds");
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let restored_allocations = after - before;
+
+    let mut reference = target_template.clone();
+    reference
+        .restore_state(&reference_snapshot)
+        .expect("the already-coupled control restore succeeds");
+    reference
+        .apply_ventilation_roster(roster)
+        .expect("the control receives the same final roster");
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    reference
+        .prepare_inputs(&n_zone_ports(2), &env)
+        .expect("the control's first two-coupling prepare succeeds");
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    let reference_allocations = after - before;
+    assert_eq!(
+        restored_allocations, reference_allocations,
+        "restoring without an existing coupling added allocations: no-coupling \
+         restore={restored_allocations}, already-coupled control={reference_allocations}"
+    );
+}

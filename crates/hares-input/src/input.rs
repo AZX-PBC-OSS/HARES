@@ -55,6 +55,33 @@ impl InputRecord {
     pub fn hex(&self) -> String {
         hex(&self.sha256)
     }
+
+    /// A conservative estimate of the bytes retained by this record and its
+    /// source content. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.estimated_memory_bytes_impl(true)
+    }
+
+    /// The record's own retained bytes, excluding text and byte content
+    /// shared with its parsed-input handle. Fleet accounting charges that
+    /// content through the handle rather than once per provenance clone.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn estimated_memory_bytes_excluding_shared_source(&self) -> usize {
+        self.estimated_memory_bytes_impl(false)
+    }
+
+    fn estimated_memory_bytes_impl(&self, include_shared_source: bool) -> usize {
+        use crate::memory::{add, path_bytes, shared_string_bytes};
+        let source = match &self.source {
+            InputRecordSource::Path(path) => path_bytes(path),
+            InputRecordSource::Text(text) if include_shared_source => shared_string_bytes(text),
+            InputRecordSource::Bytes(bytes) if include_shared_source => bytes.len(),
+            InputRecordSource::Text(_) | InputRecordSource::Bytes(_) => 0,
+        };
+        add(std::mem::size_of::<Self>(), source)
+    }
 }
 
 /// The parsed file inputs a run read: the HPXML, the schedule when it is a
@@ -81,6 +108,47 @@ pub struct InputRecords {
     pub defaults_files_sha256: [u8; 32],
     /// One record per defaults file a caller replaced before the load.
     pub defaults_replacements: Vec<(String, InputRecord)>,
+}
+
+impl InputRecords {
+    /// A conservative estimate of the bytes retained by these records,
+    /// including replacement source records. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        self.estimated_memory_bytes_impl(true)
+    }
+
+    /// The records' own retained bytes, excluding source content already
+    /// charged through the parsed-input handles in fleet accounting.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn estimated_memory_bytes_excluding_shared_sources(&self) -> usize {
+        self.estimated_memory_bytes_impl(false)
+    }
+
+    fn estimated_memory_bytes_impl(&self, include_shared_sources: bool) -> usize {
+        use crate::memory::{add, string_bytes, vec_bytes};
+        let estimate_record = |record: &InputRecord| {
+            if include_shared_sources {
+                record.estimated_memory_bytes()
+            } else {
+                record.estimated_memory_bytes_excluding_shared_source()
+            }
+        };
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, estimate_record(&self.hpxml));
+        if let Some(schedule) = &self.schedule {
+            bytes = add(bytes, estimate_record(schedule));
+        }
+        bytes = add(bytes, estimate_record(&self.weather));
+        bytes = add(bytes, vec_bytes(&self.defaults_replacements));
+        for (relative, record) in &self.defaults_replacements {
+            bytes = add(bytes, string_bytes(relative));
+            bytes = add(bytes, estimate_record(record));
+        }
+        bytes
+    }
 }
 
 /// The digest over a defaults load's files, in load order: relative path,
@@ -189,6 +257,51 @@ mod tests {
             defaults_files_digest(&reversed),
             expected,
             "the load order is part of the digest"
+        );
+    }
+
+    #[test]
+    fn input_record_estimator_counts_path_buffer_capacity() {
+        let mut record = InputRecord {
+            source: InputRecordSource::Path(PathBuf::from("x")),
+            sha256: [0u8; 32],
+        };
+        let before = record.estimated_memory_bytes();
+        let InputRecordSource::Path(path) = &mut record.source else {
+            unreachable!("the record carries a path source");
+        };
+        let capacity_before = path.capacity();
+        path.reserve(before + 4096);
+        let added_capacity = path.capacity() - capacity_before;
+
+        assert!(
+            record.estimated_memory_bytes() >= before + added_capacity,
+            "reserving owned path storage must grow the conservative estimate"
+        );
+    }
+
+    #[test]
+    fn input_records_estimator_counts_replacement_vector_capacity() {
+        let record = InputRecord {
+            source: InputRecordSource::Bytes(b"abc".as_slice().into()),
+            sha256: Sha256::digest(b"abc").into(),
+        };
+        let mut records = InputRecords {
+            hpxml: record.clone(),
+            schedule: None,
+            weather: record.clone(),
+            weather_format: WeatherFormat::Epw,
+            defaults_files_sha256: [0u8; 32],
+            defaults_replacements: Vec::new(),
+        };
+        let before = records.estimated_memory_bytes();
+        records.defaults_replacements.reserve(64);
+        let added_capacity =
+            records.defaults_replacements.capacity() * std::mem::size_of::<(String, InputRecord)>();
+
+        assert!(
+            records.estimated_memory_bytes() >= before + added_capacity,
+            "reserving replacement record storage must grow the conservative estimate"
         );
     }
 

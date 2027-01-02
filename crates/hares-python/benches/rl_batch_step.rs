@@ -28,6 +28,7 @@ use _hares::bench_api::{
     rl_batch_step_dwelling,
 };
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use hares_core::CheckpointCodec;
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use numpy::{PyArray1, PyArray2, PyArrayMethods};
 use pyo3::prelude::*;
@@ -86,7 +87,10 @@ impl BatchFleet {
                 .bind(py)
                 .borrow()
                 .observation_plan(fields.clone())?;
-            let snapshot = dwelling.bind(py).borrow().snapshot_state(py)?;
+            let snapshot = dwelling
+                .bind(py)
+                .borrow()
+                .snapshot_state_with_codec(py, CheckpointCodec::Postcard)?;
             dwellings.push(dwelling);
             plans.push(Py::new(py, plan)?);
             snapshots.push(snapshot.as_bytes().to_vec());
@@ -116,10 +120,11 @@ impl BatchFleet {
     /// path no matter how many steps the sample runs.
     fn restore(&mut self, py: Python<'_>) {
         for (dwelling, snapshot) in self.dwellings.iter().zip(&self.snapshots) {
+            let state: PyBackedBytes = PyBytes::new(py, snapshot).into();
             dwelling
                 .bind(py)
                 .borrow_mut()
-                .restore_state(snapshot, None)
+                .restore_state(py, state, None)
                 .expect("the initialized snapshot restores");
         }
     }

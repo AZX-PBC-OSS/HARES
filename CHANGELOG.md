@@ -25,6 +25,104 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   thermal tolerance and diagnostics with the full-table validator. `PortSlots`
   fields and serialization, physics outputs, error behavior, validation
   coverage, rollback semantics, and checkpoint schemas are unchanged.
+- Changed (validation-breaking): for a declared `Instant` alignment at any
+  non-`RunPeriod` report frequency, single-process `Fleet.simulate`, fleet
+  shard/fragment producers, and coordinator merge now enforce the same
+  fleet-wide common-window rule: the intersection of all resolved homes' runs
+  in that fleet (or producer slice) must contain at least one whole reference
+  period of the declared offset's calendar. Previously `Fleet.simulate` compared each home only with the first
+  reference home and could accept staggered runs with an empty aggregate while
+  `coverage.weight_ok != 0`; such fleets now fail with
+  `FleetError::HeterogeneousTimeGrid` (Python `ValueError`) attributed to the
+  fleet's first resolved reference home, while a shard producer rejecting a
+  locally invalid slice may name its local reference home. `RunPeriod`,
+  `LocalClock`, implicit alignment, manifest format version 1, and fold/schema
+  shapes are unchanged.
+
+- Added: opt-in framed binary single-dwelling checkpoints and snapshots
+  through the keyword-only `format="json"|"binary"` argument on
+  `Dwelling.save_state`, `Dwelling.snapshot_state`, and
+  `Dwelling.save_checkpoint` (JSON remains the default and preserves the
+  legacy JSON bytes; `"binary"` emits the `HARESDC\0` envelope-1 postcard
+  frame with a trailing CRC-32/ISCSI checksum). `load_state`, `restore_state`,
+  `restore_building_state`, and `load_state_with_runtime` auto-detect both
+  formats, `Dwelling.__reduce__` embeds the binary form while legacy JSON
+  pickles still restore, and the gym environments capture their initial
+  snapshots in binary. Rust exposes `CheckpointCodec`, `SNAPSHOT_MAGIC`,
+  `DwellingCheckpoint::{to_bytes_with_codec, estimated_binary_frame_len,
+  from_bytes_auto, save_with_codec}`, and tempfile-backed atomic checkpoint
+  file saves. Any other `format` value raises `ValueError` before the dwelling
+  is touched; `CHECKPOINT_VERSION` remains 45.
+
+- Changed: checkpoint restore stages the thermal solver's restored state,
+  ground domains, doorway operator, and replacement scratch before an
+  infallible zero-allocation commit, and `restore_building_state` stages the
+  fresh ventilation roster before mutating the dwelling; the full solver
+  clone that thermal restore staging previously made and the duplicate
+  thermal validation are removed. Restored trajectories remain bitwise and
+  atomic, and the doorway validation cost is measured separately in
+  `docs/fleet-performance-measurements.md`.
+
+- Added: balanced contiguous fleet sharding and streaming fragment production
+  through Rust `FleetShardPlan`, `FleetShardSpec`, `Fleet::shard`,
+  `FleetResultSink`, `ArrowIpcFleetSink`, `Fleet::simulate_to_sink`, and
+  `Fleet::simulate_to_fragment`, plus Python `FleetShardPlan`,
+  `FleetShardSpec`, `FleetRunSummary`, `Fleet.shard`, and
+  `Fleet.simulate_to_fragment`; the summary's read-only `memory_usage`
+  property reports its captured final `FleetMemoryUsage`. Each fresh fragment
+  directory contains six canonical uncompressed Arrow IPC tables and a
+  `manifest.json` written last
+  with the version-1 schema digest, row counts, byte lengths, and per-file
+  SHA-256 hashes. Streaming failures and zero-covered-weight behavior are
+  typed through `FleetRunFailures`, `NoCoveredWeightStream`, and `FleetSink`,
+  with matching Python exception mappings and memory-budget integration.
+
+- Added: deterministic coordinator merge through Rust
+  `FleetShardPlan::merge_shards`, `Fleet::merge_shards`, `FleetMergeOptions`,
+  and table-level `FleetMergedResult`, plus the matching Python merge methods
+  and read-only result/table wrappers. Merge validates manifests, paths,
+  coverage, alignment, selection, streaming SHA-256 hashes, Arrow IPC schemas,
+  row coordinates, and completeness before recomputing aggregate,
+  covered-weight, and homes tables in global home order; malformed fragments
+  and coverage failures map to Python `ValueError`. Optional merge budgets
+  cover fold cells, reconstructed rows, final tables, and opt-in failure
+  strings.
+
+- Added: opt-in memory budgeting on streaming batch `Fleet.simulate(...,
+  *, memory_budget_bytes=None, per_dwelling_bytes=None,
+  fixed_reserve_bytes=0)` with the same strict `ValueError` validation, chunk
+  clamping to the admitted home count, pre-chunk/actual-outcome/`fold_cells`
+  (including mid-fold enum label and count-vector widening)/final-`results`
+  refusals, and bitwise parity for fitting budgeted runs. Rust exposes
+  `FleetSimulateOptions`, `Fleet::simulate_with_options`, and
+  `FleetResult::memory_usage()`; Python exposes the read-only on-demand
+  `FleetResult.memory_usage` property with final-result zeroing semantics.
+- Added: opt-in fleet memory budgeting on resident `SteppableFleet`
+  construction (`from_configs(..., *, memory_budget_bytes=None,
+  per_dwelling_bytes=None, fixed_reserve_bytes=0)` and `from_hpxml_batch`
+  matching keywords), Rust `MemoryBudget`, `MemoryComponent`,
+  `FleetMemoryUsage`, `SteppableFleetOptions`, additive
+  `SteppableFleet::{from_configs_with_options,
+  from_parsed_inputs_with_options, try_from_prepared_with_options,
+  memory_usage}` and snapshot/restore `Checkpoint` admission (Python adds its
+  `PyBytes` output copy). Python exposes `SteppableFleet.memory_usage()` and
+  the read-only `FleetMemoryUsage` result. Fitting budgeted runs match
+  unbudgeted runs bitwise; independently constructed snapshots carry equal
+  decoded checkpoints
+  and runtime sidecars, while repeated snapshots of one unchanged live fleet
+  remain byte-identical. `FleetError` gains `MemoryBudgetExceeded` and is
+  now `#[non_exhaustive]`, so downstream exhaustive Rust matches need a
+  wildcard arm. Python budget refusals raise `HaresSimulationError` with
+  `component`, `budget_bytes`, `accounted_bytes`, `attempted_bytes`,
+  `fixed_reserve_bytes`, `home_index`, `bldg_id`, and `homes_admitted`
+  attributes.
+- Added: diagnostic process-memory readings through Python
+  `hares.process_memory_usage() -> ProcessMemory` (read-only `rss_bytes`,
+  `peak_rss_bytes`, and `source`) and Rust `hares_types::process_memory()` /
+  `ProcessMemory`. On Linux the values come from one `/proc/self/status` read
+  with checked KiB-to-bytes conversion; failures yield `None` with a warning
+  and non-Linux reports `source="unavailable"`. The measurement is diagnostic
+  only and never participates in admission, budgeting, or step accounting.
 - Changed: distributed wheels now declare PEP 639 `license = "BSD-3-Clause"`
   and `license-files`, and ship `LICENSE`, `THIRD_PARTY_NOTICES.md`, and
   `THIRD_PARTY_RUST_NOTICES.txt` under `dist-info/licenses/`.

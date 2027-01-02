@@ -88,6 +88,23 @@ impl HvacMultispeedIndex {
             .min()
     }
 
+    /// A conservative estimate of the bytes retained by the family index.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub(super) fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, hash_map_bytes, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, hash_map_bytes(&self.families));
+        for (key, stage_map) in &self.families {
+            bytes = add(bytes, string_bytes(key));
+            bytes = add(bytes, hash_map_bytes(stage_map));
+            for indices in stage_map.values() {
+                bytes = add(bytes, vec_bytes(indices));
+            }
+        }
+        bytes
+    }
+
     /// The rating kinds and stage counts the store carries for an equipment,
     /// sorted and deduplicated.
     pub(super) fn available(&self, equipment_key: &str) -> (Vec<HvacRatingKind>, Vec<usize>) {

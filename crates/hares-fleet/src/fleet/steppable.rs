@@ -11,6 +11,12 @@ use hares_types::{ControlSignal, HaresError, PriceSignal};
 use rayon::ThreadPoolBuilder;
 use rayon::prelude::*;
 
+use crate::memory::{
+    DEFAULT_PER_DWELLING_CHARGE_BYTES, FleetMemoryAccount, FleetMemoryUsage, MemoryBudget,
+    MemoryComponent, SharedInputAccounting, check_admission, max_admitted_homes,
+    projected_recorder_bytes, refuse_memory_budget, results_remediation_detail,
+};
+
 use super::batch::{
     build_dwelling_isolated, build_from_inputs, build_isolated, build_prepared_dwelling_isolated,
 };
@@ -27,6 +33,39 @@ fn next_fleet_id() -> u64 {
     // distinct value, and the atomicity of the operation guarantees that
     // without ordering this counter against any other memory.
     NEXT_FLEET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Options for the resident [`SteppableFleet`] constructors.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct SteppableFleetOptions {
+    /// Dedicated worker pool thread count; `0` builds serially and steps on
+    /// the global Rayon pool.
+    pub n_threads: usize,
+    /// Optional caller-declared accounted-memory ceiling.
+    pub memory_budget: Option<MemoryBudget>,
+}
+
+impl SteppableFleetOptions {
+    /// Default options: zero dedicated threads and no memory budget.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the dedicated worker pool thread count.
+    #[must_use]
+    pub fn with_threads(mut self, n_threads: usize) -> Self {
+        self.n_threads = n_threads;
+        self
+    }
+
+    /// Sets the accounted-memory budget.
+    #[must_use]
+    pub fn with_memory_budget(mut self, budget: MemoryBudget) -> Self {
+        self.memory_budget = Some(budget);
+        self
+    }
 }
 
 /// The weather supplied to one [`SteppableFleet`] step.
@@ -72,6 +111,10 @@ pub struct SteppableFleet {
     /// restore call fails closed with [`FleetError::CorruptedFleet`]. Read-only
     /// diagnostics stay accessible. Set only by [`super::snapshot`].
     pub(super) fatal_restore_error: Option<String>,
+    /// The caller-declared accounted-memory ceiling, when the fleet was
+    /// built or restored under one; `None` keeps the unbudgeted path free of
+    /// refusal and accounting work.
+    pub(super) memory_budget: Option<MemoryBudget>,
 }
 
 impl std::fmt::Debug for SteppableFleet {
@@ -113,9 +156,43 @@ impl SteppableFleet {
     /// Returns partial success as `(fleet, errors)`. If every dwelling fails,
     /// returns `Err`. Mixed physics profiles are rejected with
     /// [`FleetError::HeterogeneousPhysicsProfiles`] before any home builds.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::EmptySteppableFleetConfig`],
+    /// [`FleetError::HeterogeneousPhysicsProfiles`],
+    /// [`FleetError::ThreadPoolBuild`], and
+    /// [`FleetError::AllSteppableDwellingsFailed`] as before; when the
+    /// options carry a [`MemoryBudget`], also
+    /// [`FleetError::MemoryBudgetExceeded`] for pre-I/O admission or a
+    /// budgeted build wave refusal.
     pub fn from_configs(
         configs: Vec<DwellingConfig>,
         n_threads: usize,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
+        Self::from_configs_with_options(
+            configs,
+            SteppableFleetOptions::new().with_threads(n_threads),
+        )
+    }
+
+    /// [`Self::from_configs`] with explicit [`SteppableFleetOptions`].
+    ///
+    /// A budgeted construction admits the roster before any input is opened
+    /// or worker pool built, builds in waves of `max(1, n_threads)` homes,
+    /// and recomputes the deduplicated shared-input, full-run
+    /// `Destination::Memory` recorder, and live-home accounting after every
+    /// home; the first over-budget home in input order drops every built
+    /// dwelling and the dedicated pool and refuses with
+    /// [`FleetError::MemoryBudgetExceeded`]. An unbudgeted construction keeps
+    /// the exact existing build strategy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_configs`].
+    pub fn from_configs_with_options(
+        configs: Vec<DwellingConfig>,
+        options: SteppableFleetOptions,
     ) -> Result<(Self, Vec<DwellingBuildError>)> {
         if configs.is_empty() {
             return Err(FleetError::EmptySteppableFleetConfig);
@@ -128,16 +205,53 @@ impl SteppableFleet {
             )
         }))?;
 
+        if let Some(budget) = options.memory_budget {
+            let shared = SharedInputAccounting::default();
+            admit_roster_before_io(
+                budget,
+                configs.len(),
+                |index| configs[index].settings.bldg_id,
+                &shared,
+            )?;
+        }
+
+        let n_threads = options.n_threads;
         let step_pool = build_step_pool(n_threads)?;
 
         // The construction's shared parses: one parse per unique input
         // across the whole steppable fleet.
         let shared_parses = hares_input::ParsedInputsCache::new();
 
-        Self::assemble_fleet(step_pool, |pool| {
-            Ok(map_homes(&configs, pool, |config| {
-                build_dwelling_isolated(config, &shared_parses)
-            }))
+        Self::assemble_fleet(step_pool, options.memory_budget, |pool| {
+            match options.memory_budget {
+                None => Ok(map_homes(&configs, pool, |config| {
+                    build_dwelling_isolated(config, &shared_parses)
+                })),
+                Some(budget) => {
+                    let wave_size = n_threads.max(1);
+                    let mut outcomes = Vec::with_capacity(configs.len());
+                    let mut accounting = ResidentBuildAccounting::new();
+                    for (wave_index, wave) in configs.chunks(wave_size).enumerate() {
+                        let built = map_homes(wave, pool, |config| {
+                            build_dwelling_isolated(config, &shared_parses)
+                        });
+                        accounting.reconcile_cache(
+                            &shared_parses,
+                            wave_index * wave_size,
+                            wave[0].settings.bldg_id,
+                            budget,
+                        )?;
+                        for (offset, outcome) in built.into_iter().enumerate() {
+                            let index = wave_index * wave_size + offset;
+                            if let Ok(dwelling) = &outcome {
+                                accounting.admit_dwelling(dwelling, index, budget)?;
+                            }
+                            outcomes.push(outcome);
+                        }
+                    }
+                    Ok(outcomes)
+                }
+            }
         })
     }
 
@@ -159,6 +273,26 @@ impl SteppableFleet {
         homes: Vec<PreparedDwelling>,
         n_threads: usize,
     ) -> Result<(Self, Vec<DwellingBuildError>)> {
+        Self::from_parsed_inputs_with_options(
+            homes,
+            SteppableFleetOptions::new().with_threads(n_threads),
+        )
+    }
+
+    /// [`Self::from_parsed_inputs`] with explicit [`SteppableFleetOptions`].
+    ///
+    /// Budgeted admission uses the exact known parsed handles for pre-I/O
+    /// admission, then builds in waves and enforces the shared, recorder, and
+    /// live-home accounting after every home.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::from_parsed_inputs`] plus
+    /// [`FleetError::MemoryBudgetExceeded`] when the budget refuses.
+    pub fn from_parsed_inputs_with_options(
+        homes: Vec<PreparedDwelling>,
+        options: SteppableFleetOptions,
+    ) -> Result<(Self, Vec<DwellingBuildError>)> {
         if homes.is_empty() {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
@@ -170,9 +304,48 @@ impl SteppableFleet {
             )
         }))?;
 
+        if let Some(budget) = options.memory_budget {
+            let mut shared = SharedInputAccounting::default();
+            for home in &homes {
+                shared.add_prepared_inputs(&home.inputs);
+            }
+            admit_roster_before_io(
+                budget,
+                homes.len(),
+                |index| homes[index].settings.bldg_id,
+                &shared,
+            )?;
+        }
+
+        let n_threads = options.n_threads;
         let step_pool = build_step_pool(n_threads)?;
-        Self::assemble_fleet(step_pool, |pool| {
-            Ok(map_homes(&homes, pool, build_prepared_dwelling_isolated))
+        Self::assemble_fleet(step_pool, options.memory_budget, |pool| {
+            match options.memory_budget {
+                None => Ok(map_homes(&homes, pool, build_prepared_dwelling_isolated)),
+                Some(budget) => {
+                    let wave_size = n_threads.max(1);
+                    let mut outcomes = Vec::with_capacity(homes.len());
+                    let mut accounting = ResidentBuildAccounting::new();
+                    accounting.admit_prepared_inputs(
+                        homes.iter().map(|home| &home.inputs),
+                        None,
+                        0,
+                        homes[0].settings.bldg_id,
+                        budget,
+                    )?;
+                    for (wave_index, wave) in homes.chunks(wave_size).enumerate() {
+                        let built = map_homes(wave, pool, build_prepared_dwelling_isolated);
+                        for (offset, outcome) in built.into_iter().enumerate() {
+                            let index = wave_index * wave_size + offset;
+                            if let Ok(dwelling) = &outcome {
+                                accounting.admit_dwelling(dwelling, index, budget)?;
+                            }
+                            outcomes.push(outcome);
+                        }
+                    }
+                    Ok(outcomes)
+                }
+            }
         })
     }
 
@@ -199,12 +372,72 @@ impl SteppableFleet {
         T: Sync,
         F: Fn(&T) -> std::result::Result<PreparedDwelling, HaresError> + Send + Sync,
     {
+        Self::try_from_prepared_with_options(
+            items,
+            SteppableFleetOptions::new().with_threads(n_threads),
+            bldg_id_of,
+            prepare,
+        )
+    }
+
+    /// [`Self::try_from_prepared`] with explicit [`SteppableFleetOptions`].
+    ///
+    /// The prepare-all, profile-homogeneity, then build ordering is
+    /// preserved: a budgeted construction admits the roster before preparing,
+    /// prepares every entry, checks profile homogeneity, then builds in waves
+    /// of `max(1, n_threads)` homes and enforces the shared, recorder, and
+    /// live-home accounting after every home.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::try_from_prepared`] plus
+    /// [`FleetError::MemoryBudgetExceeded`] when the budget refuses.
+    pub fn try_from_prepared_with_options<T, F>(
+        items: &[T],
+        options: SteppableFleetOptions,
+        bldg_id_of: impl Fn(&T) -> i64 + Send + Sync,
+        prepare: F,
+    ) -> Result<(Self, Vec<DwellingBuildError>)>
+    where
+        T: Sync,
+        F: Fn(&T) -> std::result::Result<PreparedDwelling, HaresError> + Send + Sync,
+    {
+        Self::try_from_prepared_with_options_and_shared_cache(
+            items, options, bldg_id_of, prepare, None,
+        )
+    }
+
+    /// [`Self::try_from_prepared_with_options`] with the shared parse cache
+    /// the preparation and build closures use. Budgeted waves sample it so
+    /// inputs retained by failed preparation or construction are admitted.
+    #[doc(hidden)]
+    pub fn try_from_prepared_with_options_and_shared_cache<T, F>(
+        items: &[T],
+        options: SteppableFleetOptions,
+        bldg_id_of: impl Fn(&T) -> i64 + Send + Sync,
+        prepare: F,
+        shared_cache: Option<&hares_input::ParsedInputsCache>,
+    ) -> Result<(Self, Vec<DwellingBuildError>)>
+    where
+        T: Sync,
+        F: Fn(&T) -> std::result::Result<PreparedDwelling, HaresError> + Send + Sync,
+    {
         if items.is_empty() {
             return Err(FleetError::EmptySteppableFleetConfig);
         }
+        if let Some(budget) = options.memory_budget {
+            let shared = SharedInputAccounting::default();
+            admit_roster_before_io(
+                budget,
+                items.len(),
+                |index| bldg_id_of(&items[index]),
+                &shared,
+            )?;
+        }
 
+        let n_threads = options.n_threads;
         let step_pool = build_step_pool(n_threads)?;
-        Self::assemble_fleet(step_pool, |pool| {
+        Self::assemble_fleet(step_pool, options.memory_budget, |pool| {
             let prepared: Vec<(
                 i64,
                 std::result::Result<PreparedDwelling, DwellingBuildError>,
@@ -220,22 +453,61 @@ impl SteppableFleet {
                         .map(|home| (index, *bldg_id, home.settings.sim_config.physics_profile))
                 },
             ))?;
-            Ok(map_homes(
-                &prepared,
-                pool,
-                |(bldg_id, result)| match result {
-                    Ok(home) => build_isolated(*bldg_id, || build_from_inputs(home)),
-                    Err(err) => Err(err.clone()),
-                },
-            ))
+            match options.memory_budget {
+                None => Ok(map_homes(
+                    &prepared,
+                    pool,
+                    |(bldg_id, result)| match result {
+                        Ok(home) => build_isolated(*bldg_id, || build_from_inputs(home)),
+                        Err(err) => Err(err.clone()),
+                    },
+                )),
+                Some(budget) => {
+                    let wave_size = n_threads.max(1);
+                    let mut outcomes = Vec::with_capacity(prepared.len());
+                    let mut accounting = ResidentBuildAccounting::new();
+                    accounting.admit_prepared_inputs(
+                        prepared.iter().filter_map(|(_, outcome)| {
+                            outcome.as_ref().ok().map(|home| &home.inputs)
+                        }),
+                        shared_cache,
+                        0,
+                        prepared[0].0,
+                        budget,
+                    )?;
+                    for (wave_index, wave) in prepared.chunks(wave_size).enumerate() {
+                        let built = map_homes(wave, pool, |(bldg_id, result)| match result {
+                            Ok(home) => build_isolated(*bldg_id, || build_from_inputs(home)),
+                            Err(err) => Err(err.clone()),
+                        });
+                        if let Some(cache) = shared_cache {
+                            accounting.reconcile_cache(
+                                cache,
+                                wave_index * wave_size,
+                                wave[0].0,
+                                budget,
+                            )?;
+                        }
+                        for (offset, outcome) in built.into_iter().enumerate() {
+                            let index = wave_index * wave_size + offset;
+                            if let Ok(dwelling) = &outcome {
+                                accounting.admit_dwelling(dwelling, index, budget)?;
+                            }
+                            outcomes.push(outcome);
+                        }
+                    }
+                    Ok(outcomes)
+                }
+            }
         })
     }
 
-    /// The construction the two constructors share: the panic-hook guard
-    /// while the homes build, the builds partitioned in input order, and the
-    /// timing filter that drops homes off the first home's grid.
+    /// The construction the constructors share: the panic-hook guard while
+    /// the homes build, the builds partitioned in input order, and the timing
+    /// filter that drops homes off the first home's grid.
     fn assemble_fleet(
         step_pool: Option<rayon::ThreadPool>,
+        memory_budget: Option<MemoryBudget>,
         build: impl FnOnce(Option<&rayon::ThreadPool>) -> Result<Vec<BuildOutcome>>,
     ) -> Result<(Self, Vec<DwellingBuildError>)> {
         let _guard = PanicHookGuard::new();
@@ -321,6 +593,7 @@ impl SteppableFleet {
                 total_steps,
                 current_step: 0,
                 fatal_restore_error: None,
+                memory_budget,
             },
             build_errors,
         ))
@@ -955,6 +1228,361 @@ impl SteppableFleet {
     pub fn current_step(&self) -> u64 {
         self.current_step
     }
+
+    /// The fleet's current accounted memory usage beside a fresh diagnostic
+    /// process-memory reading.
+    ///
+    /// The resident fleet reports `live_home_count = homes`, its full-run
+    /// `Destination::Memory` recorder projection in `result_bytes`, zero
+    /// fold and checkpoint bytes outside active codec work, and the
+    /// configured per-dwelling charge, budget, and reserve (the calibrated
+    /// default charge and no budget for an unbudgeted fleet). The
+    /// `process_memory` read happens here on demand and never participates in
+    /// admission.
+    #[must_use]
+    pub fn memory_usage(&self) -> FleetMemoryUsage {
+        self.resident_memory_account(0)
+            .into_usage(self.memory_budget)
+    }
+
+    /// The internal accounted projection with an optional checkpoint
+    /// transient; performs no process-memory read.
+    pub(super) fn resident_memory_account(&self, checkpoint_bytes: u64) -> FleetMemoryAccount {
+        let charge = self
+            .memory_budget
+            .map_or(DEFAULT_PER_DWELLING_CHARGE_BYTES, |budget| {
+                budget.per_dwelling_bytes()
+            });
+        let mut shared = SharedInputAccounting::default();
+        for dwelling in &self.dwellings {
+            shared.add_dwelling(dwelling);
+        }
+        let homes = self.dwellings.len();
+        let live_home_bytes = u64::try_from(homes)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(charge);
+        let mut result_bytes = 0u64;
+        for dwelling in &self.dwellings {
+            match projected_recorder_bytes(dwelling) {
+                Some(home_result) => match result_bytes.checked_add(home_result) {
+                    Some(total) => result_bytes = total,
+                    None => {
+                        result_bytes = u64::MAX;
+                        break;
+                    }
+                },
+                None => {
+                    result_bytes = u64::MAX;
+                    break;
+                }
+            }
+        }
+        FleetMemoryAccount {
+            homes,
+            live_home_count: homes,
+            per_dwelling_charge_bytes: charge,
+            shared_input_bytes: shared.bytes(),
+            live_home_bytes,
+            fold_bytes: 0,
+            result_bytes,
+            checkpoint_bytes,
+            has_unestimated_shared: shared.has_unestimated(),
+        }
+    }
+}
+
+/// Admits a source-based roster before a binding performs shared input setup.
+///
+/// This is the cross-crate seam for Python's batch constructor, whose shared
+/// defaults and generated schedule are prepared before individual homes.
+#[doc(hidden)]
+pub fn admit_roster_before_io_without_shared(
+    budget: MemoryBudget,
+    roster_len: usize,
+    bldg_id_at: impl Fn(usize) -> i64,
+) -> Result<()> {
+    admit_roster_before_io(
+        budget,
+        roster_len,
+        bldg_id_at,
+        &SharedInputAccounting::default(),
+    )
+}
+
+/// Pre-I/O admission: refuse an oversized roster after syntactic validation
+/// and before parsing inputs or building the dedicated pool.
+pub(super) fn admit_roster_before_io(
+    budget: MemoryBudget,
+    roster_len: usize,
+    bldg_id_at: impl Fn(usize) -> i64,
+    shared: &SharedInputAccounting,
+) -> Result<()> {
+    let shared_bytes = shared.bytes();
+    if shared.has_unestimated() {
+        return Err(refuse_memory_budget(
+            budget,
+            MemoryComponent::SharedInputs,
+            0,
+            u64::MAX,
+            None,
+            None,
+            0,
+            "shared input memory cannot be estimated: a shared owner's estimate saturated; \
+             budgeted admission refuses unestimated shared inputs"
+                .to_string(),
+        ));
+    }
+
+    let charge = budget.per_dwelling_bytes();
+    if shared_bytes.saturating_add(budget.fixed_reserve_bytes()) > budget.max_bytes() {
+        return Err(refuse_memory_budget(
+            budget,
+            MemoryComponent::SharedInputs,
+            shared_bytes,
+            shared_bytes.saturating_add(charge),
+            Some(0),
+            Some(bldg_id_at(0)),
+            0,
+            format!(
+                "known shared input estimate of {shared_bytes} B plus the fixed reserve exceeds \
+                 the memory budget before any home is built"
+            ),
+        ));
+    }
+
+    let max_homes_u64 = max_admitted_homes(budget, shared_bytes);
+    let roster_len_u64 = u64::try_from(roster_len).unwrap_or(u64::MAX);
+    if roster_len_u64 <= max_homes_u64 {
+        return Ok(());
+    }
+    let max_homes = usize::try_from(max_homes_u64).unwrap_or(usize::MAX);
+    let index = max_homes;
+    let accounted = shared_bytes.saturating_add(max_homes_u64.saturating_mul(charge));
+    let attempted =
+        shared_bytes.saturating_add(max_homes_u64.saturating_add(1).saturating_mul(charge));
+    Err(refuse_memory_budget(
+        budget,
+        MemoryComponent::LiveHomes,
+        accounted,
+        attempted,
+        Some(index),
+        Some(bldg_id_at(index)),
+        max_homes,
+        format!(
+            "roster of {roster_len} home(s) exceeds the {max_homes_u64} home(s) the budget admits \
+             at {charge} B per home after {shared_bytes} B of known shared inputs"
+        ),
+    ))
+}
+
+/// Incremental resident build-wave accounting: deduplicated shared inputs,
+/// full-run `Destination::Memory` recorder projection, and retained live-home
+/// charge, checked in that order after each successfully built home.
+struct ResidentBuildAccounting {
+    shared: SharedInputAccounting,
+    result_bytes: u64,
+    live_home_count: usize,
+    homes_admitted: usize,
+    cache_cursor: hares_input::ParsedInputsCacheCursor,
+}
+
+impl ResidentBuildAccounting {
+    fn new() -> Self {
+        Self {
+            shared: SharedInputAccounting::default(),
+            result_bytes: 0,
+            live_home_count: 0,
+            homes_admitted: 0,
+            cache_cursor: hares_input::ParsedInputsCacheCursor::default(),
+        }
+    }
+
+    /// Checks the shared component after an increase from `before_bytes`.
+    fn admit_shared_growth(
+        &mut self,
+        before_bytes: u64,
+        index: usize,
+        bldg_id: i64,
+        budget: MemoryBudget,
+        detail: &str,
+    ) -> Result<()> {
+        let live = (self.live_home_count as u64).saturating_mul(budget.per_dwelling_bytes());
+        let accounted_before = before_bytes
+            .saturating_add(live)
+            .saturating_add(self.result_bytes);
+        let attempted = self
+            .shared
+            .bytes()
+            .saturating_add(live)
+            .saturating_add(self.result_bytes);
+        check_admission(
+            budget,
+            MemoryComponent::SharedInputs,
+            accounted_before,
+            attempted,
+            self.shared.has_unestimated(),
+            Some(index),
+            Some(bldg_id),
+            self.homes_admitted,
+            detail.to_string(),
+        )
+    }
+
+    /// Charges every prepared home's resident inputs pointer-deduplicated,
+    /// plus every handle a supplied strong cache retained even when a
+    /// preparation failed or a zone-manifest overlay replaced the HPXML
+    /// handle, before the first dwelling build.
+    fn admit_prepared_inputs<'a>(
+        &mut self,
+        prepared: impl Iterator<Item = &'a ParsedInputs>,
+        cache: Option<&hares_input::ParsedInputsCache>,
+        index: usize,
+        bldg_id: i64,
+        budget: MemoryBudget,
+    ) -> Result<()> {
+        let before = self.shared.bytes();
+        for inputs in prepared {
+            self.shared.add_prepared_inputs(inputs);
+        }
+        if let Some(cache) = cache {
+            let delta = cache.retained_since(&mut self.cache_cursor);
+            self.shared.add_retained_inputs(&delta);
+        }
+        self.admit_shared_growth(
+            before,
+            index,
+            bldg_id,
+            budget,
+            "the prepared inputs already resident before the first build exceed the memory budget",
+        )
+    }
+
+    /// Reconciles the parsed handles the shared cache newly retained during a
+    /// wave, including handles cached by a home whose later manifest or
+    /// blueprint build failed. The publication cursor visits each retained
+    /// handle once, so reconciliation stays linear across failed waves.
+    fn reconcile_cache(
+        &mut self,
+        cache: &hares_input::ParsedInputsCache,
+        index: usize,
+        bldg_id: i64,
+        budget: MemoryBudget,
+    ) -> Result<()> {
+        let delta = cache.retained_since(&mut self.cache_cursor);
+        if delta.is_empty() {
+            return Ok(());
+        }
+        let before = self.shared.bytes();
+        self.shared.add_retained_inputs(&delta);
+        self.admit_shared_growth(
+            before,
+            index,
+            bldg_id,
+            budget,
+            "shared inputs cached by the completed build wave raise the accounted projection \
+             above the memory budget",
+        )
+    }
+
+    fn admit_dwelling(
+        &mut self,
+        dwelling: &Dwelling,
+        index: usize,
+        budget: MemoryBudget,
+    ) -> Result<()> {
+        let charge = budget.per_dwelling_bytes();
+        let before_live = (self.live_home_count as u64).saturating_mul(charge);
+        let before_shared = self.shared.bytes();
+        let before_result = self.result_bytes;
+        let accounted_before = before_shared
+            .saturating_add(before_live)
+            .saturating_add(before_result);
+
+        self.shared.add_dwelling(dwelling);
+        let new_shared = self.shared.bytes();
+        let unestimated_shared = self.shared.has_unestimated();
+        let shared_attempted = new_shared
+            .saturating_add(before_live)
+            .saturating_add(before_result);
+        check_admission(
+            budget,
+            MemoryComponent::SharedInputs,
+            accounted_before,
+            shared_attempted,
+            unestimated_shared,
+            Some(index),
+            Some(dwelling.bldg_id),
+            self.homes_admitted,
+            if unestimated_shared {
+                "a shared input owner's estimate saturated; budgeted admission refuses \
+                 unestimated shared inputs"
+                    .to_string()
+            } else {
+                format!(
+                    "shared inputs after building home {index} raise the accounted projection \
+                     above the memory budget"
+                )
+            },
+        )?;
+
+        let (new_result, unestimated_result) = match projected_recorder_bytes(dwelling) {
+            Some(home_result) => match before_result.checked_add(home_result) {
+                Some(total) => (total, false),
+                None => (u64::MAX, true),
+            },
+            None => (u64::MAX, true),
+        };
+        let result_attempted = new_shared
+            .saturating_add(before_live)
+            .saturating_add(new_result);
+        check_admission(
+            budget,
+            MemoryComponent::Results,
+            accounted_before,
+            if unestimated_result {
+                u64::MAX
+            } else {
+                result_attempted
+            },
+            unestimated_result,
+            Some(index),
+            Some(dwelling.bldg_id),
+            self.homes_admitted,
+            results_remediation_detail(dwelling),
+        )?;
+
+        let new_live_count = self.live_home_count.saturating_add(1);
+        let (new_live_bytes, unestimated_live) = match (new_live_count as u64).checked_mul(charge) {
+            Some(bytes) => (bytes, false),
+            None => (u64::MAX, true),
+        };
+        let live_attempted = new_shared
+            .saturating_add(new_live_bytes)
+            .saturating_add(new_result);
+        check_admission(
+            budget,
+            MemoryComponent::LiveHomes,
+            accounted_before,
+            if unestimated_live {
+                u64::MAX
+            } else {
+                live_attempted
+            },
+            unestimated_live,
+            Some(index),
+            Some(dwelling.bldg_id),
+            self.homes_admitted,
+            format!(
+                "retaining home {index} at the {charge} B per-dwelling charge exceeds the \
+                 memory budget"
+            ),
+        )?;
+
+        self.result_bytes = new_result;
+        self.live_home_count = new_live_count;
+        self.homes_admitted = self.homes_admitted.saturating_add(1);
+        Ok(())
+    }
 }
 
 /// One home's build outcome, the fleet constructors' shared partition unit.
@@ -965,8 +1593,12 @@ fn build_step_pool(n_threads: usize) -> Result<Option<rayon::ThreadPool>> {
     if n_threads == 0 {
         return Ok(None);
     }
-    ThreadPoolBuilder::new()
-        .num_threads(n_threads)
+    let builder = ThreadPoolBuilder::new().num_threads(n_threads);
+    #[cfg(test)]
+    let builder = builder
+        .start_handler(|_| adjust_dedicated_pool_worker_count(1))
+        .exit_handler(|_| adjust_dedicated_pool_worker_count(-1));
+    builder
         .build()
         .map(Some)
         .map_err(|err| FleetError::ThreadPoolBuild(err.to_string()))
@@ -1000,6 +1632,48 @@ pub(super) fn invalid_grid_voltage(index: usize, voltage_pu: f64) -> FleetError 
             "{voltage_pu} pu is not an accepted grid voltage override: pass exactly 0.0 for an \
              outage or a finite per-unit value in the band the engine accepts"
         ),
+    }
+}
+
+/// Dedicated-pool workers currently alive in the test process. The lifecycle
+/// handlers let resource tests wait on actual worker exit rather than sampling
+/// `/proc` while Rayon starts or stops threads asynchronously.
+#[cfg(test)]
+static DEDICATED_POOL_WORKER_COUNT: std::sync::Mutex<usize> = std::sync::Mutex::new(0);
+#[cfg(test)]
+static DEDICATED_POOL_WORKER_CHANGED: std::sync::Condvar = std::sync::Condvar::new();
+
+#[cfg(test)]
+fn adjust_dedicated_pool_worker_count(delta: isize) {
+    let mut count = DEDICATED_POOL_WORKER_COUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if delta > 0 {
+        *count += 1;
+    } else {
+        *count -= 1;
+    }
+    DEDICATED_POOL_WORKER_CHANGED.notify_all();
+}
+
+/// Waits until every dedicated pool worker has exited, with a bounded failure
+/// instead of a timing-based assertion.
+#[cfg(test)]
+pub(super) fn wait_for_dedicated_pool_workers(expected: usize) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut count = DEDICATED_POOL_WORKER_COUNT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    while *count != expected {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "dedicated pool worker count did not reach {expected} within 5s; current={count}"
+        );
+        let (next, _) = DEDICATED_POOL_WORKER_CHANGED
+            .wait_timeout(count, remaining)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        count = next;
     }
 }
 

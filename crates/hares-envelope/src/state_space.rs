@@ -829,6 +829,35 @@ impl WoodburyScratch {
         }
     }
 
+    /// Stages the rehydration [`Self::ensure_restore_capacities`] would
+    /// perform, or `None` when the live scratch already holds the capacities,
+    /// so a restore commit rehydrates a cloned solver's scratch without
+    /// allocating.
+    pub(crate) fn restore_replacement_if_needed(&self) -> Option<Self> {
+        let capacity = self.max_couplings;
+        let needs_rehydration = self.state_indices.capacity() < capacity
+            || self.input_cols.capacity() < capacity
+            || self.conductances.capacity() < capacity
+            || self.driving_temps.capacity() < capacity
+            || self.committed_q.len() < capacity;
+        if !needs_rehydration {
+            return None;
+        }
+        let mut replacement = self.clone();
+        replacement.ensure_restore_capacities();
+        replacement.invalidate_factorization();
+        Some(replacement)
+    }
+
+    /// A full-capacity scratch for a staged restore factorization, seeded from
+    /// this scratch's generation so cache keys stay distinct from pre-restore
+    /// factorizations.
+    pub(crate) fn fresh_for_restore(&self) -> Self {
+        let mut fresh = Self::new(self.state_dim, self.max_couplings);
+        fresh.coupling_generation = self.coupling_generation;
+        fresh
+    }
+
     /// Allocates scratch for `state_dim` states and at most `max_couplings`
     /// active column couplings. Every hot-path operation reuses these buffers.
     #[must_use]

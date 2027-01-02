@@ -167,6 +167,18 @@ impl ForcingTable {
         self.rows.len() * std::mem::size_of::<ForcingRow>()
     }
 
+    /// A conservative estimate of every byte this table retains: its struct
+    /// and the rows' allocated capacity. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, mul};
+        add(
+            std::mem::size_of::<Self>(),
+            mul(self.rows.capacity(), std::mem::size_of::<ForcingRow>()),
+        )
+    }
+
     /// The number of rows (one per step index of the horizon).
     #[must_use]
     pub fn len(&self) -> usize {
@@ -438,6 +450,44 @@ impl LazyForcingBlocks {
         FORCING_BLOCK_CAPACITY * FORCING_BLOCK_ROWS
     }
 
+    /// A conservative estimate of every byte this lazy grid retains: its
+    /// struct, the shared resampled weather it pins, its metadata, and its
+    /// maximum retained block rows. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, mul, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, self.spec.weather.estimated_memory_bytes());
+        bytes = add(bytes, self.spec.weather_meta.estimated_heap_bytes());
+        bytes = add(bytes, vec_bytes(&self.spec.feb29_midnights));
+        bytes = add(bytes, self.spec.addressing.estimated_heap_bytes());
+        bytes = add(
+            bytes,
+            mul(self.max_retained_rows(), std::mem::size_of::<ForcingRow>()),
+        );
+        bytes
+    }
+
+    /// The resampled weather this grid pins, for pointer-deduplicated fleet
+    /// accounting.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn weather(&self) -> &Arc<ResampledWeather> {
+        &self.spec.weather
+    }
+
+    /// The lazy forcing grid's own retained bytes without its pinned
+    /// resampled weather, which fleet accounting charges by `Arc` identity.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn estimated_memory_bytes_excluding_weather(&self) -> usize {
+        let full = self.estimated_memory_bytes();
+        if full == usize::MAX {
+            return usize::MAX;
+        }
+        full.saturating_sub(self.spec.weather.estimated_memory_bytes())
+    }
+
     fn block(&self, block_index: usize) -> Result<Arc<Vec<ForcingRow>>, HaresError> {
         let start = block_index * FORCING_BLOCK_ROWS;
         let end = start
@@ -548,6 +598,64 @@ mod tests {
         DataPeriod, FirstHour, PressureSource, StampConvention, WeatherDstDates, WeatherTimeSeries,
         WeatherYear,
     };
+    use chrono::Datelike;
+
+    fn hourly_weather_series(rows: usize, dated: bool) -> WeatherTimeSeries {
+        let stamps = if dated {
+            (0..rows)
+                .map(|index| {
+                    let date = chrono::NaiveDate::from_ymd_opt(2023, 1, 1)
+                        .expect("valid year start")
+                        + chrono::Duration::days((index / 24) as i64);
+                    crate::weather::RecordStamp {
+                        year: date.year(),
+                        month: date.month() as u8,
+                        day: date.day() as u8,
+                        hour: (index % 24 + 1) as u8,
+                        minute: 0,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        WeatherTimeSeries {
+            meta: WeatherMeta {
+                location: "test".to_string(),
+                latitude: 40.0,
+                longitude: -105.0,
+                timezone_offset_h: 0.0,
+                elevation_m: 1600.0,
+                wf_allows_leap_years: true,
+                source_step_secs: 3600,
+                record_label: crate::weather::RecordLabel::IntervalEnd,
+                stamp_convention: StampConvention::Standard,
+                data_period: DataPeriod::complete_year(),
+                has_embedded_location: true,
+                station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
+                pressure_source: PressureSource::Explicit,
+                timezone_source: crate::WeatherTimezoneSource::Explicit,
+            },
+            design_conditions: None,
+            stamps,
+            dry_bulb_c: vec![20.0; rows],
+            dew_point_c: vec![10.0; rows],
+            rel_humidity_pct: vec![50.0; rows],
+            pressure_kpa: vec![101.325; rows],
+            ghi_w_m2: vec![0.0; rows],
+            dni_w_m2: vec![0.0; rows],
+            dhi_w_m2: vec![0.0; rows],
+            wind_speed_m_s: vec![2.0; rows],
+            wind_dir_deg: vec![180.0; rows],
+            opaque_sky_cover: vec![0.0; rows],
+            horizontal_infrared_w_m2: vec![300.0; rows],
+            sky_temp_c: vec![0.0; rows],
+            ground_temp_c: vec![10.0; rows],
+            liquid_precip_m: vec![0.0; rows],
+            surface_albedo: None,
+        }
+    }
 
     /// The row's size is part of the memory contract: `weather_row_idx`
     /// fills the padding hole beside `day_of_year`, so the row is 56 bytes
@@ -570,42 +678,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = DateTime::parse_from_rfc3339("2024-01-01T00:00:00+00:00")
             .expect("a valid RFC 3339 start");
-        let series = WeatherTimeSeries {
-            meta: WeatherMeta {
-                location: "test".to_string(),
-                latitude: 40.0,
-                longitude: -105.0,
-                timezone_offset_h: 0.0,
-                elevation_m: 1600.0,
-                wf_allows_leap_years: true,
-                source_step_secs: 3600,
-                record_label: crate::weather::RecordLabel::IntervalEnd,
-                stamp_convention: StampConvention::Standard,
-                data_period: DataPeriod::complete_year(),
-                has_embedded_location: true,
-                station_wmo: None,
-                dst_dates: WeatherDstDates::Absent,
-                pressure_source: PressureSource::Explicit,
-                timezone_source: crate::WeatherTimezoneSource::Explicit,
-            },
-            design_conditions: None,
-            stamps: Vec::new(),
-            dry_bulb_c: vec![20.0; 365 * 24],
-            dew_point_c: vec![10.0; 365 * 24],
-            rel_humidity_pct: vec![50.0; 365 * 24],
-            pressure_kpa: vec![101.325; 365 * 24],
-            ghi_w_m2: vec![0.0; 365 * 24],
-            dni_w_m2: vec![0.0; 365 * 24],
-            dhi_w_m2: vec![0.0; 365 * 24],
-            wind_speed_m_s: vec![2.0; 365 * 24],
-            wind_dir_deg: vec![180.0; 365 * 24],
-            opaque_sky_cover: vec![0.0; 365 * 24],
-            horizontal_infrared_w_m2: vec![300.0; 365 * 24],
-            sky_temp_c: vec![0.0; 365 * 24],
-            ground_temp_c: vec![10.0; 365 * 24],
-            liquid_precip_m: vec![0.0; 365 * 24],
-            surface_albedo: None,
-        };
+        let series = hourly_weather_series(365 * 24, false);
         let weather_meta = series.meta.clone();
         let source = Arc::new(series);
         let addressing = WeatherAddressing::new(&source, WeatherYear::Typical)
@@ -620,7 +693,7 @@ mod tests {
             )
             .expect("the same-step grid resolves"),
         );
-        let lazy = LazyForcingBlocks::new(ForcingGridSpec {
+        let spec = ForcingGridSpec {
             weather,
             weather_meta,
             addressing,
@@ -633,7 +706,14 @@ mod tests {
             mains_t_annual_avg_c: 10.0,
             mains_dt_annual_range_c: 10.0,
             site_pressure_override_kpa: None,
-        });
+        };
+        let base_lazy_estimate = LazyForcingBlocks::new(spec.clone()).estimated_memory_bytes();
+        let mut larger_spec = spec.clone();
+        larger_spec.feb29_midnights.push(start);
+        let larger_lazy_estimate = LazyForcingBlocks::new(larger_spec).estimated_memory_bytes();
+        assert!(base_lazy_estimate > 0);
+        assert!(larger_lazy_estimate > base_lazy_estimate);
+        let lazy = LazyForcingBlocks::new(spec);
         let before = FORCING_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
         let mut cache = ForcingBlockCache::default();
         for step in 0..5u64 {
@@ -731,42 +811,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let start = DateTime::parse_from_rfc3339("2024-01-01T00:00:00+00:00")
             .expect("a valid RFC 3339 start");
-        let series = WeatherTimeSeries {
-            meta: WeatherMeta {
-                location: "test".to_string(),
-                latitude: 40.0,
-                longitude: -105.0,
-                timezone_offset_h: 0.0,
-                elevation_m: 1600.0,
-                wf_allows_leap_years: true,
-                source_step_secs: 3600,
-                record_label: crate::weather::RecordLabel::IntervalEnd,
-                stamp_convention: StampConvention::Standard,
-                data_period: DataPeriod::complete_year(),
-                has_embedded_location: true,
-                station_wmo: None,
-                dst_dates: WeatherDstDates::Absent,
-                pressure_source: PressureSource::Explicit,
-                timezone_source: crate::WeatherTimezoneSource::Explicit,
-            },
-            design_conditions: None,
-            stamps: Vec::new(),
-            dry_bulb_c: vec![20.0; 24],
-            dew_point_c: vec![10.0; 24],
-            rel_humidity_pct: vec![50.0; 24],
-            pressure_kpa: vec![101.325; 24],
-            ghi_w_m2: vec![0.0; 24],
-            dni_w_m2: vec![0.0; 24],
-            dhi_w_m2: vec![0.0; 24],
-            wind_speed_m_s: vec![2.0; 24],
-            wind_dir_deg: vec![180.0; 24],
-            opaque_sky_cover: vec![0.0; 24],
-            horizontal_infrared_w_m2: vec![300.0; 24],
-            sky_temp_c: vec![0.0; 24],
-            ground_temp_c: vec![10.0; 24],
-            liquid_precip_m: vec![0.0; 24],
-            surface_albedo: None,
-        };
+        let series = hourly_weather_series(24, false);
         let weather_meta = series.meta.clone();
         let source = Arc::new(series);
         let addressing = WeatherAddressing::new(&source, WeatherYear::Typical)
@@ -810,5 +855,80 @@ mod tests {
             before,
             "a rejected step builds no block and counts no computation"
         );
+    }
+
+    #[test]
+    fn lazy_forcing_estimator_counts_actual_year_addressing() {
+        let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00+00:00")
+            .expect("a valid RFC 3339 start");
+        let rows = 365 * 24;
+        let series = hourly_weather_series(rows, true);
+        let weather_meta = series.meta.clone();
+        let source = Arc::new(series);
+        let addressing = WeatherAddressing::new(&source, WeatherYear::Typical)
+            .expect("the complete-year metadata addresses");
+        let weather = Arc::new(
+            ResampledWeather::resample(
+                Arc::clone(&source),
+                3600,
+                FirstHour::Hour24,
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect("the same-step grid resolves"),
+        );
+        let spec = ForcingGridSpec {
+            weather,
+            weather_meta,
+            addressing,
+            layout: RecordLayout::new(3600, 3600).expect("a direct layout"),
+            step_secs: 3600,
+            start_time: start,
+            skip_feb29: false,
+            feb29_midnights: Vec::new(),
+            horizon_steps: rows as u64,
+            mains_t_annual_avg_c: 10.0,
+            mains_dt_annual_range_c: 10.0,
+            site_pressure_override_kpa: None,
+        };
+        let typical = LazyForcingBlocks::new(spec.clone()).estimated_memory_bytes();
+        let mut actual_spec = spec;
+        actual_spec.addressing = WeatherAddressing::new(&source, WeatherYear::Actual)
+            .expect("dated records support actual-year addressing");
+        let actual = LazyForcingBlocks::new(actual_spec).estimated_memory_bytes();
+        let minimum_index_payload =
+            rows * (std::mem::size_of::<(chrono::NaiveDate, u32)>() + std::mem::size_of::<usize>());
+
+        assert!(
+            actual >= typical + minimum_index_payload,
+            "actual-year addressing must count its retained record index"
+        );
+    }
+
+    fn forcing_row() -> ForcingRow {
+        ForcingRow {
+            humidity_ratio: 0.008,
+            wet_bulb_c: 8.0,
+            enthalpy_j_kg: 25_000.0,
+            day_of_year: 1,
+            weather_row_idx: 0,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 0.0,
+            mains_temp_c: 10.0,
+            #[cfg(feature = "observe")]
+            raw_day_of_year: 1,
+            #[cfg(feature = "observe")]
+            utc_day_of_year: 1,
+        }
+    }
+
+    #[test]
+    fn forcing_table_estimator_is_positive_and_monotonic() {
+        let empty = ForcingTable::from_rows(Vec::new());
+        let one = ForcingTable::from_rows(vec![forcing_row()]);
+        let two = ForcingTable::from_rows(vec![forcing_row(), forcing_row()]);
+        assert!(empty.estimated_memory_bytes() > 0);
+        assert!(one.estimated_memory_bytes() > empty.estimated_memory_bytes());
+        assert!(two.estimated_memory_bytes() > one.estimated_memory_bytes());
     }
 }

@@ -1,15 +1,18 @@
 //! Checkpoint snapshot and validated, atomic restore of the thermal solver's
 //! mutable state.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use hares_physics::kiva_2d::{FoundationFace, GroundDomainState};
 use hares_types::{EnvironmentState, ZoneId};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Result, ThermalSolverError};
+use super::ground::PreparedGroundRestore;
+use super::input_cache::AirflowCache;
 use super::{ThermalSolver, validate_direct_coupling_site};
-use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON};
+use crate::interzone_mixing::{InterzoneMixingRecord, PivotedLu};
+use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, WoodburyScratch, ZERO_GAIN_EPSILON};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
 /// the dwelling checkpoint's `CHECKPOINT_VERSION`: this version tracks this
@@ -268,6 +271,228 @@ pub struct ThermalSnapshot {
     /// the new field first.
     #[serde(default)]
     pub last_mixing: Vec<MixingSnapshotRecord>,
+}
+
+/// Staged interior-exchange environment capture: the site pressure and
+/// window-zone humidity ratios the dynamic window correlation reads.
+#[derive(Debug)]
+struct PreparedInteriorExchangeEnvironment {
+    pressure_pa: f64,
+    window_humidity: Vec<f64>,
+}
+
+/// The restored persisted thermal fields, owned by the prepared restore so
+/// commit installs them without cloning a live solver.
+#[derive(Debug)]
+struct PreparedSnapshotState {
+    x: Vec<f64>,
+    last_u: Vec<f64>,
+    interior_convection_pre_u: Option<Vec<f64>>,
+    exterior_surface_temps: Vec<f64>,
+    interior_surface_temps: Vec<Vec<f64>>,
+    interior_surface_prev_temps: Vec<Vec<f64>>,
+    last_coupling: Vec<ColumnCoupling>,
+    coupling_buf: Vec<ColumnCoupling>,
+    raw_coupling_buf: Vec<ColumnCoupling>,
+    active_flow_model: Option<usize>,
+    ventilation_balanced: bool,
+    ventilation_direction: hares_physics::duct_model::MechanicalVentilationDirection,
+    sensible_recovery_efficiency: f64,
+    latent_recovery_efficiency: f64,
+    ventilation_flow_m3_s: f64,
+    zone_flow_m3_s: HashMap<ZoneId, f64>,
+    natural_ventilation_open_fraction_override: Option<f64>,
+    ideal_capacity_failure_counts: HashMap<ZoneId, usize>,
+    last_good_capacity_w: HashMap<ZoneId, f64>,
+    non_hvac_zone_input_w: HashMap<ZoneId, f64>,
+    non_port_zone_input_w: Vec<(ZoneId, f64)>,
+    non_port_zone_input_buf: Vec<(ZoneId, f64)>,
+    non_hvac_port_input_w: Vec<f64>,
+    late_non_hvac_port_input_delta: Vec<f64>,
+    prepared_non_hvac_port_sources: Vec<(ZoneId, u64, u64, u64)>,
+    input_phase: ThermalInputPhase,
+    ideal_capacity_degraded_zones: HashSet<ZoneId>,
+    ideal_capacity_degraded_warned_zones: HashSet<ZoneId>,
+    ideal_capacity_warned_zones: HashSet<ZoneId>,
+}
+
+/// The staged doorway mixing state and proved doorway operator.
+#[derive(Debug)]
+struct PreparedDoorwayRestore {
+    last_mixing: Vec<InterzoneMixingRecord>,
+    doorway_mixing_save_buf: Vec<InterzoneMixingRecord>,
+    doorway_sensible_w_buf: Vec<f64>,
+    operator_valid: bool,
+    operator_active: bool,
+    active_operator: Option<PreparedDoorwayOperator>,
+}
+
+#[derive(Debug)]
+struct PreparedDoorwayOperator {
+    doorway_g_buf: Vec<f64>,
+    doorway_k_buf: Vec<f64>,
+    doorway_lu: PivotedLu,
+    woodbury_scratch: Option<WoodburyScratch>,
+}
+
+/// Replacement scratch containers staged by [`ThermalSolver::prepare_restore`].
+/// Fields that the restore resets are always replaced; capacity-only buffers
+/// are staged only when the live solver's capacity would make the old reserve
+/// allocate.
+#[derive(Debug)]
+struct PreparedRestoreScratch {
+    latent_buf: Option<super::ZoneLatentLoads>,
+    resolve_backup_last_coupling: Option<Vec<ColumnCoupling>>,
+    resolve_backup_non_port_zone_input_w: Option<Vec<(ZoneId, f64)>>,
+    resolve_backup_ideal_capacity_degraded_zones: Option<HashSet<ZoneId>>,
+    env_cache_ext_temps_warm_start: Option<Vec<f64>>,
+    env_cache_ext_temps_fixed_point: Option<Vec<f64>>,
+    env_cache_identity_solar_irradiance: Option<Vec<hares_types::SurfaceIrradiance>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    env_cache_ext_surface_diag: Option<Vec<super::config::ExtSurfaceDiag>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    env_cache_window_solar_diag: Option<Vec<super::config::WindowSolarDiag>>,
+    interior_surf_temps_buf: Option<Vec<f64>>,
+    interior_surf_base_buf: Option<Vec<f64>>,
+    interior_surf_prev_buf: Option<Vec<f64>>,
+    infiltration_buf: Option<Vec<super::infiltration::InfiltrationCoupling>>,
+    infiltration_by_zone_buf: Option<Vec<(ZoneId, f64)>>,
+    component_gains_infiltration_by_zone: Option<Vec<(ZoneId, f64)>>,
+    solar_absorbed_buf: Option<Vec<f64>>,
+    lwr_by_zone_buf: Option<Vec<(ZoneId, f64)>>,
+    component_gains_interior_lwr_by_zone: Option<Vec<(ZoneId, f64)>>,
+    #[cfg(feature = "observe")]
+    component_gains_jacket_loss_by_zone: Option<Vec<(ZoneId, f64)>>,
+    lwr_net_flux_buf: Option<Vec<f64>>,
+    lwr_net_flux_prev_buf: Option<Vec<f64>>,
+    lwr_surfaces_buf: Option<Vec<crate::longwave_radiation::InteriorSurface>>,
+    zone_energy_residuals_buf: Option<Vec<(ZoneId, f64, f64)>>,
+    latent_pairs_buf: Option<Vec<(ZoneId, f64)>>,
+    custom_payload_buf: Option<Vec<f64>>,
+    thermal_balance_q_gains: Option<Vec<f64>>,
+    radiant_weights_buf: Option<Vec<f64>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    int_surface_diag_buf: Option<Vec<super::config::IntSurfaceDiag>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    window_solar_diag_buf: Option<Vec<super::config::WindowSolarDiag>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    component_gains_ext_surface_diag: Option<Vec<super::config::ExtSurfaceDiag>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    component_gains_int_surface_diag: Option<Vec<super::config::IntSurfaceDiag>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    component_gains_window_solar_diag: Option<Vec<super::config::WindowSolarDiag>>,
+    solar_irr_slot_buf: Option<HashMap<u32, usize>>,
+    solar_slot_map_keys: Option<Vec<u32>>,
+    resolved_windows: Option<Vec<Option<super::solar::ResolvedSolarWindow>>>,
+    energy_balance_residuals: Option<HashMap<ZoneId, f64>>,
+    zone_air_stored_w: Option<HashMap<ZoneId, f64>>,
+    interior_convection_flux_buf: Option<Vec<f64>>,
+    interior_convection_coupled_responses: Option<Vec<f64>>,
+    interior_convection_r_port_buf: Option<Vec<f64>>,
+    interior_convection_x0_buf: Option<Vec<f64>>,
+    interior_convection_zone_gain: Option<Vec<f64>>,
+    lwr_coupling_buf: Option<Vec<(usize, usize, f64, f64)>>,
+    window_live_delta_ua_buf: Option<Vec<(u32, usize, f64)>>,
+    skin_damping_buf: Option<Vec<(usize, usize, f64, f64)>>,
+    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+    ext_surface_diag_buf: Option<Vec<super::config::ExtSurfaceDiag>>,
+    woodbury_scratch: Option<WoodburyScratch>,
+    lwr_linearised_warned_zones: Option<HashSet<ZoneId>>,
+    ideal_gain_lu: Option<PivotedLu>,
+    airflow_cache: Option<AirflowCache>,
+    doorway_raw_buf: super::CloneScratch<nalgebra::DVector<f64>>,
+    doorway_response_buf: super::CloneScratch<nalgebra::DVector<f64>>,
+    combined_balance_ext: super::CloneScratch<nalgebra::DVector<f64>>,
+    combined_balance_int: super::CloneScratch<nalgebra::DVector<f64>>,
+    combined_balance_aff: super::CloneScratch<nalgebra::DVector<f64>>,
+    combined_balance_tmp: super::CloneScratch<nalgebra::DVector<f64>>,
+    ideal_gain_matrix: super::CloneScratch<Vec<f64>>,
+    ideal_system_matrix: super::CloneScratch<Vec<f64>>,
+    ideal_request_zones: super::CloneScratch<Vec<ZoneId>>,
+    ideal_order: super::CloneScratch<Vec<usize>>,
+    ideal_active_order: super::CloneScratch<Vec<usize>>,
+    ideal_base_temps: super::CloneScratch<Vec<f64>>,
+    ideal_final_temps: super::CloneScratch<Vec<f64>>,
+    ideal_capacities: super::CloneScratch<Vec<f64>>,
+    ideal_neutral_buf: super::CloneScratch<Vec<f64>>,
+    ideal_targets: super::CloneScratch<Vec<f64>>,
+    ideal_heat_bounds: super::CloneScratch<Vec<f64>>,
+    ideal_cool_bounds: super::CloneScratch<Vec<f64>>,
+    ideal_target_kind: super::CloneScratch<Vec<u8>>,
+    ideal_active: super::CloneScratch<Vec<bool>>,
+    ideal_rhs_buf: super::CloneScratch<Vec<f64>>,
+    ideal_single_out_buf: super::CloneScratch<Vec<(ZoneId, f64)>>,
+    ideal_base_state: super::CloneScratch<nalgebra::DVector<f64>>,
+    ideal_raw_buf: super::CloneScratch<nalgebra::DVector<f64>>,
+    ideal_response_buf: super::CloneScratch<nalgebra::DVector<f64>>,
+    ideal_convection_trial_u: super::CloneScratch<nalgebra::DVector<f64>>,
+    interior_convection_base_next: nalgebra::DVector<f64>,
+    interior_convection_base_next_ref: nalgebra::DVector<f64>,
+    interior_convection_trial_u: nalgebra::DVector<f64>,
+    zone_scheduled_flows_buf: super::CloneScratch<Vec<(ZoneId, f64)>>,
+    by_zone_gains_buf: super::CloneScratch<Vec<(ZoneId, super::config::ZoneEnvelopeGains)>>,
+    window_solar_by_zone_buf: super::CloneScratch<Vec<(ZoneId, f64)>>,
+    window_through_glass_by_zone_buf: super::CloneScratch<Vec<(ZoneId, f64)>>,
+}
+
+/// A thermal restore prepared but not yet committed: every validation and
+/// allocation has finished against staged containers, so
+/// [`ThermalSolver::commit_restore`] installs it infallibly with moves, swaps,
+/// and assignments only. Commit it to the same solver that prepared it, without
+/// intervening solver mutation.
+#[must_use = "a prepared restore must be committed"]
+#[derive(Debug)]
+pub struct PreparedThermalRestore {
+    snapshot: PreparedSnapshotState,
+    ground: PreparedGroundRestore,
+    doorway: PreparedDoorwayRestore,
+    scratch: PreparedRestoreScratch,
+    environment: Option<PreparedInteriorExchangeEnvironment>,
+    zone_temperatures_c: Vec<(ZoneId, f64)>,
+}
+
+impl PreparedThermalRestore {
+    /// Zone temperatures represented by the restored thermal state, derived
+    /// once during preparation so the caller can stage the environment.
+    #[must_use]
+    pub fn zone_temperatures_c(&self) -> &[(ZoneId, f64)] {
+        &self.zone_temperatures_c
+    }
+}
+
+/// Stages the capacity rehydration a `Vec::reserve` would perform, leaving the
+/// existing entries intact, or `None` when the live vector already has room.
+fn staged_vec<T: Clone>(live: &Vec<T>, required: usize) -> Option<Vec<T>> {
+    if live.capacity() >= required {
+        return None;
+    }
+    let mut staged = Vec::with_capacity(required.max(live.len()));
+    staged.extend_from_slice(live);
+    Some(staged)
+}
+
+fn staged_map<K: Copy + Eq + std::hash::Hash, V: Copy>(
+    live: &HashMap<K, V>,
+    required: usize,
+) -> Option<HashMap<K, V>> {
+    if live.capacity() >= required {
+        return None;
+    }
+    let mut staged = HashMap::with_capacity(required.max(live.len()));
+    staged.extend(live.iter().map(|(&key, &value)| (key, value)));
+    Some(staged)
+}
+
+fn staged_set<T: Copy + Eq + std::hash::Hash>(
+    live: &HashSet<T>,
+    required: usize,
+) -> Option<HashSet<T>> {
+    if live.capacity() >= required {
+        return None;
+    }
+    let mut staged = HashSet::with_capacity(required.max(live.len()));
+    staged.extend(live.iter().copied());
+    Some(staged)
 }
 
 /// Upper bound on the reference temperatures a restored coupling may carry
@@ -1029,160 +1254,942 @@ impl ThermalSolver {
         snap: &ThermalSnapshot,
         env: &EnvironmentState,
     ) -> Result<()> {
-        self.validate_interior_exchange_environment(env)
-            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
-        self.restore_state(snap)?;
-        self.capture_interior_exchange_environment(env)
-            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+        let prepared = self.prepare_restore_with_environment(snap, env)?;
+        self.commit_restore(prepared);
         Ok(())
     }
 
-    /// Restores the solver's checkpointable state from `snap`.
+    /// Validates and stages a restore without mutating this solver.
     ///
-    /// [`Self::validate_snapshot`] runs before any mutation, so the solver
-    /// is left unchanged when the snapshot is invalid (atomic restore). The
-    /// log-throttling sets and the per-solve degraded flags are cleared:
-    /// they gate repeated log lines and describe the most recent solve, and
-    /// a restored solver has not solved yet, so its first failing solve
-    /// logs at warn level again.
+    /// All validation and allocation happens here: the migrated legacy window
+    /// layout, the validated snapshot fields, the ground-domain states, the
+    /// proved doorway operator, and every replacement scratch container.
+    /// A failure leaves the live solver bitwise unchanged.
     ///
-    /// The non-port environmental zone-column injection, the prepare non-HVAC
-    /// port input vector, the late-arrival delta, and the input phase are all
-    /// restored from the snapshot. A pre-window-column payload is migrated by
-    /// zero-filling those new input slots and shifting later zone coupling
-    /// indices before validation; that migration is one-way into a solver
-    /// with configured window surfaces, so a windowed snapshot offered to a
-    /// windowless solver fails on the input-vector length instead. The
-    /// pressure and zone-humidity inputs of the dynamic window correlation are
-    /// not part of the snapshot and reset to their construction-time values;
-    /// callers that solve ideal capacity before the next prepare restore through
-    /// [`Self::restore_state_with_environment`] instead.
-    pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
+    /// # Errors
+    ///
+    /// The same recovery and snapshot errors [`Self::restore_state`] returns.
+    pub fn prepare_restore(&self, snap: &ThermalSnapshot) -> Result<PreparedThermalRestore> {
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
             snap.latent_recovery_efficiency,
         )?;
         let migrated = self.migrate_legacy_window_inputs(snap);
-        let snap = migrated.as_ref().unwrap_or(snap);
-        self.validate_snapshot(snap)?;
-        // Restore the Kiva domains before mutating any other solver field:
-        // `validate_snapshot` has already validated every domain/state vector
-        // and mapping, and this keeps an unexpected restore error from
-        // leaving a partially restored solver behind.
-        self.ground_system
-            .restore_snapshot_states(&snap.ground_domains)
-            .map_err(invalid)?;
+        let validated = migrated.as_ref().unwrap_or(snap);
+        self.validate_snapshot(validated)?;
+        let zone_temperatures_c = self.zone_temperatures_from_state(&validated.x);
+        let snapshot = self.stage_snapshot_state(validated);
+        let ground = self
+            .ground_system
+            .prepare_restore(&validated.ground_domains);
+        let doorway = self.stage_doorway_restore(validated)?;
+        let scratch = self.stage_restore_scratch(validated);
+        Ok(PreparedThermalRestore {
+            snapshot,
+            ground,
+            doorway,
+            scratch,
+            environment: None,
+            zone_temperatures_c,
+        })
+    }
 
+    /// Validates the interior-exchange environment first and then stages the
+    /// snapshot restore with that environment's pressure and window-zone
+    /// humidity bound into the prepared state.
+    ///
+    /// # Errors
+    ///
+    /// The environment validation error precedes any snapshot error, matching
+    /// [`Self::restore_state_with_environment`].
+    pub fn prepare_restore_with_environment(
+        &self,
+        snap: &ThermalSnapshot,
+        env: &EnvironmentState,
+    ) -> Result<PreparedThermalRestore> {
+        let environment = self.stage_interior_exchange_environment(env)?;
+        let mut prepared = self.prepare_restore(snap)?;
+        prepared.environment = environment;
+        Ok(prepared)
+    }
+
+    /// Binds a validated environment capture into a restore prepared before
+    /// the environment was built (the two-phase checkpoint restore), leaving
+    /// the live solver untouched on error.
+    ///
+    /// # Errors
+    ///
+    /// [`ThermalSolverError::Configuration`] when `env` lacks a configured
+    /// window zone, carries non-positive pressure, or has a negative or
+    /// non-finite window-zone humidity ratio.
+    pub fn attach_restore_environment(
+        &self,
+        mut prepared: PreparedThermalRestore,
+        env: &EnvironmentState,
+    ) -> Result<PreparedThermalRestore> {
+        prepared.environment = self.stage_interior_exchange_environment(env)?;
+        Ok(prepared)
+    }
+
+    fn stage_interior_exchange_environment(
+        &self,
+        env: &EnvironmentState,
+    ) -> Result<Option<PreparedInteriorExchangeEnvironment>> {
+        self.validate_interior_exchange_environment(env)
+            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+        if self.config.interior_exchange.window_surfaces.is_empty() {
+            return Ok(None);
+        }
+        let pressure_pa = env.weather.pressure_pa();
+        let mut window_humidity =
+            Vec::with_capacity(self.config.interior_exchange.window_surfaces.len());
+        for window in &self.config.interior_exchange.window_surfaces {
+            let zone = env
+                .zones
+                .iter()
+                .find(|zone| zone.id == window.zone_id)
+                .ok_or_else(|| {
+                    ThermalSolverError::Configuration(
+                        hares_types::HaresError::Envelope(format!(
+                            "window interior convection zone {:?} is missing from the environment",
+                            window.zone_id
+                        ))
+                        .to_string(),
+                    )
+                })?;
+            window_humidity.push(zone.humidity_ratio);
+        }
+        Ok(Some(PreparedInteriorExchangeEnvironment {
+            pressure_pa,
+            window_humidity,
+        }))
+    }
+
+    fn stage_snapshot_state(&self, snap: &ThermalSnapshot) -> PreparedSnapshotState {
+        let zone_count = self.zone_temps_buf.len();
+        let n_inputs = self.last_u.len();
+        let max_columns = self.max_column_couplings.max(snap.last_coupling.len());
+        let mut last_coupling = Vec::with_capacity(max_columns);
+        last_coupling.extend_from_slice(&snap.last_coupling);
+        let mut coupling_buf = Vec::with_capacity(max_columns);
+        coupling_buf.extend_from_slice(&snap.last_coupling);
+        let raw_coupling_buf = Vec::with_capacity(max_columns);
+        let zone_flow_capacity = self
+            .config
+            .ventilation
+            .zone_flow_m3_s
+            .capacity()
+            .max(snap.zone_ventilation_flow_m3_s.len());
+        let mut zone_flow_m3_s = HashMap::with_capacity(zone_flow_capacity);
+        zone_flow_m3_s.extend(snap.zone_ventilation_flow_m3_s.iter().copied());
+        let map_capacity = |live: usize, entries: usize| live.max(zone_count + 1).max(entries);
+        let mut ideal_capacity_failure_counts = HashMap::with_capacity(map_capacity(
+            self.ideal_capacity_failure_counts.capacity(),
+            snap.ideal_capacity_failure_counts.len(),
+        ));
+        ideal_capacity_failure_counts.extend(snap.ideal_capacity_failure_counts.iter().copied());
+        let mut last_good_capacity_w = HashMap::with_capacity(map_capacity(
+            self.last_good_capacity_w.capacity(),
+            snap.last_good_capacity_w.len(),
+        ));
+        last_good_capacity_w.extend(snap.last_good_capacity_w.iter().copied());
+        let mut non_hvac_zone_input_w = HashMap::with_capacity(map_capacity(
+            self.non_hvac_zone_input_w.capacity(),
+            snap.non_hvac_zone_input_w.len(),
+        ));
+        non_hvac_zone_input_w.extend(snap.non_hvac_zone_input_w.iter().copied());
+        let mut non_port_zone_input_w = Vec::with_capacity(
+            self.non_port_zone_input_w
+                .capacity()
+                .max(zone_count)
+                .max(snap.non_port_zone_input_w.len()),
+        );
+        non_port_zone_input_w.extend_from_slice(&snap.non_port_zone_input_w);
+        let non_port_zone_input_buf =
+            Vec::with_capacity(self.non_port_zone_input_buf.capacity().max(zone_count));
+        let prepared_non_hvac_port_sources =
+            Vec::with_capacity(self.prepared_non_hvac_port_sources.capacity().max(n_inputs));
+        let set_capacity = |live: usize| live.max(zone_count);
+        let interior_convection_pre_u = if !snap.floor_buoyancy_pre_u.is_empty() {
+            Some(snap.floor_buoyancy_pre_u.clone())
+        } else if self.config.has_nonlinear_interior_exchange() {
+            // Legacy payloads with no floor-buoyancy surface stored no
+            // separate background and applied no projection, so `last_u` is
+            // the raw input the unified fold needs before the next prepare.
+            Some(snap.last_u.clone())
+        } else {
+            None
+        };
+        PreparedSnapshotState {
+            x: snap.x.clone(),
+            last_u: snap.last_u.clone(),
+            interior_convection_pre_u,
+            exterior_surface_temps: snap.lwr_t_prev_c.clone(),
+            interior_surface_temps: snap.interior_surface_temps.clone(),
+            interior_surface_prev_temps: snap.interior_surface_prev_temps.clone(),
+            last_coupling,
+            coupling_buf,
+            raw_coupling_buf,
+            active_flow_model: snap.active_flow_model,
+            ventilation_balanced: snap.ventilation_balanced,
+            ventilation_direction: snap.ventilation_direction,
+            sensible_recovery_efficiency: snap.sensible_recovery_efficiency,
+            latent_recovery_efficiency: snap.latent_recovery_efficiency,
+            ventilation_flow_m3_s: snap.ventilation_flow_m3_s,
+            zone_flow_m3_s,
+            natural_ventilation_open_fraction_override: snap
+                .natural_ventilation_open_fraction_override
+                .map(hares_types::canonicalize_signed_zero),
+            ideal_capacity_failure_counts,
+            last_good_capacity_w,
+            non_hvac_zone_input_w,
+            non_port_zone_input_w,
+            non_port_zone_input_buf,
+            non_hvac_port_input_w: snap.non_hvac_port_input_w.clone(),
+            late_non_hvac_port_input_delta: snap.late_non_hvac_port_input_delta.clone(),
+            prepared_non_hvac_port_sources,
+            input_phase: snap.input_phase,
+            ideal_capacity_degraded_zones: HashSet::with_capacity(set_capacity(
+                self.ideal_capacity_degraded_zones.capacity(),
+            )),
+            ideal_capacity_degraded_warned_zones: HashSet::with_capacity(set_capacity(
+                self.ideal_capacity_degraded_warned_zones.capacity(),
+            )),
+            ideal_capacity_warned_zones: HashSet::with_capacity(set_capacity(
+                self.ideal_capacity_warned_zones.capacity(),
+            )),
+        }
+    }
+
+    fn stage_doorway_restore(&self, snap: &ThermalSnapshot) -> Result<PreparedDoorwayRestore> {
+        let mut last_mixing = Vec::with_capacity(self.doorway_connections.len());
+        for connection in &self.doorway_connections {
+            let record = snap
+                .last_mixing
+                .iter()
+                .find(|record| record.connection_id == connection.connection_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "last_mixing is missing configured doorway '{}'",
+                        connection.connection_id
+                    ))
+                })?;
+            last_mixing.push(InterzoneMixingRecord {
+                connection_id: connection.connection_id.clone(),
+                from_zone: connection.zone_a,
+                to_zone: connection.zone_b,
+                open_fraction: record.open_fraction,
+                volume_flow_m3_s: record.volume_flow_m3_s,
+                mass_flow_kg_s: record.mass_flow_kg_s,
+                sensible_conductance_w_k: record.h_mix_w_k,
+            });
+        }
+        let doorway_mixing_save_buf = last_mixing.clone();
+        let mut doorway_sensible_w_buf = Vec::with_capacity(self.doorway_connections.len());
+        for (index, connection) in self.doorway_connections.iter().enumerate() {
+            let h_mix = last_mixing[index].sensible_conductance_w_k;
+            doorway_sensible_w_buf
+                .push(h_mix * (snap.x[connection.state_a] - snap.x[connection.state_b]));
+        }
+        if self.doorway_connections.is_empty() {
+            return Ok(PreparedDoorwayRestore {
+                last_mixing,
+                doorway_mixing_save_buf,
+                doorway_sensible_w_buf,
+                operator_valid: false,
+                operator_active: false,
+                active_operator: None,
+            });
+        }
+        let active = last_mixing
+            .iter()
+            .any(|record| record.sensible_conductance_w_k > 0.0);
+        if !active {
+            return Ok(PreparedDoorwayRestore {
+                last_mixing,
+                doorway_mixing_save_buf,
+                doorway_sensible_w_buf,
+                operator_valid: true,
+                operator_active: false,
+                active_operator: None,
+            });
+        }
+        let n_states = self.model.state_dim();
+        let model = match snap.active_flow_model {
+            Some(index) => &self.config.ventilation.flow_models[index].model,
+            None => &self.model,
+        };
+        let column_coupled = !snap.last_coupling.is_empty();
+        let mut woodbury_scratch = if column_coupled {
+            let mut scratch = self.woodbury_scratch.fresh_for_restore();
+            model
+                .factor_column_couplings(&snap.last_coupling, &mut scratch)
+                .map_err(|err| {
+                    invalid(
+                        hares_types::HaresError::Envelope(format!(
+                            "doorway operator woodbury factorization failed: {err}"
+                        ))
+                        .to_string(),
+                    )
+                })?;
+            Some(scratch)
+        } else {
+            None
+        };
+        let doorway_count = self.doorway_connections.len();
+        let mut doorway_g_buf = vec![0.0_f64; doorway_count.saturating_mul(n_states)];
+        let b_eff = model.b_eff();
+        for (edge, connection) in self.doorway_connections.iter().enumerate() {
+            let mut raw = nalgebra::DVector::zeros(n_states);
+            let mut response = nalgebra::DVector::zeros(n_states);
+            for row in 0..n_states {
+                raw[row] =
+                    b_eff[(row, connection.input_col_a)] - b_eff[(row, connection.input_col_b)];
+            }
+            if let Some(scratch) = woodbury_scratch.as_mut() {
+                model
+                    .column_coupling_response_into(&raw, &mut response, scratch)
+                    .map_err(|err| {
+                        invalid(
+                            hares_types::HaresError::Envelope(format!(
+                                "doorway fixed-operator response failed: {err}"
+                            ))
+                            .to_string(),
+                        )
+                    })?;
+            } else {
+                response.copy_from(&raw);
+            }
+            let offset = edge * n_states;
+            doorway_g_buf[offset..offset + n_states].copy_from_slice(response.as_slice());
+        }
+        let mut doorway_k_buf = vec![0.0_f64; doorway_count.saturating_mul(doorway_count)];
+        for edge in 0..doorway_count {
+            let h_edge = last_mixing[edge].sensible_conductance_w_k;
+            let connection = &self.doorway_connections[edge];
+            for other in 0..doorway_count {
+                let offset = other * n_states;
+                let g = &doorway_g_buf[offset..offset + n_states];
+                let difference = g[connection.state_b] - g[connection.state_a];
+                let identity = if edge == other { 1.0 } else { 0.0 };
+                doorway_k_buf[edge * doorway_count + other] = identity - h_edge * difference;
+            }
+        }
+        let mut doorway_lu = PivotedLu::new(doorway_count);
+        doorway_lu
+            .factor(
+                doorway_count,
+                &doorway_k_buf[..doorway_count * doorway_count],
+            )
+            .map_err(|err| {
+                invalid(
+                    hares_types::HaresError::Envelope(format!(
+                        "doorway coupling factorization: {err}"
+                    ))
+                    .to_string(),
+                )
+            })?;
+        Ok(PreparedDoorwayRestore {
+            last_mixing,
+            doorway_mixing_save_buf,
+            doorway_sensible_w_buf,
+            operator_valid: true,
+            operator_active: true,
+            active_operator: Some(PreparedDoorwayOperator {
+                doorway_g_buf,
+                doorway_k_buf,
+                doorway_lu,
+                woodbury_scratch,
+            }),
+        })
+    }
+
+    fn stage_restore_scratch(&self, snap: &ThermalSnapshot) -> PreparedRestoreScratch {
+        let n_states = self.x.len();
+        let n_inputs = self.last_u.len();
+        let ideal_zone_count = self.zone_solve_indices.len();
+        let ideal_matrix_len = ideal_zone_count.saturating_mul(ideal_zone_count);
+        let max_interior_surfaces = self
+            .config
+            .interior_lwr_zones
+            .iter()
+            .map(|zone| zone.surfaces.len())
+            .max()
+            .unwrap_or(0);
+        let solar_max = self
+            .config
+            .interior_solar_zones
+            .iter()
+            .map(|zone| zone.surfaces.len())
+            .max()
+            .unwrap_or(0);
+        let max_radiant_surfaces = max_interior_surfaces.max(solar_max);
+        let zone_count = self.zone_temps_buf.len();
+        let n_lwr_zones = self.config.interior_lwr_zones.len();
+        let n_ext = self.config.exterior_surfaces.len();
+        let solar_capacity = self.solar_irradiance_capacity;
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        let n_windows = self.config.window_properties.len();
+        let n_convection = self.config.interior_convection_surfaces.len();
+        let has_nonlinear = self.config.has_nonlinear_interior_exchange();
+        let mut zone_ids: Vec<ZoneId> = self.wiring.zone_state_indices.keys().copied().collect();
+        zone_ids.sort_unstable();
+        let airflow_cache = self.airflow_cache.restore_replacement_if_needed(
+            zone_count,
+            snap.zone_ventilation_flow_m3_s.len(),
+            self.config.ventilation.zone_flow_schedule_cols.len(),
+        );
+        PreparedRestoreScratch {
+            latent_buf: staged_vec(&self.latent_buf, zone_count),
+            resolve_backup_last_coupling: staged_vec(
+                &self.resolve_backup.last_coupling,
+                self.max_column_couplings,
+            ),
+            resolve_backup_non_port_zone_input_w: staged_vec(
+                &self.resolve_backup.non_port_zone_input_w,
+                zone_count,
+            ),
+            resolve_backup_ideal_capacity_degraded_zones: staged_set(
+                &self.resolve_backup.ideal_capacity_degraded_zones,
+                zone_count,
+            ),
+            env_cache_ext_temps_warm_start: staged_vec(&self.env_cache.ext_temps_warm_start, n_ext),
+            env_cache_ext_temps_fixed_point: staged_vec(
+                &self.env_cache.ext_temps_fixed_point,
+                n_ext,
+            ),
+            env_cache_identity_solar_irradiance: staged_vec(
+                &self.env_cache.identity.solar_irradiance,
+                solar_capacity,
+            ),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            env_cache_ext_surface_diag: staged_vec(&self.env_cache.ext_surface_diag, n_ext),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            env_cache_window_solar_diag: staged_vec(&self.env_cache.window_solar_diag, n_windows),
+            interior_surf_temps_buf: staged_vec(
+                &self.interior_surf_temps_buf,
+                max_interior_surfaces,
+            ),
+            interior_surf_base_buf: staged_vec(&self.interior_surf_base_buf, max_interior_surfaces),
+            interior_surf_prev_buf: staged_vec(&self.interior_surf_prev_buf, max_interior_surfaces),
+            infiltration_buf: staged_vec(&self.infiltration_buf, zone_count),
+            infiltration_by_zone_buf: staged_vec(&self.infiltration_by_zone_buf, zone_count),
+            component_gains_infiltration_by_zone: staged_vec(
+                &self.component_gains.infiltration_by_zone,
+                zone_count,
+            ),
+            solar_absorbed_buf: staged_vec(&self.solar_absorbed_buf, max_radiant_surfaces),
+            lwr_by_zone_buf: staged_vec(&self.lwr_by_zone_buf, n_lwr_zones),
+            component_gains_interior_lwr_by_zone: staged_vec(
+                &self.component_gains.interior_lwr_by_zone,
+                n_lwr_zones,
+            ),
+            #[cfg(feature = "observe")]
+            component_gains_jacket_loss_by_zone: staged_vec(
+                &self.component_gains.jacket_loss_by_zone,
+                zone_count,
+            ),
+            lwr_net_flux_buf: staged_vec(&self.lwr_net_flux_buf, max_interior_surfaces),
+            lwr_net_flux_prev_buf: staged_vec(&self.lwr_net_flux_prev_buf, max_interior_surfaces),
+            lwr_surfaces_buf: staged_vec(&self.lwr_surfaces_buf, max_interior_surfaces),
+            zone_energy_residuals_buf: staged_vec(
+                &self.zone_energy_residuals_buf,
+                self.zone_energy_balance_specs.len(),
+            ),
+            latent_pairs_buf: staged_vec(&self.latent_pairs_buf, zone_count),
+            custom_payload_buf: staged_vec(&self.custom_payload_buf, zone_count * 5),
+            thermal_balance_q_gains: staged_vec(&self.thermal_balance_q_gains, zone_count.max(1)),
+            radiant_weights_buf: staged_vec(&self.radiant_weights_buf, max_radiant_surfaces),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            int_surface_diag_buf: staged_vec(&self.int_surface_diag_buf, max_interior_surfaces),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            window_solar_diag_buf: staged_vec(&self.window_solar_diag_buf, n_windows),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            component_gains_ext_surface_diag: staged_vec(
+                &self.component_gains.ext_surface_diag,
+                n_ext,
+            ),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            component_gains_int_surface_diag: staged_vec(
+                &self.component_gains.int_surface_diag,
+                max_interior_surfaces,
+            ),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            component_gains_window_solar_diag: staged_vec(
+                &self.component_gains.window_solar_diag,
+                n_windows,
+            ),
+            solar_irr_slot_buf: staged_map(&self.solar_irr_slot_buf, n_ext.max(solar_capacity)),
+            solar_slot_map_keys: staged_vec(&self.solar_slot_map_keys, solar_capacity),
+            resolved_windows: staged_vec(&self.resolved_windows, solar_capacity),
+            energy_balance_residuals: staged_map(&self.energy_balance_residuals, zone_count + 1),
+            zone_air_stored_w: staged_map(&self.zone_air_stored_w, zone_count + 1),
+            interior_convection_flux_buf: staged_vec(
+                &self.interior_convection_flux_buf,
+                n_convection,
+            ),
+            interior_convection_coupled_responses: staged_vec(
+                &self.interior_convection_coupled_responses,
+                n_convection * n_states,
+            ),
+            interior_convection_r_port_buf: staged_vec(
+                &self.interior_convection_r_port_buf,
+                n_convection * n_convection,
+            ),
+            interior_convection_x0_buf: staged_vec(&self.interior_convection_x0_buf, n_convection),
+            interior_convection_zone_gain: if has_nonlinear {
+                staged_vec(&self.interior_convection_zone_gain, n_states)
+            } else {
+                Some(Vec::new())
+            },
+            lwr_coupling_buf: staged_vec(&self.lwr_coupling_buf, n_ext),
+            window_live_delta_ua_buf: (self.window_live_delta_ua_buf.capacity() < n_ext)
+                .then(|| Vec::with_capacity(n_ext)),
+            skin_damping_buf: staged_vec(&self.skin_damping_buf, n_ext),
+            #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+            ext_surface_diag_buf: staged_vec(&self.ext_surface_diag_buf, n_ext),
+            lwr_linearised_warned_zones: staged_set(&self.lwr_linearised_warned_zones, zone_count),
+            woodbury_scratch: self.woodbury_scratch.restore_replacement_if_needed(),
+            ideal_gain_lu: self
+                .ideal_gain_lu
+                .restore_replacement_if_needed(ideal_zone_count),
+            airflow_cache,
+            doorway_raw_buf: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            doorway_response_buf: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            combined_balance_ext: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            combined_balance_int: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            combined_balance_aff: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            combined_balance_tmp: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            ideal_gain_matrix: super::CloneScratch::from(vec![0.0_f64; ideal_matrix_len]),
+            ideal_system_matrix: super::CloneScratch::from(vec![0.0_f64; ideal_matrix_len]),
+            ideal_request_zones: super::CloneScratch::from(Vec::with_capacity(ideal_zone_count)),
+            ideal_order: super::CloneScratch::from(Vec::with_capacity(ideal_zone_count)),
+            ideal_active_order: super::CloneScratch::from(Vec::with_capacity(ideal_zone_count)),
+            ideal_base_temps: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_final_temps: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_capacities: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_neutral_buf: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_targets: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_heat_bounds: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_cool_bounds: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_target_kind: super::CloneScratch::from(vec![0_u8; ideal_zone_count]),
+            ideal_active: super::CloneScratch::from(vec![false; ideal_zone_count]),
+            ideal_rhs_buf: super::CloneScratch::from(vec![0.0_f64; ideal_zone_count]),
+            ideal_single_out_buf: super::CloneScratch::from(Vec::with_capacity(1)),
+            ideal_base_state: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            ideal_raw_buf: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            ideal_response_buf: super::CloneScratch::from(nalgebra::DVector::zeros(n_states)),
+            ideal_convection_trial_u: super::CloneScratch::from(nalgebra::DVector::zeros(
+                if has_nonlinear { n_inputs } else { 0 },
+            )),
+            interior_convection_base_next: nalgebra::DVector::zeros(if has_nonlinear {
+                n_states
+            } else {
+                0
+            }),
+            interior_convection_base_next_ref: nalgebra::DVector::zeros(if has_nonlinear {
+                n_states
+            } else {
+                0
+            }),
+            interior_convection_trial_u: nalgebra::DVector::zeros(if has_nonlinear {
+                n_inputs
+            } else {
+                0
+            }),
+            zone_scheduled_flows_buf: super::CloneScratch::from(Vec::with_capacity(
+                self.config.ventilation.zone_flow_schedule_cols.len(),
+            )),
+            by_zone_gains_buf: super::CloneScratch::from(
+                zone_ids
+                    .iter()
+                    .map(|&zone| (zone, super::config::ZoneEnvelopeGains::default()))
+                    .collect::<Vec<_>>(),
+            ),
+            window_solar_by_zone_buf: super::CloneScratch::from(
+                zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>(),
+            ),
+            window_through_glass_by_zone_buf: super::CloneScratch::from(
+                zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>(),
+            ),
+        }
+    }
+
+    /// Installs a restore prepared by [`Self::prepare_restore`] on this solver.
+    /// Infallible and allocation-free: every fallible check and allocation ran
+    /// during preparation, so this only moves, swaps, copies, and clears.
+    ///
+    /// The interior-exchange pressure and window-zone humidity that dynamic
+    /// window correlations read are installed only when preparation bound an
+    /// environment through [`Self::prepare_restore_with_environment`] or
+    /// [`Self::attach_restore_environment`]; [`Self::prepare_restore`] resets
+    /// them to their construction-time values exactly like
+    /// [`Self::restore_state`].
+    pub fn commit_restore(&mut self, prepared: PreparedThermalRestore) {
+        let PreparedThermalRestore {
+            mut snapshot,
+            ground,
+            mut doorway,
+            scratch,
+            environment,
+            zone_temperatures_c: _,
+        } = prepared;
+        self.ground_system.commit_restore(ground);
         self.invalidate_shared_prefix();
         // The restored x, last_u and exterior warm start are not what the
         // capture evaluated: the next build re-evaluates the environment
         // half fresh.
         self.env_cache_valid = false;
-        // A restored solver recomputes its first airflow solve rather than
-        // trust a capture from the pre-restore run. The ground-temperature
-        // cache is keyed on the weather parameters alone and needs no
-        // invalidation: a restore does not change them, and a later step's
-        // refresh recomputes when they do.
-        self.airflow_cache.invalidate();
         for prep in &mut self.prepared_exterior_surfaces {
             prep.clear_memo();
         }
         self.window_live_delta_ua_buf.clear();
         self.window_diagnostic_residual_w.fill(0.0);
-        self.active_flow_model = snap.active_flow_model;
-        self.x.copy_from_slice(&snap.x);
-        self.last_u.copy_from_slice(&snap.last_u);
-        if !snap.floor_buoyancy_pre_u.is_empty() {
-            self.interior_convection_pre_u
-                .copy_from_slice(&snap.floor_buoyancy_pre_u);
-        } else if self.config.has_nonlinear_interior_exchange() {
-            // Legacy payloads with no floor-buoyancy surface stored no
-            // separate background and applied no projection, so `last_u` is
-            // the raw input the unified fold needs before the next prepare.
-            self.interior_convection_pre_u.copy_from_slice(&snap.last_u);
+        self.active_flow_model = snapshot.active_flow_model;
+        self.x.copy_from_slice(&snapshot.x);
+        self.last_u.copy_from_slice(&snapshot.last_u);
+        if let Some(pre_u) = snapshot.interior_convection_pre_u.take() {
+            self.interior_convection_pre_u.copy_from_slice(&pre_u);
         }
-        self.last_coupling.clone_from(&snap.last_coupling);
+        std::mem::swap(&mut self.last_coupling, &mut snapshot.last_coupling);
         // The interior convection projection aggregates the coupled operator
         // from `coupling_buf`, so a solve before the next prepare must see the
         // restored coupling there; `last_coupling` alone is not enough.
-        self.coupling_buf.clone_from(&snap.last_coupling);
+        std::mem::swap(&mut self.coupling_buf, &mut snapshot.coupling_buf);
+        std::mem::swap(&mut self.raw_coupling_buf, &mut snapshot.raw_coupling_buf);
         self.raw_coupling_buf.clear();
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
-        self.apply_mixing_snapshot(&snap.last_mixing)?;
-        // Restore runs on a clone of the live solver, whose vectors carry
-        // only their live-length capacities; reserve here, outside the timed
-        // step, so the restored solver's first build never allocates.
-        self.ensure_coupling_buffer_capacities();
-        self.invalidate_woodbury_factorization();
-        self.invalidate_doorway_operator();
-        if !self.doorway_connections.is_empty() {
-            self.ensure_doorway_operator()
-                .map_err(|err| invalid(err.to_string()))?;
-        }
-        // Capacity replay and fixed-point memos are valid only for the thermal
-        // state that produced them. The snapshot carries that state, not the
-        // target's pre-restore cache history.
-        self.interior_exchange_state.reset();
+        std::mem::swap(&mut self.last_mixing, &mut doorway.last_mixing);
+        std::mem::swap(
+            &mut self.doorway_mixing_save_buf,
+            &mut doorway.doorway_mixing_save_buf,
+        );
+        std::mem::swap(
+            &mut self.doorway_sensible_w_buf,
+            &mut doorway.doorway_sensible_w_buf,
+        );
         self.exterior_surface_temps
-            .copy_from_slice(&snap.lwr_t_prev_c);
+            .copy_from_slice(&snapshot.exterior_surface_temps);
         for (live, saved) in self
             .interior_surface_temps
             .iter_mut()
-            .zip(&snap.interior_surface_temps)
+            .zip(&snapshot.interior_surface_temps)
         {
             live.copy_from_slice(saved);
         }
         for (live, saved) in self
             .interior_surface_prev_temps
             .iter_mut()
-            .zip(&snap.interior_surface_prev_temps)
+            .zip(&snapshot.interior_surface_prev_temps)
         {
             live.copy_from_slice(saved);
         }
-        self.config.ventilation.balanced = snap.ventilation_balanced;
-        self.config.ventilation.mechanical_direction = snap.ventilation_direction;
-        self.config.ventilation.sensible_recovery_efficiency = snap.sensible_recovery_efficiency;
-        self.config.ventilation.latent_recovery_efficiency = snap.latent_recovery_efficiency;
+        self.config.ventilation.balanced = snapshot.ventilation_balanced;
+        self.config.ventilation.mechanical_direction = snapshot.ventilation_direction;
+        self.config.ventilation.sensible_recovery_efficiency =
+            snapshot.sensible_recovery_efficiency;
+        self.config.ventilation.latent_recovery_efficiency = snapshot.latent_recovery_efficiency;
         self.last_prepared_air_density_kg_m3 = None;
-        self.config.ventilation_flow_m3_s = snap.ventilation_flow_m3_s;
-        self.config.ventilation.zone_flow_m3_s.clear();
-        self.config
-            .ventilation
-            .zone_flow_m3_s
-            .extend(snap.zone_ventilation_flow_m3_s.iter().copied());
-        self.natural_ventilation_open_fraction_override = snap
-            .natural_ventilation_open_fraction_override
-            .map(hares_types::canonicalize_signed_zero);
-        self.ideal_capacity_failure_counts.clear();
-        self.ideal_capacity_failure_counts
-            .extend(snap.ideal_capacity_failure_counts.iter().copied());
-        self.last_good_capacity_w.clear();
-        self.last_good_capacity_w
-            .extend(snap.last_good_capacity_w.iter().copied());
-        self.non_hvac_zone_input_w.clear();
-        self.non_hvac_zone_input_w
-            .extend(snap.non_hvac_zone_input_w.iter().copied());
-        self.non_port_zone_input_w.clear();
-        self.non_port_zone_input_w
-            .extend_from_slice(&snap.non_port_zone_input_w);
-        self.non_port_zone_input_buf.clear();
+        self.config.ventilation_flow_m3_s = snapshot.ventilation_flow_m3_s;
+        std::mem::swap(
+            &mut self.config.ventilation.zone_flow_m3_s,
+            &mut snapshot.zone_flow_m3_s,
+        );
+        self.natural_ventilation_open_fraction_override =
+            snapshot.natural_ventilation_open_fraction_override;
+        std::mem::swap(
+            &mut self.ideal_capacity_failure_counts,
+            &mut snapshot.ideal_capacity_failure_counts,
+        );
+        std::mem::swap(
+            &mut self.last_good_capacity_w,
+            &mut snapshot.last_good_capacity_w,
+        );
+        std::mem::swap(
+            &mut self.non_hvac_zone_input_w,
+            &mut snapshot.non_hvac_zone_input_w,
+        );
+        std::mem::swap(
+            &mut self.non_port_zone_input_w,
+            &mut snapshot.non_port_zone_input_w,
+        );
+        std::mem::swap(
+            &mut self.non_port_zone_input_buf,
+            &mut snapshot.non_port_zone_input_buf,
+        );
         self.non_hvac_port_input_w
-            .copy_from_slice(&snap.non_hvac_port_input_w);
-        self.prepared_non_hvac_port_sources.clear();
+            .copy_from_slice(&snapshot.non_hvac_port_input_w);
+        std::mem::swap(
+            &mut self.prepared_non_hvac_port_sources,
+            &mut snapshot.prepared_non_hvac_port_sources,
+        );
         self.non_hvac_port_input_buf.fill(0.0);
         self.late_non_hvac_port_input_delta
-            .copy_from_slice(&snap.late_non_hvac_port_input_delta);
-        self.input_phase = snap.input_phase;
-        self.ideal_capacity_degraded_zones.clear();
-        self.ideal_capacity_warned_zones.clear();
-        self.ideal_capacity_degraded_warned_zones.clear();
-        // Restore runs on a clone of the live solver, whose vectors carry
-        // only their live-length capacities; reserve here, outside the timed
-        // step, so the restored solver's first build never allocates. Runs
-        // after the roster/config fields are restored so the airflow cache is
-        // sized for the restored per-zone flow count.
-        self.ensure_restore_scratch_capacities();
+            .copy_from_slice(&snapshot.late_non_hvac_port_input_delta);
+        self.input_phase = snapshot.input_phase;
+        std::mem::swap(
+            &mut self.ideal_capacity_degraded_zones,
+            &mut snapshot.ideal_capacity_degraded_zones,
+        );
+        std::mem::swap(
+            &mut self.ideal_capacity_warned_zones,
+            &mut snapshot.ideal_capacity_warned_zones,
+        );
+        std::mem::swap(
+            &mut self.ideal_capacity_degraded_warned_zones,
+            &mut snapshot.ideal_capacity_degraded_warned_zones,
+        );
+        self.invalidate_woodbury_factorization();
+        self.invalidate_doorway_operator();
+        let mut doorway_woodbury_installed = false;
+        if let Some(operator) = doorway.active_operator.take() {
+            self.doorway_g_buf = operator.doorway_g_buf;
+            self.doorway_k_buf = operator.doorway_k_buf;
+            self.doorway_lu = operator.doorway_lu;
+            if let Some(woodbury) = operator.woodbury_scratch {
+                self.woodbury_scratch = woodbury;
+                self.woodbury_factorized_model =
+                    Some(super::ActiveModelToken(self.active_flow_model));
+                doorway_woodbury_installed = true;
+            }
+        }
+        self.doorway_operator_valid = doorway.operator_valid;
+        self.doorway_operator_active = doorway.operator_active;
+        // Capacity replay and fixed-point memos are valid only for the thermal
+        // state that produced them. The snapshot carries that state, not the
+        // target's pre-restore cache history.
+        self.interior_exchange_state.reset();
+        if let Some(environment) = environment {
+            self.interior_exchange_state
+                .restore_window_environment(environment.pressure_pa, &environment.window_humidity);
+        }
+        self.apply_restore_scratch(scratch, doorway_woodbury_installed);
+        self.airflow_cache.invalidate();
+    }
+
+    fn apply_restore_scratch(
+        &mut self,
+        scratch: PreparedRestoreScratch,
+        doorway_woodbury_installed: bool,
+    ) {
+        if let Some(staged) = scratch.latent_buf {
+            self.latent_buf = staged;
+        }
+        if let Some(staged) = scratch.resolve_backup_last_coupling {
+            self.resolve_backup.last_coupling = staged;
+        }
+        if let Some(staged) = scratch.resolve_backup_non_port_zone_input_w {
+            self.resolve_backup.non_port_zone_input_w = staged;
+        }
+        if let Some(staged) = scratch.resolve_backup_ideal_capacity_degraded_zones {
+            self.resolve_backup.ideal_capacity_degraded_zones = staged;
+        }
+        if let Some(staged) = scratch.env_cache_ext_temps_warm_start {
+            self.env_cache.ext_temps_warm_start = staged;
+        }
+        if let Some(staged) = scratch.env_cache_ext_temps_fixed_point {
+            self.env_cache.ext_temps_fixed_point = staged;
+        }
+        if let Some(staged) = scratch.env_cache_identity_solar_irradiance {
+            self.env_cache.identity.solar_irradiance = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.env_cache_ext_surface_diag {
+            self.env_cache.ext_surface_diag = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.env_cache_window_solar_diag {
+            self.env_cache.window_solar_diag = staged;
+        }
+        if let Some(staged) = scratch.interior_surf_temps_buf {
+            self.interior_surf_temps_buf = staged;
+        }
+        if let Some(staged) = scratch.interior_surf_base_buf {
+            self.interior_surf_base_buf = staged;
+        }
+        if let Some(staged) = scratch.interior_surf_prev_buf {
+            self.interior_surf_prev_buf = staged;
+        }
+        if let Some(staged) = scratch.infiltration_buf {
+            self.infiltration_buf = staged;
+        }
+        if let Some(staged) = scratch.infiltration_by_zone_buf {
+            self.infiltration_by_zone_buf = staged;
+        }
+        if let Some(staged) = scratch.component_gains_infiltration_by_zone {
+            self.component_gains.infiltration_by_zone = staged;
+        }
+        if let Some(staged) = scratch.solar_absorbed_buf {
+            self.solar_absorbed_buf = staged;
+        }
+        if let Some(staged) = scratch.lwr_by_zone_buf {
+            self.lwr_by_zone_buf = staged;
+        }
+        if let Some(staged) = scratch.component_gains_interior_lwr_by_zone {
+            self.component_gains.interior_lwr_by_zone = staged;
+        }
+        #[cfg(feature = "observe")]
+        if let Some(staged) = scratch.component_gains_jacket_loss_by_zone {
+            self.component_gains.jacket_loss_by_zone = staged;
+        }
+        if let Some(staged) = scratch.lwr_net_flux_buf {
+            self.lwr_net_flux_buf = staged;
+        }
+        if let Some(staged) = scratch.lwr_net_flux_prev_buf {
+            self.lwr_net_flux_prev_buf = staged;
+        }
+        if let Some(staged) = scratch.lwr_surfaces_buf {
+            self.lwr_surfaces_buf = staged;
+        }
+        if let Some(staged) = scratch.zone_energy_residuals_buf {
+            self.zone_energy_residuals_buf = staged;
+        }
+        if let Some(staged) = scratch.latent_pairs_buf {
+            self.latent_pairs_buf = staged;
+        }
+        if let Some(staged) = scratch.custom_payload_buf {
+            self.custom_payload_buf = staged;
+        }
+        if let Some(staged) = scratch.thermal_balance_q_gains {
+            self.thermal_balance_q_gains = staged;
+        }
+        if let Some(staged) = scratch.radiant_weights_buf {
+            self.radiant_weights_buf = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.int_surface_diag_buf {
+            self.int_surface_diag_buf = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.window_solar_diag_buf {
+            self.window_solar_diag_buf = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.component_gains_ext_surface_diag {
+            self.component_gains.ext_surface_diag = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.component_gains_int_surface_diag {
+            self.component_gains.int_surface_diag = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.component_gains_window_solar_diag {
+            self.component_gains.window_solar_diag = staged;
+        }
+        if let Some(staged) = scratch.solar_irr_slot_buf {
+            self.solar_irr_slot_buf = staged;
+        }
+        if let Some(staged) = scratch.solar_slot_map_keys {
+            self.solar_slot_map_keys = staged;
+        }
+        if let Some(staged) = scratch.resolved_windows {
+            self.resolved_windows = staged;
+        }
+        if let Some(staged) = scratch.energy_balance_residuals {
+            self.energy_balance_residuals = staged;
+        }
+        if let Some(staged) = scratch.zone_air_stored_w {
+            self.zone_air_stored_w = staged;
+        }
+        if let Some(staged) = scratch.interior_convection_flux_buf {
+            self.interior_convection_flux_buf = staged;
+        }
+        if let Some(staged) = scratch.interior_convection_coupled_responses {
+            self.interior_convection_coupled_responses = staged;
+        }
+        if let Some(staged) = scratch.interior_convection_r_port_buf {
+            self.interior_convection_r_port_buf = staged;
+        }
+        if let Some(staged) = scratch.interior_convection_x0_buf {
+            self.interior_convection_x0_buf = staged;
+        }
+        if let Some(staged) = scratch.interior_convection_zone_gain {
+            self.interior_convection_zone_gain = staged;
+        }
+        if let Some(staged) = scratch.lwr_coupling_buf {
+            self.lwr_coupling_buf = staged;
+        }
+        if let Some(staged) = scratch.window_live_delta_ua_buf {
+            self.window_live_delta_ua_buf = staged;
+        }
+        if let Some(staged) = scratch.skin_damping_buf {
+            self.skin_damping_buf = staged;
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if let Some(staged) = scratch.ext_surface_diag_buf {
+            self.ext_surface_diag_buf = staged;
+        }
+        if let Some(staged) = scratch.lwr_linearised_warned_zones {
+            self.lwr_linearised_warned_zones = staged;
+        }
+        if !doorway_woodbury_installed && let Some(staged) = scratch.woodbury_scratch {
+            self.woodbury_scratch = staged;
+        }
+        if let Some(staged) = scratch.ideal_gain_lu {
+            self.ideal_gain_lu = super::CloneScratch::from(staged);
+        }
+        if let Some(staged) = scratch.airflow_cache {
+            self.airflow_cache = staged;
+        }
+        self.doorway_raw_buf = scratch.doorway_raw_buf;
+        self.doorway_response_buf = scratch.doorway_response_buf;
+        self.combined_balance_ext = scratch.combined_balance_ext;
+        self.combined_balance_int = scratch.combined_balance_int;
+        self.combined_balance_aff = scratch.combined_balance_aff;
+        self.combined_balance_tmp = scratch.combined_balance_tmp;
+        self.ideal_gain_matrix = scratch.ideal_gain_matrix;
+        self.ideal_system_matrix = scratch.ideal_system_matrix;
+        self.ideal_request_zones = scratch.ideal_request_zones;
+        self.ideal_order = scratch.ideal_order;
+        self.ideal_active_order = scratch.ideal_active_order;
+        self.ideal_base_temps = scratch.ideal_base_temps;
+        self.ideal_final_temps = scratch.ideal_final_temps;
+        self.ideal_capacities = scratch.ideal_capacities;
+        self.ideal_neutral_buf = scratch.ideal_neutral_buf;
+        self.ideal_targets = scratch.ideal_targets;
+        self.ideal_heat_bounds = scratch.ideal_heat_bounds;
+        self.ideal_cool_bounds = scratch.ideal_cool_bounds;
+        self.ideal_target_kind = scratch.ideal_target_kind;
+        self.ideal_active = scratch.ideal_active;
+        self.ideal_rhs_buf = scratch.ideal_rhs_buf;
+        self.ideal_single_out_buf = scratch.ideal_single_out_buf;
+        self.ideal_base_state = scratch.ideal_base_state;
+        self.ideal_raw_buf = scratch.ideal_raw_buf;
+        self.ideal_response_buf = scratch.ideal_response_buf;
+        self.ideal_convection_trial_u = scratch.ideal_convection_trial_u;
+        self.interior_convection_base_next = scratch.interior_convection_base_next;
+        self.interior_convection_base_next_ref = scratch.interior_convection_base_next_ref;
+        self.interior_convection_trial_u = scratch.interior_convection_trial_u;
+        self.zone_scheduled_flows_buf = scratch.zone_scheduled_flows_buf;
+        self.by_zone_gains_buf = scratch.by_zone_gains_buf;
+        self.window_solar_by_zone_buf = scratch.window_solar_by_zone_buf;
+        self.window_through_glass_by_zone_buf = scratch.window_through_glass_by_zone_buf;
+    }
+
+    /// Restores the solver's checkpointable state from `snap`.
+    ///
+    /// Validation and staging run before any mutation, so the solver is left
+    /// unchanged when the snapshot is invalid (atomic restore). The
+    /// log-throttling sets and the per-solve degraded flags are cleared: they
+    /// gate repeated log lines and describe the most recent solve, and a
+    /// restored solver has not solved yet, so its first failing solve logs at
+    /// warn level again.
+    ///
+    /// The non-port environmental zone-column injection, the prepare non-HVAC
+    /// port input vector, the late-arrival delta, and the input phase are all
+    /// restored from the snapshot. A pre-window-column payload is migrated by
+    /// zero-filling those new input slots and shifting later zone coupling
+    /// indices before validation; that migration is one-way into a solver with
+    /// configured window surfaces, so a windowed snapshot offered to a
+    /// windowless solver fails on the input-vector length instead. The pressure
+    /// and zone-humidity inputs of the dynamic window correlation are not part
+    /// of the snapshot and reset to their construction-time values; callers
+    /// that solve ideal capacity before the next prepare restore through
+    /// [`Self::restore_state_with_environment`] instead.
+    pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
+        let prepared = self.prepare_restore(snap)?;
+        self.commit_restore(prepared);
         Ok(())
     }
 }
@@ -1340,5 +2347,39 @@ mod tests {
             before,
             "the rejected restore leaves the Fast solver unchanged"
         );
+    }
+
+    #[test]
+    fn prepared_restore_stages_without_mutating_and_reports_zone_temperatures() {
+        let source = solver_with_layout(false);
+        let mut snapshot = source.snapshot_state();
+        snapshot.x[0] = 23.5;
+        let mut target = solver_with_layout(false);
+        let before = target.snapshot_state();
+
+        let prepared = target
+            .prepare_restore(&snapshot)
+            .expect("a valid snapshot prepares");
+        assert_eq!(
+            target.snapshot_state(),
+            before,
+            "preparing a restore must not mutate the live solver"
+        );
+        assert_eq!(prepared.zone_temperatures_c(), &[(ZONE, 23.5)]);
+
+        let mut bad = snapshot.clone();
+        bad.x[0] = f64::NAN;
+        let err = target
+            .prepare_restore(&bad)
+            .expect_err("a non-finite state must fail preparation");
+        assert!(err.to_string().contains("non-finite x[0]"), "got: {err}");
+        assert_eq!(
+            target.snapshot_state(),
+            before,
+            "a failed preparation must leave the live solver unchanged"
+        );
+
+        target.commit_restore(prepared);
+        assert_eq!(target.snapshot_state(), snapshot);
     }
 }

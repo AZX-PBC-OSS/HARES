@@ -123,6 +123,18 @@ class TestTypedHandles:
             "the build identity's version is the package version"
         )
 
+    def test_process_memory_handle(self) -> None:
+        memory = hares.process_memory_usage()
+        assert_type(memory, hares.ProcessMemory)
+        assert_type(memory.rss_bytes, int | None)
+        assert_type(memory.peak_rss_bytes, int | None)
+        assert_type(memory.source, str)
+        assert memory.source in {"linux-proc-status", "unavailable"}
+        for field in ("rss_bytes", "peak_rss_bytes", "source"):
+            with pytest.raises(AttributeError):
+                setattr(memory, field, 0)
+        assert repr(memory).startswith("ProcessMemory(")
+
     def test_battery_handle(self) -> None:
         b = hares.Battery(name="b", capacity_j=18000000)
         assert_type(b, hares.Battery)

@@ -28,6 +28,8 @@ use hares_types::panic_hook::{self, PanicHookGuard};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::memory::{MemoryComponent, check_admission};
+
 use super::steppable::SteppableFleet;
 use super::{FleetError, Result};
 
@@ -77,6 +79,10 @@ pub struct FleetSnapshot {
     pub(super) total_steps: u64,
     pub(super) time_res_s: f64,
     pub(super) entries: Vec<SnapshotEntry>,
+    /// Budgeted captures encode directly into the output frame, avoiding a
+    /// second set of payload buffers that their checkpoint admission does
+    /// not charge. Unbudgeted captures retain the existing parallel encoder.
+    direct_encode: bool,
 }
 
 impl std::fmt::Debug for FleetSnapshot {
@@ -159,9 +165,13 @@ impl FleetSnapshot {
         self.to_bytes_on_pool(None)
     }
 
-    /// Serializes payloads in parallel on the supplied pool, preserving
-    /// canonical entry and error order.
+    /// Serializes unbudgeted payloads in parallel on the supplied pool,
+    /// preserving canonical entry and error order. Budgeted captures encode
+    /// directly into the output frame so their admission covers the peak.
     fn to_bytes_on_pool(&self, pool: Option<&rayon::ThreadPool>) -> Result<Vec<u8>> {
+        if self.direct_encode {
+            return self.to_bytes_direct();
+        }
         let encode = || {
             if self.entries.len() <= 1 {
                 self.entries.iter().map(encode_entry).collect::<Vec<_>>()
@@ -206,6 +216,56 @@ impl FleetSnapshot {
         Ok(frame)
     }
 
+    /// Encodes directly into the final frame, so the payload staging and
+    /// output frame never coexist. Budgeted snapshot admission covers the
+    /// captured entries and this frame; Python's binding separately charges
+    /// its owned output copy.
+    pub(super) fn to_bytes_direct(&self) -> Result<Vec<u8>> {
+        let initial_capacity =
+            usize::try_from(estimated_snapshot_frame_bytes(&self.entries)).unwrap_or(usize::MAX);
+        let mut frame = Vec::with_capacity(initial_capacity);
+        frame.extend_from_slice(&MAGIC);
+        frame.extend_from_slice(&ENVELOPE_VERSION.to_le_bytes());
+        frame.extend_from_slice(&0u16.to_le_bytes());
+        frame.extend_from_slice(&CHECKPOINT_VERSION.to_le_bytes());
+        frame.extend_from_slice(&(self.fleet_len as u64).to_le_bytes());
+        frame.extend_from_slice(&self.current_step.to_le_bytes());
+        frame.extend_from_slice(&self.total_steps.to_le_bytes());
+        frame.extend_from_slice(&self.time_res_s.to_bits().to_le_bytes());
+        frame.extend_from_slice(&(self.entries.len() as u32).to_le_bytes());
+        debug_assert!(self.entries.len() <= u32::MAX as usize);
+        for entry in &self.entries {
+            frame.extend_from_slice(&(entry.dwelling_index as u64).to_le_bytes());
+            frame.extend_from_slice(&entry.bldg_id.to_le_bytes());
+            // Patch the actual payload length after encoding this entry.
+            frame.extend_from_slice(&0u64.to_le_bytes());
+        }
+        for (position, entry) in self.entries.iter().enumerate() {
+            let payload_start = frame.len();
+            frame = postcard::to_extend(
+                &FleetDwellingPayloadRef {
+                    checkpoint: &entry.checkpoint,
+                    runtime: &entry.runtime,
+                },
+                frame,
+            )
+            .map_err(|err| FleetError::MalformedSnapshot {
+                message: format!(
+                    "dwelling {} payload encode failed: {err}",
+                    entry.dwelling_index
+                ),
+            })?;
+            let payload_len = frame.len() - payload_start;
+            let length_offset = HEADER_LEN + position * DIRECTORY_ENTRY_LEN + 16;
+            frame[length_offset..length_offset + 8]
+                .copy_from_slice(&(payload_len as u64).to_le_bytes());
+        }
+        let crc = FRAME_CRC.checksum(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        debug_assert!(frame.len() <= initial_capacity);
+        Ok(frame)
+    }
+
     /// Decodes a snapshot from its `HARESFS\0` frame.
     ///
     /// Every context-free wire and payload check runs before the snapshot is
@@ -246,6 +306,7 @@ impl FleetSnapshot {
             total_steps: frame.total_steps,
             time_res_s: f64::from_bits(frame.time_res_bits),
             entries,
+            direct_encode: false,
         })
     }
 
@@ -775,6 +836,59 @@ fn decode_entry(
     })
 }
 
+/// Conservative transient estimate for a snapshot frame: the fixed header
+/// and trailing CRC, one directory entry per selected dwelling, and each
+/// entry's payload capacity (the checkpoint's conservative postcard capacity
+/// beside its runtime sidecar estimate, matching the same capacity `encode_entry`
+/// presizes).
+pub(super) fn estimated_snapshot_frame_bytes(entries: &[SnapshotEntry]) -> u64 {
+    let mut total = (HEADER_LEN + CRC_LEN) as u64;
+    total = total.saturating_add((entries.len() as u64).saturating_mul(DIRECTORY_ENTRY_LEN as u64));
+    for entry in entries {
+        let capacity = entry
+            .checkpoint
+            .postcard_initial_capacity(entry.runtime.postcard_payload_estimate());
+        total = total.saturating_add(u64::try_from(capacity).unwrap_or(u64::MAX));
+    }
+    total
+}
+
+/// Captured checkpoint entries and the directly encoded frame they coexist
+/// with when a budgeted snapshot is serialized.
+pub(super) fn estimated_snapshot_capture_and_frame_bytes(entries: &[SnapshotEntry]) -> u64 {
+    let captured_entries = estimated_snapshot_frame_bytes(entries);
+    let encoded_frame = captured_entries;
+    captured_entries.saturating_add(encoded_frame)
+}
+
+/// Conservative restore staging estimate for a decoded/encoded snapshot
+/// entry set: the frame's geometry and payload capacity plus one
+/// payload-capacity-sized restore staging allowance for the decoded entries
+/// and prepared per-dwelling restore buffers.
+pub(super) fn estimated_snapshot_restore_bytes(entries: &[SnapshotEntry]) -> u64 {
+    let frame = estimated_snapshot_frame_bytes(entries);
+    let mut payload = 0u64;
+    for entry in entries {
+        let capacity = entry
+            .checkpoint
+            .postcard_initial_capacity(entry.runtime.postcard_payload_estimate());
+        payload = payload.saturating_add(u64::try_from(capacity).unwrap_or(u64::MAX));
+    }
+    frame.saturating_add(payload)
+}
+
+/// The known encoded frame's restore staging estimate from its parsed
+/// directory: the 52-byte header, 24-byte directory entries, payload region
+/// (checkpoint + runtime sidecars), trailing CRC, plus one payload-region
+/// staging allowance for decoded entries and prepared restore buffers.
+fn estimated_frame_restore_bytes(frame: &FrameRef<'_>) -> u64 {
+    let payload_bytes = u64::try_from(frame.payload_region.len()).unwrap_or(u64::MAX);
+    let frame_bytes = ((HEADER_LEN + CRC_LEN) as u64)
+        .saturating_add((u64::from(frame.entry_count)).saturating_mul(DIRECTORY_ENTRY_LEN as u64))
+        .saturating_add(payload_bytes);
+    frame_bytes.saturating_add(payload_bytes)
+}
+
 /// A failed Phase-1 prepare: a typed error from the dwelling, or the panic
 /// message a caught unwind produced.
 enum PrepareFailure {
@@ -812,11 +926,90 @@ impl SteppableFleet {
     /// [`FleetError::CorruptedFleet`] when a prior restore poisoned the
     /// fleet, [`FleetError::EmptySnapshotSelection`] or
     /// [`FleetError::DuplicateSnapshotSelection`] for a bad selection,
-    /// [`FleetError::NoSuchHome`] for an out-of-range index, and
+    /// [`FleetError::NoSuchHome`] for an out-of-range index,
     /// [`FleetError::SnapshotFailedDwelling`] or
     /// [`FleetError::SnapshotCapture`] when a selected dwelling cannot be
-    /// snapshotted.
+    /// snapshotted, and [`FleetError::MemoryBudgetExceeded`] with
+    /// [`MemoryComponent::Checkpoint`] when a configured memory budget cannot
+    /// fit the snapshot transient.
     pub fn snapshot(&mut self, indices: Option<&[usize]>) -> Result<FleetSnapshot> {
+        let snapshot = self.capture_snapshot(indices)?;
+        if self.memory_budget.is_some() {
+            let checkpoint = estimated_snapshot_capture_and_frame_bytes(&snapshot.entries);
+            self.admit_checkpoint_bytes(
+                checkpoint,
+                format!(
+                    "snapshot capture and later direct encoding of {} selected dwelling(s) need \
+                     {checkpoint} B of checkpoint transient memory",
+                    snapshot.entries.len()
+                ),
+            )?;
+        }
+        Ok(snapshot)
+    }
+
+    /// Captures a snapshot and serializes it to its `HARESFS\0` frame.
+    ///
+    /// A configured memory budget admits the captured entries and snapshot
+    /// frame estimate before any payload is encoded; an over-budget snapshot
+    /// refuses with
+    /// [`MemoryComponent::Checkpoint`] and changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot`] and [`FleetSnapshot::to_bytes`], plus
+    /// [`FleetError::MemoryBudgetExceeded`] for an over-budget checkpoint
+    /// transient.
+    pub fn snapshot_state(&mut self, indices: Option<&[usize]>) -> Result<Vec<u8>> {
+        let snapshot = self.capture_snapshot(indices)?;
+        if self.memory_budget.is_some() {
+            let checkpoint = estimated_snapshot_capture_and_frame_bytes(&snapshot.entries);
+            self.admit_checkpoint_bytes(
+                checkpoint,
+                format!(
+                    "captured entries plus snapshot frame for {} selected dwelling(s) need \
+                     {checkpoint} B of checkpoint transient memory",
+                    snapshot.entries.len()
+                ),
+            )?;
+        }
+        snapshot.to_bytes_on_pool(self.step_pool.as_ref())
+    }
+
+    /// [`Self::snapshot_state`] for a binding that copies the encoded frame
+    /// into its own bytes object (Python's `PyBytes`): admission covers the
+    /// captured entries and frame plus one additional owned copy before
+    /// encoding, while a
+    /// Rust caller that keeps the returned `Vec<u8>` uses `snapshot_state`
+    /// and pays no copy.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::snapshot_state`].
+    pub fn snapshot_state_with_owned_copy(&mut self, indices: Option<&[usize]>) -> Result<Vec<u8>> {
+        let snapshot = self.capture_snapshot(indices)?;
+        if self.memory_budget.is_some() {
+            let capture_and_frame = estimated_snapshot_capture_and_frame_bytes(&snapshot.entries);
+            // The binding copies the encoded frame into its own bytes object;
+            // the actual frame length never exceeds this conservative estimate.
+            let output_copy = estimated_snapshot_frame_bytes(&snapshot.entries);
+            let checkpoint = capture_and_frame.saturating_add(output_copy);
+            self.admit_checkpoint_bytes(
+                checkpoint,
+                format!(
+                    "captured entries, snapshot frame and owned output copy for {} selected \
+                     dwelling(s) need {checkpoint} B of checkpoint transient memory",
+                    snapshot.entries.len()
+                ),
+            )?;
+        }
+        snapshot.to_bytes_on_pool(self.step_pool.as_ref())
+    }
+
+    /// Captures the selected dwellings' entries without budget admission;
+    /// every public snapshot entry point checks its own transient estimate
+    /// before returning or encoding.
+    fn capture_snapshot(&mut self, indices: Option<&[usize]>) -> Result<FleetSnapshot> {
         self.check_not_poisoned()?;
         let selected = self.canonical_selection(indices)?;
         // `selected` is strictly ascending and Rayon's indexed `collect`
@@ -856,17 +1049,41 @@ impl SteppableFleet {
             total_steps: self.total_steps,
             time_res_s: self.time_res_s,
             entries,
+            direct_encode: self.memory_budget.is_some(),
         })
     }
 
-    /// Captures a snapshot and serializes it to its `HARESFS\0` frame.
-    ///
-    /// # Errors
-    ///
-    /// As [`Self::snapshot`] and [`FleetSnapshot::to_bytes`].
-    pub fn snapshot_state(&mut self, indices: Option<&[usize]>) -> Result<Vec<u8>> {
-        self.snapshot(indices)?
-            .to_bytes_on_pool(self.step_pool.as_ref())
+    /// Admits a checkpoint transient against a configured memory budget
+    /// without reading process memory; `None` budgets skip all accounting.
+    fn admit_checkpoint_bytes(&self, checkpoint_bytes: u64, detail: String) -> Result<()> {
+        let Some(budget) = self.memory_budget else {
+            return Ok(());
+        };
+        let base = self.resident_memory_account(0);
+        let accounted = base.accounted_bytes();
+        let attempted = accounted.saturating_add(checkpoint_bytes);
+        let (component, unestimable, detail) = if base.has_unestimated_shared {
+            (
+                MemoryComponent::SharedInputs,
+                true,
+                "shared input memory cannot be estimated; budgeted checkpoint admission \
+                 refuses unestimated shared inputs"
+                    .to_string(),
+            )
+        } else {
+            (MemoryComponent::Checkpoint, false, detail)
+        };
+        check_admission(
+            budget,
+            component,
+            accounted,
+            attempted,
+            unestimable,
+            None,
+            None,
+            self.dwellings.len(),
+            detail,
+        )
     }
 
     /// Restores a decoded snapshot over the selected dwellings.
@@ -890,6 +1107,17 @@ impl SteppableFleet {
     pub fn restore(&mut self, snapshot: FleetSnapshot, seed: Option<u64>) -> Result<()> {
         self.check_not_poisoned()?;
         snapshot.check_fleet_compat(self)?;
+        if self.memory_budget.is_some() {
+            let checkpoint = estimated_snapshot_restore_bytes(&snapshot.entries);
+            self.admit_checkpoint_bytes(
+                checkpoint,
+                format!(
+                    "snapshot restore staging for {} dwelling(s) needs {checkpoint} B of \
+                     checkpoint transient memory",
+                    snapshot.entries.len()
+                ),
+            )?;
+        }
         let current_step = snapshot.current_step;
         self.apply_restore(snapshot.entries, current_step, seed)
     }
@@ -908,6 +1136,18 @@ impl SteppableFleet {
         self.check_not_poisoned()?;
         let frame = FrameRef::parse(bytes)?;
         frame.check_fleet_compat(self)?;
+        if self.memory_budget.is_some() {
+            let checkpoint = estimated_frame_restore_bytes(&frame);
+            self.admit_checkpoint_bytes(
+                checkpoint,
+                format!(
+                    "snapshot frame restore staging ({} bytes, {} dwelling(s)) needs \
+                     {checkpoint} B of checkpoint transient memory",
+                    bytes.len(),
+                    frame.entry_count
+                ),
+            )?;
+        }
         // A foreign profile is refused by dwelling prepare before nested
         // checkpoint or runtime validation. Matching payloads still fail here
         // as malformed frames; standalone decoding above validates every payload.

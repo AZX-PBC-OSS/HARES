@@ -861,6 +861,41 @@ impl ScheduleTimeSeries {
         self.timestamps.is_empty()
     }
 
+    /// A conservative estimate of the bytes retained by this schedule,
+    /// including its timestamps, column storage, names, index, aggregation
+    /// and lifecycle metadata. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, hash_map_bytes, mul, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(
+            bytes,
+            mul(
+                self.timestamps.capacity(),
+                std::mem::size_of::<DateTime<FixedOffset>>(),
+            ),
+        );
+        bytes = add(bytes, vec_bytes(&self.columns));
+        for column in &self.columns {
+            for values in column.backing_allocations().into_iter().flatten() {
+                bytes = add(bytes, mul(values.capacity(), std::mem::size_of::<f64>()));
+            }
+        }
+        bytes = add(bytes, vec_bytes(&self.column_names));
+        for name in &self.column_names {
+            bytes = add(bytes, string_bytes(name));
+        }
+        bytes = add(bytes, hash_map_bytes(&self.column_index));
+        for key in self.column_index.keys() {
+            bytes = add(bytes, string_bytes(key));
+        }
+        bytes = add(bytes, vec_bytes(&self.column_aggregations));
+        bytes = add(bytes, vec_bytes(&self.column_lifecycle.slots));
+        bytes = add(bytes, vec_bytes(&self.column_lifecycle.free));
+        bytes = add(bytes, vec_bytes(&self.column_lifecycle.reservations));
+        bytes
+    }
+
     /// Whether the rows carry explicit timestamps (a timestamped CSV) rather
     /// than synthetic 365-day annual ones.
     #[must_use]
@@ -3797,5 +3832,68 @@ mod tests {
             }
             assert_eq!(physical_lines, *expected, "case {name}: source {source:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod memory_estimation_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use chrono::{DateTime, FixedOffset};
+
+    use super::{
+        ColumnAggregation, ScheduleColumn, ScheduleColumnLifecycle, ScheduleTimeSeries,
+        ScheduleTimestampOrigin,
+    };
+
+    fn series(rows: usize, columns: usize) -> ScheduleTimeSeries {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps: Vec<DateTime<FixedOffset>> = (0..rows)
+            .map(|i| start + chrono::Duration::minutes(i as i64))
+            .collect();
+        let names: Vec<String> = (0..columns).map(|i| format!("column_{i}")).collect();
+        let column_index = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.clone(), i))
+            .collect::<HashMap<_, _>>();
+        ScheduleTimeSeries {
+            timestamps: Arc::new(timestamps),
+            column_names: names,
+            columns: (0..columns)
+                .map(|_| ScheduleColumn::from_values(vec![0.0; rows]))
+                .collect(),
+            column_index,
+            source_step_secs: 900,
+            column_aggregations: vec![ColumnAggregation::Mean; columns],
+            timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: ScheduleColumnLifecycle::default(),
+        }
+    }
+
+    #[test]
+    fn schedule_estimator_is_positive_and_monotonic() {
+        let empty = series(0, 0);
+        let small = series(4, 1);
+        let large = series(96, 4);
+        assert!(empty.estimated_memory_bytes() > 0);
+        assert!(small.estimated_memory_bytes() > empty.estimated_memory_bytes());
+        assert!(large.estimated_memory_bytes() > small.estimated_memory_bytes());
+    }
+
+    #[test]
+    fn schedule_estimator_counts_both_derived_column_sources() {
+        let mut schedule = series(4, 1);
+        let before = schedule.estimated_memory_bytes();
+        let left = ScheduleColumn::from_values(vec![1.0; 4]);
+        let right = ScheduleColumn::from_values(vec![2.0; 4]);
+        schedule.columns[0] = ScheduleColumn::scaled_sum_div(&left, 1.0, &right, 1.0, 2.0);
+
+        assert!(
+            schedule.estimated_memory_bytes() >= before + 4 * std::mem::size_of::<f64>(),
+            "a two-source derived column must count both retained source vectors"
+        );
     }
 }

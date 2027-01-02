@@ -381,7 +381,126 @@ pub fn parse_zone_manifest_str(text: &str, document: &str) -> Result<ZoneManifes
     Ok(manifest)
 }
 
+fn multispeed_axis_heap_bytes(axis: &ManifestMiniSplitAxis) -> usize {
+    use crate::memory::{add, mul};
+    let Some(stages) = &axis.multispeed_stages else {
+        return 0;
+    };
+    let mut bytes = mul(
+        stages.stage_capacities_w.capacity(),
+        std::mem::size_of::<f64>(),
+    );
+    bytes = add(
+        bytes,
+        mul(stages.stage_eirs.capacity(), std::mem::size_of::<f64>()),
+    );
+    if let Some(curves) = &stages.curves {
+        bytes = add(
+            bytes,
+            mul(
+                curves.stages.capacity(),
+                std::mem::size_of::<hares_equipment::HvacStageCurvesConfig>(),
+            ),
+        );
+    }
+    bytes
+}
+
+fn setpoint_heap_bytes(setpoint: &hares_equipment::HvacSetpointConfig) -> usize {
+    use crate::memory::{add, schedule_source_heap_bytes};
+    let mut bytes = setpoint
+        .heating_setpoint_source
+        .as_ref()
+        .map_or(0, schedule_source_heap_bytes);
+    bytes = add(
+        bytes,
+        setpoint
+            .cooling_setpoint_source
+            .as_ref()
+            .map_or(0, schedule_source_heap_bytes),
+    );
+    bytes
+}
+
 impl ZoneManifest {
+    /// A conservative estimate of the bytes retained by this manifest: its
+    /// vectors, element structs, and owned strings. Arithmetic saturates at
+    /// `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, option_string_bytes, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, vec_bytes(&self.zones));
+        for zone in &self.zones {
+            bytes = add(bytes, std::mem::size_of::<ManifestZone>());
+            bytes = add(bytes, string_bytes(&zone.key.0));
+            bytes = add(bytes, option_string_bytes(&zone.display_name));
+            bytes = add(
+                bytes,
+                option_string_bytes(&zone.ventilation_schedule_column),
+            );
+        }
+        bytes = add(bytes, vec_bytes(&self.partitions));
+        for partition in &self.partitions {
+            bytes = add(bytes, std::mem::size_of::<ManifestPartition>());
+            bytes = add(bytes, option_string_bytes(&partition.id));
+            bytes = add(bytes, string_bytes(&partition.zone_a.0));
+            bytes = add(bytes, string_bytes(&partition.zone_b.0));
+            bytes = add(bytes, option_string_bytes(&partition.construction));
+            bytes = add(bytes, vec_bytes(&partition.material_layers));
+        }
+        bytes = add(bytes, vec_bytes(&self.doorways));
+        for doorway in &self.doorways {
+            bytes = add(bytes, std::mem::size_of::<ManifestDoorway>());
+            bytes = add(bytes, string_bytes(&doorway.connection_id));
+            bytes = add(bytes, string_bytes(&doorway.zone_a.0));
+            bytes = add(bytes, string_bytes(&doorway.zone_b.0));
+            bytes = add(bytes, option_string_bytes(&doorway.schedule_column));
+            bytes = add(bytes, option_string_bytes(&doorway.door_id));
+            if let Some(source) = &doorway.schedule {
+                bytes = add(bytes, crate::memory::schedule_source_heap_bytes(source));
+            }
+        }
+        bytes = add(bytes, vec_bytes(&self.hvac_bindings));
+        for binding in &self.hvac_bindings {
+            bytes = add(bytes, std::mem::size_of::<ManifestHvacBinding>());
+            bytes = add(bytes, string_bytes(&binding.equipment));
+            bytes = add(bytes, string_bytes(&binding.zone_key.0));
+        }
+        bytes = add(bytes, vec_bytes(&self.mini_split_systems));
+        for system in &self.mini_split_systems {
+            bytes = add(bytes, std::mem::size_of::<ManifestMiniSplitSystem>());
+            bytes = add(bytes, string_bytes(&system.equipment));
+            if let Some(hares_equipment::ModePriority::MasterZone { master_head_id }) =
+                &system.outdoor.mode_priority
+            {
+                bytes = add(bytes, string_bytes(master_head_id));
+            }
+            bytes = add(bytes, multispeed_axis_heap_bytes(&system.outdoor.cooling));
+            bytes = add(bytes, multispeed_axis_heap_bytes(&system.outdoor.heating));
+            bytes = add(bytes, vec_bytes(&system.heads));
+            for head in &system.heads {
+                bytes = add(bytes, std::mem::size_of::<ManifestMiniSplitHead>());
+                bytes = add(bytes, string_bytes(&head.head_id));
+                bytes = add(bytes, string_bytes(&head.zone_key.0));
+                bytes = add(bytes, setpoint_heap_bytes(&head.setpoint));
+            }
+        }
+        bytes = add(bytes, vec_bytes(&self.occupancy));
+        for binding in &self.occupancy {
+            bytes = add(bytes, std::mem::size_of::<ManifestOccupancy>());
+            bytes = add(bytes, string_bytes(&binding.zone_key.0));
+            bytes = add(bytes, option_string_bytes(&binding.schedule_column));
+        }
+        bytes = add(bytes, vec_bytes(&self.zone_loads));
+        for load in &self.zone_loads {
+            bytes = add(bytes, std::mem::size_of::<ManifestZoneLoad>());
+            bytes = add(bytes, string_bytes(&load.load));
+            bytes = add(bytes, string_bytes(&load.zone_key.0));
+        }
+        bytes
+    }
+
     /// Validate every structural invariant of the schema that does not need
     /// the parsed building or equipment list.
     pub fn validate(&self) -> Result<(), HaresError> {

@@ -659,3 +659,54 @@ fn validate_snapshot_success_allocates_nothing() {
         "validate_snapshot allocated {allocs} times on the success path; expected 0"
     );
 }
+
+/// Committing a staged restore installs every persisted field, the Kiva ground
+/// state, and the replacement scratch containers with zero heap allocations.
+#[test]
+fn commit_restore_allocates_nothing_for_legacy_and_kiva_solvers() {
+    let (mut kiva_source, mut legacy_source, env, ports) = paired_basement_solvers(false);
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    for solver in [&mut kiva_source, &mut legacy_source] {
+        solver.prepare_inputs(&ports, &env).expect("prepare");
+        solver.integrate(&ports, &env, &mut out).expect("integrate");
+    }
+    let kiva_snapshot = kiva_source.snapshot_state();
+    let legacy_snapshot = legacy_source.snapshot_state();
+    let (mut kiva_target, mut legacy_target, _, _) = paired_basement_solvers(false);
+    assert_ne!(
+        kiva_target.snapshot_state(),
+        kiva_snapshot,
+        "precondition: the target state differs from the source snapshot"
+    );
+
+    let kiva_prepared = kiva_target
+        .prepare_restore(&kiva_snapshot)
+        .expect("kiva restore prepares");
+    let legacy_prepared = legacy_target
+        .prepare_restore(&legacy_snapshot)
+        .expect("legacy restore prepares");
+    assert!(!kiva_prepared.zone_temperatures_c().is_empty());
+
+    let before = thread_allocations().expect("the test installs the counting allocator");
+    kiva_target.commit_restore(kiva_prepared);
+    legacy_target.commit_restore(legacy_prepared);
+    let after = thread_allocations().expect("the test installs the counting allocator");
+    assert_eq!(
+        after - before,
+        0,
+        "commit_restore allocated {} times across Kiva and legacy solvers",
+        after - before
+    );
+    assert_eq!(kiva_target.snapshot_state(), kiva_snapshot);
+    assert_eq!(legacy_target.snapshot_state(), legacy_snapshot);
+    assert_eq!(
+        kiva_target
+            .ground_domain(0)
+            .expect("kiva target domain")
+            .export_state(),
+        kiva_source
+            .ground_domain(0)
+            .expect("kiva source domain")
+            .export_state()
+    );
+}

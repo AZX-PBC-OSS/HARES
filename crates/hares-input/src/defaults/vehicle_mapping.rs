@@ -69,6 +69,22 @@ impl VehicleMapping {
             .find(|e| e.profile_column == profile_column)
     }
 
+    /// A conservative estimate of the bytes retained by this mapping.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, vec_bytes(&self.entries));
+        for entry in &self.entries {
+            bytes = add(bytes, std::mem::size_of::<VehicleMappingEntry>());
+            bytes = add(bytes, string_bytes(&entry.profile_column));
+            bytes = add(bytes, string_bytes(&entry.vehicle_type));
+            bytes = add(bytes, string_bytes(&entry.profile_file));
+        }
+        bytes
+    }
+
     /// Number of mapping entries loaded.
     #[must_use]
     pub fn count(&self) -> usize {

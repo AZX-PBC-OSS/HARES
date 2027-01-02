@@ -116,6 +116,22 @@ impl WaterHeatingDefaults {
             .map(|r| r.description.as_str())
     }
 
+    /// A conservative estimate of the bytes retained by this table.
+    /// Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, string_bytes, vec_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, vec_bytes(&self.rows));
+        for row in &self.rows {
+            bytes = add(bytes, std::mem::size_of::<WaterHeatingDefaultRow>());
+            bytes = add(bytes, string_bytes(&row.description));
+            bytes = add(bytes, string_bytes(&row.name));
+            bytes = add(bytes, string_bytes(&row.units));
+        }
+        bytes
+    }
+
     /// Number of parameter rows loaded.
     #[must_use]
     pub fn row_count(&self) -> usize {

@@ -417,6 +417,29 @@ pub struct DefaultProfiles {
 }
 
 impl DefaultProfiles {
+    /// A conservative estimate of the bytes retained by the profile table
+    /// and its source path. Arithmetic saturates at `usize::MAX`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> usize {
+        use crate::memory::{add, hash_map_bytes, mul, path_bytes, string_bytes};
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes = add(bytes, hash_map_bytes(&self.profiles));
+        for key in self.profiles.keys() {
+            bytes = add(bytes, string_bytes(key));
+        }
+        bytes = add(
+            bytes,
+            mul(
+                self.profiles.len(),
+                std::mem::size_of::<DefaultScheduleProfile>(),
+            ),
+        );
+        if let Some(path) = &self.csv_path {
+            bytes = add(bytes, path_bytes(path));
+        }
+        bytes
+    }
+
     /// The profile named `name`, or an error naming the missing profile and
     /// the file it was expected in.
     pub fn get(&self, name: &str) -> Result<&DefaultScheduleProfile, HaresError> {

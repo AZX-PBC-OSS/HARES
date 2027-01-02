@@ -3,7 +3,7 @@
 //! the source, and reject corrupted tick records without mutation.
 
 use chrono::{DateTime, FixedOffset, TimeZone};
-use hares_core::{Dwelling, DwellingConfig};
+use hares_core::{CheckpointCodec, Dwelling, DwellingCheckpoint, DwellingConfig};
 use hares_input::{
     AnnualClimateSummary, ExternalWeatherConfig, SiteLocation, WeatherInput, WeatherTick,
 };
@@ -132,10 +132,19 @@ fn external_weather_checkpoint_resumes_bitwise_and_requires_a_fresh_tick() {
         Some(last_tick),
         "the checkpoint carries the last committed tick verbatim"
     );
+    let frame = checkpoint
+        .to_bytes_with_codec(CheckpointCodec::Postcard)
+        .expect("encode the external checkpoint binary frame");
+    let decoded = DwellingCheckpoint::from_bytes_auto(&frame)
+        .expect("decode the external checkpoint binary frame");
+    assert_eq!(
+        decoded, checkpoint,
+        "the binary frame round-trips the committed weather tick"
+    );
 
     let mut restored = Dwelling::from_config(config.clone()).expect("build restore target");
     restored
-        .load_checkpoint(checkpoint.clone())
+        .load_checkpoint(decoded.clone())
         .expect("restore the external checkpoint");
     assert_weather_bitwise_equal(
         &continuous.latest_env().weather,
@@ -203,7 +212,7 @@ fn external_weather_checkpoint_resumes_bitwise_and_requires_a_fresh_tick() {
         .step_with_weather(Some(external_tick(start_ts, 0)))
         .expect("segment target step");
     segment
-        .restore_building_state(&checkpoint)
+        .restore_building_state(&decoded)
         .expect("restore building state from an external checkpoint");
     assert!(
         segment

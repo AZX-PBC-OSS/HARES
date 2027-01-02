@@ -1029,3 +1029,13 @@ fn overriding_envelope_materials_updates_lut_and_digest() {
         "overriding Envelope Materials.csv must update the defaults digest"
     );
 }
+
+#[test]
+fn defaults_store_estimator_is_positive_and_grows_with_loaded_tree() {
+    let dir = shipped_defaults_dir();
+    let store = DefaultsStore::load(&dir).expect("shipped defaults load");
+    let empty = DefaultsStore::empty();
+    assert!(empty.estimated_memory_bytes() > 0);
+    assert!(store.estimated_memory_bytes() > empty.estimated_memory_bytes());
+    assert!(store.estimated_memory_bytes() >= store.input_log().len());
+}

@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::{DateTime, Duration, FixedOffset};
 use hares_core::{
-    ActorConfig, ActorRegistry, BatteryLutData, Dwelling, DwellingBlueprint,
+    ActorConfig, ActorRegistry, BatteryLutData, CheckpointCodec, Dwelling, DwellingBlueprint,
     DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, FleetDwellingRuntimeState,
     PremiseZip, RUNTIME_STATE_VERSION,
 };
@@ -22,9 +22,32 @@ use hares_types::{
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyList, PyType};
+use pyo3::pybacked::PyBackedBytes;
+use pyo3::types::{PyAny, PyBool, PyBytes, PyDict, PyList, PyString, PyType};
 use rand::SeedableRng;
 use std::sync::MutexGuard;
+
+/// Extracts the Python checkpoint `format` keyword as a string, rejecting
+/// non-strings (including `bool` and `None`) with `ValueError` before the
+/// dwelling lock is acquired.
+fn parse_snapshot_format<'a, 'py>(obj: &'a Bound<'py, PyAny>) -> PyResult<&'a str> {
+    if !obj.is_instance_of::<PyString>() {
+        return Err(PyValueError::new_err(
+            "format must be 'json' or 'binary' (a string)",
+        ));
+    }
+    obj.extract()
+}
+
+fn snapshot_codec(format: &str) -> PyResult<CheckpointCodec> {
+    match format {
+        "json" => Ok(CheckpointCodec::Json),
+        "binary" => Ok(CheckpointCodec::Postcard),
+        other => Err(PyValueError::new_err(format!(
+            "format must be 'json' or 'binary', got {other:?}"
+        ))),
+    }
+}
 
 // The exceptions register under the extension module's importable path, so
 // an exception pickled in one process unpickles in another: the parent
@@ -1099,6 +1122,44 @@ pub struct PyDwelling {
     /// failed-row `info["error_msg"]` matches the native batch paths even when
     /// `step()` re-raises a custom equipment's original Python exception.
     last_step_error_msg: Mutex<Option<String>>,
+}
+
+impl PyDwelling {
+    /// Captures the checkpoint under the dwelling lock, drops the lock,
+    /// encodes the pure-Rust bytes with the GIL released, and copies the
+    /// result once into a Python `bytes` object.
+    fn encode_checkpoint_bytes<'py>(
+        &self,
+        py: Python<'py>,
+        codec: CheckpointCodec,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let checkpoint = {
+            let dwelling = self.acquire()?;
+            self.map_nonterminal(|| dwelling.save_checkpoint())?
+        };
+        match py.detach(move || checkpoint.to_bytes_with_codec(codec)) {
+            Ok(bytes) => Ok(PyBytes::new(py, &bytes)),
+            Err(err) => Err(self.chain_callback_cause(err)),
+        }
+    }
+
+    /// Decodes an auto-detected checkpoint with the GIL released, before
+    /// any dwelling lock is acquired.
+    fn decode_checkpoint(py: Python<'_>, state: &PyBackedBytes) -> PyResult<DwellingCheckpoint> {
+        py.detach(|| DwellingCheckpoint::from_bytes_auto(state))
+            .map_err(to_py_err)
+    }
+
+    /// The RL benchmark's single-dwelling capture entry point, selecting the
+    /// codec from Rust without exposing an extra Python surface.
+    #[doc(hidden)]
+    pub fn snapshot_state_with_codec<'py>(
+        &self,
+        py: Python<'py>,
+        codec: CheckpointCodec,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.encode_checkpoint_bytes(py, codec)
+    }
 }
 
 #[pymethods]
@@ -2893,30 +2954,48 @@ impl PyDwelling {
         self.map_nonterminal(|| dwelling.reseed(seed))
     }
 
-    pub fn save_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let dwelling = self.acquire()?;
-        let bytes =
-            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
-        Ok(PyBytes::new(py, &bytes))
+    /// Serializes the current checkpoint as JSON (the default) or the framed
+    /// binary snapshot format. The keyword is validated before the dwelling
+    /// lock is acquired; the pure encoding runs with the GIL released.
+    #[pyo3(signature = (*, format = "json"))]
+    pub fn save_state<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = parse_snapshot_format)] format: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.encode_checkpoint_bytes(py, snapshot_codec(format)?)
     }
 
     /// The episode snapshot: the checkpoint blob (`save_checkpoint`'s
     /// bytes), the state a gym episode saves at its start and restores at
     /// its reset. The blob is the checkpoint's own versioned form:
     /// `restore_state` gates it on the checkpoint version, so a blob from
-    /// another version is refused naming both versions.
-    pub fn snapshot_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        self.save_checkpoint(py)
+    /// another version is refused naming both versions. Accepts the same
+    /// keyword-only `format="json"|"binary"` as `save_state`, defaulting to
+    /// JSON.
+    #[pyo3(signature = (*, format = "json"))]
+    pub fn snapshot_state<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = parse_snapshot_format)] format: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.encode_checkpoint_bytes(py, snapshot_codec(format)?)
     }
 
     /// Restores an episode snapshot: the checkpoint blob over the
     /// dwelling's live state, with the optional seed re-deriving every
     /// random stream after the restore (the gym reset's two calls in one).
     /// A run that ended part way through a step resumes: the restore
-    /// replaces all of a run's state.
+    /// replaces all of a run's state. JSON and framed binary checkpoints are
+    /// both accepted and auto-detected.
     #[pyo3(signature = (state, seed=None))]
-    pub fn restore_state(&mut self, state: &[u8], seed: Option<u64>) -> PyResult<()> {
-        self.load_state(state)?;
+    pub fn restore_state(
+        &mut self,
+        py: Python<'_>,
+        state: PyBackedBytes,
+        seed: Option<u64>,
+    ) -> PyResult<()> {
+        self.load_state(py, state)?;
         if let Some(seed) = seed {
             self.reseed(seed)?;
         }
@@ -2930,11 +3009,13 @@ impl PyDwelling {
     /// `_dwelling_from_state`, pickled by reference. The class has no
     /// empty constructor (a dwelling exists only over its inputs), so the
     /// reduce carries the config rather than deferring to a bare
-    /// `__setstate__`. The unpickled dwelling resumes the episode: its
-    /// next step is the uninterrupted run's next step, bitwise. Actors
-    /// added to the dwelling after construction are not part of the
-    /// pickle; the rebuild refuses the restore when the counts disagree
-    /// rather than resume without them.
+    /// `__setstate__`. The checkpoint in the pickle is the framed binary
+    /// form; unpickling older JSON pickles still restores because
+    /// `_dwelling_from_state` auto-detects both. The unpickled dwelling
+    /// resumes the episode: its next step is the uninterrupted run's next
+    /// step, bitwise. Actors added to the dwelling after construction are
+    /// not part of the pickle; the rebuild refuses the restore when the
+    /// counts disagree rather than resume without them.
     pub fn __reduce__<'py>(slf: &Bound<'py, Self>, py: Python<'py>) -> PyResult<Py<PyAny>> {
         let this = slf.borrow();
         // A custom equipment's Python model cannot be rebuilt from the
@@ -2960,7 +3041,7 @@ impl PyDwelling {
             ))
         })?;
         let actor_count = this.acquire()?.actor_count();
-        let checkpoint = this.save_checkpoint(py)?;
+        let checkpoint = this.encode_checkpoint_bytes(py, CheckpointCodec::Postcard)?;
         let module = py.import("hares._hares")?;
         let rebuild = module.getattr("_dwelling_from_state")?.unbind();
         let args = (config, actor_count, checkpoint).into_pyobject(py)?;
@@ -2968,8 +3049,8 @@ impl PyDwelling {
         Ok(pair.unbind().into_any())
     }
 
-    pub fn load_state(&self, state: &[u8]) -> PyResult<()> {
-        let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
+    pub fn load_state(&self, py: Python<'_>, state: PyBackedBytes) -> PyResult<()> {
+        let checkpoint = Self::decode_checkpoint(py, &state)?;
         let mut dwelling = self.acquire()?;
         let (result, original) =
             self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint));
@@ -3000,24 +3081,36 @@ impl PyDwelling {
     /// and between-steps views as well as its physics and clock.
     ///
     /// The restore is atomic: a malformed sidecar or a rejected checkpoint
-    /// leaves the dwelling unchanged.
-    pub fn load_state_with_runtime(&self, state: &[u8], runtime_state: &[u8]) -> PyResult<()> {
-        let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
-        let (version, payload) = postcard::take_from_bytes::<u32>(runtime_state)
-            .map_err(|err| PyValueError::new_err(format!("runtime state decode failed: {err}")))?;
-        if version != RUNTIME_STATE_VERSION {
-            return Err(PyValueError::new_err(format!(
-                "runtime state version {version}; expected {RUNTIME_STATE_VERSION}"
-            )));
-        }
-        let (runtime, remaining) = postcard::take_from_bytes::<FleetDwellingRuntimeState>(payload)
-            .map_err(|err| PyValueError::new_err(format!("runtime state decode failed: {err}")))?;
-        if !remaining.is_empty() {
-            return Err(PyValueError::new_err(format!(
-                "runtime state has {} trailing bytes",
-                remaining.len()
-            )));
-        }
+    /// leaves the dwelling unchanged. JSON and framed binary checkpoints are
+    /// both accepted and auto-detected.
+    pub fn load_state_with_runtime(
+        &self,
+        py: Python<'_>,
+        state: PyBackedBytes,
+        runtime_state: PyBackedBytes,
+    ) -> PyResult<()> {
+        let checkpoint = Self::decode_checkpoint(py, &state)?;
+        let runtime = py
+            .detach(|| -> Result<FleetDwellingRuntimeState, String> {
+                let (version, payload) = postcard::take_from_bytes::<u32>(&runtime_state)
+                    .map_err(|err| format!("runtime state decode failed: {err}"))?;
+                if version != RUNTIME_STATE_VERSION {
+                    return Err(format!(
+                        "runtime state version {version}; expected {RUNTIME_STATE_VERSION}"
+                    ));
+                }
+                let (runtime, remaining) =
+                    postcard::take_from_bytes::<FleetDwellingRuntimeState>(payload)
+                        .map_err(|err| format!("runtime state decode failed: {err}"))?;
+                if !remaining.is_empty() {
+                    return Err(format!(
+                        "runtime state has {} trailing bytes",
+                        remaining.len()
+                    ));
+                }
+                Ok(runtime)
+            })
+            .map_err(PyValueError::new_err)?;
         let mut dwelling = self.acquire()?;
         let (result, original) = self.scope_equipment_error(|| {
             let prepared = dwelling.prepare_checkpoint_restore(&checkpoint, &runtime, None)?;
@@ -3027,15 +3120,21 @@ impl PyDwelling {
         self.finish_state_load(result, original)
     }
 
-    pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let dwelling = self.acquire()?;
-        let bytes =
-            self.map_nonterminal(|| dwelling.save_checkpoint().and_then(|cp| cp.to_json_bytes()))?;
-        Ok(PyBytes::new(py, &bytes))
+    /// Serializes the current full checkpoint as JSON (the default) or the
+    /// framed binary snapshot format. The keyword is validated before the
+    /// dwelling lock is acquired; the pure encoding runs with the GIL
+    /// released.
+    #[pyo3(signature = (*, format = "json"))]
+    pub fn save_checkpoint<'py>(
+        &self,
+        py: Python<'py>,
+        #[pyo3(from_py_with = parse_snapshot_format)] format: &str,
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        self.encode_checkpoint_bytes(py, snapshot_codec(format)?)
     }
 
-    pub fn restore_building_state(&self, state: &[u8]) -> PyResult<()> {
-        let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
+    pub fn restore_building_state(&self, py: Python<'_>, state: PyBackedBytes) -> PyResult<()> {
+        let checkpoint = Self::decode_checkpoint(py, &state)?;
         let mut dwelling = self.acquire()?;
         self.map_nonterminal(|| dwelling.restore_building_state(&checkpoint))
     }
@@ -4386,7 +4485,7 @@ pub(crate) fn _dwelling_from_state(
     py: Python<'_>,
     config_json: &str,
     actor_count: usize,
-    checkpoint: &[u8],
+    checkpoint: PyBackedBytes,
 ) -> PyResult<PyDwelling> {
     let config: DwellingConfig = serde_json::from_str(config_json).map_err(|err| {
         PyValueError::new_err(format!(
@@ -4415,7 +4514,7 @@ pub(crate) fn _dwelling_from_state(
              of the pickle; add them again after unpickling"
         )));
     }
-    out.load_state(checkpoint)?;
+    out.load_state(py, checkpoint)?;
     out.initialize()?;
     Ok(out)
 }
@@ -6292,7 +6391,8 @@ mod construction_gil_tests {
 
     use arrow::array::{Float64Array, RecordBatch};
     use pyo3::Python;
-    use pyo3::types::PyString;
+    use pyo3::pybacked::PyBackedBytes;
+    use pyo3::types::{PyBytes, PyString};
 
     use crate::py_blueprint::PyDwellingBlueprint;
     use crate::py_config::{PySimulationConfig, WholeSeconds};
@@ -6603,7 +6703,7 @@ mod construction_gil_tests {
                 guard.health().warmup.clone()
             };
             let snapshot = dwelling
-                .save_state(py)
+                .save_state(py, "json")
                 .expect("the warmed-up snapshot saves")
                 .unbind();
 
@@ -6613,8 +6713,9 @@ mod construction_gil_tests {
             // The reset sequence the environments use.
             use pyo3::prelude::PyBytesMethods;
             let snapshot_bytes: Vec<u8> = snapshot.bind(py).as_bytes().to_vec();
+            let snapshot_backed: PyBackedBytes = PyBytes::new(py, &snapshot_bytes).into();
             dwelling
-                .load_state(&snapshot_bytes)
+                .load_state(py, snapshot_backed)
                 .expect("the snapshot restores");
             dwelling.reseed(7).expect("the reseed succeeds");
 
@@ -6770,8 +6871,8 @@ mod blueprint_readback_tests {
     use numpy::PyArrayMethods;
     use pyo3::PyResult;
     use pyo3::Python;
-    use pyo3::types::PyBytesMethods;
-    use pyo3::types::PyString;
+    use pyo3::pybacked::PyBackedBytes;
+    use pyo3::types::{PyBytes, PyBytesMethods, PyString};
 
     use crate::py_config::{PySimulationConfig, WholeSeconds};
     use crate::py_dwelling::{PyDwelling, TEST_COUNT_EXCLUSIVITY};
@@ -7196,7 +7297,7 @@ mod blueprint_readback_tests {
         Python::attach(|py| {
             let mut dwelling = lifecycle_dwelling(py, 7_200, 7).expect("the fixture constructs");
             let snapshot_bytes = dwelling
-                .snapshot_state(py)
+                .snapshot_state(py, "json")
                 .expect("the snapshot saves")
                 .as_bytes()
                 .to_vec();
@@ -7209,8 +7310,9 @@ mod blueprint_readback_tests {
                 old, snapshot,
                 "the tampered blob must differ: the version tag must be present to flip"
             );
+            let old_backed: PyBackedBytes = PyBytes::new(py, old.as_bytes()).into();
             let err = dwelling
-                .restore_state(old.as_bytes(), None)
+                .restore_state(py, old_backed, None)
                 .expect_err("a foreign version is refused");
             let message = err.value(py).to_string();
             assert!(

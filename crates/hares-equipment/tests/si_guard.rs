@@ -714,6 +714,10 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-core/src/telemetry.rs",
     "crates/hares-envelope/src/electrical_solver.rs",
     "crates/hares-fleet/src/fold.rs",
+    // Reads the reporting metric field names (`total_energy_kwh.net_energy_kwh`,
+    // `grid_interaction_metrics.peak_import_kw`) declared by hares-output's metrics.
+    "crates/hares-fleet/src/fleet/sink.rs",
+    "crates/hares-fleet/src/fleet/tests/simulate_budget.rs",
     "crates/hares-input/src/defaults/water_heating.rs",
     "crates/hares-input/src/hpxml/elements/table.rs",
     "crates/hares-input/src/hpxml/equipment.rs",

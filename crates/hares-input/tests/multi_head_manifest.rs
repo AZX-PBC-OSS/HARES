@@ -127,6 +127,99 @@ fn mini_split_systems_manifest_round_trips_through_json() {
 }
 
 #[test]
+fn manifest_estimator_counts_head_schedule_storage() {
+    let mut manifest = parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest")
+        .expect("the manifest parses");
+    let base = manifest.estimated_memory_bytes();
+    let windows = (0..4)
+        .map(|index| {
+            hares_types::TimeWindow::new(
+                hares_types::DayFilter::Any,
+                index * 60,
+                index * 60 + 60,
+                27.0,
+            )
+        })
+        .collect::<Vec<_>>();
+    let added_payload = windows.capacity() * std::mem::size_of::<hares_types::TimeWindow>();
+    manifest.mini_split_systems[0].heads[1]
+        .setpoint
+        .cooling_setpoint_source = Some(hares_types::ScheduleSourceConfig::TimeWindows {
+        windows,
+        default: Some(26.0),
+        seed: None,
+    });
+    manifest
+        .validate()
+        .expect("the scheduled head setpoint is valid");
+
+    assert!(
+        manifest.estimated_memory_bytes() >= base + added_payload,
+        "the head's schedule-window allocation must be counted"
+    );
+}
+
+#[test]
+fn manifest_estimator_counts_multispeed_stage_and_curve_storage() {
+    let mut manifest = parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest")
+        .expect("the manifest parses");
+    let base = manifest.estimated_memory_bytes();
+    let stage_count = 4;
+    let added_payload = stage_count * 2 * std::mem::size_of::<f64>()
+        + stage_count * std::mem::size_of::<hares_equipment::HvacStageCurvesConfig>();
+    manifest.mini_split_systems[0].outdoor.cooling.rating = None;
+    manifest.mini_split_systems[0]
+        .outdoor
+        .cooling
+        .rated_capacity_w = None;
+    manifest.mini_split_systems[0]
+        .outdoor
+        .cooling
+        .multispeed_stages = Some(
+        serde_json::from_value(serde_json::json!({
+            "stage_capacities_w": [1000.0, 2000.0, 3000.0, 4000.0],
+            "stage_eirs": [0.4, 0.35, 0.3, 0.25],
+            "curves": {
+                "stages": [
+                    { "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+                    { "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+                    { "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] },
+                    { "capacity_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0], "eir_ft": [1.0, 0.0, 0.0, 0.0, 0.0, 0.0] }
+                ]
+            }
+        }))
+        .expect("a typed multispeed axis"),
+    );
+    manifest
+        .validate()
+        .expect("the multispeed stage and curve declaration is valid");
+
+    assert!(
+        manifest.estimated_memory_bytes() >= base + added_payload,
+        "stage vectors and nested curve-stage storage must be counted"
+    );
+}
+
+#[test]
+fn manifest_estimator_counts_master_head_name_storage() {
+    let mut manifest = parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest")
+        .expect("the manifest parses");
+    let base = manifest.estimated_memory_bytes();
+    manifest.mini_split_systems[0].outdoor.mode_priority =
+        Some(hares_equipment::ModePriority::MasterZone {
+            master_head_id: "h_liv".to_string(),
+        });
+    manifest
+        .validate()
+        .expect("the existing head is a valid master");
+
+    assert!(
+        manifest.estimated_memory_bytes() >= base + "h_liv".len(),
+        "the master-head name's heap allocation must be counted"
+    );
+}
+
+#[test]
 fn mini_split_systems_rejects_unknown_fields() {
     let base = manifest_toml("SEER2", "HSPF2");
     let cases = [

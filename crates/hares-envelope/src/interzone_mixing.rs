@@ -485,6 +485,17 @@ impl PivotedLu {
         }
     }
 
+    /// Stages the capacity rehydration [`Self::ensure_capacity`] would perform
+    /// so a restore commit can swap it in without allocating.
+    pub(crate) fn restore_replacement_if_needed(&self, capacity: usize) -> Option<Self> {
+        if self.capacity >= capacity {
+            return None;
+        }
+        let mut replacement = self.clone();
+        replacement.ensure_capacity(capacity);
+        Some(replacement)
+    }
+
     /// Factors the row-major matrix in the first `dim * dim` entries of
     /// `matrix` using partial pivoting.
     ///

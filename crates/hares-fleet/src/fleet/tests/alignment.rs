@@ -1131,3 +1131,106 @@ fn site_offset_pre_pass_resumes_the_lowest_index_panic_after_the_prefix() {
         );
     }
 }
+
+#[test]
+fn check_time_grid_floors_common_window_on_declared_offset_calendar() {
+    use super::super::time_grid::check_time_grid;
+
+    let entry = |start: chrono::DateTime<FixedOffset>, offset: FixedOffset, duration, time_res| {
+        let mut config = short_configs(tempdir().expect("temp dir").path(), 1)
+            .pop()
+            .expect("config");
+        config.settings.sim_config.start_time = start;
+        config.settings.sim_config.duration = duration;
+        config.settings.sim_config.time_res = time_res;
+        config.settings.sim_config.reports.clear();
+        (entry_with(config), offset)
+    };
+    fn entry_with(config: DwellingConfig) -> FleetEntry {
+        FleetEntry {
+            config,
+            sample_weight: 1.0,
+        }
+    }
+
+    let west7 = FixedOffset::west_opt(7 * 3600).expect("offset");
+    let daily_start = west7
+        .with_ymd_and_hms(2021, 1, 1, 0, 0, 0)
+        .single()
+        .expect("start");
+    let (config, offset) = entry(daily_start, west7, Duration::hours(24), Duration::hours(1));
+    check_time_grid(
+        &[config],
+        &[Some(offset)],
+        Some(Alignment::Instant(west7)),
+        hares_input::Frequency::Daily,
+    )
+    .expect("a -07:00 local day contains its whole reference period");
+
+    let shifted_start = west7
+        .with_ymd_and_hms(2021, 1, 1, 1, 0, 0)
+        .single()
+        .expect("start");
+    let (config, offset) = entry(
+        shifted_start,
+        west7,
+        Duration::hours(24),
+        Duration::hours(1),
+    );
+    assert!(matches!(
+        check_time_grid(
+            &[config],
+            &[Some(offset)],
+            Some(Alignment::Instant(west7)),
+            hares_input::Frequency::Daily,
+        ),
+        Err(FleetError::HeterogeneousTimeGrid { .. })
+    ));
+
+    let east530 = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("offset");
+    let hourly_start = east530
+        .with_ymd_and_hms(2021, 1, 1, 0, 0, 0)
+        .single()
+        .expect("start");
+    let (config, offset) = entry(
+        hourly_start,
+        east530,
+        Duration::hours(1),
+        Duration::hours(1),
+    );
+    check_time_grid(
+        &[config],
+        &[Some(offset)],
+        Some(Alignment::Instant(east530)),
+        hares_input::Frequency::Hourly,
+    )
+    .expect("a +05:30 local hour contains its whole reference period");
+}
+
+#[test]
+fn extreme_instant_start_fails_closed_in_check_time_grid() {
+    let west7 = FixedOffset::west_opt(7 * 3600).expect("offset");
+    let start = west7
+        .with_ymd_and_hms(262_142, 1, 1, 0, 0, 0)
+        .single()
+        .expect("valid start at max chrono year");
+    let dir = tempdir().expect("temp dir");
+    let mut config = short_configs(dir.path(), 1).pop().expect("config");
+    config.settings.sim_config.start_time = start;
+    config.settings.sim_config.reports.clear();
+    let fleet = Fleet::from_buildings(vec![config])
+        .expect("fleet")
+        .with_alignment(Alignment::Instant(
+            FixedOffset::east_opt(0).expect("offset"),
+        ));
+    let report = FleetReport {
+        selection: hares_input::Selection::Verbosity(0),
+        frequency: hares_input::Frequency::Annual,
+        health_policy: hares_input::HealthPolicy::default(),
+    };
+    match fleet.simulate(&report, 1, chunk(1)) {
+        Err(FleetError::HeterogeneousTimeGrid { .. }) => {}
+        Err(other) => panic!("expected a fail-closed grid error, got {other:?}"),
+        Ok(_) => panic!("an extreme start instant must be rejected"),
+    }
+}

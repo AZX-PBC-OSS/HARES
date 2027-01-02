@@ -231,7 +231,7 @@ one profile across its segments and rejects an invalid token with
 **Checkpoint and fleet-snapshot exceptions:** a checkpoint carries
 `format_version = 45` and a required top-level `physics_profile`. A
 same-profile full restore through `load_state`, `load_state_with_runtime`,
-or `restore_state` continues bitwise and re-saves the same checkpoint bytes;
+or `restore_state` continues bitwise and, when re-saved with the same codec (including the default JSON path), re-saves the same checkpoint bytes;
 `restore_building_state` is the segment-continuation contract (keeping the
 target's live equipment and resetting the clock) and applies the same profile
 gate before mutation. A cross-profile restore through any of those paths or a
@@ -2124,12 +2124,17 @@ The episode's lifecycle surface on the dwelling: `snapshot_state()` returns
 the episode's state as the checkpoint blob (the checkpoint's own versioned
 form), and `restore_state(state, seed=None)` restores it, optionally
 re-deriving every random stream for the seed after the restore (the gym
-reset's two calls in one). The pickle protocol rides the same blob: a
-pickled dwelling carries its config (the inputs and settings it rebuilds
-from) beside the checkpoint blob, and the unpickled dwelling resumes the
-episode (its next step is the uninterrupted run's next step, bitwise).
+reset's two calls in one). The pickle protocol carries the same checkpoint
+state in the binary form: a pickled dwelling carries its config (the inputs
+and settings it rebuilds from) beside the binary checkpoint blob, and the
+unpickled dwelling resumes the episode (its next step is the uninterrupted
+run's next step, bitwise).
 The pickle does not carry actors added to the dwelling after
-construction: the unpickle refuses rather than resume without them.
+construction: the unpickle refuses rather than resume without them. The gym
+environments capture their initial episode snapshots in the binary checkpoint
+format; `simulation_plan.py` and the HELICS federate's `save_checkpoint()`
+keep the JSON default, and the HELICS restore path auto-detects a binary model
+checkpoint if one is supplied.
 
 `VecDwellingGymEnv` carries two episode-lifecycle additions. `reset(mask=...)`
 resets only the masked envs (the default mask resets every env): an
@@ -2249,7 +2254,9 @@ homes on a process-wide pool cached per thread count: the first call
 with a given `n_threads` builds the pool, every later call with the
 same count reuses it, so an RL harness calling `simulate` per episode
 pays the worker threads' spawn once, not per call (`n_threads=0` keeps
-the global Rayon pool). And the episode's reports are subject to the
+the global Rayon pool). Those cached pools and the global Rayon pool live
+for the process lifetime; a `SteppableFleet`'s dedicated worker pool is
+owned by the fleet and dropped with it. And the episode's reports are subject to the
 `max_memory_rows` soft cap documented with the report destinations
 below: a long training run whose memory
 report would balloon past the cap is refused at the config with the
@@ -2496,13 +2503,39 @@ with units and enum labels read from the catalogue (polars drops Arrow
 field metadata, so the schema, `ReportResult`'s and the catalogue's, is
 where a column's unit and labels live).
 
+## Process memory diagnostics
+
+`hares.process_memory_usage()` returns a read-only `ProcessMemory` with the
+current resident set size (`rss_bytes`), the peak resident set size
+(`peak_rss_bytes`), and the measurement `source`. On Linux both values come
+from one read of `/proc/self/status` (`VmRSS` and `VmHWM`) with a checked
+KiB-to-bytes conversion, and `source` is `"linux-proc-status"`. A missing,
+malformed, or overflowing field is reported as `None` (never `0`), and a
+read failure is reported as `None` with a warning; off Linux both fields are
+`None` and `source` is `"unavailable"`. The Rust counterpart is
+`hares_types::process_memory()`, which the profiling summary and benchmark
+harnesses share.
+
+The measurement is diagnostic only: it is evaluated on demand, never read in
+step loops, never used for admission or memory-budget accounting, and never
+a test threshold.
+
 ## Checkpoints and restore
 
 `Dwelling.save_checkpoint()` returns the model's versioned checkpoint blob
 (physics, equipment and actor state, reports and the model clock) and
 `Dwelling.load_state(state)` restores it while keeping the restoring run's own
 runtime sidecar inputs (grid overrides, stored price signal, queued controls
-and interest history). Process-level orchestrators
+and interest history). The three checkpoint-returning methods
+(`save_state`, `snapshot_state`, and `save_checkpoint`) are aliases accepting
+the keyword-only `format="json"|"binary"` and default to `"json"`, preserving
+the legacy JSON bytes. `format="binary"` emits the framed `HARESDC\0`
+postcard format with a trailing CRC-32/ISCSI checksum; any other value
+(including a non-string or `bool`) raises `ValueError` before the dwelling is
+touched. `load_state`, `restore_state`, `restore_building_state`, and
+`load_state_with_runtime` auto-detect JSON and binary checkpoints, and
+`Dwelling.__reduce__` embeds the binary form while legacy JSON pickles still
+restore. Process-level orchestrators
 that must resume a run from bytes alone pair the checkpoint with the runtime
 sidecar: `Dwelling.save_runtime_state()` returns versioned postcard bytes of
 that sidecar and `Dwelling.load_state_with_runtime(state, runtime_state)`
@@ -2571,7 +2604,9 @@ fleet.step()                          # resumes the captured trajectory bitwise
 `SteppableFleet.from_hpxml_batch(hpxml_paths, weather_paths, *,
 start_time=None, duration=None, dt_seconds=None, config=None,
 enable_zip_voltage=True, n_threads=0, schedule_paths=None, defaults=None,
-bldg_ids=None, overrides=None)` builds one fleet from a batch of HPXML
+bldg_ids=None, overrides=None, memory_budget_bytes=None,
+per_dwelling_bytes=None, fixed_reserve_bytes=0)` builds one fleet from a
+batch of HPXML
 documents instead of hand-built `DwellingConfig`s. `hpxml_paths` holds one
 path or `ParsedHpxml` handle per home; `weather_paths` is one path,
 `ParsedWeather` handle, or `ExternalWeatherConfig` broadcast over every home,
@@ -2726,6 +2761,346 @@ by a failed restore, and a step past the configured end raise
 Per-home step and observation failures are returned in the step result
 (`FleetStepEntry` for `step()`, `FleetStepError` for `step_into_buffers()`)
 rather than raised.
+
+### SteppableFleet memory budgets and accounted usage
+
+Both resident constructors (`SteppableFleet.from_configs(configs,
+n_threads=0, *, memory_budget_bytes=None, per_dwelling_bytes=None,
+fixed_reserve_bytes=0)` and `SteppableFleet.from_hpxml_batch`) accept an
+opt-in keyword-only memory budget. `memory_budget_bytes` is the accounted
+ceiling, `per_dwelling_bytes` overrides the calibrated per-dwelling planning
+charge, and `fixed_reserve_bytes` is explicit headroom excluded from
+`accounted_bytes` (for process-global pools, build transients, and
+caller-owned state). Passing `bool`, a non-integer, an overflowing integer, a
+non-positive budget or charge, a negative reserve, or `per_dwelling_bytes` /
+non-zero `fixed_reserve_bytes` without `memory_budget_bytes` raises
+`ValueError` before any Rust construction work. Leaving every keyword at its
+default keeps the unbudgeted behavior, build strategy, snapshot bytes, and
+step semantics unchanged with no new admission or step-path accounting.
+
+A resident fleet is never silently chunked. With a budget, pre-I/O admission
+refuses an oversized roster after syntactic validation and before opening
+inputs, parsing, or creating a dedicated worker pool. Prepared-input
+constructors charge every resident prepared handle, pointer-deduplicated,
+and reconcile handles retained by a supplied parse cache before the first
+build, including failed preparations and the original HPXML handle retained
+behind a zone-manifest overlay; later failed-wave cache reconciliation visits
+each newly retained handle once. Budgeted construction builds in waves of
+`max(1, n_threads)` homes and after each home recomputes the deduplicated
+shared-input estimate (shared `Arc` owners counted once by pointer identity),
+the full-run `Destination::Memory` recorder projection (the run's projected
+rows plus one preallocated recorder chunk, times a conservative schema row
+width), and the retained live-home charge. The first over-budget home in
+input order drops every built dwelling and the dedicated pool and raises
+`HaresSimulationError`; no partial fleet is returned. `HeterogeneousPhysicsProfiles`
+and `AllSteppableDwellingsFailed` retain their existing precedence, and
+requested homes later removed by the timing filter are still counted.
+
+`SteppableFleet.memory_usage()` returns a read-only `FleetMemoryUsage`:
+`homes`, `live_home_count`, `per_dwelling_charge_bytes`, `shared_input_bytes`,
+`live_home_bytes`, `fold_bytes`, `result_bytes`, `checkpoint_bytes`,
+`accounted_bytes`, `fixed_reserve_bytes`, `budget_bytes` (`None` when
+unbudgeted), `has_unestimated_shared`, and `process_memory`. `accounted_bytes`
+is the saturating sum of the five accounted components and excludes
+`fixed_reserve_bytes`; every admission test checks `accounted_bytes +
+fixed_reserve_bytes <= budget_bytes`. The per-dwelling charge and recorder
+projection are conservative planning ceilings, not live RSS: `process_memory`
+is a fresh diagnostic `ProcessMemory` read on demand and never participates in
+admission, `/proc` is never read in budget checks or step loops, and a
+fitting budgeted fleet is bitwise equal to its unbudgeted counterpart. An
+unestimated shared owner (`has_unestimated_shared=True`) always refuses
+budgeted admission as `SharedInputs` even with a non-zero fixed reserve;
+unestimable `Destination::Memory` recorder growth refuses as `Results` reporting
+the `max_memory_rows` cap and the Parquet/Csv streaming, callback, or
+memory-budget-raising remediation.
+
+`snapshot_state()` and `restore_state()` also respect the fleet's budget: a
+configured budget admits the captured checkpoint entries and snapshot frame
+transient (52-byte header, 24-byte directory entries, checkpoint payloads
+with runtime sidecars, and restore staging) before encoding or decoding and
+refuses over-budget operations with `HaresSimulationError` carrying the
+structured refusal attributes, changing no dwelling state. Python's
+`snapshot_state()` additionally charges one estimated copy of the encoded
+frame for its `PyBytes` output (Rust callers pay no such copy). Budgeting
+leaves the `HARESFS\0` encoding
+unchanged: fitting budgeted and unbudgeted fleets have equal decoded
+checkpoints and runtime sidecars and resume bitwise-equal trajectories.
+Independently constructed frames need not be byte-identical because checkpoint
+maps are unordered; repeated snapshots of one unchanged live fleet remain
+byte-identical. A budget refusal
+raises `HaresSimulationError` with `component` (`"shared_inputs"`,
+`"live_homes"`, `"fold_cells"`, `"results"`, or `"checkpoint"`),
+`budget_bytes`, `accounted_bytes`, `attempted_bytes` (the sentinel
+`18446744073709551615` when unestimable shared inputs refuse),
+`fixed_reserve_bytes`, `home_index`, `bldg_id`, and `homes_admitted`
+attributes on both the fleet and steppable error mappers.
+
+## Fleet
+
+`Fleet` simulates building configs in streaming chunks and folds their reduced
+period tables into a table-level [`FleetResult`](#results); the batch APIs below
+are top-level fleet APIs, not `SteppableFleet` methods.
+
+### Fleet memory budgets and accounted usage
+
+`Fleet.simulate(report, *, n_threads=None, chunk_size=64,
+raise_on_failure=None, progress=None, memory_budget_bytes=None,
+per_dwelling_bytes=None, fixed_reserve_bytes=0)` accepts the same opt-in
+keyword-only memory budget and validates every invalid argument class with
+`ValueError` before any Rust work. The unbudgeted default keeps the existing
+streaming behavior, validation order, result bits, and `NoCoveredWeight`
+handling with no new refusal or accounting. With a budget, the effective
+chunk size is clamped to `min(chunk_size, max_homes)`, where `max_homes` is
+what the ceiling admits at the per-dwelling charge after the fixed reserve; a
+ceiling admitting zero homes refuses before any home runs. Before each chunk
+the run projects shared inputs plus the chunk's live-home charge plus retained
+results and fold cells, attributing pre-chunk shared growth to `shared_inputs`,
+sink/retained-result growth to `results`, and the live-home charge to
+`live_homes`; after the chunk's outcomes exist it checks the shared inputs and
+actual outcome tables and fields before folding; before every
+`FleetFold` mutation it checks fold-cell growth, including mid-fold enum label
+table and count-vector widening, as `component="fold_cells"`; and before the
+final Arrow tables are built it checks their growth as `component="results"`.
+Any refusal returns no `FleetResult`, emits one structured `tracing::warn!`
+carrying the refusal fields, and raises `HaresSimulationError` with the same
+structured attributes. Because the chunk size is clamped to the admitted home
+count, streamed overshoot is bounded by one clamped chunk's build/outcome
+transients plus the fixed reserve, never an unbounded run or an implicit spill;
+a fitting budgeted run, including a chunk-clamped one, is bitwise equal to the
+corresponding unbudgeted run.
+
+`FleetResult.memory_usage` is a read-only property evaluated on demand (never
+during step loops or budget checks): a finished result reports
+`live_home_count = 0`, zero shared/live/fold/checkpoint bytes, the actual
+retained `result_bytes` (the aggregate and covered-weight Arrow buffers plus
+the retained `HomeResult` rows), `has_unestimated_shared = false`, the
+configured `budget_bytes`, `fixed_reserve_bytes` and per-dwelling charge, and
+a fresh diagnostic `process_memory` reading. On the Rust side the same surface
+is `FleetSimulateOptions`, `Fleet::simulate_with_options`, and
+`FleetResult::memory_usage()`.
+
+On the Rust side, `FleetError` is now `#[non_exhaustive]` (alongside the new
+`MemoryBudgetExceeded` variant); downstream exhaustive `match` expressions
+over `FleetError` must carry a wildcard arm and will need review when a new
+variant is added.
+
+### Fleet shards, streaming sinks, and Arrow IPC fragments
+
+`Fleet` can be partitioned into balanced contiguous shards and simulated into
+a streaming result sink or a self-contained Arrow IPC fragment. On the Rust
+side the surfaces are `FragmentPath`, `FleetShardSpec`, `FleetShardPlan::contiguous`
+(with `home_count`, `shard_count`, `ranges` and `shard_of`), `Fleet::shard`,
+`FleetHomeRecord`, `FleetResultSink`, `FleetRunSummary`,
+`Fleet::simulate_to_sink` and `Fleet::simulate_to_fragment`.
+`Fleet::simulate_to_sink` streams to a caller-supplied `FleetResultSink`;
+`Fleet::simulate_to_fragment` is the built-in canonical Arrow IPC fragment
+producer.
+`Fleet::shard(spec)` validates the shard's range, clones only that slice of the
+entries, preserves the declared alignment and progress callback, and clears the
+full-fleet ResStock construction report rather than attributing it to the
+shard. `FleetShardPlan::contiguous(home_count, shard_count)` rejects zero homes,
+zero shards and more shards than homes; its first `home_count % shard_count`
+ranges hold one extra home.
+
+Python exposes `FleetShardPlan.contiguous(home_count, shard_count)` with the
+read-only properties `home_count`, `shard_count` and `ranges`, plus
+`shard_of(home_index)`; `FleetShardSpec` carries the read-only properties
+`shard_index`, `shard_count` and `home_range`. `Fleet.shard(spec)` returns the
+sliced fleet. `Fleet.simulate_to_fragment(report, directory, *, n_threads=None,
+chunk_size=64, raise_on_failure=None, progress=None, shard_index=None,
+shard_count=None, shard=None, home_index_offset=None, memory_budget_bytes=None,
+per_dwelling_bytes=None, fixed_reserve_bytes=0)` returns a read-only
+`FleetRunSummary` (`homes`, `coverage`, `n_succeeded`, `n_degraded`,
+`n_failed`, `effective_chunk_size`, `peak_live_home_results`,
+`memory_usage`). `shard_index` and `shard_count` must be supplied together and
+slice the full fleet into that shard; `shard` runs directly on a pre-sliced
+worker fleet. Supplying only one of `shard_index`/`shard_count`, combining
+`shard` with them, or passing invalid shard arguments raises `ValueError`
+before any Rust work. The fleet error mappers classify `NoCoveredWeightStream`
+as `HaresSimulationError` with `ok`, `degraded` and `failed` attributes,
+`FleetRunFailures` as `HaresSimulationError` with the ordered
+`failures: list[str]` attribute and the existing
+`"fleet simulation failed for N home(s): ..."` display, `FleetSink` as
+`HaresSimulationError` preserving the cause text, and `InvalidShardPlan` as
+`ValueError`. `Fleet.simulate(..., raise_on_failure=True)` raises the same
+`FleetRunFailures` error with its `failures` attribute.
+
+`Fleet::simulate_to_fragment` creates its fragment directory fresh (failing
+closed when the destination already exists) and writes six uncompressed Arrow
+IPC **File** format tables plus `manifest.json`, written last with
+`create_new`:
+
+- `homes.arrow`: one row per home in global order with `home_index`, `bldg_id`,
+  `weight`, `status`, nullable `reason`, `steps`, `entered_fold`, metrics
+  presence and values, health presence and counters.
+- `fields.arrow`: one row per home field in original order with its per-home
+  `field_index`, name, nullability and key-sorted metadata list.
+- `periods.arrow`: one row per reduced-table period bucket in ascending order,
+  including zero-field folded homes.
+- `values.arrow`: every `(home, period, field)` cell in ascending order,
+  including null cells.
+- `aggregate.arrow` and `covered_weight.arrow`: shard-local tables for
+  streaming consumers; coordinator merge recomputes them from the reduced rows.
+- `manifest.json`: `format_version: 1`, `shard_index`, `shard_count`,
+  `first_home`, `home_count`, informational `chunk_size`, `report_frequency`,
+  `declared_alignment`, `fold_rows`, `time_grid` (or `null`),
+  `resolved_offsets_s`, `selection_matched_names`,
+  `selection_pattern_matched`, `schema_digest`, path-sorted `files` entries
+  `{path, byte_len, row_count, sha256}`, and `complete: true`. The schema
+  digest is lowercase-hex SHA-256 over canonical recursively key-sorted UTF-8
+  JSON of the fragment format version, declared alignment and the report's
+  selection, frequency and health policy; derived `fold_rows` and time-grid
+  values are excluded so a coordinator can report semantic alignment or
+  time-grid errors instead of a digest mismatch.
+
+Each Arrow IPC file is written through a named temporary file in the fragment
+directory, finished and flushed explicitly, hashed while streaming, and
+persisted with `persist_noclobber`; `persist_noclobber` never overwrites but is
+not claimed to be atomic on every platform: the new destination plus a
+complete `manifest.json` is the validity boundary. Any handled error or failed
+fragment run removes the incomplete staging directory and leaves no partial
+fragment.
+
+A runnable shard -> fragment -> merge workflow:
+
+```python
+from pathlib import Path
+
+from hares import FleetShardPlan
+
+work_dir = Path("fragments")
+work_dir.mkdir(exist_ok=True)
+plan = FleetShardPlan.contiguous(len(fleet), 2)
+fragments = []
+for spec in plan.ranges:
+    target = work_dir / f"shard-{spec.shard_index}"
+    summary = fleet.shard(spec).simulate_to_fragment(
+        report,
+        target,
+        shard=spec,
+        chunk_size=64,
+        memory_budget_bytes=1_000_000_000,
+        fixed_reserve_bytes=128,
+    )
+    print(summary.homes, summary.n_succeeded, summary.memory_usage.accounted_bytes)
+    fragments.append(target)
+
+merged = plan.merge_shards(report, fragments)
+aggregate_frame = merged.aggregate.table()  # polars DataFrame
+homes_arrow = merged.homes.arrow()          # Arrow PyCapsule stream export
+```
+
+Failure and zero-coverage policy: `Fleet::simulate_to_sink` is the only path
+returning `NoCoveredWeightStream` when the covered ok weight is zero, before
+`raise_on_failure` and before `on_aggregate`/`finish`. Every
+`simulate_to_fragment` (`None`, `shard_count == 1` and `shard_count > 1`)
+publishes a valid fragment at zero local ok weight when `raise_on_failure` is
+false, preserving the actual status counts and all home rows; a zero-weight
+fragment's aggregate and covered-weight tables carry their schema with zero
+rows. `raise_on_failure=True` with failed homes (degraded homes are not
+failures) returns `FleetRunFailures` before `on_aggregate`, `finish` or
+manifest publication. Multi-shard producers defer unmatched-selection
+validation to the coordinator and record their matched selection names and
+pattern flag in the manifest; whole-fleet sink and unsharded or single-shard
+fragment runs enforce it locally. `Some(spec)` on `simulate_to_fragment`
+requires a pre-sliced fleet with exactly the shard's home count and a
+`home_index_offset` of `None` or the shard's start, refusing any mismatch as
+`InvalidShardPlan` rather than auto-slicing.
+
+Memory budgets integrate with the streaming sinks: `FleetResultSink::accounted_bytes()`
+contributes to `result_bytes` at chunk boundaries, opt-in failure string
+retention is charged to `MemoryComponent::Results` before allocation, and
+`FleetRunSummary.memory_usage` captures the final-result zeroed usage with its
+diagnostic `process_memory` reading once at run end.
+
+For a declared `Alignment.instant(...)`, every non-`RunPeriod` report
+frequency applies one fleet-wide time-grid rule across single-process
+simulation, shard/fragment producer slices, and coordinator merge: the common
+window across all resolved-offset homes in that fleet (or producer slice) must
+contain at least one whole reference period of the declared offset's calendar. A common window with no whole
+period, or a checked-intersection overflow, fails as
+`HeterogeneousTimeGrid` (Python `ValueError`) attributed to the fleet's first
+resolved reference home on full-fleet simulation and merge; a shard producer
+that rejects its own locally invalid slice may name its local reference home.
+`Frequency.run_period()`, `Alignment.local_clock()`, and the undeclared
+single-offset/implicit rules are unchanged, as are manifest format version 1
+and fold/schema shapes.
+
+### Coordinator merge
+
+`FleetShardPlan::merge_shards(report, fragments, options)` and the
+`Fleet::merge_shards` convenience wrapper merge verified fragment directories
+into a read-only table-level `FleetMergedResult` (`aggregate`,
+`covered_weight`, `homes`, `coverage`, `n_succeeded`, `n_degraded`,
+`n_failed`) bitwise equal to a single-process `Fleet::simulate` result. The
+plan-based coordinator holds no `Fleet` and zero `DwellingConfig`s. The
+`Fleet` convenience method only derives that plan and does not build or run
+any dwelling; callers that need the zero-`Fleet` coordinator should use the plan
+directly after releasing the producer. The coordinator validates every
+manifest structurally first (format version 1, complete, unique balanced
+contiguous shard coverage, matching `first_home`/`home_count`, schema digest,
+report frequency, declared alignment, safe relative file paths and listed
+sizes before opening data tables), then validates global alignment and
+time-grid parity, then global selection matching. It streams one fragment at a
+time in global order, verifies every listed file's streaming SHA-256, checks
+unique ascending `home_index`/`period_key_s`, contiguous field indices and
+complete non-duplicated cells, checks each home's `periods * fields`
+allocation bounds, replays only each home's fields and reduced period table
+into the existing `FleetFold` in global home-index order, and never adds the
+shard-local `aggregate.arrow` or `covered_weight.arrow` tables. Malformed or
+tampered fragments fail closed as `MalformedShardFragment`/`ShardCoverage`
+(both `ValueError` in Python) and close every reader.
+
+`FleetMergeOptions` carries an optional `memory_budget` and
+`raise_on_failure`. A budgeted merge checks fold cell growth
+(`MemoryComponent::FoldCells`), result row-builder/table growth, transient
+reduced tables and opt-in failure-list allocations (`MemoryComponent::Results`)
+before they allocate. A zero global covered weight returns the legacy
+`NoCoveredWeight` error with the full diagnostic homes table (all
+`periods_folded == 0`) and actual status counts before `FleetFold::finish` and
+before `raise_on_failure`; otherwise `raise_on_failure` returns
+`FleetRunFailures` before finishing. Both `aggregate` and `covered_weight` are
+recomputed from the reduced rows and the returned `homes` table matches the
+legacy homes schema (fragment-only `home_index`/flag columns stripped,
+conditional metric/health columns backfilled with nulls, and `periods_folded`
+set to the global intersection count for entered homes and zero otherwise).
+
+Python exposes `FleetMergedResult` (read-only getters wrapping tables in
+`FleetTable`), `FleetShardPlan.merge_shards(report, fragments, *,
+memory_budget_bytes=None, fixed_reserve_bytes=0, raise_on_failure=None)` and
+`Fleet.merge_shards(...)` with the same keywords. Merge accepts only the
+maximum and fixed-reserve budget keywords (`per_dwelling_bytes` is not
+supported because no dwelling is charged), and `fragments` is a sequence of
+fragment directory paths. Merge is out-of-core in homes x periods x fields and
+reconstructs no full `HomeResult`, full `RunMetrics`, closure telemetry or
+`zone_metrics`; `FleetFold` cells and the final Arrow tables remain in memory,
+and Parquet is not a fragment or merge format.
+
+Deferred and unclaimed scope: merge is table-level only (no full `HomeResult`,
+full `RunMetrics`, closure telemetry, or `zone_metrics` reconstruction); there
+is no Parquet fragment or merge format, no out-of-core `FleetFold`, and no
+silent spilling. Memory budgets are accounted planning ceilings, not live RSS:
+there is no hidden default ceiling, no live RSS enforcement, and no per-step
+accounting or `/proc` read in budget checks or step loops. The recorded scale
+evidence covers 10,000 homes in `docs/fleet-performance-measurements.md`;
+million-meter support is not claimed until a separate synthetic million-meter
+sitting is run and recorded.
+
+Each table returned by `FleetResult` or `FleetMergedResult` is a `FleetTable`:
+`table()` returns a polars `DataFrame` built from the Arrow stream, and
+`arrow()` returns the exportable Arrow stream (sharing the batch buffers).
+`FleetResult.homes` and `FleetMergedResult.homes` are one-row-per-home
+`FleetTable` tables; by contrast `FleetRunSummary.homes` and
+`FleetMemoryUsage.homes` are integer home counts. The table field names are
+unchanged; use `.homes.arrow()` or `.homes.table()` when you need the rows.
+
+A fragment directory and its Arrow IPC files are untrusted input at the
+coordinator boundary: `manifest.json` is capped at 1 MiB, and each Arrow IPC
+file's declared footer and record-batch block lengths are checked, together
+with its streaming SHA-256 and regular-file/no-symlink handle, against the
+actual file length and the decoder's bounded footer/block-metadata ceilings
+before Arrow reads them. Inconsistent or oversized inputs fail closed as
+`MalformedShardFragment`.
 
 ## Calibration
 

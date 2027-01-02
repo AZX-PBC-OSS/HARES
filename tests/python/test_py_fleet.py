@@ -1,8 +1,9 @@
 """Tests for the Fleet API."""
 
 import datetime
+import json
 from pathlib import Path
-from typing import assert_type
+from typing import Any, assert_type, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -503,7 +504,6 @@ def test_progress_callback_invoked(tmp_path: Path) -> None:
     assert completed_values == [1, 2]
 
 
-@pytest.mark.slow
 def test_simulate_raise_on_failure_true_raises(tmp_path: Path) -> None:
     """Verify simulate(raise_on_failure=True) raises naming every failed home."""
     from hares._hares import HaresSimulationError
@@ -529,8 +529,133 @@ def test_simulate_raise_on_failure_true_raises(tmp_path: Path) -> None:
     )
     fleet = PyFleet.from_buildings([good, bad])
 
-    with pytest.raises(HaresSimulationError, match="home 2"):
+    with pytest.raises(HaresSimulationError, match="home 2") as info:
         fleet.simulate(_hourly_report(), raise_on_failure=True)
+    failures = getattr(info.value, "failures")  # noqa: B009
+    assert isinstance(failures, list)
+    assert len(failures) == 1
+    assert failures[0].startswith("home 2: ")
+
+
+def test_fleet_simulate_memory_budget_and_result_memory_usage(tmp_path: Path) -> None:
+    """A fitting budgeted batch run matches unbudgeted and exposes the
+    finished result's on-demand accounted memory usage."""
+    from hares import FleetMemoryUsage
+
+    unbudgeted_dir = tmp_path / "unbudgeted"
+    budgeted_dir = tmp_path / "budgeted"
+    unbudgeted_dir.mkdir()
+    budgeted_dir.mkdir()
+    unbudgeted_fleet = _build_simulatable_fleet(unbudgeted_dir, 2)
+    budgeted_fleet = _build_simulatable_fleet(budgeted_dir, 2)
+    report = _hourly_report()
+    unbudgeted = unbudgeted_fleet.simulate(report)
+    budgeted = budgeted_fleet.simulate(
+        report,
+        memory_budget_bytes=1_000_000_000,
+        per_dwelling_bytes=4_096,
+        fixed_reserve_bytes=8_192,
+    )
+    assert budgeted.n_succeeded == unbudgeted.n_succeeded
+    assert budgeted.n_failed == unbudgeted.n_failed
+    assert budgeted.coverage.weight_ok == unbudgeted.coverage.weight_ok
+    assert budgeted.aggregate.table().equals(unbudgeted.aggregate.table())
+    assert budgeted.covered_weight.table().equals(unbudgeted.covered_weight.table())
+
+    usage = budgeted.memory_usage
+    assert isinstance(usage, FleetMemoryUsage)
+    assert usage.homes == 2
+    assert usage.live_home_count == 0
+    assert usage.shared_input_bytes == 0
+    assert usage.live_home_bytes == 0
+    assert usage.fold_bytes == 0
+    assert usage.checkpoint_bytes == 0
+    assert usage.has_unestimated_shared is False
+    assert usage.budget_bytes == 1_000_000_000
+    assert usage.fixed_reserve_bytes == 8_192
+    assert usage.per_dwelling_charge_bytes == 4_096
+    assert usage.result_bytes > 0
+    assert usage.accounted_bytes == usage.result_bytes
+    assert usage.result_bytes == unbudgeted.memory_usage.result_bytes
+    assert usage.process_memory.source in ("linux-proc-status", "unavailable")
+    with pytest.raises(AttributeError):
+        cast("Any", budgeted).memory_usage = None
+
+
+def test_budget_fixed_reserve_signatures_default_to_literal_zero() -> None:
+    """``inspect.signature`` exposes the literal default ``0`` for the
+    fixed-reserve keyword on every public budget surface."""
+    import inspect
+
+    from hares import FleetShardPlan, SteppableFleet
+
+    surfaces = [
+        PyFleet.simulate,
+        PyFleet.merge_shards,
+        PyFleet.simulate_to_fragment,
+        FleetShardPlan.merge_shards,
+        SteppableFleet.from_configs,
+        SteppableFleet.from_hpxml_batch,
+    ]
+    for surface in surfaces:
+        signature = inspect.signature(surface)
+        parameter = signature.parameters["fixed_reserve_bytes"]
+        assert parameter.default == 0, f"{surface}: {parameter.default!r}"
+        assert not isinstance(parameter.default, str), f"{surface}: {parameter.default!r}"
+
+
+def test_fleet_simulate_budget_kwargs_validate_and_refuse_structured(tmp_path: Path) -> None:
+    """Invalid budget kwargs raise ValueError before Rust work; a too-tight
+    budget raises HaresSimulationError with the structured refusal fields."""
+    from hares._hares import HaresSimulationError
+
+    fleet = _build_simulatable_fleet(tmp_path, 1)
+    report = _hourly_report()
+    invalid_kwargs: list[dict[str, object]] = [
+        {"memory_budget_bytes": True},
+        {"memory_budget_bytes": "100"},
+        {"memory_budget_bytes": 100.5},
+        {"memory_budget_bytes": 0},
+        {"memory_budget_bytes": -5},
+        {"memory_budget_bytes": 1 << 200},
+        {"per_dwelling_bytes": 1_000},
+        {"fixed_reserve_bytes": 1_024},
+        {"memory_budget_bytes": 1_000, "per_dwelling_bytes": 0},
+        {"memory_budget_bytes": 1_000, "per_dwelling_bytes": -1},
+        {"memory_budget_bytes": 1_000, "per_dwelling_bytes": True},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": -1},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": False},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": None},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": 1 << 200},
+    ]
+    for kwargs in invalid_kwargs:
+        with pytest.raises(ValueError) as exc:
+            fleet.simulate(report, **cast("dict[str, Any]", kwargs))
+        message = str(exc.value)
+        assert any(
+            name in message
+            for name in (
+                "memory_budget_bytes",
+                "per_dwelling_bytes",
+                "fixed_reserve_bytes",
+            )
+        ), message
+        for value in kwargs.values():
+            if isinstance(value, int) and not isinstance(value, bool) and not (
+                0 <= value <= (1 << 64) - 1
+            ):
+                assert "unsigned 64-bit integer" in message, message
+                assert "18446744073709551615" in message, message
+
+    with pytest.raises(HaresSimulationError) as info:
+        fleet.simulate(report, memory_budget_bytes=1)
+    error = info.value
+    assert error.component == "live_homes"
+    assert error.budget_bytes == 1
+    assert error.fixed_reserve_bytes == 0
+    assert error.home_index == 0
+    assert error.bldg_id == 1
+    assert error.homes_admitted == 0
 
 
 @pytest.mark.slow
@@ -913,3 +1038,509 @@ def test_fleet_result_zone_metrics_rejects_duplicate_building_ids() -> None:
     assert results.homes.table().height == 2
     with pytest.raises(ValueError, match="duplicate building id 5"):
         _ = results.zone_metrics
+
+def test_fleet_shard_plan_contiguous_and_shard_slicing(tmp_path: Path) -> None:
+    from hares import Fleet, FleetShardPlan, FleetShardSpec
+
+    plan = FleetShardPlan.contiguous(5, 2)
+    assert plan.home_count == 5
+    assert plan.shard_count == 2
+    ranges = plan.ranges
+    assert len(ranges) == 2
+    assert all(isinstance(spec, FleetShardSpec) for spec in ranges)
+    assert [
+        (
+            spec.shard_index,
+            spec.shard_count,
+            spec.home_range.start,
+            spec.home_range.stop,
+        )
+        for spec in ranges
+    ] == [(0, 2, 0, 3), (1, 2, 3, 5)]
+    assert plan.shard_of(0) == ranges[0]
+    last_spec = plan.shard_of(4)
+    assert last_spec is not None
+    assert last_spec.shard_index == 1
+    assert plan.shard_of(5) is None
+
+    for homes, shards in [(0, 1), (1, 0), (2, 3), (-1, 1), (1, -1), (True, 1)]:
+        with pytest.raises(ValueError):
+            FleetShardPlan.contiguous(cast("Any", homes), cast("Any", shards))
+
+    fleet_dir = tmp_path / "fleet"
+    fleet_dir.mkdir()
+    fleet = _build_simulatable_fleet(fleet_dir, 3)
+    sliced = fleet.shard(FleetShardPlan.contiguous(3, 2).ranges[1])
+    assert_type(sliced, Fleet)
+    assert len(sliced) == 1
+
+
+def test_fleet_simulate_to_fragment_publishes_manifest_and_summary(
+    tmp_path: Path,
+) -> None:
+    import hashlib
+    import json
+
+    from hares import FleetMemoryUsage, FleetRunSummary, FleetShardPlan
+
+    def make_fleet(name: str, count: int) -> PyFleet:
+        output = tmp_path / name
+        output.mkdir()
+        return _build_simulatable_fleet(output, count)
+
+    report = _hourly_report()
+    fleet = make_fleet("fleet0", 2)
+    calls: list[tuple[int, int]] = []
+    target0 = tmp_path / "fragment0"
+    summary = fleet.simulate_to_fragment(
+        report,
+        target0,
+        n_threads=1,
+        chunk_size=1,
+        progress=lambda completed, total: calls.append((completed, total)),
+        shard_index=0,
+        shard_count=2,
+        memory_budget_bytes=1_000_000_000,
+        per_dwelling_bytes=4_096,
+        fixed_reserve_bytes=128,
+    )
+    assert isinstance(summary, FleetRunSummary)
+    assert summary.homes == 1
+    assert summary.n_succeeded == 1
+    assert summary.n_failed == 0
+    assert summary.effective_chunk_size == 1
+    assert sorted(completed for completed, _ in calls) == [1]
+    usage = summary.memory_usage
+    assert isinstance(usage, FleetMemoryUsage)
+    assert usage.homes == 1
+    assert usage.live_home_count == 0
+    assert usage.shared_input_bytes == 0
+    assert usage.live_home_bytes == 0
+    assert usage.fold_bytes == 0
+    assert usage.checkpoint_bytes == 0
+    assert usage.budget_bytes == 1_000_000_000
+    assert usage.fixed_reserve_bytes == 128
+    assert usage.per_dwelling_charge_bytes == 4_096
+    with pytest.raises(AttributeError):
+        cast("Any", summary).memory_usage = None
+
+    manifest = json.loads((target0 / "manifest.json").read_text())
+    assert manifest["format_version"] == 1
+    assert manifest["shard_index"] == 0
+    assert manifest["shard_count"] == 2
+    assert manifest["first_home"] == 0
+    assert manifest["home_count"] == 1
+    assert manifest["complete"] is True
+    assert manifest["declared_alignment"]["kind"] == "undeclared"
+    assert manifest["report_frequency"] == "hourly"
+    assert len(manifest["schema_digest"]) == 64
+    assert [entry["path"] for entry in manifest["files"]] == [
+        "aggregate.arrow",
+        "covered_weight.arrow",
+        "fields.arrow",
+        "homes.arrow",
+        "periods.arrow",
+        "values.arrow",
+    ]
+    for entry in manifest["files"]:
+        payload = (target0 / entry["path"]).read_bytes()
+        assert entry["byte_len"] == len(payload)
+        assert entry["sha256"] == hashlib.sha256(payload).hexdigest()
+    assert sorted(path.name for path in target0.iterdir()) == [
+        "aggregate.arrow",
+        "covered_weight.arrow",
+        "fields.arrow",
+        "homes.arrow",
+        "manifest.json",
+        "periods.arrow",
+        "values.arrow",
+    ]
+
+    fleet1 = make_fleet("fleet1", 2)
+    target1 = tmp_path / "fragment1"
+    fleet1.simulate_to_fragment(
+        report, target1, shard_index=1, shard_count=2
+    )
+    manifest1 = json.loads((target1 / "manifest.json").read_text())
+    assert manifest1["shard_index"] == 1
+    assert manifest1["shard_count"] == 2
+    assert manifest1["first_home"] == 1
+    assert manifest1["home_count"] == 1
+
+    plan = FleetShardPlan.contiguous(2, 2)
+    spec = plan.ranges[1]
+    fleet2 = make_fleet("fleet2", 2)
+    sliced = fleet2.shard(spec)
+    target2 = tmp_path / "fragment2"
+    sliced.simulate_to_fragment(report, target2, shard=spec)
+    manifest2 = json.loads((target2 / "manifest.json").read_text())
+    assert manifest2["shard_index"] == 1
+    assert manifest2["shard_count"] == 2
+    assert manifest2["first_home"] == 1
+    assert manifest2["home_count"] == 1
+
+
+def test_fleet_simulate_to_fragment_rejects_invalid_combinations_and_existing_target(
+    tmp_path: Path,
+) -> None:
+    from hares import FleetShardPlan
+    from hares._hares import HaresSimulationError
+
+    output = tmp_path / "fleet"
+    output.mkdir()
+    fleet = _build_simulatable_fleet(output, 2)
+    report = _hourly_report()
+    spec = FleetShardPlan.contiguous(2, 2).ranges[0]
+    invalid_kwargs: list[dict[str, object]] = [
+        {"shard_index": 0},
+        {"shard_count": 2},
+        {"shard_index": 0, "shard_count": 2, "shard": spec},
+        {"shard_index": -1, "shard_count": 2},
+        {"shard_index": 2, "shard_count": 2},
+        {"shard_index": 0, "shard_count": 0},
+        {"home_index_offset": -1},
+        {"home_index_offset": True},
+        {"memory_budget_bytes": 0},
+        {"per_dwelling_bytes": 1_000},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": -1},
+    ]
+    for index, kwargs in enumerate(invalid_kwargs):
+        target = tmp_path / f"invalid-{index}"
+        with pytest.raises(ValueError):
+            fleet.simulate_to_fragment(
+                report, target, **cast("dict[str, Any]", kwargs)
+            )
+        assert not target.exists(), f"invalid kwargs {kwargs!r} must not create {target}"
+
+    existing = tmp_path / "existing"
+    existing.mkdir()
+    (existing / "marker.txt").write_text("keep")
+    with pytest.raises(HaresSimulationError):
+        fleet.simulate_to_fragment(report, existing)
+    assert (existing / "marker.txt").read_text() == "keep"
+    assert not (existing / "manifest.json").exists()
+
+
+def test_fleet_merge_shards_matches_single_process_and_wraps_tables(
+    tmp_path: Path,
+) -> None:
+    from hares import FleetMergedResult, FleetShardPlan
+    from hares._hares import FleetTable
+
+    def make_fleet(name: str) -> PyFleet:
+        output = tmp_path / name
+        output.mkdir()
+        return _build_simulatable_fleet(output, 3)
+
+    report = _hourly_report()
+    reference = make_fleet("reference").simulate(report)
+    producer = make_fleet("producer")
+    fragments: list[Path] = []
+    for shard_index in range(2):
+        target = tmp_path / f"fragment-{shard_index}"
+        producer.simulate_to_fragment(
+            report,
+            target,
+            shard_index=shard_index,
+            shard_count=2,
+            chunk_size=1,
+        )
+        fragments.append(target)
+
+    plan = FleetShardPlan.contiguous(3, 2)
+    merged = plan.merge_shards(report, fragments)
+    assert_type(merged, FleetMergedResult)
+    assert merged.aggregate.table().equals(reference.aggregate.table())
+    assert merged.covered_weight.table().equals(reference.covered_weight.table())
+    assert merged.homes.table().equals(reference.homes.table())
+    assert merged.coverage.weight_ok == reference.coverage.weight_ok
+    assert merged.n_succeeded == reference.n_succeeded
+    assert merged.n_degraded == 0
+    assert merged.n_failed == 0
+    assert isinstance(merged.aggregate, FleetTable)
+    with pytest.raises(AttributeError):
+        cast("Any", merged).n_succeeded = 0
+
+    convenience = producer.merge_shards(
+        report,
+        [str(path) for path in fragments],
+        memory_budget_bytes=1_000_000_000,
+        fixed_reserve_bytes=128,
+    )
+    assert convenience.homes.table().equals(reference.homes.table())
+
+
+def test_fleet_merge_shards_rejects_invalid_kwargs_and_validation_errors(
+    tmp_path: Path,
+) -> None:
+    from hares import FleetShardPlan
+    from hares._hares import HaresSimulationError
+
+    output = tmp_path / "fleet"
+    output.mkdir()
+    fleet = _build_simulatable_fleet(output, 2)
+    report = _hourly_report()
+    fragments: list[Path] = []
+    for shard_index in range(2):
+        target = tmp_path / f"fragment-{shard_index}"
+        fleet.simulate_to_fragment(
+            report, target, shard_index=shard_index, shard_count=2
+        )
+        fragments.append(target)
+    plan = FleetShardPlan.contiguous(2, 2)
+
+    invalid_kwargs: list[dict[str, object]] = [
+        {"memory_budget_bytes": True},
+        {"memory_budget_bytes": 0},
+        {"memory_budget_bytes": -1},
+        {"memory_budget_bytes": 1 << 200},
+        {"fixed_reserve_bytes": 128},
+        {"fixed_reserve_bytes": -1},
+        {"memory_budget_bytes": 1_000, "fixed_reserve_bytes": -1},
+        {"per_dwelling_bytes": 4_096},
+    ]
+    for kwargs in invalid_kwargs:
+        with pytest.raises((TypeError, ValueError)):
+            plan.merge_shards(
+                report, fragments, **cast("dict[str, Any]", kwargs)
+            )
+
+    with pytest.raises(HaresSimulationError) as tiny:
+        plan.merge_shards(report, fragments, memory_budget_bytes=1)
+    assert getattr(tiny.value, "component") == "results"  # noqa: B009  # structured exception attributes are attached dynamically in the binding
+
+    with pytest.raises(ValueError):
+        plan.merge_shards(report, fragments[:1])
+
+    manifest_path = fragments[0] / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["format_version"] = 2
+    manifest_path.write_text(json.dumps(manifest))
+    with pytest.raises(ValueError):
+        plan.merge_shards(report, fragments)
+
+
+def test_fleet_merge_shards_zero_weight_and_raise_on_failure(tmp_path: Path) -> None:
+    from hares import FleetShardPlan
+    from hares._hares import HaresSimulationError
+
+    report = _hourly_report()
+    bad_configs = [
+        DwellingConfig(
+            hpxml=str(tmp_path / "missing.xml"),
+            schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+            weather=str(tmp_path / "missing.epw"),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00", duration=3600, time_res=60
+            ),
+            bldg_id=bid,
+        )
+        for bid in (1, 2)
+    ]
+    failed = PyFleet.from_buildings(bad_configs)
+    fragments: list[Path] = []
+    for shard_index in range(2):
+        target = tmp_path / f"failed-{shard_index}"
+        failed.simulate_to_fragment(
+            report, target, shard_index=shard_index, shard_count=2
+        )
+        fragments.append(target)
+    plan = FleetShardPlan.contiguous(2, 2)
+    with pytest.raises(
+        HaresSimulationError, match="ok weight is zero: 0 ok home\\(s\\), 0 degraded, 2 failed"
+    ) as zero:
+        plan.merge_shards(report, fragments, raise_on_failure=True)
+    homes = getattr(zero.value, "homes")  # noqa: B009  # structured exception attributes are attached dynamically in the binding
+    assert homes.height == 2
+    assert homes["periods_folded"].to_list() == [0, 0]
+
+    good_config = DwellingConfig(
+        hpxml=str(EXAMPLES / "BEopt_example.xml"),
+        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+        weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=3600,
+            time_res=60,
+            reports=[ReportSpec("frame", Selection.verbosity(0), Destination.memory())],
+        ),
+        bldg_id=1,
+    )
+    bad = DwellingConfig(
+        hpxml=str(tmp_path / "missing.xml"),
+        schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+        weather=str(tmp_path / "missing.epw"),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=3600, time_res=60
+        ),
+        bldg_id=2,
+    )
+    mixed_fleet = PyFleet.from_buildings([good_config, bad])
+    mixed_fragments: list[Path] = []
+    for shard_index in range(2):
+        target = tmp_path / f"mixed-{shard_index}"
+        mixed_fleet.simulate_to_fragment(
+            report, target, shard_index=shard_index, shard_count=2
+        )
+        mixed_fragments.append(target)
+    with pytest.raises(HaresSimulationError) as raised:
+        plan.merge_shards(report, mixed_fragments, raise_on_failure=True)
+    failures = getattr(raised.value, "failures")  # noqa: B009  # structured exception attributes are attached dynamically in the binding
+    assert len(failures) == 1 and failures[0].startswith("home 2: ")
+
+
+def test_assembled_budgeted_checkpoint_fleet_snapshot_and_shard_merge_workflow(
+    tmp_path: Path,
+) -> None:
+    """The combined fleet workflow through the production Python entry points:
+    binary single-dwelling checkpoints, budgeted resident fleet snapshots
+    restored bitwise, and budgeted sharded fragments merged to the unbudgeted
+    single-process Fleet result, with clean fragment directories on success
+    and closed failures on injected read/write and budget errors."""
+    import struct
+
+    from conftest import make_dwelling
+    from steppable_fleet_helpers import step_keys
+
+    from hares import FleetShardPlan, SteppableFleet
+    from hares._hares import HaresSimulationError
+    from hares._hares_types import StepResult
+
+    def bitwise_step(step: StepResult) -> tuple[tuple[str, object], ...]:
+        return tuple(
+            sorted(
+                (key, struct.pack("<d", value) if isinstance(value, float) else value)
+                for key, value in step.items()
+            )
+        )
+
+    # Binary single-dwelling checkpoint: opt-in frame, auto-detected restore,
+    # bitwise continuation through the staged thermal restore.
+    source = make_dwelling(duration_s=1800, time_res_s=300, seed=11)
+    for _ in range(2):
+        source.step()
+    binary = bytes(source.save_checkpoint(format="binary"))
+    assert binary.startswith(b"HARESDC\0")
+    forward = [bitwise_step(source.step()) for _ in range(2)]
+    resumed = make_dwelling(duration_s=1800, time_res_s=300, seed=11)
+    resumed.load_state(binary)
+    assert [bitwise_step(resumed.step()) for _ in range(2)] == forward
+
+    # Budgeted resident fleet snapshot/restore against an unbudgeted twin.
+    configs = [
+        DwellingConfig(
+            hpxml=str(EXAMPLES / "BEopt_example.xml"),
+            schedule=str(EXAMPLES / "BEopt_example_schedule.csv"),
+            weather=str(EXAMPLES / "USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=900,
+                physics_profile="fast",
+            ),
+            bldg_id=index + 1,
+        )
+        for index in range(2)
+    ]
+    unbudgeted = SteppableFleet.from_configs(configs, n_threads=0)
+    budgeted = SteppableFleet.from_configs(
+        configs,
+        n_threads=2,
+        memory_budget_bytes=1_000_000_000,
+    )
+    usage = budgeted.memory_usage()
+    assert usage.budget_bytes == 1_000_000_000
+    assert (
+        usage.accounted_bytes + usage.fixed_reserve_bytes <= usage.budget_bytes
+    )
+    assert step_keys(budgeted) == step_keys(unbudgeted)
+    frame = budgeted.snapshot_state()
+    assert frame[:8] == b"HARESFS\0"
+    forward_fleet = step_keys(unbudgeted)
+    assert step_keys(budgeted) == forward_fleet
+    budgeted.restore_state(frame)
+    assert step_keys(budgeted) == forward_fleet
+
+    # Budgeted sharded fragment production and coordinator merge parity.
+    report = _hourly_report()
+
+    def make_fleet(name: str, count: int) -> PyFleet:
+        output = tmp_path / name
+        output.mkdir()
+        return _build_simulatable_fleet(output, count)
+
+    reference = make_fleet("assembled-reference", 4).simulate(report)
+    producer = make_fleet("assembled-producer", 4)
+    plan = FleetShardPlan.contiguous(4, 2)
+    fragments: list[Path] = []
+    expected_files = [
+        "aggregate.arrow",
+        "covered_weight.arrow",
+        "fields.arrow",
+        "homes.arrow",
+        "manifest.json",
+        "periods.arrow",
+        "values.arrow",
+    ]
+    for spec in plan.ranges:
+        target = tmp_path / f"assembled-fragment-{spec.shard_index}"
+        summary = producer.shard(spec).simulate_to_fragment(
+            report,
+            target,
+            shard=spec,
+            chunk_size=1,
+            memory_budget_bytes=1_000_000_000,
+            fixed_reserve_bytes=128,
+        )
+        assert summary.homes == len(spec.home_range)
+        assert sorted(path.name for path in target.iterdir()) == expected_files
+        fragments.append(target)
+    merged = plan.merge_shards(
+        report,
+        fragments,
+        memory_budget_bytes=1_000_000_000,
+        fixed_reserve_bytes=128,
+    )
+    assert merged.aggregate.table().equals(reference.aggregate.table())
+    assert merged.covered_weight.table().equals(reference.covered_weight.table())
+    assert merged.homes.table().equals(reference.homes.table())
+    assert merged.coverage.weight_ok == reference.coverage.weight_ok
+    assert merged.n_succeeded == reference.n_succeeded
+
+    # Repeated success cycles leave no temporary files behind.
+    for cycle in range(2):
+        target = tmp_path / f"assembled-cycle-{cycle}"
+        producer.simulate_to_fragment(
+            report,
+            target,
+            shard_index=0,
+            shard_count=2,
+            memory_budget_bytes=1_000_000_000,
+        )
+        assert sorted(path.name for path in target.iterdir()) == expected_files
+
+    # Injected fragment read I/O error: a listed file disappears before merge.
+    missing = fragments[0] / "values.arrow"
+    missing.unlink()
+    with pytest.raises(ValueError):
+        plan.merge_shards(report, fragments)
+
+    # Injected fragment write I/O error: the target lives under a regular file.
+    blocked_parent = tmp_path / "assembled-blocked-parent"
+    blocked_parent.write_text("not a directory")
+    blocked_target = blocked_parent / "fragment"
+    with pytest.raises(HaresSimulationError):
+        producer.simulate_to_fragment(report, blocked_target, shard_index=0, shard_count=2)
+    assert not blocked_target.exists()
+
+    # Budget refusal on fragment production leaves no partial staging directory.
+    refused_target = tmp_path / "assembled-refused"
+    with pytest.raises(HaresSimulationError):
+        producer.simulate_to_fragment(
+            report,
+            refused_target,
+            shard_index=0,
+            shard_count=2,
+            memory_budget_bytes=1,
+        )
+    assert not refused_target.exists()

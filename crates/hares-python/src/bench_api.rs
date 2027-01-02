@@ -237,5 +237,8 @@ pub fn mixed_roster_fleet_with_profile(
         Some(defaults.as_any()),
         None,
         Some(overrides.as_any()),
+        None,
+        None,
+        0,
     )
 }

@@ -435,6 +435,41 @@ impl AirflowCache {
         reserve(&mut self.latent_by_zone, zone_count);
     }
 
+    /// A fresh cache pre-sized for the given dimensions: the staged airflow
+    /// cache a committed ventilation roster installs without allocating.
+    pub(crate) fn with_capacities(
+        zone_count: usize,
+        zone_flow_count: usize,
+        zone_scheduled_flow_count: usize,
+    ) -> Self {
+        let mut cache = Self::default();
+        cache.ensure_capacities(zone_count, zone_flow_count, zone_scheduled_flow_count);
+        cache
+    }
+
+    /// Stages the capacity rehydration [`Self::ensure_capacities`] would
+    /// perform, or `None` when the live cache already holds the capacities,
+    /// so a restore commit never allocates.
+    pub(crate) fn restore_replacement_if_needed(
+        &self,
+        zone_count: usize,
+        zone_flow_count: usize,
+        zone_scheduled_flow_count: usize,
+    ) -> Option<Self> {
+        let needs_rehydration = self.identity.zone_scheduled_flows_m3_s.capacity()
+            < zone_scheduled_flow_count
+            || self.identity.zone_flows_m3_s.capacity() < zone_flow_count
+            || self.identity.zones.capacity() < zone_count
+            || self.couplings.capacity() < zone_count
+            || self.latent_by_zone.capacity() < zone_count;
+        if !needs_rehydration {
+            return None;
+        }
+        let mut replacement = self.clone();
+        replacement.ensure_capacities(zone_count, zone_flow_count, zone_scheduled_flow_count);
+        Some(replacement)
+    }
+
     /// Legacy cache identity check without per-zone scheduled flows.
     #[cfg(test)]
     #[expect(

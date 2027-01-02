@@ -19,6 +19,7 @@ mod ambient_air;
 #[path = "../build_support/git.rs"]
 mod build_support;
 pub mod checkpoint;
+pub mod checkpoint_codec;
 pub mod checksum;
 pub mod clock;
 pub mod diagnostics;
@@ -57,6 +58,10 @@ pub use checkpoint::CHECKPOINT_VERSION;
 pub use checkpoint::DwellingCheckpoint;
 pub use checkpoint::FleetDwellingRuntimeState;
 pub use checkpoint::RUNTIME_STATE_VERSION;
+pub use checkpoint_codec::{
+    CheckpointCodec, SNAPSHOT_ENVELOPE_VERSION, SNAPSHOT_HEADER_LEN, SNAPSHOT_MAGIC,
+    SNAPSHOT_MIN_FRAME_LEN, SNAPSHOT_TRAILER_LEN,
+};
 pub use clock::{DstRule, SimClock};
 pub use dwelling::COLLECTOR_AREA_PER_W;
 pub use dwelling::{

@@ -1,5 +1,10 @@
 mod common;
 
+#[path = "fleet_calibration.rs"]
+mod fleet_calibration;
+#[path = "fleet_scale.rs"]
+mod fleet_scale;
+
 use std::num::NonZeroUsize;
 use std::time::Duration;
 
@@ -141,6 +146,14 @@ fn run_fleet_fold_once() {
 }
 
 fn bench_fleet(c: &mut Criterion) {
+    if fleet_calibration::calibration_mode() {
+        fleet_calibration::run_calibration_once();
+        return;
+    }
+    if fleet_scale::scale_10k_mode() {
+        fleet_scale::run_scale_once();
+        return;
+    }
     if one_shot_requested() {
         return;
     }
@@ -222,6 +235,14 @@ fn bench_fleet(c: &mut Criterion) {
 /// ran), so the same fleet's two chunkings measure what each chunk's wait
 /// for its slowest home costs.
 fn bench_fleet_fold(c: &mut Criterion) {
+    if fleet_calibration::calibration_mode() {
+        fleet_calibration::run_calibration_once();
+        return;
+    }
+    if fleet_scale::scale_10k_mode() {
+        fleet_scale::run_scale_once();
+        return;
+    }
     if one_shot_requested() {
         run_fleet_fold_once();
         return;

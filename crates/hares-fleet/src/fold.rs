@@ -13,7 +13,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use arrow::array::{Array, Float64Builder, StringBuilder, TimestampMillisecondBuilder};
+use arrow::array::{
+    Array, Float64Builder, Int64Builder, StringBuilder, TimestampMillisecondBuilder,
+};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, FixedOffset, TimeZone};
@@ -26,6 +28,7 @@ use hares_output::reduce::{
 use hares_types::Aggregation;
 
 use crate::fleet::{FleetError, HomeStatus};
+use crate::memory::{FleetMemoryUsage, MemoryBudget};
 
 /// The fleet's declared time alignment: the calendar the homes'
 /// reductions bucket onto and the rows the fold aligns by. The decision's
@@ -209,6 +212,9 @@ pub struct FleetResult {
     /// The largest number of home results held at once, bounded by the
     /// chunk size by construction.
     pub peak_live_home_results: usize,
+    /// The accounted-memory budget the run was admitted under, retained so
+    /// [`Self::memory_usage`] reports its configured ceiling and reserve.
+    pub(crate) memory_budget: Option<MemoryBudget>,
 }
 
 impl FleetResult {
@@ -217,6 +223,24 @@ impl FleetResult {
     #[must_use]
     pub fn homes_table(&self) -> RecordBatch {
         homes_batch(&self.homes)
+    }
+
+    /// The final result's accounted memory usage beside a fresh diagnostic
+    /// process-memory reading.
+    ///
+    /// A finished result retains no shared inputs, live homes, fold cells or
+    /// checkpoint transients, so those components are zero and
+    /// `live_home_count` is zero. `result_bytes` is the actual retained
+    /// result: the aggregate and covered-weight Arrow buffers plus the
+    /// retained legacy [`HomeResult`] rows. The configured per-dwelling
+    /// charge, budget ceiling and fixed reserve are preserved. The
+    /// `process_memory` read happens here on demand and never participates
+    /// in admission.
+    #[must_use]
+    pub fn memory_usage(&self) -> FleetMemoryUsage {
+        let result_bytes = batches_retained_bytes(&self.aggregate, &self.covered_weight)
+            .saturating_add(homes_vec_retained_bytes(&self.homes));
+        crate::memory::finished_memory_usage(self.homes.len(), self.memory_budget, result_bytes)
     }
 
     /// The fleet's energy-closure telemetry: the residual distribution
@@ -293,14 +317,33 @@ impl FleetResult {
 /// the tag for every catalogue variable, so a field without one is
 /// hand-built, and the fold refuses to guess its rules from the column
 /// name.
+pub(crate) const MAX_ENUM_LABELS: usize = 65_536;
+
+/// Parses and bounds one field's `enum_labels` metadata count: a positive
+/// integer no larger than [`MAX_ENUM_LABELS`]. Invalid or unreasonable counts
+/// fail closed as [`FleetError::MalformedShardFragment`] rather than reaching
+/// an unchecked reserve.
+pub(crate) fn parse_enum_labels_count(text: &str) -> Result<usize, FleetError> {
+    let labels = text
+        .parse::<usize>()
+        .map_err(|_| FleetError::MalformedShardFragment {
+            message: format!("enum_labels metadata {text:?} is not a valid label count"),
+        })?;
+    if labels == 0 || labels > MAX_ENUM_LABELS {
+        return Err(FleetError::MalformedShardFragment {
+            message: format!(
+                "enum_labels metadata count {labels} is outside the supported 1..={MAX_ENUM_LABELS} range"
+            ),
+        });
+    }
+    Ok(labels)
+}
+
 pub(crate) fn field_fleet_rules(
     field: &Field,
 ) -> Result<(TimeRule, hares_types::AcrossHomes), FleetError> {
-    if let Some(labels) = field
-        .metadata()
-        .get("enum_labels")
-        .and_then(|count| count.parse::<usize>().ok())
-    {
+    if let Some(labels) = field.metadata().get("enum_labels") {
+        let labels = parse_enum_labels_count(labels)?;
         return Ok((
             TimeRule {
                 aggregation: Aggregation::Mode,
@@ -359,6 +402,239 @@ struct Cell {
     /// The summed weight per code for an Enum column (empty for every
     /// other kind), sized to the column's label count at the first vote.
     counts: Vec<f64>,
+}
+
+/// Bytes of one heap buffer, saturating at `u64::MAX`.
+fn buffer_bytes(capacity: usize) -> u64 {
+    u64::try_from(capacity).unwrap_or(u64::MAX)
+}
+
+/// Bytes of one Arrow [`Field`] clone: the inline struct, its name string,
+/// and the metadata map's entries and strings.
+pub(crate) fn field_retained_bytes(field: &Field) -> u64 {
+    let mut bytes = u64::try_from(std::mem::size_of::<Field>()).unwrap_or(u64::MAX);
+    bytes = bytes.saturating_add(buffer_bytes(field.name().capacity()));
+    let metadata = field.metadata();
+    bytes = bytes.saturating_add(
+        u64::try_from(metadata.capacity())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(std::mem::size_of::<(String, String)>()).unwrap_or(0)),
+    );
+    for (key, value) in metadata {
+        bytes = bytes
+            .saturating_add(buffer_bytes(key.capacity()))
+            .saturating_add(buffer_bytes(value.capacity()));
+    }
+    bytes
+}
+
+/// Bytes retained by a vector of fields and its owned field contents.
+pub(crate) fn fields_retained_bytes(fields: &[Field], capacity: usize) -> u64 {
+    let mut bytes = buffer_bytes(capacity)
+        .saturating_mul(u64::try_from(std::mem::size_of::<Field>()).unwrap_or(u64::MAX));
+    for field in fields {
+        bytes = bytes.saturating_add(field_retained_bytes(field));
+    }
+    bytes
+}
+
+/// Conservative bytes for one home's reduced period table: the map's entry
+/// containers plus each bucket's value vector capacity.
+pub(crate) fn reduced_table_retained_bytes(table: &BTreeMap<i64, Vec<Option<f64>>>) -> u64 {
+    let entry_overhead = u64::try_from(std::mem::size_of::<i64>())
+        .unwrap_or(0)
+        .saturating_add(u64::try_from(std::mem::size_of::<Vec<Option<f64>>>()).unwrap_or(0))
+        .saturating_add(64);
+    let mut bytes = 0u64;
+    for values in table.values() {
+        bytes =
+            bytes
+                .saturating_add(entry_overhead)
+                .saturating_add(buffer_bytes(values.capacity()).saturating_mul(
+                    u64::try_from(std::mem::size_of::<Option<f64>>()).unwrap_or(0),
+                ));
+    }
+    bytes
+}
+
+/// Heap allocations owned by a string-keyed scalar metrics map.
+fn string_f64_map_heap_bytes(map: &BTreeMap<String, f64>) -> u64 {
+    let entry_overhead = u64::try_from(std::mem::size_of::<(String, f64)>())
+        .unwrap_or(u64::MAX)
+        .saturating_add(64);
+    map.iter().fold(0u64, |bytes, (key, _)| {
+        bytes
+            .saturating_add(entry_overhead)
+            .saturating_add(buffer_bytes(key.capacity()))
+    })
+}
+
+/// Heap allocations owned by a run's scalar and per-zone metrics maps.
+pub(crate) fn run_metrics_heap_bytes(metrics: &hares_core::RunMetrics) -> u64 {
+    let entry_overhead = u64::try_from(std::mem::size_of::<(
+        String,
+        hares_output::metrics::ZoneMetrics,
+    )>())
+    .unwrap_or(u64::MAX)
+    .saturating_add(64);
+    let mut bytes = string_f64_map_heap_bytes(&metrics.total_energy_kwh.per_end_use)
+        .saturating_add(string_f64_map_heap_bytes(
+            &metrics.peak_power_kw.per_end_use,
+        ));
+    for (key, zone) in &metrics.zone_metrics {
+        bytes = bytes
+            .saturating_add(entry_overhead)
+            .saturating_add(buffer_bytes(key.capacity()))
+            .saturating_add(buffer_bytes(zone.zone_key.capacity()))
+            .saturating_add(buffer_bytes(zone.display_name.capacity()));
+    }
+    bytes
+}
+
+/// Heap allocations owned by a run's health vectors and warm-up residuals.
+pub(crate) fn run_health_heap_bytes(health: &hares_core::RunHealth) -> u64 {
+    let mut bytes = buffer_bytes(health.energy_closure.zones.capacity()).saturating_mul(
+        u64::try_from(std::mem::size_of::<hares_core::ZoneClosureRow>()).unwrap_or(u64::MAX),
+    );
+    if let hares_core::WarmupOutcome::Ran {
+        residuals: Some(residuals),
+        ..
+    } = &health.warmup
+    {
+        bytes = bytes.saturating_add(
+            buffer_bytes(residuals.failing_zones.capacity()).saturating_mul(
+                u64::try_from(std::mem::size_of::<hares_core::WarmupZoneResiduals>())
+                    .unwrap_or(u64::MAX),
+            ),
+        );
+        for zone in &residuals.failing_zones {
+            bytes = bytes.saturating_add(
+                buffer_bytes(zone.failed_checks.capacity()).saturating_mul(
+                    u64::try_from(std::mem::size_of::<hares_core::WarmupCheck>())
+                        .unwrap_or(u64::MAX),
+                ),
+            );
+        }
+    }
+    bytes
+}
+
+/// The heap allocations owned by one retained [`HomeResult`] row beyond the
+/// inline `size_of::<HomeResult>()` slot: its status/reason strings, per-zone
+/// metrics, and run-health vectors.
+pub(crate) fn home_result_row_heap_bytes(home: &HomeResult) -> u64 {
+    let mut bytes = 0u64;
+    if let Some(reason) = &home.reason {
+        bytes = bytes.saturating_add(buffer_bytes(reason.capacity()));
+    }
+    match &home.status {
+        HomeStatus::Ok => {}
+        HomeStatus::Degraded(reason) | HomeStatus::Failed(reason) => {
+            bytes = bytes.saturating_add(buffer_bytes(reason.capacity()));
+        }
+    }
+    if let Some(metrics) = &home.metrics {
+        bytes = bytes.saturating_add(run_metrics_heap_bytes(metrics));
+    }
+    if let Some(health) = &home.health {
+        bytes = bytes.saturating_add(run_health_heap_bytes(health));
+    }
+    bytes
+}
+
+/// Bytes retained by a fleet result's row vector, including its exact
+/// capacity and every row's owned heap.
+pub(crate) fn homes_vec_retained_bytes(homes: &Vec<HomeResult>) -> u64 {
+    let mut bytes = buffer_bytes(homes.capacity())
+        .saturating_mul(u64::try_from(std::mem::size_of::<HomeResult>()).unwrap_or(u64::MAX));
+    for home in homes {
+        bytes = bytes.saturating_add(home_result_row_heap_bytes(home));
+    }
+    bytes
+}
+
+/// The two final Arrow tables' actual array memory.
+fn batches_retained_bytes(aggregate: &RecordBatch, covered_weight: &RecordBatch) -> u64 {
+    let aggregate = u64::try_from(aggregate.get_array_memory_size()).unwrap_or(u64::MAX);
+    let covered = u64::try_from(covered_weight.get_array_memory_size()).unwrap_or(u64::MAX);
+    aggregate.saturating_add(covered)
+}
+
+/// The capacity Rust's `Vec` growth would allocate for `required` elements.
+fn grown_capacity<T>(old_capacity: usize, required: usize) -> usize {
+    if required <= old_capacity {
+        return old_capacity;
+    }
+    let min_non_zero = if std::mem::size_of::<T>() == 1 {
+        8
+    } else if std::mem::size_of::<T>() <= 1024 {
+        4
+    } else {
+        1
+    };
+    old_capacity
+        .saturating_mul(2)
+        .max(required)
+        .max(min_non_zero)
+}
+
+fn capacity_growth_bytes<T>(old_capacity: usize, new_capacity: usize) -> u64 {
+    buffer_bytes(new_capacity.saturating_sub(old_capacity))
+        .saturating_mul(u64::try_from(std::mem::size_of::<T>()).unwrap_or(0))
+}
+
+fn grown_buffer_capacity_bytes<T>(old_capacity: usize, required: usize) -> u64 {
+    capacity_growth_bytes::<T>(old_capacity, grown_capacity::<T>(old_capacity, required))
+}
+
+/// The Arrow primitive builder's default initial value-buffer capacity, in
+/// elements (`PrimitiveBuilder::new` starts `Vec::with_capacity(1024)`).
+const ARROW_BUILDER_INITIAL_CAPACITY: usize = 1024;
+
+/// The values-buffer bytes a fresh primitive builder retains after appending
+/// `rows` rows: its initial 1024-element capacity, doubled by `Vec` growth
+/// until it covers the rows.
+fn projected_primitive_values_bytes(rows: usize) -> u64 {
+    let capacity = grown_capacity::<f64>(ARROW_BUILDER_INITIAL_CAPACITY, rows);
+    buffer_bytes(capacity)
+        .saturating_mul(u64::try_from(std::mem::size_of::<f64>()).unwrap_or(u64::MAX))
+}
+
+/// Conservative null-bitmap buffer capacity for `rows` rows when a column
+/// materializes nulls: `NullBufferBuilder` starts a 1024-bit (128-byte)
+/// bitmap capacity and grows geometrically from there.
+fn projected_null_buffer_bytes(rows: usize) -> u64 {
+    let required = rows.div_ceil(8);
+    let mut capacity = ARROW_BUILDER_INITIAL_CAPACITY / 8;
+    while capacity < required {
+        capacity = capacity.saturating_mul(2);
+    }
+    buffer_bytes(capacity).saturating_mul(2)
+}
+
+/// The array struct, offsets and value-buffer capacity a fresh UTF-8 builder
+/// retains after appending `rows` strings totaling `value_bytes` bytes.
+fn projected_string_array_bytes(rows: usize, value_bytes: usize) -> u64 {
+    let offsets = grown_capacity::<i32>(ARROW_BUILDER_INITIAL_CAPACITY + 1, rows.saturating_add(1));
+    let values = grown_capacity::<u8>(ARROW_BUILDER_INITIAL_CAPACITY, value_bytes);
+    u64::try_from(std::mem::size_of::<arrow::array::StringArray>())
+        .unwrap_or(u64::MAX)
+        .saturating_add(capacity_growth_bytes::<i32>(0, offsets))
+        .saturating_add(buffer_bytes(values))
+}
+
+/// Ensures an Enum column's code-count vector can hold `labels` entries
+/// without an allocation panic or a misclassified budget failure.
+fn ensure_enum_counts(counts: &mut Vec<f64>, labels: usize) -> Result<(), FleetError> {
+    if counts.len() < labels {
+        counts.try_reserve(labels - counts.len()).map_err(|_| {
+            FleetError::MalformedShardFragment {
+                message: format!("enum label count {labels} cannot allocate its code-count vector"),
+            }
+        })?;
+        counts.resize(labels, 0.0);
+    }
+    Ok(())
 }
 
 /// The running aggregate the fold streams home results into.
@@ -440,13 +716,7 @@ impl FleetFold {
             self.intersection
                 .retain(|bucket| table.contains_key(bucket));
         }
-        let grew = !fields.is_empty()
-            && fields.iter().any(|field| {
-                !self
-                    .columns
-                    .iter()
-                    .any(|column| column.name() == field.name())
-            });
+        let old_columns_len = self.columns.len();
         for field in fields {
             let (over_time, across) = field_fleet_rules(field)?;
             if let Some(slot) = self
@@ -461,7 +731,7 @@ impl FleetFold {
                     self.columns[slot] = field.clone();
                     for cells in self.cells.values_mut() {
                         if let Some(cell) = cells.get_mut(slot) {
-                            cell.counts.resize(labels, 0.0);
+                            ensure_enum_counts(&mut cell.counts, labels)?;
                         }
                     }
                 }
@@ -478,15 +748,23 @@ impl FleetFold {
                 );
             }
         }
+        if self.columns.len() > old_columns_len {
+            // Every existing bucket's cell vector follows the column union,
+            // including buckets this home's table does not carry: a later
+            // home may revisit an older bucket with no new column growth of
+            // its own.
+            for cells in self.cells.values_mut() {
+                if cells.len() < self.columns.len() {
+                    cells.resize(self.columns.len(), Cell::default());
+                }
+            }
+        }
         self.folded += 1;
         for (&bucket, values) in table {
             let cells = self
                 .cells
                 .entry(bucket)
                 .or_insert_with(|| vec![Cell::default(); self.columns.len()]);
-            if grew {
-                cells.resize(self.columns.len(), Cell::default());
-            }
             for (home_slot, value) in values.iter().enumerate() {
                 let Some(value) = value else {
                     continue;
@@ -504,9 +782,7 @@ impl FleetFold {
                     // votes nothing (no count, no weight), by the same
                     // rule the reducer applies to an out-of-range code.
                     if let Some(code) = mode_code(*value, labels) {
-                        if cell.counts.len() < labels {
-                            cell.counts.resize(labels, 0.0);
-                        }
+                        ensure_enum_counts(&mut cell.counts, labels)?;
                         cell.counts[code] += weight;
                         cell.weight += weight;
                     }
@@ -519,6 +795,222 @@ impl FleetFold {
         Ok(())
     }
 
+    /// Conservative growth in fold-retained bytes that folding one home
+    /// would add, validated with the same weight and field-rule checks
+    /// [`Self::fold_home`] performs, without mutating the fold.
+    ///
+    /// The projection covers the column/rule/label containers and field
+    /// schema strings/metadata, the cell and bucket containers, and the enum
+    /// count vectors, including a later home's mid-fold widening of existing
+    /// enum columns and the resize of every existing bucket's count vector.
+    pub(crate) fn projected_growth_bytes(
+        &self,
+        index: usize,
+        weight: f64,
+        fields: &[Field],
+        table: &BTreeMap<i64, Vec<Option<f64>>>,
+    ) -> Result<u64, FleetError> {
+        if classify_sample_weight(weight) == hares_input::SampleWeightClass::Invalid {
+            return Err(FleetError::InvalidAggregationWeight {
+                index,
+                value: weight,
+            });
+        }
+        if table.is_empty() {
+            return Ok(0);
+        }
+        let mut parsed_rules = Vec::with_capacity(fields.len());
+        for field in fields {
+            parsed_rules.push(field_fleet_rules(field)?);
+        }
+        let mut growth = 0u64;
+        let old_columns_len = self.columns.len();
+        let mut col_len = old_columns_len;
+        let mut col_cap = self.columns.capacity();
+        let mut rules_len = self.rules.len();
+        let mut rules_cap = self.rules.capacity();
+        let mut labels_len = self.enum_labels.len();
+        let mut labels_cap = self.enum_labels.capacity();
+        let mut final_labels = self.enum_labels.clone();
+        let mut widened_existing: Vec<usize> = Vec::new();
+        let mut new_names: Vec<&str> = Vec::new();
+        let slot_of = |name: &str, new_names: &[&str]| -> Option<usize> {
+            self.columns
+                .iter()
+                .position(|column| column.name() == name)
+                .or_else(|| {
+                    new_names
+                        .iter()
+                        .position(|candidate| *candidate == name)
+                        .map(|position| old_columns_len + position)
+                })
+        };
+        for (field, (over_time, _across)) in fields.iter().zip(parsed_rules.iter()) {
+            let labels = over_time.enum_codes;
+            match slot_of(field.name().as_str(), &new_names) {
+                Some(slot) if slot < old_columns_len => {
+                    if let Some(new_labels) = labels
+                        && self.enum_labels[slot].is_none_or(|current| new_labels > current)
+                    {
+                        growth = growth.saturating_add(
+                            field_retained_bytes(field)
+                                .saturating_sub(field_retained_bytes(&self.columns[slot])),
+                        );
+                        final_labels[slot] = Some(new_labels);
+                        if !widened_existing.contains(&slot) {
+                            widened_existing.push(slot);
+                        }
+                    }
+                }
+                Some(_slot) => {
+                    // A duplicate name inside one home's field list cannot
+                    // occur in a real report schema; its later vote still
+                    // fits the already-counted column container.
+                }
+                None => {
+                    growth = growth
+                        .saturating_add(grown_buffer_capacity_bytes::<Field>(col_cap, col_len + 1));
+                    col_cap = grown_capacity::<Field>(col_cap, col_len + 1);
+                    col_len += 1;
+                    growth = growth.saturating_add(grown_buffer_capacity_bytes::<
+                        hares_types::AcrossHomes,
+                    >(rules_cap, rules_len + 1));
+                    rules_cap =
+                        grown_capacity::<hares_types::AcrossHomes>(rules_cap, rules_len + 1);
+                    rules_len += 1;
+                    growth = growth.saturating_add(grown_buffer_capacity_bytes::<Option<usize>>(
+                        labels_cap,
+                        labels_len + 1,
+                    ));
+                    labels_cap = grown_capacity::<Option<usize>>(labels_cap, labels_len + 1);
+                    labels_len += 1;
+                    growth = growth.saturating_add(field_retained_bytes(field));
+                    final_labels.push(labels);
+                    new_names.push(field.name().as_str());
+                }
+            }
+        }
+        // Mid-fold enum widening resizes every existing bucket's count
+        // vector for the widened column before the incoming table is read.
+        for &slot in &widened_existing {
+            let required = final_labels[slot].unwrap_or(0);
+            for cells in self.cells.values() {
+                if let Some(cell) = cells.get(slot) {
+                    growth = growth.saturating_add(grown_buffer_capacity_bytes::<f64>(
+                        cell.counts.capacity(),
+                        required,
+                    ));
+                }
+            }
+        }
+        let final_columns_len = col_len;
+        let grew = final_columns_len > old_columns_len;
+        if grew {
+            // Column growth resizes every existing bucket's cell vector,
+            // whether or not this home's table visits that bucket.
+            for cells in self.cells.values() {
+                growth = growth.saturating_add(grown_buffer_capacity_bytes::<Cell>(
+                    cells.capacity(),
+                    final_columns_len,
+                ));
+            }
+        }
+        for (&bucket, values) in table {
+            let existing_cells = self.cells.get(&bucket);
+            let bucket_is_new = existing_cells.is_none();
+            if bucket_is_new {
+                growth = growth.saturating_add(
+                    u64::try_from(std::mem::size_of::<i64>())
+                        .unwrap_or(0)
+                        .saturating_add(
+                            u64::try_from(std::mem::size_of::<Vec<Cell>>()).unwrap_or(0),
+                        )
+                        .saturating_add(64),
+                );
+                growth = growth.saturating_add(
+                    buffer_bytes(final_columns_len)
+                        .saturating_mul(u64::try_from(std::mem::size_of::<Cell>()).unwrap_or(0)),
+                );
+            }
+            for (home_slot, value) in values.iter().enumerate() {
+                if value.is_none() {
+                    continue;
+                }
+                let Some(field) = fields.get(home_slot) else {
+                    continue;
+                };
+                let Some(slot) = slot_of(field.name().as_str(), &new_names) else {
+                    continue;
+                };
+                let Some(labels) = final_labels.get(slot).copied().flatten() else {
+                    continue;
+                };
+                if labels == 0 {
+                    continue;
+                }
+                if !bucket_is_new && widened_existing.contains(&slot) {
+                    continue;
+                }
+                if let Some(cells) = existing_cells
+                    && slot < old_columns_len
+                {
+                    let (len, capacity) = cells
+                        .get(slot)
+                        .map_or((0, 0), |cell| (cell.counts.len(), cell.counts.capacity()));
+                    if len < labels {
+                        growth = growth
+                            .saturating_add(grown_buffer_capacity_bytes::<f64>(capacity, labels));
+                    }
+                } else {
+                    growth = growth.saturating_add(grown_buffer_capacity_bytes::<f64>(0, labels));
+                }
+            }
+        }
+        if self.folded == 0 {
+            growth = growth.saturating_add(
+                buffer_bytes(table.len()).saturating_mul(
+                    u64::try_from(std::mem::size_of::<i64>())
+                        .unwrap_or(0)
+                        .saturating_add(64),
+                ),
+            );
+        }
+        Ok(growth)
+    }
+
+    /// Conservative bytes the two final Arrow tables would retain if
+    /// [`Self::finish`] ran now, computed before the fold is consumed.
+    pub(crate) fn projected_finish_tables_bytes(&self) -> u64 {
+        let rows = self.intersection.len();
+        let value_bytes = projected_primitive_values_bytes(rows);
+        let time_bytes = projected_primitive_values_bytes(rows);
+        let timestamp_overhead =
+            u64::try_from(std::mem::size_of::<arrow::array::TimestampMillisecondArray>())
+                .unwrap_or(u64::MAX);
+        let float_overhead =
+            u64::try_from(std::mem::size_of::<arrow::array::Float64Array>()).unwrap_or(u64::MAX);
+        let mut aggregate = timestamp_overhead.saturating_add(time_bytes);
+        let mut covered_weight = timestamp_overhead.saturating_add(time_bytes);
+        for slot in 0..self.columns.len() {
+            aggregate = aggregate
+                .saturating_add(float_overhead)
+                .saturating_add(value_bytes);
+            let any_null = self.intersection.iter().any(|bucket| {
+                self.cells
+                    .get(bucket)
+                    .and_then(|cells| cells.get(slot))
+                    .is_none_or(|cell| cell.weight <= 0.0)
+            });
+            if any_null {
+                aggregate = aggregate.saturating_add(projected_null_buffer_bytes(rows));
+            }
+            covered_weight = covered_weight
+                .saturating_add(float_overhead)
+                .saturating_add(value_bytes);
+        }
+        aggregate.saturating_add(covered_weight)
+    }
+
     /// Closes the fold: the fleet result's aggregate and covered weight,
     /// and the count of aggregate periods. The rows are the periods every
     /// folding home has a row for; the columns are the union.
@@ -526,13 +1018,54 @@ impl FleetFold {
         if self.folded == 0 {
             // Nothing folded: the emptied tables carry the schema the
             // alignment labels (the `Time` type and its offset metadata).
-            return (self.build_table(true), self.build_table(false), 0);
+            return (
+                self.build_table(true, true),
+                self.build_table(false, true),
+                0,
+            );
         }
         (
-            self.build_table(true),
-            self.build_table(false),
+            self.build_table(true, true),
+            self.build_table(false, true),
             self.intersection.len(),
         )
+    }
+
+    /// Closes the fold into schema-preserving zero-row aggregate and
+    /// covered-weight tables: the fragment producer's zero-covered-weight
+    /// publication keeps the folded columns without emitting value rows.
+    pub(crate) fn finish_empty_schema(self) -> (RecordBatch, RecordBatch) {
+        (
+            self.build_table(true, false),
+            self.build_table(false, false),
+        )
+    }
+
+    /// Conservative retained bytes for the zero-row schema-preserving tables
+    /// [`Self::finish_empty_schema`] builds.
+    pub(crate) fn projected_empty_finish_tables_bytes(&self) -> u64 {
+        let timestamp_overhead =
+            u64::try_from(std::mem::size_of::<arrow::array::TimestampMillisecondArray>())
+                .unwrap_or(u64::MAX);
+        let float_overhead =
+            u64::try_from(std::mem::size_of::<arrow::array::Float64Array>()).unwrap_or(u64::MAX);
+        // Even with no rows, each fresh Arrow primitive builder retains its
+        // initial value-buffer capacity after `finish`.
+        let value_bytes = projected_primitive_values_bytes(0);
+        let mut total = timestamp_overhead
+            .saturating_add(value_bytes)
+            .saturating_mul(2);
+        total = total.saturating_add(
+            float_overhead
+                .saturating_add(value_bytes)
+                .saturating_add(projected_null_buffer_bytes(1))
+                .saturating_mul(
+                    u64::try_from(self.columns.len())
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(2),
+                ),
+        );
+        total
     }
 
     /// Builds one of the two per-period tables: the aggregate's cells by
@@ -544,13 +1077,14 @@ impl FleetFold {
     /// local keys are the wall clock itself, and the schema metadata
     /// records the offset (the declared reference zone, or the homes'
     /// shared site offset) whenever one offset applies.
-    fn build_table(&self, aggregate: bool) -> RecordBatch {
+    fn build_table(&self, aggregate: bool, include_rows: bool) -> RecordBatch {
         let mut timestamps = TimestampMillisecondBuilder::new();
         let mut builders: Vec<Float64Builder> = (0..self.columns.len())
             .map(|_| Float64Builder::new())
             .collect();
+        let mut has_null = vec![false; self.columns.len()];
 
-        for &bucket in &self.intersection {
+        for &bucket in self.intersection.iter().filter(|_| include_rows) {
             match self.rows {
                 FoldRows::Instant(offset) => {
                     let Some(instant) = DateTime::from_timestamp(bucket, 0) else {
@@ -577,6 +1111,7 @@ impl FleetFold {
             let cells = self.cells.get(&bucket).map_or(&[][..], Vec::as_slice);
             for (slot, builder) in builders.iter_mut().enumerate() {
                 let Some(cell) = cells.get(slot) else {
+                    has_null[slot] = true;
                     builder.append_null();
                     continue;
                 };
@@ -587,6 +1122,7 @@ impl FleetFold {
                 // A cell whose covered weight is zero is null, whatever
                 // its rule.
                 if cell.weight <= 0.0 {
+                    has_null[slot] = true;
                     builder.append_null();
                 } else if let Some(labels) = self.enum_labels[slot] {
                     // An Enum column folds to the code with the greatest
@@ -609,7 +1145,16 @@ impl FleetFold {
             DataType::Timestamp(TimeUnit::Millisecond, None),
             false,
         )];
-        fields.extend(self.columns.iter().cloned());
+        // A partial Instant period can null a value even when the source
+        // declaration is non-nullable; reflect the cells actually emitted.
+        fields.extend(self.columns.iter().enumerate().map(|(slot, field)| {
+            Field::new(
+                field.name(),
+                field.data_type().clone(),
+                field.is_nullable() || has_null[slot],
+            )
+            .with_metadata(field.metadata().clone())
+        }));
         let mut metadata = std::collections::HashMap::new();
         if let FoldRows::Instant(offset) = self.rows {
             metadata.insert(
@@ -874,120 +1419,422 @@ impl BatchCallback for ReducerFeed {
     }
 }
 
+/// Conservative array memory for a homes table with `rows` rows and the
+/// given optional-column state. This is the capacity model shared by the
+/// legacy diagnostic table projection and the incremental row-builder
+/// projection used by coordinator merge.
+#[allow(clippy::too_many_arguments)]
+fn projected_homes_table_bytes(
+    rows: usize,
+    any_metrics: bool,
+    missing_metrics: bool,
+    any_health: bool,
+    missing_health: bool,
+    status_bytes: usize,
+    reason_bytes: usize,
+    has_ok: bool,
+) -> u64 {
+    let int_columns = 3usize + if any_health { 8 } else { 0 };
+    let float_columns = 1usize + if any_metrics { 2 } else { 0 } + if any_health { 1 } else { 0 };
+    let primitive_values = projected_primitive_values_bytes(rows);
+    let int_overhead =
+        u64::try_from(std::mem::size_of::<arrow::array::Int64Array>()).unwrap_or(u64::MAX);
+    let float_overhead =
+        u64::try_from(std::mem::size_of::<arrow::array::Float64Array>()).unwrap_or(u64::MAX);
+    let mut bytes = u64::try_from(int_columns)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(int_overhead.saturating_add(primitive_values))
+        .saturating_add(
+            u64::try_from(float_columns)
+                .unwrap_or(u64::MAX)
+                .saturating_mul(float_overhead.saturating_add(primitive_values)),
+        );
+    if any_metrics && missing_metrics {
+        bytes = bytes.saturating_add(projected_null_buffer_bytes(rows).saturating_mul(2));
+    }
+    if any_health && missing_health {
+        bytes = bytes.saturating_add(projected_null_buffer_bytes(rows).saturating_mul(9));
+    }
+    bytes = bytes
+        .saturating_add(projected_string_array_bytes(rows, status_bytes))
+        .saturating_add(projected_string_array_bytes(rows, reason_bytes));
+    if has_ok {
+        bytes = bytes.saturating_add(projected_null_buffer_bytes(rows));
+    }
+    bytes
+}
+
+/// Conservative bytes for the homes table's non-Arrow row bookkeeping
+/// (the entered-fold flags and stored period counts) that the row-builder
+/// retains while streaming.
+fn projected_homes_row_aux_bytes(rows: usize) -> u64 {
+    u64::try_from(rows)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(
+            u64::try_from(std::mem::size_of::<bool>() + std::mem::size_of::<i64>())
+                .unwrap_or(u64::MAX),
+        )
+        .saturating_add(16)
+}
+
+/// Conservative array memory for the diagnostic homes table, computed from
+/// the rows before `homes_batch` allocates its Arrow builders. This uses the
+/// same capacity model as [`FleetFold::projected_finish_tables_bytes`].
+pub(crate) fn projected_homes_batch_bytes(homes: &[HomeResult]) -> u64 {
+    let any_metrics = homes.iter().any(|home| home.metrics.is_some());
+    let missing_metrics = homes.iter().any(|home| home.metrics.is_none());
+    let any_health = homes.iter().any(|home| home.health.is_some());
+    let missing_health = homes.iter().any(|home| home.health.is_none());
+    let mut status_bytes = 0usize;
+    let mut reason_bytes = 0usize;
+    let mut has_ok = false;
+    for home in homes {
+        match &home.status {
+            HomeStatus::Ok => {
+                has_ok = true;
+                status_bytes = status_bytes.saturating_add(2);
+            }
+            HomeStatus::Degraded(reason) => {
+                status_bytes = status_bytes.saturating_add(8);
+                reason_bytes = reason_bytes.saturating_add(reason.len());
+            }
+            HomeStatus::Failed(reason) => {
+                status_bytes = status_bytes.saturating_add(6);
+                reason_bytes = reason_bytes.saturating_add(reason.len());
+            }
+        }
+    }
+    projected_homes_table_bytes(
+        homes.len(),
+        any_metrics,
+        missing_metrics,
+        any_health,
+        missing_health,
+        status_bytes,
+        reason_bytes,
+        has_ok,
+    )
+}
+
+/// The run-health columns of one homes table row, in schema order.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct HomesHealthRow {
+    pub(crate) counters: [u64; 8],
+    pub(crate) discarded_state_energy_wh: f64,
+}
+
+impl HomesHealthRow {
+    pub(crate) fn from_run_health(health: &hares_core::RunHealth) -> Self {
+        Self {
+            counters: [
+                health.port_rollbacks,
+                health.rejected_control_signals,
+                health.clamped_actions,
+                health.curve_index_clamps,
+                health.fluid_payload_absences,
+                health.evicted_actors,
+                health.cross_tier_deadband_events,
+                health.ideal_capacity_unsolved_steps,
+            ],
+            discarded_state_energy_wh: health.discarded_state_energy_wh,
+        }
+    }
+}
+
+/// One homes table row, independent of how the caller retained its source:
+/// the legacy run's [`HomeResult`] or a fragment's `homes.arrow` row.
+pub(crate) struct HomesTableRow<'a> {
+    pub(crate) bldg_id: i64,
+    pub(crate) weight: f64,
+    pub(crate) status: &'a str,
+    pub(crate) reason: Option<&'a str>,
+    pub(crate) steps: u64,
+    pub(crate) periods_folded: usize,
+    pub(crate) entered_fold: bool,
+    pub(crate) metrics: Option<(f64, f64)>,
+    pub(crate) health: Option<HomesHealthRow>,
+}
+
+impl<'a> HomesTableRow<'a> {
+    pub(crate) fn from_home_result(home: &'a HomeResult) -> Self {
+        let (status, reason) = match &home.status {
+            HomeStatus::Ok => ("ok", None),
+            HomeStatus::Degraded(reason) => ("degraded", Some(reason.as_str())),
+            HomeStatus::Failed(reason) => ("failed", Some(reason.as_str())),
+        };
+        Self {
+            bldg_id: home.bldg_id,
+            weight: home.weight,
+            status,
+            reason,
+            steps: home.steps,
+            periods_folded: home.periods_folded,
+            entered_fold: home.periods_folded > 0,
+            metrics: home.metrics.as_ref().map(|metrics| {
+                (
+                    metrics.total_energy_kwh.net_energy_kwh,
+                    metrics.grid_interaction_metrics.peak_import_kw,
+                )
+            }),
+            health: home.health.as_ref().map(HomesHealthRow::from_run_health),
+        }
+    }
+}
+
+/// The one homes-table row-builder shared by legacy [`homes_batch`] and the
+/// coordinator's fragment merge. It appends rows as they arrive, backfills
+/// the nullable metric/health columns when a later home first carries them,
+/// and materializes the final batch with the fragment-only columns stripped.
+pub(crate) struct HomesRowBuilder {
+    bldg_ids: Int64Builder,
+    weights: Float64Builder,
+    statuses: StringBuilder,
+    reasons: StringBuilder,
+    steps: Int64Builder,
+    total_energy: Option<Float64Builder>,
+    peak_power: Option<Float64Builder>,
+    health_counters: Option<[Int64Builder; 8]>,
+    health_discarded: Option<Float64Builder>,
+    entered_fold: Vec<bool>,
+    periods_folded: Vec<i64>,
+    rows: usize,
+    status_bytes: usize,
+    reason_bytes: usize,
+    missing_metrics: bool,
+    missing_health: bool,
+    has_ok: bool,
+}
+
+impl HomesRowBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            bldg_ids: Int64Builder::new(),
+            weights: Float64Builder::new(),
+            statuses: StringBuilder::new(),
+            reasons: StringBuilder::new(),
+            steps: Int64Builder::new(),
+            total_energy: None,
+            peak_power: None,
+            health_counters: None,
+            health_discarded: None,
+            entered_fold: Vec::new(),
+            periods_folded: Vec::new(),
+            rows: 0,
+            status_bytes: 0,
+            reason_bytes: 0,
+            missing_metrics: false,
+            missing_health: false,
+            has_ok: false,
+        }
+    }
+
+    /// Conservative bytes retained before the first row is appended: the
+    /// base builders' initial capacities plus their row bookkeeping.
+    pub(crate) fn projected_initial_bytes() -> u64 {
+        projected_homes_table_bytes(0, false, false, false, false, 0, 0, false)
+            .saturating_add(projected_homes_row_aux_bytes(0))
+    }
+
+    /// Conservative projection after appending `row`, computed before the
+    /// row's builders allocate.
+    pub(crate) fn projected_bytes_after(&self, row: &HomesTableRow<'_>) -> u64 {
+        let rows = self.rows.saturating_add(1);
+        let any_metrics = self.total_energy.is_some() || row.metrics.is_some();
+        let missing_metrics = self.missing_metrics || row.metrics.is_none();
+        let any_health = self.health_counters.is_some() || row.health.is_some();
+        let missing_health = self.missing_health || row.health.is_none();
+        let status_bytes = self.status_bytes.saturating_add(row.status.len());
+        let reason_bytes = self
+            .reason_bytes
+            .saturating_add(row.reason.map_or(0, str::len));
+        let has_ok = self.has_ok || row.status == "ok";
+        projected_homes_table_bytes(
+            rows,
+            any_metrics,
+            missing_metrics,
+            any_health,
+            missing_health,
+            status_bytes,
+            reason_bytes,
+            has_ok,
+        )
+        .saturating_add(projected_homes_row_aux_bytes(rows))
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub(crate) fn push(&mut self, row: HomesTableRow<'_>) {
+        self.bldg_ids.append_value(row.bldg_id);
+        self.weights.append_value(row.weight);
+        self.statuses.append_value(row.status);
+        self.status_bytes = self.status_bytes.saturating_add(row.status.len());
+        self.has_ok |= row.status == "ok";
+        match row.reason {
+            Some(reason) => {
+                self.reasons.append_value(reason);
+                self.reason_bytes = self.reason_bytes.saturating_add(reason.len());
+            }
+            None => self.reasons.append_null(),
+        }
+        self.steps
+            .append_value(i64::try_from(row.steps).unwrap_or(i64::MAX));
+        self.periods_folded
+            .push(i64::try_from(row.periods_folded).unwrap_or(i64::MAX));
+        self.entered_fold.push(row.entered_fold);
+        match row.metrics {
+            Some((total, peak)) => {
+                if self.total_energy.is_none() {
+                    let mut total_builder = Float64Builder::new();
+                    let mut peak_builder = Float64Builder::new();
+                    for _ in 0..self.rows {
+                        total_builder.append_null();
+                        peak_builder.append_null();
+                    }
+                    self.total_energy = Some(total_builder);
+                    self.peak_power = Some(peak_builder);
+                }
+                self.total_energy
+                    .as_mut()
+                    .expect("metrics builders were created")
+                    .append_value(total);
+                self.peak_power
+                    .as_mut()
+                    .expect("metrics builders were created")
+                    .append_value(peak);
+            }
+            None => {
+                self.missing_metrics = true;
+                if let (Some(total_builder), Some(peak_builder)) =
+                    (self.total_energy.as_mut(), self.peak_power.as_mut())
+                {
+                    total_builder.append_null();
+                    peak_builder.append_null();
+                }
+            }
+        }
+        match row.health {
+            Some(health) => {
+                if self.health_counters.is_none() {
+                    let mut counters: [Int64Builder; 8] = Default::default();
+                    let mut discarded = Float64Builder::new();
+                    for _ in 0..self.rows {
+                        for builder in &mut counters {
+                            builder.append_null();
+                        }
+                        discarded.append_null();
+                    }
+                    self.health_counters = Some(counters);
+                    self.health_discarded = Some(discarded);
+                }
+                let counters = self
+                    .health_counters
+                    .as_mut()
+                    .expect("health builders were created");
+                for (builder, count) in counters.iter_mut().zip(health.counters) {
+                    builder.append_value(i64::try_from(count).unwrap_or(i64::MAX));
+                }
+                self.health_discarded
+                    .as_mut()
+                    .expect("health builders were created")
+                    .append_value(health.discarded_state_energy_wh);
+            }
+            None => {
+                self.missing_health = true;
+                if let (Some(counters), Some(discarded)) = (
+                    self.health_counters.as_mut(),
+                    self.health_discarded.as_mut(),
+                ) {
+                    for builder in counters {
+                        builder.append_null();
+                    }
+                    discarded.append_null();
+                }
+            }
+        }
+        self.rows += 1;
+    }
+
+    /// Finishes the homes table. When `folded_periods_override` is `Some`,
+    /// every `entered_fold` row reports that intersection count and every
+    /// other row reports zero; `None` keeps each row's stored count.
+    pub(crate) fn finish(mut self, folded_periods_override: Option<usize>) -> RecordBatch {
+        let mut periods = Int64Builder::new();
+        match folded_periods_override {
+            Some(folded) => {
+                let folded = i64::try_from(folded).unwrap_or(i64::MAX);
+                for entered in &self.entered_fold {
+                    periods.append_value(if *entered { folded } else { 0 });
+                }
+            }
+            None => {
+                for value in &self.periods_folded {
+                    periods.append_value(*value);
+                }
+            }
+        }
+        let mut fields = vec![
+            Field::new("bldg_id", DataType::Int64, false),
+            Field::new("weight", DataType::Float64, false),
+            Field::new("status", DataType::Utf8, false),
+            Field::new("reason", DataType::Utf8, true),
+            Field::new("steps", DataType::Int64, false),
+            Field::new("periods_folded", DataType::Int64, false),
+        ];
+        let mut arrays: Vec<Arc<dyn Array>> = vec![
+            Arc::new(self.bldg_ids.finish()),
+            Arc::new(self.weights.finish()),
+            Arc::new(self.statuses.finish()),
+            Arc::new(self.reasons.finish()),
+            Arc::new(self.steps.finish()),
+            Arc::new(periods.finish()),
+        ];
+        if let (Some(mut total_energy), Some(mut peak_power)) =
+            (self.total_energy.take(), self.peak_power.take())
+        {
+            fields.push(Field::new("total_energy_kwh", DataType::Float64, true));
+            fields.push(Field::new("peak_power_kw", DataType::Float64, true));
+            arrays.push(Arc::new(total_energy.finish()));
+            arrays.push(Arc::new(peak_power.finish()));
+        }
+        if let (Some(mut counters), Some(mut discarded)) =
+            (self.health_counters.take(), self.health_discarded.take())
+        {
+            for (name, builder) in [
+                ("health_port_rollbacks", 0usize),
+                ("health_rejected_control_signals", 1),
+                ("health_clamped_actions", 2),
+                ("health_curve_index_clamps", 3),
+                ("health_fluid_payload_absences", 4),
+                ("health_evicted_actors", 5),
+                ("health_cross_tier_deadband_events", 6),
+                ("health_ideal_capacity_unsolved_steps", 7),
+            ] {
+                fields.push(Field::new(name, DataType::Int64, true));
+                arrays.push(Arc::new(counters[builder].finish()));
+            }
+            fields.push(Field::new(
+                "health_discarded_state_energy_wh",
+                DataType::Float64,
+                true,
+            ));
+            arrays.push(Arc::new(discarded.finish()));
+        }
+        let schema = Arc::new(Schema::new(fields));
+        RecordBatch::try_new(schema, arrays).expect("the homes table is well formed")
+    }
+}
+
 /// The homes table as a batch: one row per home, in entry order, with the
 /// run metrics' columns when any home requested them and the run health's
 /// typed counter columns when any home carries a run.
 pub(crate) fn homes_batch(homes: &[HomeResult]) -> RecordBatch {
-    let any_metrics = homes.iter().any(|home| home.metrics.is_some());
-    let any_health = homes.iter().any(|home| home.health.is_some());
-    let mut bldg_ids = arrow::array::Int64Builder::new();
-    let mut weights = Float64Builder::new();
-    let mut statuses = StringBuilder::new();
-    let mut reasons = StringBuilder::new();
-    let mut steps = arrow::array::Int64Builder::new();
-    let mut periods = arrow::array::Int64Builder::new();
-    let mut total_energy = Float64Builder::new();
-    let mut peak_power = Float64Builder::new();
-    let mut health_counters: [arrow::array::Int64Builder; 8] = Default::default();
-    let mut health_discarded = Float64Builder::new();
-
+    let mut builder = HomesRowBuilder::new();
     for home in homes {
-        bldg_ids.append_value(home.bldg_id);
-        weights.append_value(home.weight);
-        statuses.append_value(match &home.status {
-            HomeStatus::Ok => "ok",
-            HomeStatus::Degraded(_) => "degraded",
-            HomeStatus::Failed(_) => "failed",
-        });
-        match &home.status {
-            HomeStatus::Ok => reasons.append_null(),
-            HomeStatus::Degraded(reason) | HomeStatus::Failed(reason) => {
-                reasons.append_value(reason.as_str())
-            }
-        }
-        steps.append_value(i64::try_from(home.steps).unwrap_or(i64::MAX));
-        periods.append_value(home.periods_folded as i64);
-        let metrics = home.metrics.as_ref();
-        match metrics.map(|m| m.total_energy_kwh.net_energy_kwh) {
-            Some(value) => total_energy.append_value(value),
-            None if any_metrics => total_energy.append_null(),
-            None => total_energy.append_value(0.0),
-        }
-        match metrics.map(|m| m.grid_interaction_metrics.peak_import_kw) {
-            Some(value) => peak_power.append_value(value),
-            None if any_metrics => peak_power.append_null(),
-            None => peak_power.append_value(0.0),
-        }
-        let health = home.health.as_ref();
-        if any_health {
-            let counters = [
-                health.map(|h| h.port_rollbacks),
-                health.map(|h| h.rejected_control_signals),
-                health.map(|h| h.clamped_actions),
-                health.map(|h| h.curve_index_clamps),
-                health.map(|h| h.fluid_payload_absences),
-                health.map(|h| h.evicted_actors),
-                health.map(|h| h.cross_tier_deadband_events),
-                health.map(|h| h.ideal_capacity_unsolved_steps),
-            ];
-            for (builder, value) in health_counters.iter_mut().zip(counters) {
-                match value {
-                    Some(count) => builder.append_value(i64::try_from(count).unwrap_or(i64::MAX)),
-                    None => builder.append_null(),
-                }
-            }
-            match health.map(|h| h.discarded_state_energy_wh) {
-                Some(value) => health_discarded.append_value(value),
-                None => health_discarded.append_null(),
-            }
-        }
+        builder.push(HomesTableRow::from_home_result(home));
     }
-
-    let mut fields = vec![
-        Field::new("bldg_id", DataType::Int64, false),
-        Field::new("weight", DataType::Float64, false),
-        Field::new("status", DataType::Utf8, false),
-        Field::new("reason", DataType::Utf8, true),
-        Field::new("steps", DataType::Int64, false),
-        Field::new("periods_folded", DataType::Int64, false),
-    ];
-    let mut arrays: Vec<Arc<dyn Array>> = vec![
-        Arc::new(bldg_ids.finish()),
-        Arc::new(weights.finish()),
-        Arc::new(statuses.finish()),
-        Arc::new(reasons.finish()),
-        Arc::new(steps.finish()),
-        Arc::new(periods.finish()),
-    ];
-    if any_metrics {
-        fields.push(Field::new("total_energy_kwh", DataType::Float64, true));
-        fields.push(Field::new("peak_power_kw", DataType::Float64, true));
-        arrays.push(Arc::new(total_energy.finish()));
-        arrays.push(Arc::new(peak_power.finish()));
-    }
-    if any_health {
-        for (name, builder) in [
-            ("health_port_rollbacks", 0usize),
-            ("health_rejected_control_signals", 1),
-            ("health_clamped_actions", 2),
-            ("health_curve_index_clamps", 3),
-            ("health_fluid_payload_absences", 4),
-            ("health_evicted_actors", 5),
-            ("health_cross_tier_deadband_events", 6),
-            ("health_ideal_capacity_unsolved_steps", 7),
-        ] {
-            fields.push(Field::new(name, DataType::Int64, true));
-            arrays.push(Arc::new(health_counters[builder].finish()));
-        }
-        fields.push(Field::new(
-            "health_discarded_state_energy_wh",
-            DataType::Float64,
-            true,
-        ));
-        arrays.push(Arc::new(health_discarded.finish()));
-    }
-    let schema = Arc::new(Schema::new(fields));
-    RecordBatch::try_new(schema, arrays).expect("the homes table is well formed")
+    builder.finish(None)
 }
 
 #[cfg(test)]
@@ -1209,6 +2056,7 @@ mod tests {
             coverage: Coverage::default(),
             n_succeeded: 3,
             peak_live_home_results: 1,
+            memory_budget: None,
         };
         let telemetry = result
             .energy_closure_telemetry()
@@ -1238,6 +2086,7 @@ mod tests {
             coverage: Coverage::default(),
             n_succeeded: 0,
             peak_live_home_results: 1,
+            memory_budget: None,
         };
         assert!(result.energy_closure_telemetry().is_none());
     }
@@ -1916,6 +2765,124 @@ mod tests {
                 "the widened label count reaches the output field metadata"
             );
         }
+    }
+
+    /// The pre-mutation fold-growth projection includes mid-fold enum label
+    /// widening of existing buckets' count vectors and the final Arrow table
+    /// projection covers the tables `finish` actually builds.
+    #[test]
+    fn projected_fold_growth_accounts_for_mid_fold_enum_widening() {
+        let mut fold = default_fold();
+        let narrow = vec![enum_field("Speed (-)", 2)];
+        let wide = vec![enum_field("Speed (-)", 8)];
+        let mut first = BTreeMap::new();
+        first.insert(0_i64, vec![Some(0.0)]);
+        first.insert(60_i64, vec![Some(1.0)]);
+        let growth_first = fold
+            .projected_growth_bytes(0, 1.0, &narrow, &first)
+            .expect("valid first home");
+        assert!(
+            growth_first > 0,
+            "the first fold allocates cells and columns"
+        );
+        fold.fold_home(0, 1.0, &narrow, &first)
+            .expect("the first fold succeeds");
+
+        let mut second = BTreeMap::new();
+        second.insert(0_i64, vec![Some(3.0)]);
+        let growth_widen = fold
+            .projected_growth_bytes(1, 1.0, &wide, &second)
+            .expect("valid widening home");
+        // The first narrow fold allocated each bucket's count vector with
+        // four-code capacity; widening to eight codes grows every existing
+        // bucket's vector by four f64 slots.
+        assert!(
+            growth_widen >= 2 * 4 * std::mem::size_of::<f64>() as u64,
+            "the widening projection must cover every existing bucket's count vector: {growth_widen}"
+        );
+        fold.fold_home(1, 1.0, &wide, &second)
+            .expect("the widening fold succeeds");
+        let projected_finish = fold.projected_finish_tables_bytes();
+        let (aggregate, covered_weight, _) = fold.finish();
+        let actual =
+            (aggregate.get_array_memory_size() + covered_weight.get_array_memory_size()) as u64;
+        assert!(
+            projected_finish >= actual,
+            "the pre-finish projection must cover the actual Arrow tables: projected={projected_finish}, actual={actual}"
+        );
+    }
+
+    #[test]
+    fn fleet_fold_resizes_untouched_buckets_when_columns_grow() {
+        let kind = || hares_types::VariableKind::Power;
+        let first = vec![declared_field(&declared(
+            "A",
+            Unit::Kilowatt,
+            kind(),
+            Aggregation::Mean,
+        ))];
+        let second = vec![
+            declared_field(&declared("A", Unit::Kilowatt, kind(), Aggregation::Mean)),
+            declared_field(&declared("B", Unit::Kilowatt, kind(), Aggregation::Mean)),
+        ];
+        let mut fold = default_fold();
+        let mut home_a = BTreeMap::new();
+        home_a.insert(0_i64, vec![Some(1.0)]);
+        fold.fold_home(0, 1.0, &first, &home_a)
+            .expect("home A establishes the first column and bucket");
+        let mut home_b = BTreeMap::new();
+        home_b.insert(60_i64, vec![Some(2.0), Some(20.0)]);
+        let projected = fold
+            .projected_growth_bytes(1, 1.0, &second, &home_b)
+            .expect("projection covers the column growth");
+        fold.fold_home(1, 1.0, &second, &home_b)
+            .expect("home B grows columns while visiting only its own bucket");
+        let mut home_c = BTreeMap::new();
+        home_c.insert(0_i64, vec![Some(3.0), Some(30.0)]);
+        let growth_c = fold
+            .projected_growth_bytes(2, 1.0, &second, &home_c)
+            .expect("projection covers old bucket cell growth");
+        let old_bucket_growth = grown_buffer_capacity_bytes::<Cell>(1, 2);
+        assert!(
+            projected >= old_bucket_growth,
+            "projection must count the untouched bucket's cell growth: {projected}"
+        );
+        assert_eq!(
+            growth_c, 0,
+            "home C revisits an already-resized bucket with no new column growth"
+        );
+        fold.fold_home(2, 1.0, &second, &home_c)
+            .expect("home C revisits the older bucket with no new column");
+        let cells = fold.cells.get(&0_i64).expect("old bucket exists");
+        assert_eq!(cells.len(), 2, "the old bucket holds both columns");
+        assert_eq!(cells[0].sum_vw.to_bits(), 4.0_f64.to_bits());
+        assert_eq!(cells[0].weight.to_bits(), 2.0_f64.to_bits());
+        assert_eq!(cells[1].sum_vw.to_bits(), 30.0_f64.to_bits());
+        assert_eq!(cells[1].weight.to_bits(), 1.0_f64.to_bits());
+        let _ = fold.finish();
+    }
+
+    #[test]
+    fn empty_finish_projection_covers_schema_preserving_tables() {
+        let mut fold = default_fold();
+        let mut table = BTreeMap::new();
+        table.insert(0_i64, row(Some(1.0), Some(20.0)));
+        fold.fold_home(0, 0.0, &two_fields(), &table)
+            .expect("a zero-weight home still establishes the fragment schema");
+
+        let projected = fold.projected_empty_finish_tables_bytes();
+        let (aggregate, covered_weight) = fold.finish_empty_schema();
+        let actual =
+            (aggregate.get_array_memory_size() + covered_weight.get_array_memory_size()) as u64;
+
+        assert_eq!(aggregate.num_rows(), 0);
+        assert_eq!(covered_weight.num_rows(), 0);
+        assert_eq!(aggregate.num_columns(), 3);
+        assert!(
+            projected >= actual,
+            "the pre-finish projection must cover the empty Arrow tables: \
+             projected={projected}, actual={actual}"
+        );
     }
 
     /// A binary State column keeps the weighted mean, which is the duty

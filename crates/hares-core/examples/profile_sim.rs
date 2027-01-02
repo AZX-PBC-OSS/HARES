@@ -160,24 +160,16 @@ fn default_defaults() -> PathBuf {
     repo_root().join("python/hares/defaults")
 }
 
-fn read_vm_kb(field: &str) -> Option<u64> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let prefix = format!("{field}:");
-    for line in status.lines() {
-        if let Some(rest) = line.strip_prefix(&prefix) {
-            let value = rest.trim().trim_end_matches(" kB").trim();
-            return value.parse().ok();
-        }
-    }
-    None
-}
-
 fn peak_rss_kb() -> Option<u64> {
-    read_vm_kb("VmHWM")
+    hares_types::process_memory()
+        .peak_rss_bytes
+        .map(|bytes| bytes / 1024)
 }
 
 fn current_rss_kb() -> Option<u64> {
-    read_vm_kb("VmRSS")
+    hares_types::process_memory()
+        .rss_bytes
+        .map(|bytes| bytes / 1024)
 }
 
 #[derive(Clone, Copy)]
