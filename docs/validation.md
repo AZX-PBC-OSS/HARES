@@ -302,6 +302,331 @@ The envelope also records hourly and 15-minute NMBE/CV(RMSE) and daily NMBE
 for every whole-home and sub-meter channel, plus the indoor-temperature
 channel's 20-probe RMSE and CV(RMSE)/NMBE for both masks.
 
+The committed baseline tables above are unchanged by the clean-base
+measurement below; the clean NZERTF envelope comparison matched the committed
+envelope value by value.
+
+##### Clean-base measurement provenance
+
+The both-year Arm 1 measurement was taken with a clean build of HARES commit
+`4f87fc77d931baa4dd6883f506ee37687a9ff5c5`: `dirty=false`, release profile,
+`version=0.1.0`, `features=[]`, `rustc 1.99.0 (b940084d7 2026-09-28)`, and
+rebuilt extension SHA-256
+`bfe00993c3f8b58c103e098b374b5369d29360ff79eb5cbeca2600b2f1b6d5fa`. The
+calibration harness commit is
+`08869ebc2184f56c34405e7075fa3f5ec08b7dec`, landed as calibration commit
+`35e9fc7d8c7c899db5f83c1730a630ad719b370b`. The harness schema, commands, and
+result index live in the calibration harness document
+(`docs/NZERTF_Validation_Harness.md` in the calibration checkout).
+
+The clean `4f87fc77d` NZERTF envelope comparison matched the committed dirty
+`d0670928c16a452c53b50f3941dd8afbe15c3e62` envelope across all 514 numeric
+leaves with zero deltas and no structural deltas. No corpus manifest,
+fingerprint, or envelope file was changed, and no silent rebaseline occurred.
+Fast remains provisional context for this measurement.
+
+##### Both-year Arm 1 methodology
+
+Arm 1 reports both study years with the same mask applied to observed and
+simulated series. Each channel reports the signed same-mask energy ledger:
+`observed_kwh`, `simulated_kwh`, `signed_difference_kwh`,
+`signed_difference_pct_of_observed_magnitude`, `nmbe_hourly_pct`, `r2_15min`,
+`rmse_hourly_kw`, `n_days`, and `n_steps`. The energy values come from the
+masked energy helper and the score fields from the Arm 1 audits, so the ledger
+cannot drift from the published scores.
+
+The sign conventions are explicit:
+
+- `signed_difference_kwh = simulated_kwh - observed_kwh`; the percentage
+  divides by the observed magnitude, so a positive value means the twin is
+  high on a positive-consumption channel.
+- `nmbe_hourly_pct` keeps the repository's G14 convention: positive means the
+  model under-predicts (observed minus simulated).
+- `pv_kw` is signed with generation negative. A positive PV signed difference
+  means the twin generated less than observed, and a PV NMBE is not a
+  consumption error.
+- `dhw_shw_pumps` is observed-only (`modeled: false`) because the twin has no
+  solar-thermal model. Its simulated and difference fields are null rather
+  than a fabricated zero.
+
+Full-year simulated and raw observed totals are reported in a separate
+`full_year_context` block, never compared with clean-day observations. Each
+channel total sums only finite hourly samples and reports its included and
+excluded step counts (`observed_full_year_n_steps_included`,
+`observed_full_year_n_steps_excluded`,
+`simulated_full_year_n_steps_included`,
+`simulated_full_year_n_steps_excluded`). The NIST releases carry non-finite
+hours, so a total with excluded steps is a finite-hour total rather than a
+complete-year total. NIST published prorated values are not mixed into the
+same-mask ledger. Every observed full-year context total is finite in this
+measurement: Year 1 sums 8,630 finite hours for `net_elec` and `gross_elec`,
+8,631 for `hvac`, 8,671 for `base`, `pv`, and `vent`, and 8,672 for the DHW
+channels (88 to 130 excluded hours); Year 2 sums 8,671 finite hours for
+`net_elec`, `gross_elec`, and `hvac` and 8,673 for the remaining observed
+channels (87 to 89 excluded hours). Simulated full-year totals cover all 8,760
+hours, and the unmodeled `dhw_shw_pumps` row reports null simulated totals and
+counts. These totals are context only and are never compared with clean-day
+observations.
+
+##### Masks, backfill, and exclusions
+
+`sensor_clean` keeps days whose metered power channels, PV channels, and onsite
+outdoor temperature are finite and inside their physical ranges for every
+hour, and which contain no ERA5-temperature-backfilled hour. NIST physical QC
+range-gates power channels at 0 to 100,000 W, PV channels at -500 to 100,000 W,
+and outdoor air temperature at -40 to 50 C; any day with an out-of-range or
+non-finite hour is excluded by the day-level sensor QC flag. Onsite outdoor
+temperature is used where it passes QC and ERA5 fills the gaps; every day
+containing any backfilled hour is excluded, and those backfilled days are also
+out of OAT range and therefore within the sensor-QC-invalid days.
+
+`anomaly_excluded` applies the same physical QC and backfill screen and
+additionally removes the cited operational anomaly windows. Those windows are
+inclusive dates from the NIST NZERTF Year 1 and Year 2 data known-gaps
+records, Healy et al. (2017), and Fanney et al. (2017), published through
+https://pages.nist.gov/netzero/. Operational anomalies are kept separate from
+per-hour channel range QC so operational changes and sensor range failures are
+reported independently.
+
+| Year | sensor_clean days | anomaly_excluded days | sensor_qc_invalid dates | OAT backfill days | operational_anomaly dates |
+|---|---:|---:|---:|---:|---:|
+| 1 | 349 | 327 | 16 | 9 | 27 |
+| 2 | 342 | 314 | 23 | 6 | 34 |
+
+Year 1 OAT backfill dates are `2013-08-02` to `2013-08-06`, `2013-11-03`,
+`2014-01-31`, `2014-05-13`, and `2014-05-14` (104 hours). Year 2 OAT backfill
+dates are `2015-10-19` to `2015-10-22`, `2016-01-25`, and `2016-01-26` (87
+hours).
+
+Cited operational anomaly windows (inclusive):
+
+- Year 1: `2013-08-02` to `2013-08-06` (multi-day DAQ outage); `2013-08-24`
+  to `2013-09-03` (solar hot-water glycol pump off); `2013-11-25` to
+  `2013-12-05` (heat-pump water heater compressor wire dislodged).
+- Year 2: `2015-02-19` to `2015-03-17` (solar hot-water valve mis-set, SHW
+  offline); `2015-05-30` to `2015-06-01` (heat-pump outdoor relay failed);
+  `2015-10-20` to `2015-10-23` (multi-day DAQ outage).
+
+Full excluded date lists and raw file digests live in the calibration harness
+document.
+
+##### Accurate default same-mask signed energy ledger
+
+| Year | Mask | Channel | Obs kWh | Sim kWh | Diff kWh | Diff % | NMBE % | R2 | RMSE kW | n_days/n_steps |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | sensor_clean | net_elec | -487.94 | -3588.87 | -3100.93 | -635.52 | 635.59 | 0.748 | 1.381 | 349/8376 |
+| 1 | sensor_clean | gross_elec | 12635.66 | 9487.09 | -3148.57 | -24.92 | 24.92 | 0.160 | 1.010 | 349/8376 |
+| 1 | sensor_clean | hvac | 5982.08 | 3038.12 | -2943.96 | -49.21 | 49.22 | 0.189 | 0.824 | 349/8376 |
+| 1 | sensor_clean | dhw | 1388.77 | 1534.11 | 145.34 | 10.47 | -10.47 | -2.972 | 0.493 | 349/8376 |
+| 1 | sensor_clean | base | 4760.96 | 4414.62 | -346.34 | -7.27 | 7.28 | 0.827 | 0.217 | 349/8376 |
+| 1 | sensor_clean | pv | -13123.60 | -13075.95 | 47.64 | 0.36 | -0.36 | 0.859 | 0.930 | 349/8376 |
+| 1 | sensor_clean | vent | 503.85 | 500.24 | -3.61 | -0.72 | 0.72 | -0.172 | 0.006 | 349/8376 |
+| 1 | sensor_clean | dhw_hpwh | 1078.78 | 1534.11 | 455.34 | 42.21 | -42.21 | -3.017 | 0.490 | 349/8376 |
+| 1 | sensor_clean | dhw_shw_pumps | 309.99 | n/a | n/a | n/a | n/a | n/a | n/a | 349/8376 |
+| 1 | anomaly_excluded | net_elec | -610.89 | -3463.13 | -2852.23 | -466.89 | 466.95 | 0.745 | 1.393 | 327/7848 |
+| 1 | anomaly_excluded | gross_elec | 11740.14 | 8860.82 | -2879.31 | -24.53 | 24.53 | 0.169 | 1.009 | 327/7848 |
+| 1 | anomaly_excluded | hvac | 5558.64 | 2806.18 | -2752.46 | -49.52 | 49.52 | 0.204 | 0.830 | 327/7848 |
+| 1 | anomaly_excluded | dhw | 1240.50 | 1446.89 | 206.39 | 16.64 | -16.64 | -3.764 | 0.485 | 327/7848 |
+| 1 | anomaly_excluded | base | 4468.77 | 4139.18 | -329.59 | -7.38 | 7.38 | 0.826 | 0.218 | 327/7848 |
+| 1 | anomaly_excluded | pv | -12351.03 | -12323.95 | 27.08 | 0.22 | -0.22 | 0.855 | 0.946 | 327/7848 |
+| 1 | anomaly_excluded | vent | 472.24 | 468.57 | -3.66 | -0.78 | 0.78 | -0.175 | 0.006 | 327/7848 |
+| 1 | anomaly_excluded | dhw_hpwh | 948.67 | 1446.89 | 498.21 | 52.52 | -52.52 | -3.870 | 0.483 | 327/7848 |
+| 1 | anomaly_excluded | dhw_shw_pumps | 291.82 | n/a | n/a | n/a | n/a | n/a | n/a | 327/7848 |
+| 2 | sensor_clean | net_elec | -1428.68 | -3021.41 | -1592.73 | -111.48 | 111.50 | 0.780 | 1.188 | 342/8208 |
+| 2 | sensor_clean | gross_elec | 11409.67 | 9416.58 | -1993.09 | -17.47 | 17.47 | 0.263 | 0.702 | 342/8208 |
+| 2 | sensor_clean | hvac | 4828.50 | 3417.49 | -1411.02 | -29.22 | 29.23 | 0.361 | 0.422 | 342/8208 |
+| 2 | sensor_clean | dhw | 1350.93 | 1395.44 | 44.52 | 3.30 | -3.30 | -3.200 | 0.457 | 342/8208 |
+| 2 | sensor_clean | base | 4843.02 | 4252.55 | -590.47 | -12.19 | 12.19 | 0.821 | 0.217 | 342/8208 |
+| 2 | sensor_clean | pv | -12838.34 | -12437.99 | 400.35 | 3.12 | -3.12 | 0.853 | 0.946 | 342/8208 |
+| 2 | sensor_clean | vent | 387.22 | 351.10 | -36.12 | -9.33 | 9.33 | -2.003 | 0.006 | 342/8208 |
+| 2 | sensor_clean | dhw_hpwh | 1041.14 | 1395.44 | 354.30 | 34.03 | -34.03 | -3.233 | 0.453 | 342/8208 |
+| 2 | sensor_clean | dhw_shw_pumps | 309.79 | n/a | n/a | n/a | n/a | n/a | n/a | 342/8208 |
+| 2 | anomaly_excluded | net_elec | -1879.88 | -2932.01 | -1052.14 | -55.97 | 55.98 | 0.819 | 1.062 | 314/7536 |
+| 2 | anomaly_excluded | gross_elec | 10113.82 | 8380.45 | -1733.37 | -17.14 | 17.14 | 0.265 | 0.677 | 314/7536 |
+| 2 | anomaly_excluded | hvac | 4143.23 | 2928.93 | -1214.30 | -29.31 | 29.31 | 0.320 | 0.406 | 314/7536 |
+| 2 | anomaly_excluded | dhw | 1179.63 | 1236.84 | 57.21 | 4.85 | -4.85 | -3.378 | 0.447 | 314/7536 |
+| 2 | anomaly_excluded | base | 4437.36 | 3891.72 | -545.64 | -12.30 | 12.30 | 0.827 | 0.213 | 314/7536 |
+| 2 | anomaly_excluded | pv | -11993.69 | -11312.46 | 681.23 | 5.68 | -5.68 | 0.882 | 0.849 | 314/7536 |
+| 2 | anomaly_excluded | vent | 353.59 | 322.95 | -30.64 | -8.66 | 8.67 | -1.717 | 0.005 | 314/7536 |
+| 2 | anomaly_excluded | dhw_hpwh | 896.15 | 1236.84 | 340.69 | 38.02 | -38.02 | -3.429 | 0.444 | 314/7536 |
+| 2 | anomaly_excluded | dhw_shw_pumps | 283.48 | n/a | n/a | n/a | n/a | n/a | n/a | 314/7536 |
+
+The fast profile is provisional context only, remains provisional and
+unadvertised, and is not accepted validation evidence; its both-year ledger
+and probe tables are reported in the calibration harness document.
+
+##### Probe aggregates
+
+The five aggregates are reported under `probe_aggregates.groups` with their
+actual membership list, probe count, role, and per-mask statistics. Membership
+is pinned from the NIST `Metadata-hour.csv` `Measurement_Location` labels and
+guarded in `calibration/nzertf.py`. A renamed, added, removed, or reclassified
+probe fails closed with a schema error naming the missing and unexpected
+probes, and a metadata table without the `Measurement_Location` column fails
+closed with the same schema error.
+
+- Above-grade non-attic (16, primary comparable aggregate):
+  `IndEnv_RoomTempBA1Temp`, `IndEnv_RoomTempBA2Temp`,
+  `IndEnv_RoomTempBR2Temp`, `IndEnv_RoomTempBR3Temp`,
+  `IndEnv_RoomTempBR4Temp`, `IndEnv_RoomTempDRTemp`,
+  `IndEnv_RoomTempHallLowerMid`, `IndEnv_RoomTempHallLowest`,
+  `IndEnv_RoomTempHallMiddle`, `IndEnv_RoomTempHallUpper`,
+  `IndEnv_RoomTempHallUpperMid`, `IndEnv_RoomTempKitchenTemp`,
+  `IndEnv_RoomTempLRTemp`, `IndEnv_RoomTempMBATemp`,
+  `IndEnv_RoomTempMBRTemp`, and `IndEnv_RoomTempWDTemp`.
+- Basement (4, observed-only): `IndEnv_RoomTempBasementNE`,
+  `IndEnv_RoomTempBasementNW`, `IndEnv_RoomTempBasementSE`, and
+  `IndEnv_RoomTempBasementSW`.
+- Attic-qualified (4, observed-only, excluded from the conditioned mean):
+  `IndEnv_RoomTempAtticNE`, `IndEnv_RoomTempAtticNW`,
+  `IndEnv_RoomTempAtticSE`, and `IndEnv_RoomTempAtticSW`.
+- Living room (1, thermostat-location diagnostic): `IndEnv_RoomTempLRTemp`.
+- Conditioned 20-probe mean: the 16 above-grade plus 4 basement probes. The
+  existing `indoor_temp_c` remains this 20-probe non-attic conditioned mean,
+  and `indoor_temp_living_c` remains the thermostat-room diagnostic.
+
+Each probe is range-gated at 0 to 50 C per hour and excluded from its
+aggregate when missing or out of range; the meter day is never invalidated by
+a probe reading. An aggregate is NaN only when every probe in its group is
+invalid at that hour. Comparable groups report
+`mean_bias_c = simulated_mean_c - observed_mean_c`, plus RMSE and R2 on days
+where both series are finite at every hour; basement and attic are labeled
+observed-only because the twin is single-zone.
+
+| Year | Mask | Group | n_probes | Observed mean C | Simulated mean C | Mean bias C | RMSE C |
+|---|---|---|---:|---:|---:|---:|---:|
+| 1 | sensor_clean | conditioned_20_probe | 20 | 21.802 | 22.607 | 0.805 | 0.950 |
+| 1 | sensor_clean | living_room | 1 | 21.686 | 22.607 | 0.921 | 1.076 |
+| 1 | sensor_clean | above_grade_non_attic | 16 | 22.170 | 22.607 | 0.436 | 0.767 |
+| 1 | sensor_clean | basement | 4 | 20.329 | n/a | n/a | n/a |
+| 1 | sensor_clean | attic | 4 | 23.112 | n/a | n/a | n/a |
+| 1 | anomaly_excluded | conditioned_20_probe | 20 | 21.790 | 22.607 | 0.817 | 0.961 |
+| 1 | anomaly_excluded | living_room | 1 | 21.674 | 22.607 | 0.933 | 1.085 |
+| 1 | anomaly_excluded | above_grade_non_attic | 16 | 22.161 | 22.607 | 0.446 | 0.769 |
+| 1 | anomaly_excluded | basement | 4 | 20.306 | n/a | n/a | n/a |
+| 1 | anomaly_excluded | attic | 4 | 23.104 | n/a | n/a | n/a |
+| 2 | sensor_clean | conditioned_20_probe | 20 | 21.805 | 22.811 | 1.006 | 1.140 |
+| 2 | sensor_clean | living_room | 1 | 21.649 | 22.811 | 1.162 | 1.370 |
+| 2 | sensor_clean | above_grade_non_attic | 16 | 22.192 | 22.811 | 0.619 | 0.817 |
+| 2 | sensor_clean | basement | 4 | 20.255 | n/a | n/a | n/a |
+| 2 | sensor_clean | attic | 4 | 23.365 | n/a | n/a | n/a |
+| 2 | anomaly_excluded | conditioned_20_probe | 20 | 21.901 | 22.923 | 1.022 | 1.150 |
+| 2 | anomaly_excluded | living_room | 1 | 21.736 | 22.923 | 1.187 | 1.390 |
+| 2 | anomaly_excluded | above_grade_non_attic | 16 | 22.295 | 22.923 | 0.628 | 0.814 |
+| 2 | anomaly_excluded | basement | 4 | 20.324 | n/a | n/a | n/a |
+| 2 | anomaly_excluded | attic | 4 | 23.562 | n/a | n/a | n/a |
+
+The primary comparable aggregate is above-grade non-attic: mean bias is
+`+0.436 C` in Year 1 and `+0.619 C` in Year 2 on the sensor-clean mask, below
+the `0.5 C` indoor target only in Year 1. The living-room diagnostic is biased
+higher (`+0.921 C` in Year 1 and `+1.162 C` in Year 2), exceeding `0.5 C` in
+both years, so the single-zone twin does not claim indoor-temperature closure.
+
+##### DHW split
+
+`dhw_split` reports, for each mask, the observed manifold hot draw, the
+observed CW/DW hot draw (the clothes-washer plus dishwasher hot branches), the
+derived observed fixture-only hot draw (manifold hot minus CW/DW hot), and the
+modeled fixture-only and wet-appliance draws in litres. Because the NIST
+manifold hot counter includes the clothes-washer and dishwasher hot branches,
+the observed fixture-only draw subtracts observed CW/DW hot so the comparison
+is like-for-like.
+
+The modeled split is the engine-normalized daily fixture-only and
+wet-appliance draw HARES resolves and simulates from the HPXML fixture and
+canonical schedule: seven-day instrumented fixture and zero-fixture controls
+read the water heater's draw-flow telemetry, convert it to litres at the
+resolved hot-supply density, and map the weekday totals across the study
+calendar. It does not use the raw pre-normalization event weights and does not
+re-implement the HPXML draw formulas. `WaterFixturesUsageMultiplier` stays
+`0.9414411` and is reported, never retuned; it encodes the published NIST TN
+1817 water-fixture target. The observed channels are the NIST cumulative
+daily-reset gallon counters converted to hourly litres with local-midnight
+reset handling so they stay correct across DST transitions.
+
+Daily flow totals above plausible per-day measurement bounds (160 gal manifold
+hot, 20 gal clothes-washer hot, 20 gal dishwasher hot) are listed under
+`dhw_split.outliers` and excluded from the diagnostic means on both masks. The
+Year 1 `2013-07-01` manifold hot day is the disclosed outlier at `2025.0327`
+gal; it is excluded from the means and reported separately, never fit. Days
+with non-finite flow readings are listed under `excluded_missing_flow_dates`
+and excluded from the same means. A day that is both missing a flow branch and
+above an outlier bound is recorded as missing, so the missing-flow and outlier
+exclusion counters in each mask are mutually exclusive and reconcile with
+`n_days_used`.
+
+| Year | Mask | Quantity | Total L | Mean daily L |
+|---|---|---|---:|---:|
+| 1 | sensor_clean | observed manifold hot | 84570.9 | 243.02 |
+| 1 | sensor_clean | observed CW/DW hot | 3587.8 | 10.31 |
+| 1 | sensor_clean | observed fixture-only hot | 80983.0 | 232.71 |
+| 1 | sensor_clean | modeled fixture-only | 92330.3 | 265.32 |
+| 1 | sensor_clean | modeled wet-appliance | 7979.7 | 22.93 |
+| 1 | anomaly_excluded | observed manifold hot | 78949.9 | 242.18 |
+| 1 | anomaly_excluded | observed CW/DW hot | 3383.3 | 10.38 |
+| 1 | anomaly_excluded | observed fixture-only hot | 75566.7 | 231.80 |
+| 1 | anomaly_excluded | modeled fixture-only | 86514.7 | 265.38 |
+| 1 | anomaly_excluded | modeled wet-appliance | 7508.5 | 23.03 |
+| 2 | sensor_clean | observed manifold hot | 85983.0 | 251.41 |
+| 2 | sensor_clean | observed CW/DW hot | 3635.0 | 10.63 |
+| 2 | sensor_clean | observed fixture-only hot | 82348.1 | 240.78 |
+| 2 | sensor_clean | modeled fixture-only | 90661.8 | 265.09 |
+| 2 | sensor_clean | modeled wet-appliance | 7966.0 | 23.29 |
+| 2 | anomaly_excluded | observed manifold hot | 78873.1 | 251.19 |
+| 2 | anomaly_excluded | observed CW/DW hot | 3309.4 | 10.54 |
+| 2 | anomaly_excluded | observed fixture-only hot | 75563.8 | 240.65 |
+| 2 | anomaly_excluded | modeled fixture-only | 83298.6 | 265.28 |
+| 2 | anomaly_excluded | modeled wet-appliance | 7282.6 | 23.19 |
+
+Modeled fixture-only mean `265.32` / `265.09 L/day` sits beside observed
+fixture-only `232.71` / `240.78 L/day`; modeled wet-appliance mean `22.93` /
+`23.29 L/day` is about 2.2 times the observed CW/DW hot mean `10.31` / `10.63
+L/day`, kept as a disclosed diagnostic boundary rather than retuned. The Year
+2 standalone dehumidifier remains unchanged in this measurement.
+
+##### Component identities and residuals
+
+Component identities hold in the ledger: observed and simulated
+`gross_elec + pv - net_elec` close to floating-point round-off in both masks
+and both years. Clean-mask observed anchors match the canonical record: Year 1
+`hvac` 5982.08 kWh, Year 2 `hvac` 4828.50 kWh, Year 1 `pv` -13123.60 kWh, and
+Year 2 `pv` -12838.34 kWh.
+
+Visible residuals include Year 1 HVAC low by about 2944 kWh on the clean mask
+because dedicated dehumidification and hot-gas reheat plus the 40-minute
+resistance timer are unmodeled; DHW high by `10.47 %` in Year 1 and `3.30 %`
+in Year 2 on the clean mask because the HPWH-only twin omits solar thermal
+and its pumps; and PV slightly low generation in both years (signed differences
+`+47.64` kWh in Year 1 and `+400.35` kWh in Year 2, `0.36 %` and `3.12 %` of
+observed generation, not consumption errors). The twin is single-zone, so the
+basement and attic probes stay observed-only and the living-room diagnostic is
+not a zone-level closure claim.
+
+##### Reproduction
+
+Run the canonical accurate Arm 1 command from the calibration checkout with
+the clean `4f87fc77d` release extension importable in the active environment
+(for example with `PYTHONPATH` and `HARES_REPO` pointing at the HARES
+checkout) and the cached NIST inputs provisioned offline by
+`uv run python tools/provision_data.py --nzertf`:
+
+```bash
+uv run python -m calibration.real_homes --arm1-only \
+  --out results/real_homes/nzertf_validation_clean_4f87fc77d.json
+```
+
+The calibration harness document holds the harness schema, provenance, fast
+provisional tables, and reproduction context; the baseline adapter invocation
+above remains the canonical way to reproduce the committed profile-keyed
+baseline values.
+
+##### Sources
+
+The cited operational anomaly windows come from the NIST NZERTF Year 1 and
+Year 2 data known-gaps records, Healy et al. (2017), and Fanney et al. (2017),
+published through https://pages.nist.gov/netzero/; the fixture schedule and
+water-fixture baseline follow NIST TN 1817 (Omar and Bushby, 2013).
+
 #### Corpus C: 42-home ResStock Tier 1B
 
 | Metric | Pre-registered ceiling | Observed | Verdict |
