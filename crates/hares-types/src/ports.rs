@@ -1353,7 +1353,6 @@ impl PortSlots {
     /// leaving every accumulator outside the scope untouched. Reuses the
     /// existing buffers (no allocation) and requires that `self` and `source`
     /// carry the same layout the scope was resolved against.
-    #[inline]
     pub fn copy_scope_from(&mut self, source: &Self, scope: &PortSlotScope) {
         let classes = scope.classes;
         if classes.contains(PortScopeClasses::THERMAL) {
@@ -1392,7 +1391,6 @@ impl PortSlots {
     /// Restores the slots selected by `scope` from `snapshot` into `self`,
     /// leaving every accumulator outside the scope untouched. The rollback
     /// counterpart of [`Self::copy_scope_from`].
-    #[inline]
     pub fn restore_scope_from(&mut self, snapshot: &Self, scope: &PortSlotScope) {
         self.copy_scope_from(snapshot, scope);
     }

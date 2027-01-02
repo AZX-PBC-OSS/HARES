@@ -1362,4 +1362,51 @@ occupancy = 0.0
     fn checkpoint_restore_refreshes_scoped_ports_when_slot_preexists() {
         assert_checkpoint_restore_refreshes_scoped_ports(true);
     }
+
+    #[test]
+    fn unchanged_checkpoint_restore_reuses_the_live_step_caches() {
+        let mut source = minimal_dwelling();
+        add(&mut source, slot_provider());
+        add(&mut source, scoped_failing_stub());
+        source.step().expect("the source pre-update step");
+        source
+            .update_duct_sealing(
+                "Ducted",
+                DuctSealingUpdate {
+                    dse: Some(0.8),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the source activates the unit's ports");
+        let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+        let mut target = minimal_dwelling();
+        add(&mut target, slot_provider());
+        add(&mut target, scoped_failing_stub());
+        target.step().expect("the target pre-update step");
+        target
+            .update_duct_sealing(
+                "Ducted",
+                DuctSealingUpdate {
+                    dse: Some(0.8),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the target matches the restored scope inputs");
+        assert_declared_port_scope_cached(&target, "Ducted");
+        let caches_before = target.roster.equipment_step_caches.as_ptr();
+
+        let runtime = target.save_runtime_state();
+        let prepared = target
+            .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+            .expect("the unchanged restore prepares");
+        target.commit_prepared_restore(prepared);
+
+        assert_eq!(
+            target.roster.equipment_step_caches.as_ptr(),
+            caches_before,
+            "an unchanged restore must keep the live step-cache allocation instead of rebuilding it"
+        );
+        assert_declared_port_scope_cached(&target, "Ducted");
+    }
 }

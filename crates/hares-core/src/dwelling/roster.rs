@@ -213,8 +213,9 @@ pub(super) struct RosterCaches {
     /// Per equipment (index-aligned with `equipment`), the cached step
     /// metadata: its resolved declared-port scope (or full-table fallback) and
     /// its applicable thermal validation checks. Rebuilt on every roster
-    /// install, live duct-sealing port change, checkpoint restore, and test
-    /// roster swap.
+    /// install, live duct-sealing port change, test roster swap, and
+    /// checkpoint restore whose scope inputs or port layout changed; an
+    /// unchanged checkpoint restore keeps the live caches.
     pub(super) equipment_step_caches: Vec<super::step_scope::EquipmentStepCache>,
     /// Per equipment index: for a crankcase-active heater with an explicit
     /// overlapping paired cooler, that cooler's index; `None` otherwise.
