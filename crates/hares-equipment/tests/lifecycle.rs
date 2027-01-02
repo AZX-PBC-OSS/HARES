@@ -2093,7 +2093,11 @@ fn all_registered_equipment_core_output_matches_capabilities_and_ports() {
 
 /// Steps one opted-in built-in against the populated sentinel layout and
 /// asserts every unscoped slot stayed bit-for-bit unchanged.
-fn assert_declared_scope_step(eq: &mut Box<dyn Equipment>, env: &EnvironmentState, label: &str) {
+fn assert_declared_scope_step(
+    eq: &mut Box<dyn Equipment>,
+    env: &EnvironmentState,
+    label: &str,
+) -> PortSlots {
     assert!(
         eq.writes_only_declared_ports(),
         "'{label}' must opt into the declared-write boundary"
@@ -2128,6 +2132,7 @@ fn assert_declared_scope_step(eq: &mut Box<dyn Equipment>, env: &EnvironmentStat
         .unwrap_or_else(|e| panic!("step failed for '{label}' on the populated layout: {e}"));
 
     assert_unscoped_preserved(&before, &layout, &scope);
+    layout
 }
 
 /// Every registered built-in equipment opts into the declared-write boundary
@@ -2170,6 +2175,41 @@ fn every_opted_in_built_in_equipment_writes_only_its_declared_port_scope() {
     assert!(
         opted_in_classes >= 20,
         "the registry-wide check must exercise the built-in equipment population"
+    );
+}
+
+/// A battery whose input is a sub-bus and whose outage scope is MAIN writes
+/// its islanded contribution to MAIN, so that bus belongs in its declared
+/// scope even though the dwelling's topology rejects this placement.
+#[test]
+fn main_backed_battery_on_a_sub_bus_declares_its_outage_write_scope() {
+    let mut typed = config_for_class("Battery")
+        .typed::<BatteryConfig>()
+        .expect("the battery fixture has a typed config");
+    typed.backed_buses = Some(vec![BusId::MAIN]);
+    let mut cfg = EquipmentConfig::from_typed("Battery".to_string(), "Battery".to_string(), typed)
+        .expect("the MAIN-backed battery config is valid");
+    cfg.electrical_bus_id = BusId(7);
+    let registry = EquipmentRegistry::new();
+    let mut eq = registry
+        .create("Battery", cfg.clone())
+        .expect("create MAIN-backed battery");
+    let mut env = default_env();
+    env.grid.voltage_pu = 0.0;
+    env.grid.island_bus_voltage_pu = Some(1.0);
+    eq.init(&cfg, &env).expect("init MAIN-backed battery");
+    eq.apply_control(&ControlSignal::PowerSetpoint {
+        active_power_w: -2_000.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    })
+    .expect("command battery discharge");
+
+    let ports = assert_declared_scope_step(&mut eq, &env, "MAIN-backed battery on sub-bus");
+    assert!(
+        ports.electrical.generation_power_w < 0.0,
+        "the outage step must actually discharge onto MAIN"
     );
 }
 

@@ -3964,8 +3964,9 @@ impl Equipment for Battery {
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         if let Some(scope) = &self.backed_buses {
             for &bus in scope {
-                if !bus.is_main()
-                    && bus != config.electrical_bus_id
+                // Outage dispatch may target any backed bus, including MAIN
+                // when the configured input is a sub-bus.
+                if bus != config.electrical_bus_id
                     && !self
                         .ports
                         .iter()
